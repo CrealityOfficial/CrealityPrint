@@ -75,6 +75,7 @@ struct SlicingParameters
     coordf_t    min_layer_height { 0 };
     coordf_t    max_layer_height { 0 };
     coordf_t    max_suport_layer_height { 0 };
+    coordf_t    support_layer_height { 0 }; // Zero uses the automatic support layer schedule.
 
     // First layer height of the print, this may be used for the first layer of the raft
     // or for the first layer of the print.

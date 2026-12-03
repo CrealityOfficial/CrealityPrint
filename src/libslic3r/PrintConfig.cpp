@@ -6441,6 +6441,17 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 
+    def = this->add("support_layer_height", coFloat);
+    def->label = L("Support layer height");
+    def->category = L("Support");
+    def->tooltip = L("Set the target height of independent support layers as a whole multiple of the model layer height. "
+                     "Use 0 for automatic sizing. Layers near contact surfaces may be shorter to preserve the support gaps. "
+                     "Unavailable for Organic supports. The Default tree style uses Tree Hybrid with a custom height.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
     def = this->add("ironing_support_layer", coBool);
     def->label = L("Interface Ironing");
     def->category = L("Support");

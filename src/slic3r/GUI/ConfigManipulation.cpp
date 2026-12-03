@@ -1040,6 +1040,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
         "support_object_xy_distance", "independent_support_layer_height","minimum_support_area","support_xy_overrides_z","ironing_support_layer","tree_hybrid_cross_height","support_object_first_layer_gap","raft_first_layer_density","raft_first_layer_expansion","tree_support_wall_count","tree_support_wall_count_tree","bridge_no_support","support_remove_small_overhang","support_interface_min_area"})
         toggle_field(el, have_support_material);
     toggle_field("support_threshold_angle", have_support_material && is_auto(support_type));
+    toggle_field("support_layer_height", config->opt_bool("enable_support") &&
+        config->opt_bool("independent_support_layer_height") &&
+        !(is_tree(support_type) && support_style == smsTreeOrganic));
     toggle_field("support_base_pattern_tree", have_support_material && is_tree(support_type) && support_style != smsTreeOrganic);
     toggle_field("support_base_pattern", have_support_material && support_style != smsTreeOrganic && support_style != smsTreeSlim && support_style !=smsTreeStrong);
     toggle_field("tree_support_wall_count", have_support_material && support_style != smsTreeOrganic && support_style != smsTreeSlim && support_style !=smsTreeStrong);

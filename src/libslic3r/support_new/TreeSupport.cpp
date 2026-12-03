@@ -4918,10 +4918,11 @@ std::vector<LayerHeightData> TreeSupport::plan_layer_heights()
             BOOST_LOG_TRIVIAL(trace) << format("plan_layer_heights0 (%.2f,%.2f)->(%.2f,%.2f): ", z1, h1, z2, h2);
 
             // Insert intermediate layers.
-            size_t   n_layers_extra = size_t(ceil(dist / max_layer_height));
-            coordf_t step           = dist / coordf_t(n_layers_extra);
-            coordf_t print_z        = z1 + step;
-            for (int i = 0; i < n_layers_extra; i++, print_z += step) {
+            const SupportLayerSpan span(dist, max_layer_height, m_slicing_params.support_layer_height, min_layer_height);
+            coordf_t print_z = z1;
+            for (size_t i = 0; i < span.count; ++i) {
+                const coordf_t step = span.height(i);
+                print_z = i + 1 == span.count && m_slicing_params.support_layer_height > 0. ? z2 : print_z + step;
                 z_heights[print_z] = step;
                 BOOST_LOG_TRIVIAL(debug) << "plan_layer_heights add entry print_z, height: " << print_z << " " << step;
             }
