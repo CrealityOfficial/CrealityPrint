@@ -9,11 +9,35 @@
 using namespace Slic3r::Test;
 using namespace Slic3r;
 
+static TriangleMesh sloped_overhang_mesh()
+{
+    const std::vector<Vec2f> profile{{0, 0}, {5, 0}, {5, 5}, {25, 10}, {25, 14}, {5, 14}, {0, 14}};
+    std::vector<Vec3f> vertices;
+    for (float y : {0.f, 14.f})
+        for (const Vec2f &point : profile)
+            vertices.emplace_back(point.x(), y, point.y());
+
+    const int n = int(profile.size());
+    const std::vector<Vec3i32> cap{{0, 1, 2}, {0, 2, 5}, {0, 5, 6}, {2, 3, 4}, {2, 4, 5}};
+    std::vector<Vec3i32> faces = cap;
+    for (const Vec3i32 &face : cap)
+        faces.emplace_back(face.z() + n, face.y() + n, face.x() + n);
+    for (int i = 0; i < n; ++i) {
+        const int j = (i + 1) % n;
+        faces.emplace_back(j, i, i + n);
+        faces.emplace_back(j, i + n, j + n);
+    }
+    return TriangleMesh(std::move(vertices), std::move(faces));
+}
+
 TEST_CASE("Independent support layers use the requested height", "[SupportMaterial]")
 {
     const double support_height = GENERATE(0.16, 0.24);
-    TriangleMesh mesh = Slic3r::Test::mesh(TestMesh::cube_with_hole);
-    mesh.rotate_x(float(PI / 2.));
+    const bool tree_support = GENERATE(false, true);
+    CAPTURE(support_height, tree_support);
+    TriangleMesh mesh = tree_support ? sloped_overhang_mesh() : Slic3r::Test::mesh(TestMesh::cube_with_hole);
+    if (!tree_support)
+        mesh.rotate_x(float(PI / 2.));
 
     Print print;
     Model model;
@@ -30,7 +54,8 @@ TEST_CASE("Independent support layers use the requested height", "[SupportMateri
         {"enable_prime_tower", false},
         {"layer_change_gcode", "G92 E0"},
         {"enable_support", true},
-        {"support_type", "normal(auto)"},
+        {"support_type", tree_support ? "tree(auto)" : "normal(auto)"},
+        {"support_style", tree_support ? "tree_hybrid" : "grid"},
         {"support_threshold_angle", 45},
         {"bridge_no_support", false},
         {"thick_bridges", false},
@@ -53,6 +78,17 @@ TEST_CASE("Independent support layers use the requested height", "[SupportMateri
         return !layer->support_fills.entities.empty() && std::abs(layer->height - support_height) < EPSILON;
     });
     CHECK(at_target > 1);
+    if (tree_support) {
+        const coordf_t first_z = object->layers().front()->print_z;
+        for (const SupportLayer *layer : layers) {
+            if (layer->support_fills.entities.empty() || layer->print_z <= first_z + EPSILON)
+                continue;
+            CAPTURE(layer->print_z);
+            CHECK(layer->height == Approx(support_height));
+            const double step = (layer->print_z - first_z) / support_height;
+            CHECK(step == Approx(std::round(step)));
+        }
+    }
 }
 
 TEST_CASE("Independent support layer spans preserve contact boundaries", "[SupportMaterial]")

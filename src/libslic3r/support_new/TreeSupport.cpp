@@ -3156,6 +3156,22 @@ void TreeSupport::draw_circles()
     };
     const std::string generating_layers_text = generating_tree_areas_text + " (1/2)";
     const size_t total_area_layers = m_ts_data->layer_heights.size();
+    const bool fixed_schedule = m_support_params.independent_layer_height && m_slicing_params.support_layer_height > 0. &&
+                                m_slicing_params.support_layer_height <= m_slicing_params.max_suport_layer_height + EPSILON;
+    std::vector<std::vector<size_t>> fixed_bridge_roofs;
+    if (fixed_schedule && top_interface_layers > 0) {
+        fixed_bridge_roofs.resize(total_area_layers);
+        const auto &heights = m_ts_data->layer_heights;
+        for (size_t i = 0; i < long_bridge_roofs_by_layer.size(); ++i) {
+            if (long_bridge_roofs_by_layer[i].empty())
+                continue;
+            const coordf_t max_z = m_object->get_layer(i)->bottom_z() - top_z_distance;
+            const auto above = std::upper_bound(heights.begin(), heights.end(), max_z + EPSILON,
+                [](coordf_t z, const LayerHeightData &layer) { return z < layer.print_z; });
+            if (above != heights.begin())
+                fixed_bridge_roofs[std::distance(heights.begin(), above) - 1].push_back(i);
+        }
+    }
     std::atomic<size_t> completed_area_layers{0};
     const auto complete_area_layer = [&]() {
         const size_t completed = completed_area_layers.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3183,9 +3199,10 @@ void TreeSupport::draw_circles()
                 ts_layer->height                       = m_ts_data->layer_heights[layer_nr].height;
                 size_t       obj_layer_nr              = m_ts_data->layer_heights[layer_nr].obj_layer_nr;
                 const size_t long_bridge_roof_layer_nr = obj_layer_nr + 1;
-                const bool   has_long_bridge_roof      = top_interface_layers > 0 &&
+                const bool   has_long_bridge_roof      = !fixed_schedule && top_interface_layers > 0 &&
                                                   long_bridge_roof_layer_nr < long_bridge_roofs_by_layer.size() &&
                                                   !long_bridge_roofs_by_layer[long_bridge_roof_layer_nr].empty();
+                const bool has_fixed_bridge_roof = !fixed_bridge_roofs.empty() && !fixed_bridge_roofs[layer_nr].empty();
                 if (ts_layer->height < EPSILON) {
                     complete_area_layer();
                     continue;
@@ -3226,7 +3243,7 @@ void TreeSupport::draw_circles()
                     return collision;
                 };
 
-                if (curr_layer_nodes.empty() && !has_long_bridge_roof) {
+                if (curr_layer_nodes.empty() && !has_long_bridge_roof && !has_fixed_bridge_roof) {
                     ts_layer->print_z = 0.0;
                     ts_layer->height  = 0.0;
                     continue;
@@ -3349,12 +3366,17 @@ void TreeSupport::draw_circles()
                 roof_areas     = diff_clipped(offset2_ex(roof_areas, line_width_scaled, -line_width_scaled), get_collision(false));
                 roof_areas     = intersection_ex(roof_areas, m_machine_border);
                 roof_1st_layer = diff_clipped(offset2_ex(roof_1st_layer, line_width_scaled, -line_width_scaled), get_collision(false));
-                if (has_long_bridge_roof) {
-                    ExPolygons long_bridge_roofs = diff_clipped(long_bridge_roofs_by_layer[long_bridge_roof_layer_nr], get_collision(false));
+                auto add_long_bridge_roof = [&](size_t model_layer) {
+                    ExPolygons long_bridge_roofs = diff_clipped(long_bridge_roofs_by_layer[model_layer], get_collision(false));
                     append(roof_areas, intersection_ex(long_bridge_roofs, m_machine_border));
                     max_layers_above_roof = std::max(max_layers_above_roof, m_ts_data->layer_heights[layer_nr].height);
-                    interface_id          = int(long_bridge_roof_layer_nr % std::max<size_t>(top_interface_layers, 1));
-                }
+                    interface_id          = int(model_layer % top_interface_layers);
+                };
+                if (has_long_bridge_roof)
+                    add_long_bridge_roof(long_bridge_roof_layer_nr);
+                if (has_fixed_bridge_roof)
+                    for (size_t model_layer : fixed_bridge_roofs[layer_nr])
+                        add_long_bridge_roof(model_layer);
 
                 // roof_1st_layer and roof_areas may intersect, so need to subtract roof_areas from roof_1st_layer
                 roof_1st_layer = diff_ex(roof_1st_layer,
@@ -4876,7 +4898,53 @@ std::vector<LayerHeightData> TreeSupport::plan_layer_heights()
 {
     std::vector<LayerHeightData> layer_heights;
     std::map<coordf_t, coordf_t> z_heights; // print_z:height
-    if (!m_support_params.independent_layer_height) {
+    const coordf_t fixed_height = m_slicing_params.support_layer_height;
+    const bool fixed_schedule = m_support_params.independent_layer_height && fixed_height > 0. &&
+                                fixed_height <= m_slicing_params.max_suport_layer_height + EPSILON;
+    if (fixed_schedule) {
+        const Layer &first_layer = *m_object->get_layer(0);
+        const coordf_t first_z = first_layer.print_z;
+        auto contact_index = [first_z, fixed_height](coordf_t z) {
+            return size_t(std::max(0., std::ceil((z - first_z - EPSILON) / fixed_height)));
+        };
+
+        size_t last_index = 0;
+        for (const auto &nodes : contact_nodes)
+            for (const SupportNode *node : nodes)
+                last_index = std::max(last_index, contact_index(node->print_z));
+        for (size_t i = 0; i < long_bridge_roofs_by_layer.size(); ++i)
+            if (!long_bridge_roofs_by_layer[i].empty())
+                last_index = std::max(last_index, contact_index(m_object->get_layer(i)->bottom_z()));
+
+        layer_heights.reserve(last_index + 1);
+        layer_heights.push_back({first_z, first_layer.height, 0});
+        size_t object_layer = 0;
+        for (size_t i = 1; i <= last_index; ++i) {
+            const coordf_t print_z = first_z + i * fixed_height;
+            while (object_layer + 1 < m_object->layer_count() &&
+                   m_object->get_layer(object_layer)->print_z < print_z - fixed_height / 2.)
+                ++object_layer;
+            layer_heights.push_back({print_z, fixed_height, object_layer});
+        }
+
+        // Contacts can fall between grid planes. Keep the virtual contact above
+        // the surface and leave every grid plane inside the clearance unprinted.
+        decltype(contact_nodes) fixed_nodes(layer_heights.size());
+        for (const auto &nodes : contact_nodes) {
+            for (SupportNode *node : nodes) {
+                const size_t contact = contact_index(node->print_z);
+                const coordf_t printable_z = node->print_z - node->height;
+                const size_t printable = size_t(std::max(0., std::floor((printable_z - first_z + EPSILON) / fixed_height)));
+                const int gap_layers = int(contact - std::min(contact, printable));
+                node->support_roof_layers_below += gap_layers + node->distance_to_top;
+                node->distance_to_top = -gap_layers;
+                node->print_z = layer_heights[contact].print_z;
+                node->height = layer_heights[contact].height;
+                fixed_nodes[contact].push_back(node);
+            }
+        }
+        contact_nodes.swap(fixed_nodes);
+    } else if (!m_support_params.independent_layer_height) {
         layer_heights.resize(m_object->layer_count());
         for (int layer_nr = 0; layer_nr < m_object->layer_count(); layer_nr++) {
             z_heights[m_object->get_layer(layer_nr)->print_z] = m_object->get_layer(layer_nr)->height;
@@ -4918,11 +4986,10 @@ std::vector<LayerHeightData> TreeSupport::plan_layer_heights()
             BOOST_LOG_TRIVIAL(trace) << format("plan_layer_heights0 (%.2f,%.2f)->(%.2f,%.2f): ", z1, h1, z2, h2);
 
             // Insert intermediate layers.
-            const SupportLayerSpan span(dist, max_layer_height, m_slicing_params.support_layer_height, min_layer_height);
-            coordf_t print_z = z1;
-            for (size_t i = 0; i < span.count; ++i) {
-                const coordf_t step = span.height(i);
-                print_z = i + 1 == span.count && m_slicing_params.support_layer_height > 0. ? z2 : print_z + step;
+            const size_t n_layers_extra = size_t(ceil(dist / max_layer_height));
+            const coordf_t step = dist / coordf_t(n_layers_extra);
+            coordf_t print_z = z1 + step;
+            for (size_t i = 0; i < n_layers_extra; ++i, print_z += step) {
                 z_heights[print_z] = step;
                 BOOST_LOG_TRIVIAL(debug) << "plan_layer_heights add entry print_z, height: " << print_z << " " << step;
             }
@@ -4955,6 +5022,9 @@ std::vector<LayerHeightData> TreeSupport::plan_layer_heights()
             }
         }
     }
+
+    if (fixed_schedule)
+        return layer_heights;
 
     // re-distribute contact_nodes to support layers
     decltype(contact_nodes) contact_nodes2(support_layer_nr);

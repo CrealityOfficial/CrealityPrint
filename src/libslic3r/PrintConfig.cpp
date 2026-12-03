@@ -6445,7 +6445,8 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Support layer height");
     def->category = L("Support");
     def->tooltip = L("Set the target height of independent support layers as a whole multiple of the model layer height. "
-                     "Use 0 for automatic sizing. Layers near contact surfaces may be shorter to preserve the support gaps. "
+                     "Use 0 for automatic sizing. Normal supports may use shorter layers at contacts to preserve the support gaps. "
+                     "Tree supports use a fixed layer schedule above the first layer and may leave a larger gap at contacts between scheduled layers. "
                      "Unavailable for Organic supports. The Default tree style uses Tree Hybrid with a custom height.");
     def->sidetext = L("mm");
     def->min = 0;
