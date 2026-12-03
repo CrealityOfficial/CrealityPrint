@@ -16,7 +16,19 @@ TEST_CASE("Independent support layers use the requested height", "[SupportMateri
     mesh.rotate_x(float(PI / 2.));
 
     Print print;
-    init_and_process_print({mesh}, print, {
+    Model model;
+    init_print({mesh}, print, model, {
+        {"printable_area", "-100x-100,100x-100,100x100,-100x100"},
+        {"nozzle_diameter", "0.4"},
+        {"filament_map", "1"},
+        {"filament_map_2", "0"},
+        {"filament_map_mode", "Manual"},
+        {"support_filament_nozzle_mapping", true},
+        {"wall_filament", 1},
+        {"sparse_infill_filament", 1},
+        {"solid_infill_filament", 1},
+        {"enable_prime_tower", false},
+        {"layer_change_gcode", "G92 E0"},
         {"enable_support", true},
         {"support_type", "normal(auto)"},
         {"support_threshold_angle", 45},
@@ -28,13 +40,17 @@ TEST_CASE("Independent support layers use the requested height", "[SupportMateri
         {"independent_support_layer_height", true},
         {"support_layer_height", support_height}
     });
+    const auto validation = print.validate();
+    INFO(validation.string);
+    REQUIRE(validation.string.empty());
+    print.process();
 
     const PrintObject *object = print.objects().front();
     REQUIRE(object->slicing_parameters().layer_height == Approx(0.08));
     const auto layers = object->support_layers();
     REQUIRE_FALSE(layers.empty());
     const auto at_target = std::count_if(layers.begin(), layers.end(), [support_height](const SupportLayer *layer) {
-        return std::abs(layer->height - support_height) < EPSILON;
+        return !layer->support_fills.entities.empty() && std::abs(layer->height - support_height) < EPSILON;
     });
     CHECK(at_target > 1);
 }
