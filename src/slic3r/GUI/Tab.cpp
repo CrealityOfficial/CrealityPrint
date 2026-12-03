@@ -2342,6 +2342,7 @@ void Tab::update_support_options_visibility()
         "bridge_no_support",
         "max_bridge_length",
         "independent_support_layer_height",
+        "support_layer_height",
         "ironing_support_layer",
         "tree_hybrid_cross_height"
     };
@@ -3818,6 +3819,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("bridge_no_support", "support#base-pattern");
         optgroup->append_single_option_line("max_bridge_length", "support#base-pattern");
         optgroup->append_single_option_line("independent_support_layer_height", "support");
+        optgroup->append_single_option_line("support_layer_height", "support", -1, true);
         optgroup->append_single_option_line("tree_support_organic_validate_repair", "support");
         //optgroup->append_single_option_line("ironing_support_layer", "support");
         optgroup->append_single_option_line("tree_hybrid_cross_height", "support");
