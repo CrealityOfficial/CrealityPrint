@@ -63,6 +63,7 @@ struct Item;
 namespace GUI {
 
 class Bed3D;
+class PartPlate;
 class PartPlateList;
 class ImGuiFilamentPanel;
 class PrintSettingsPanel;
@@ -631,6 +632,17 @@ private:
     // BBS:add plate related logic
     mutable std::vector<int> m_hover_volume_idxs;
     std::vector<int>         m_hover_plate_idxs;
+    ObjectID                 m_zoom_plate_id;
+    using CameraClock = std::chrono::steady_clock;
+    struct CameraTransition {
+        Camera::View from, to, displayed;
+        CameraClock::time_point start;
+        std::chrono::milliseconds duration;
+        bool ease_in;
+    };
+    std::optional<CameraTransition> m_camera_transition;
+    double m_pinch_start_zoom = 1.0;
+
     // BBS if explosion_ratio is changed, need to update volume bounding box
     mutable float m_explosion_ratio = 1.0;
     mutable Vec3d m_rotation_center{0.0, 0.0, 0.0};
@@ -975,8 +987,9 @@ public:
     void allow_multisample(bool allow);
 
     void zoom_to_bed();
+    void reset_view();
     void zoom_to_volumes();
-    void zoom_to_selection();
+    bool zoom_to_selection();
     void zoom_to_gcode();
     // BBS -1 for current plate
     void zoom_to_plate(int plate_idx = -1);
@@ -1377,7 +1390,13 @@ private:
     BoundingBoxf3 _max_bounding_box(bool include_gizmos, bool include_bed_model, bool include_plates) const;
 
     void _zoom_to_box(const BoundingBoxf3& box, double margin_factor = DefaultCameraZoomToBoxMarginFactor);
-    void _update_camera_zoom(double zoom);
+    bool _selection_navigation_enabled() const;
+    const BoundingBoxf3* _camera_selection_box() const;
+    PartPlate* _clicked_zoom_plate() const;
+    std::optional<Vec3d> _camera_zoom_center() const;
+    void _update_camera_zoom(double zoom, const Point* mouse_pos = nullptr);
+    void _start_camera_transition(const Camera::View& from, std::chrono::milliseconds duration);
+    void _advance_camera_transition(CameraClock::time_point now);
 
     void _refresh_if_shown_on_screen();
 

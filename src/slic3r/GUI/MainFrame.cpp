@@ -3173,8 +3173,7 @@ static void add_common_view_menu_items(wxMenu* view_menu, MainFrame* mainFrame, 
 {
     // The camera control accelerators are captured by GLCanvas3D::on_char().
     append_menu_item(view_menu, wxID_ANY, _L("Default View") + "\t" + ctrl + "0", _L("Default View"), [mainFrame](wxCommandEvent&) {
-        mainFrame->select_view("plate");
-        mainFrame->plater()->get_current_canvas3D()->zoom_to_bed();
+        mainFrame->plater()->get_current_canvas3D()->reset_view();
         },
         "", nullptr, [can_change_view]() { return can_change_view(); }, mainFrame);
     //view_menu->AppendSeparator();
