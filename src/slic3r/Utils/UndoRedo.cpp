@@ -380,7 +380,18 @@ public:
 	MutableHistoryInterval(const size_t begin, const size_t end) : m_interval(begin, end), m_data(nullptr) {}
 
 	MutableHistoryInterval(MutableHistoryInterval&& rhs) : m_interval(rhs.m_interval), m_data(rhs.m_data) { rhs.m_data = nullptr; }
-	MutableHistoryInterval& operator=(MutableHistoryInterval&& rhs) { m_interval = rhs.m_interval; m_data = rhs.m_data; rhs.m_data = nullptr; return *this; }
+	MutableHistoryInterval& operator=(MutableHistoryInterval&& rhs) {
+		if (this != &rhs) {
+			// Release the data this interval held. std::vector::erase() move-assigns the following intervals
+			// over the erased ones, so without this the erased snapshots' data was never freed.
+			if (m_data != nullptr && -- m_data->refcnt == 0)
+				delete[] (char*)m_data;
+			m_interval = rhs.m_interval;
+			m_data     = rhs.m_data;
+			rhs.m_data = nullptr;
+		}
+		return *this;
+	}
 
 	~MutableHistoryInterval() {
 		if (m_data != nullptr && -- m_data->refcnt == 0)
