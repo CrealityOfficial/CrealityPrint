@@ -11,7 +11,20 @@
 namespace Slic3r { namespace GUI {
 
 static constexpr int MAX_PA_PATTERN_COUNT = 21;
-    
+
+// The calibration dialogs cap their size to fit their content on Windows. GTK's radio buttons, static boxes
+// and inputs are taller, so with the same height cap the bottom rows and the OK button were cut off, and
+// the dialogs cannot be resized. On GTK keep only the width cap and let Fit() size the height.
+static void set_calib_dialog_max_size(wxWindow* dlg, int width_dip, int height_dip)
+{
+#ifdef __WXGTK__
+    (void) height_dip;
+    dlg->SetMaxSize(wxSize(dlg->FromDIP(width_dip), wxDefaultCoord));
+#else
+    dlg->SetMaxSize(wxSize(dlg->FromDIP(width_dip), dlg->FromDIP(height_dip)));
+#endif
+}
+
 wxBoxSizer* create_item_checkbox(wxString title, wxWindow* parent, bool* value, CheckBox*& checkbox)
 {
     wxBoxSizer* m_sizer_checkbox = new wxBoxSizer(wxHORIZONTAL);
@@ -43,7 +56,7 @@ PA_Calibration_Dlg::PA_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* 
 {
     iExtruderTypeSeletion = 0;
     imethod               = 0;
-    SetMaxSize(wxSize(FromDIP(612), FromDIP(320)));
+    set_calib_dialog_max_size(this, 612, 320);
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
@@ -414,7 +427,7 @@ Temp_Calibration_Dlg::Temp_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plat
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(wxColour("#FFFFFF"));
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(320)));
+    set_calib_dialog_max_size(this, 600, 320);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
     wxBoxSizer* choice_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -638,7 +651,7 @@ MaxVolumetricSpeed_Test_Dlg::MaxVolumetricSpeed_Test_Dlg(wxWindow* parent, wxWin
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -815,7 +828,7 @@ VFA_Test_Dlg::VFA_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -988,7 +1001,7 @@ Retraction_Test_Dlg::Retraction_Test_Dlg(wxWindow* parent, wxWindowID id, Plater
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
     // Settings
@@ -1167,7 +1180,7 @@ Retraction_Speed_Dlg::Retraction_Speed_Dlg(wxWindow* parent, wxWindowID id, Plat
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(240)));
+    set_calib_dialog_max_size(this, 600, 240);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -1346,7 +1359,7 @@ Limit_Speed_Dlg::Limit_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plater
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(260)));
+    set_calib_dialog_max_size(this, 600, 260);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -1536,7 +1549,7 @@ Speed_Tower_Dlg::Speed_Tower_Dlg(wxWindow* parent, wxWindowID id, Plater* plater
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -1725,7 +1738,7 @@ Jitter_Speed_Dlg::Jitter_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plat
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -1915,7 +1928,7 @@ Fan_Speed_Dlg::Fan_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -2107,7 +2120,7 @@ Limit_Acceleration_Dlg::Limit_Acceleration_Dlg(wxWindow* parent, wxWindowID id, 
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(260)));
+    set_calib_dialog_max_size(this, 600, 260);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -2299,7 +2312,7 @@ Acceleration_Tower_Dlg::Acceleration_Tower_Dlg(wxWindow* parent, wxWindowID id, 
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(260)));
+    set_calib_dialog_max_size(this, 600, 260);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -2496,7 +2509,7 @@ Dec_Acceleration_Dlg::Dec_Acceleration_Dlg(wxWindow* parent, wxWindowID id, Plat
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(260)));
+    set_calib_dialog_max_size(this, 600, 260);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
