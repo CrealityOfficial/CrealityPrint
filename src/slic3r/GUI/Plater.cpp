@@ -2360,8 +2360,9 @@ Sidebar::Sidebar(Plater* parent) : wxPanel(parent, wxID_ANY, wxDefaultPosition, 
         auto params_panel = ((MainFrame*) parent->GetParent())->m_param_panel;
 
         // add project content
+        // Holds only the Height Range editor now that the object list is drawn in the 3D scene,
+        // so it takes the height of what it shows and leaves the rest to the process settings.
         p->sizer_params = new wxBoxSizer(wxVERTICAL);
-        p->sizer_params->SetMinSize(wxSize(0, FromDIP(200)));
 
         // the border style of the search control
         //   p->pSearchBk = new StaticBox(p->scrolled);
@@ -2402,7 +2403,7 @@ Sidebar::Sidebar(Plater* parent) : wxPanel(parent, wxID_ANY, wxDefaultPosition, 
         p->m_object_list->Hide();
 
         // p->sizer_params->Add(p->m_object_list, 1, wxEXPAND | wxTOP, 0);
-        scrolled_sizer->Add(p->sizer_params, 2, wxEXPAND | wxLEFT, 0);
+        scrolled_sizer->Add(p->sizer_params, 0, wxEXPAND | wxLEFT, 0);
         // p->m_object_list->Show();
         // p->m_search_bar->Show();
         // p->pSearchBk->Show();
