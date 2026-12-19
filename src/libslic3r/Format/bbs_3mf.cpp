@@ -661,7 +661,7 @@ static Creality3MFConfigInfo parse_creality_3mf_config(const std::string &xml)
 static Creality3MFConfigInfo read_creality_3mf_config_from_archive(mz_zip_archive &archive)
 {
     Creality3MFConfigInfo info;
-    int index = mz_zip_reader_locate_file(&archive, CREALITY_CONFIG_FILE.c_str(), nullptr, 0);
+    int index = ThreeMFArchive::locate_part(archive, CREALITY_CONFIG_FILE);
     if (index < 0)
         return info;
 
@@ -2128,8 +2128,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         mz_zip_archive_file_stat stat;
         for (mz_uint i = 0; i < num_entries; ++i) {
             if (mz_zip_reader_file_stat(&archive, i, &stat)) {
-                std::string name(stat.m_filename);
-                std::replace(name.begin(), name.end(), '\\', '/');
+                const std::string name = ThreeMFArchive::package_name(stat.m_filename);
 
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format("extract %1%th file %2%, total=%3%\n")%(i+1)%name%num_entries;
 
@@ -2351,7 +2350,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         if (sub_rels.front() == '/') sub_rels = sub_rels.substr(1);
 
         //check whether sub relation file is exist or not
-        int sub_index = mz_zip_reader_locate_file(&archive, sub_rels.c_str(), nullptr, 0);
+        int sub_index = ThreeMFArchive::locate_part(archive, sub_rels);
         if (sub_index == -1) {
             //no submodule files found, use only one 3dmodel.model
         }
@@ -2522,8 +2521,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                         return false;
                 }
 
-                std::string name(stat.m_filename);
-                std::replace(name.begin(), name.end(), '\\', '/');
+                const std::string name = ThreeMFArchive::package_name(stat.m_filename);
 
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format("extract %1%th file %2%, total=%3%")%(i+1)%name%num_entries;
 
@@ -3135,8 +3133,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             mz_zip_archive_file_stat stat;
             if (mz_zip_reader_file_stat(&archive, i, &stat))
             {
-                std::string entry_name(stat.m_filename);
-                std::replace(entry_name.begin(), entry_name.end(), '\\', '/');
+                const std::string entry_name = ThreeMFArchive::package_name(stat.m_filename);
                 if (boost::algorithm::istarts_with(entry_name, "Metadata/"))
                 {
                     has_metadata = true;
@@ -3147,7 +3144,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         // 3. 检查3dmodel.model文件
         const char* model_file = "3D/3dmodel.model";
-        int file_index = mz_zip_reader_locate_file(&archive, model_file, nullptr, 0);
+        int file_index = ThreeMFArchive::locate_part(archive, model_file);
         if (file_index < 0)
         {
             close_zip_reader(&archive);
@@ -3196,7 +3193,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             return false;
         }
 
-        if (!mz_zip_reader_extract_file_to_mem(&archive, model_file,
+        if (!mz_zip_reader_extract_to_mem(&archive, stat.m_file_index,
             buffer, (size_t)stat.m_uncomp_size, 0))
         {
             close_zip_reader(&archive);
@@ -3221,13 +3218,14 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         mz_uint num_entries = mz_zip_reader_get_num_files(&archive);
         mz_zip_archive_file_stat stat;
         std::string path2 = path;
-        if (path2.front() == '/') path2 = path2.substr(1);
+        if (!path2.empty() && path2.front() == '/') path2.erase(0, 1);
+        path2 = ThreeMFArchive::package_name(path2);
         // try utf8 encoding
-        int index = mz_zip_reader_locate_file(&archive, path2.c_str(), nullptr, 0);
+        int index = ThreeMFArchive::locate_part(archive, path2);
         if (index < 0) {
             // try native encoding
             std::string native_path = encode_path(path2.c_str());
-            index = mz_zip_reader_locate_file(&archive, native_path.c_str(), nullptr, 0);
+            index = ThreeMFArchive::locate_part(archive, native_path);
         }
         if (index < 0) {
             // Try the complete, bounds-checked Unicode path extra field.
@@ -3235,7 +3233,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             for (mz_uint i = 0; i < num_entries; ++i) {
                 if (mz_zip_reader_file_stat(&archive, i, &stat) &&
                     ThreeMFArchive::central_unicode_path(archive, stat, unicode) &&
-                    !unicode.empty() && path2 == unicode) {
+                    !unicode.empty() && path2 == ThreeMFArchive::package_name(unicode)) {
                     index = i;
                     break;
                 }
@@ -3316,9 +3314,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             return false;
         }
 
-        bool bNeedCheckModel = std::string(stat.m_filename) == "3D/_rels/3dmodel.model.rels";
-        bool bNeedCheckModelSetting = std::string(stat.m_filename) == "Metadata/model_settings.config";
-        bool bNeedCheckSliceInfo = std::string(stat.m_filename) == "Metadata/slice_info.config";
+        const auto part_name = ThreeMFArchive::package_name(stat.m_filename);
+        bool bNeedCheckModel = part_name == "3D/_rels/3dmodel.model.rels";
+        bool bNeedCheckModelSetting = part_name == "Metadata/model_settings.config";
+        bool bNeedCheckSliceInfo = part_name == "Metadata/slice_info.config";
         int datalen = (int)stat.m_uncomp_size;
         if (!XML_ParseBuffer(m_xml_parser, datalen, 1)) {
             if(bNeedCheckModel || bNeedCheckModelSetting || bNeedCheckSliceInfo)
