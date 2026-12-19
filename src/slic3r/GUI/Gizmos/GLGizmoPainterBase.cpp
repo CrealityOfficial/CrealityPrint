@@ -1613,14 +1613,23 @@ void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matri
 void TriangleSelectorPatch::update_triangles_per_type()
 {
     //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", enter");
+    bool using_wireframe = (m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() && wxGetApp().plater()->is_show_wireframe()) ? true : false;
+
+    // Count the leaf triangles of each state first and reserve exactly that. Reserving a third of all
+    // triangles for each of the ExtruderMax + 1 (256) states allocated hundreds of MB on every update of a
+    // large painted mesh, although only the few states in use get any triangle.
+    std::vector<size_t> triangles_per_state((size_t)EnforcerBlockerType::ExtruderMax + 1, 0);
+    for (const auto& triangle : m_triangles)
+        if (triangle.valid() && !triangle.is_split())
+            ++triangles_per_state[(size_t)triangle.get_state()];
+
     m_triangle_patches.resize((int)EnforcerBlockerType::ExtruderMax + 1);
     for (int i = 0; i < m_triangle_patches.size(); i++) {
         auto& patch = m_triangle_patches[i];
         patch.type = (EnforcerBlockerType)i;
-        patch.triangle_indices.reserve(m_triangles.size() / 3);
+        patch.triangle_indices.reserve(3 * triangles_per_state[i]);
+        patch.patch_vertices.reserve((using_wireframe ? 18 : 9) * triangles_per_state[i]);
     }
-
-    bool using_wireframe = (m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() && wxGetApp().plater()->is_show_wireframe()) ? true : false;
 
     for (auto& triangle : m_triangles) {
         if (!triangle.valid() || triangle.is_split())
