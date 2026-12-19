@@ -10,6 +10,7 @@
 #include "slic3r/GUI/MainFrame.hpp"
 #include "../AccountDeviceMgr.hpp"
 #include "../Device/LanDeviceProbe.hpp"
+#include "../Device/LanPrinterProxy.hpp"
 #include "slic3r/GUI/print_manage/RemotePrinterManager.hpp"
 #include "slic3r/GUI/print_manage/Utils.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
@@ -424,8 +425,9 @@ namespace DM {
                     BOOST_LOG_TRIVIAL(warning) << "Encrypted WebRTC signaling failed; retrying without encryption: "
                                                << fallback_url;
                     try {
-                        Http::post(fallback_url)
-                            .timeout_connect(10)
+                        auto http = Http::post(fallback_url);
+                        RemotePrint::LanPrinterProxy::apply(http);
+                        http.timeout_connect(10)
                             .timeout_max(15)
                             .header("Content-Type", "plain/text")
                             .set_post_body(e)
@@ -462,6 +464,7 @@ namespace DM {
 
                 try {
                     Http http = Http::post(url);
+                    RemotePrint::LanPrinterProxy::apply(http);
                     http.timeout_connect(10)
                         .timeout_max(15)
                         .header("Content-Type", "plain/text")

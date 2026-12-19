@@ -1190,6 +1190,12 @@ msgstr "同步用户预设（打印机/耗材丝/工艺）"
 msgid "User Sync"
 msgstr "用户同步"
 
+msgid "Bypass proxy for LAN printers"
+msgstr "访问局域网打印机时绕过代理"
+
+msgid "Connect directly to LAN printers. Turn this off to use your proxy settings."
+msgstr "直接连接局域网打印机。关闭此选项后，将使用已有的代理设置。"
+
 msgid "User Experience Program"
 msgstr "用户体验改进计划"
 

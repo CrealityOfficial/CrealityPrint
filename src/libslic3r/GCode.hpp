@@ -779,7 +779,7 @@ private:
     std::shared_ptr<TimeFlushToolchanges> m_time_flush_toolchanges;
     int m_last_time_flush_toolchange = -1;
     std::shared_ptr<TimeFlushToolchange> m_model_time_flush;
-    int m_model_time_flush_id = -1;
+    std::string discard_unprinted_model_time_flush();
     std::string record_no_tower_idle_change(unsigned int tool, coordf_t print_z);
     std::string begin_model_time_flush(unsigned int tool, coordf_t print_z);
     bool                                m_time_flush_layer_safe = false;

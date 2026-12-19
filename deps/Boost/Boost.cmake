@@ -2,16 +2,21 @@
 set(_context_abi_line "")
 set(_context_arch_line "")
 set(_context_asm_flags "")
-set(_boost_zstd_args "")
+set(_boost_project_args "")
 if (APPLE)
     # Boost 1.84 hard-codes zstd::libzstd_shared in Boost.Iostreams.  Our
     # macOS dependency bundle intentionally builds zstd as static-only, so
     # patch that target before configuring Boost and enforce the build order.
-    set(_boost_zstd_args
+    set(_boost_project_args
         PATCH_COMMAND ${CMAKE_COMMAND}
             -DBOOST_SOURCE_DIR=<SOURCE_DIR>
             -P ${CMAKE_CURRENT_LIST_DIR}/apply-static-zstd-patch.cmake
         DEPENDS dep_zstd
+    )
+elseif (FLATPAK)
+    # Boost.Locale 1.84 also groups include/boost/locale.hpp, outside include/boost/locale/.
+    set(_boost_project_args
+        PATCH_COMMAND ${PATCH_CMD} --no-index ${CMAKE_CURRENT_LIST_DIR}/locale-header-group.patch
     )
 endif ()
 
@@ -34,7 +39,7 @@ endif ()
 orcaslicer_add_cmake_project(Boost
     URL "https://github.com/boostorg/boost/releases/download/boost-1.84.0/boost-1.84.0.tar.gz"
     URL_HASH SHA256=4d27e9efed0f6f152dc28db6430b9d3dfb40c0345da7342eaa5a987dde57bd95
-    ${_boost_zstd_args}
+    ${_boost_project_args}
     LIST_SEPARATOR |
     CMAKE_ARGS
         -DBOOST_EXCLUDE_LIBRARIES:STRING=contract|fiber|numpy|stacktrace|wave|test

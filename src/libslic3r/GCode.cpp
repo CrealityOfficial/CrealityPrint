@@ -5456,7 +5456,6 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         !m_idle_purge_analysis && print.consume_pathological_protection_request();
 
     m_model_time_flush.reset();
-    m_model_time_flush_id = -1;
     m_time_flush_toolchanges.reset();
     const auto& change_script = print.config().change_filament_gcode.value;
     const auto& flush_script = print.config().time_flush_gcode.value;
@@ -9016,6 +9015,8 @@ LayerResult GCode::process_layer(
                 std::vector<unsigned int> printing_extruders;
                 for (const ObjectByExtruder::Island::Region::Type entity_type : { ObjectByExtruder::Island::Region::INFILL, ObjectByExtruder::Island::Region::PERIMETERS }) {
                     bool is_infill = entity_type == ObjectByExtruder::Island::Region::INFILL;
+                    if (!is_infill && !layerm->has_printable_perimeters())
+                        continue;
                     for (const ExtrusionEntity *ee : is_infill ? layerm->fills.entities : layerm->perimeters.entities) {
                         // extrusions represents infill or perimeter extrusions of a single island.
                         assert(dynamic_cast<const ExtrusionEntityCollection*>(ee) != nullptr);
@@ -11397,7 +11398,10 @@ LayerResult GCode::process_layer(
         }
     }
 
-    //gcode += this->unretract();
+    // A timed change must have a return point in this output block.
+    gcode += discard_unprinted_model_time_flush();
+    if (!m_time_flush_uses_tower)
+        m_time_flush_layer_safe = false;
     result.gcode = std::move(gcode);
     result.cooling_buffer_flush = object_layer || raft_layer || last_layer;
     return result;
@@ -12562,24 +12566,37 @@ std::string GCode::record_no_tower_idle_change(unsigned int tool, coordf_t print
         float_to_string_decimal_point(m_config.filament_pre_flush_tower_volume.get_at(tool)) + "\n";
 }
 
+std::string GCode::discard_unprinted_model_time_flush()
+{
+    if (!m_model_time_flush || m_model_time_flush->change_template.empty())
+        return {};
+    // The ordinary change is already in the G-code. Without a model entry it
+    // cannot be replaced by a combined change that returns from the flush station.
+    m_model_time_flush.reset();
+    return ";TIME_FLUSH_MODEL_END: no_entry\n";
+}
+
 std::string GCode::begin_model_time_flush(unsigned int tool, coordf_t print_z)
 {
-    std::string idle_change = record_no_tower_idle_change(tool, print_z);
+    std::string prefix;
+    if (m_writer.need_toolchange(tool))
+        prefix = discard_unprinted_model_time_flush();
+    prefix += record_no_tower_idle_change(tool, print_z);
     if (!m_time_flush_toolchanges || !m_time_flush_layer_safe || m_time_flush_uses_tower ||
         m_config.enable_prime_tower || !m_writer.multiple_extruders || m_pending_skeleton_flush_toolchange ||
         m_writer.extruder() == nullptr || !m_writer.need_toolchange(tool) ||
         (m_config.manual_filament_change && m_toolchange_count == 0))
-        return idle_change;
+        return prefix;
     if (m_model_time_flush) {
-        if (m_model_time_flush->next_tool != tool || m_model_time_flush_id >= 0)
+        if (m_model_time_flush->next_tool != tool)
             throw Slic3r::RuntimeError("Nested no-tower timed changes are not supported.\n");
-        return idle_change;
+        return prefix;
     }
     m_model_time_flush = std::make_shared<TimeFlushToolchange>();
     m_model_time_flush->model_entry = true;
     m_model_time_flush->next_tool = tool;
     m_model_time_flush->preparation_retract = m_writer.extruder()->retracted();
-    return idle_change + ";TIME_FLUSH_MODEL_BEGIN\n";
+    return prefix + ";TIME_FLUSH_MODEL_BEGIN\n";
 }
 
 std::string GCode::time_flush_infill_marker(ExtrusionRole role) const
@@ -12773,6 +12790,8 @@ std::string GCode::GCodeOutputStream::process_and_build_time_flush(const std::st
             model_end = gcode.find('\n', end);
             model_end = model_end == std::string::npos ? gcode.size() : model_end + 1;
             change_values = gcode.substr(end + tag.size(), model_end - end - tag.size());
+            if (change_values == "no_entry\n" || change_values == "no_entry\r\n" || change_values == "no_entry")
+                continue; // Process the original filament change and its motions normally.
         }
         if (change_node) {
             size_t id;
@@ -15163,14 +15182,13 @@ std::string GCode::unretract(const double limitSpeed, bool model_entry)
     std::string gcode = take_pending_temperature_wait_after_tower();
     gcode += m_writer.unlift(limitSpeed);
     if (model_entry && m_model_time_flush) {
-        if (m_model_time_flush_id < 0 || m_writer.extruder() == nullptr || m_writer.extruder()->id() != m_model_time_flush->next_tool)
+        if (m_model_time_flush->change_template.empty() || m_writer.extruder() == nullptr || m_writer.extruder()->id() != m_model_time_flush->next_tool)
             throw Slic3r::RuntimeError("Incomplete no-tower timed change entry.\n");
         const Vec3d position = m_writer.preview_extrude_to_xyz_exact(m_writer.get_position());
-        gcode += ";TIME_FLUSH_MODEL_END: " + std::to_string(m_model_time_flush_id) + " " +
+        const size_t id = m_time_flush_toolchanges->add(std::move(m_model_time_flush));
+        gcode += ";TIME_FLUSH_MODEL_END: " + std::to_string(id) + " " +
             float_to_string_decimal_point(position.x()) + " " + float_to_string_decimal_point(position.y()) + " " +
             float_to_string_decimal_point(position.z()) + " " + float_to_string_decimal_point(GCodeFormatter::quantize_e(m_writer.extruder()->position())) + "\n";
-        m_model_time_flush.reset();
-        m_model_time_flush_id = -1;
     }
     if (model_entry && m_no_tower_idle_change) {
         gcode += ";NO_TOWER_IDLE_WIPE_BEGIN\n";
@@ -16612,7 +16630,8 @@ std::string GCode::start_skeleton_flush_toolchange(unsigned int new_extruder_id,
         }
     }
     m_wipe.reset_path();
-    std::string gcode = record_no_tower_idle_change(new_extruder_id, print_z);
+    std::string gcode = discard_unprinted_model_time_flush();
+    gcode += record_no_tower_idle_change(new_extruder_id, print_z);
     gcode += this->retract(true, false);
 
     const std::string& filament_end_gcode = m_config.filament_end_gcode.get_at(old_extruder_id);
@@ -16786,7 +16805,7 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
     }
 
     const bool has_previous_extruder = m_writer.extruder() != nullptr;
-    const std::string time_flush_begin = change_tool ? begin_model_time_flush(extruder_id, print_z) : std::string();
+    const std::string time_flush_begin = change_tool ? begin_model_time_flush(extruder_id, print_z) : discard_unprinted_model_time_flush();
 
     // BBS. Should be placed before retract.
     m_toolchange_count++;
@@ -17158,11 +17177,10 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
     if (has_previous_extruder)
         gcode += wait_for_temperature_before_model();
     if (m_model_time_flush) {
-        if (m_model_time_flush->change_template.empty() || m_model_time_flush_id >= 0)
+        if (m_model_time_flush->change_template.empty())
             throw Slic3r::RuntimeError("Missing no-tower timed change template.\n");
         m_model_time_flush->prefix = gcode.substr(time_flush_prefix, time_flush_body - time_flush_prefix);
         m_model_time_flush->suffix = gcode.substr(time_flush_tail);
-        m_model_time_flush_id = int(m_time_flush_toolchanges->add(m_model_time_flush));
         gcode += ";TIME_FLUSH_MODEL_CHANGE_END\n";
     }
     return gcode;

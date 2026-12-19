@@ -1,6 +1,7 @@
 ﻿#include "PrinterMgrView.hpp"
 #include "TimeLapseShareManager.hpp"
 #include "../Device/LanDeviceProbe.hpp"
+#include "../Device/LanPrinterProxy.hpp"
 
 #include "../../I18N.hpp"
 #include "../AccountDeviceMgr.hpp"
@@ -1861,6 +1862,7 @@ void PrinterMgrView::startDeviceLogDownload(const nlohmann::json& request)
         };
         try {
             auto http = Http::get(url);
+            RemotePrint::LanPrinterProxy::apply(http);
             http.timeout_max(600);
             if (boost::algorithm::istarts_with(url, "https://")) {
                 http.ca_file(Slic3r::resources_dir() + "/cert/ca.crt")
@@ -1932,6 +1934,7 @@ void PrinterMgrView::down_files(const std::string& address, bool secureConnectio
                 auto filesize = 0;
                 bool size_limit = false;
                 auto http = Http::get(download_url.ToStdString());
+                RemotePrint::LanPrinterProxy::apply(http);
                 if (secureConnection) {
                     http.ca_file(Slic3r::resources_dir() + "/cert/ca.crt")
                         .ssl_verify_peer(true)
@@ -2022,6 +2025,7 @@ void PrinterMgrView::down_file(std::string download_info, std::string filename, 
         auto filesize = 0;
         bool size_limit = false;
         auto http = Http::get(download_url.ToStdString());
+        RemotePrint::LanPrinterProxy::apply(http);
 
         http.on_progress([filesize, size_limit, this](Http::Progress progress, bool& cancel) {
                 if (progress.dltotal != 0) {
@@ -2204,6 +2208,7 @@ void PrinterMgrView::correct_device()
 
                 std::string url = (boost::format("http://%1%/info") % item.machineIp).str();
                 Slic3r::Http http_url = Slic3r::Http::get(url);    
+                RemotePrint::LanPrinterProxy::apply(http_url);
                 http_url.timeout_connect(1)
                 .timeout_max(5)
                 .on_complete(
@@ -3051,6 +3056,7 @@ int PrinterMgrView::getFileListFromLanDevice(const std::string strIp)
 
         std::string ftpUrl = "ftp://" + strIp + "/mmcblk0p1/creality/gztemp/";
         curl_easy_setopt(curl, CURLOPT_URL, ftpUrl.c_str());
+        curl_easy_setopt(curl, CURLOPT_NOPROXY, RemotePrint::LanPrinterProxy::no_proxy_list());
         curl_easy_setopt(curl, CURLOPT_USERPWD, "anonymous:");
         curl_easy_setopt(curl, CURLOPT_USE_SSL, CURLUSESSL_NONE);
 
@@ -3166,6 +3172,7 @@ int PrinterMgrView::deleteFileListFromLanDevice(const std::string strIp, const s
 
     std::string fullPath = "ftp://" + strIp + "/mmcblk0p1/creality/gztemp/";
     curl_easy_setopt(curl, CURLOPT_URL, fullPath.c_str());
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, RemotePrint::LanPrinterProxy::no_proxy_list());
 
     std::string deleteCmd = "DELE /mmcblk0p1/creality/gztemp/" + strName;
     struct curl_slist *CMDlist = nullptr;

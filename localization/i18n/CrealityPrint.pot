@@ -1143,6 +1143,12 @@ msgstr ""
 msgid "User Sync"
 msgstr ""
 
+msgid "Bypass proxy for LAN printers"
+msgstr ""
+
+msgid "Connect directly to LAN printers. Turn this off to use your proxy settings."
+msgstr ""
+
 msgid "User Experience Program"
 msgstr ""
 

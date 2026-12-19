@@ -1626,7 +1626,7 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
                 if (option == nullptr || m_data.index >= option->values.size()) return;
 
                 auto* colors = static_cast<Slic3r::ConfigOptionStrings*>(option->clone());
-                colors->values[m_data.index] = wxString::Format("#%02X%02X%02X%02X", selected_color.Red(), selected_color.Green(), selected_color.Blue(), selected_color.Alpha()).ToStdString();
+                colors->values[m_data.index] = Slic3r::GUI::FilamentColorAppearance::format_hex(selected_color).ToStdString();
                 auto* multi = static_cast<Slic3r::ConfigOptionStrings*>(cfg->option("filament_multi_colour")->clone());
                 auto* types = static_cast<Slic3r::ConfigOptionStrings*>(cfg->option("filament_colour_type")->clone());
                 multi->values.resize(std::max(multi->values.size(), size_t(m_data.index + 1)));
@@ -1634,7 +1634,7 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
                 std::string serialized;
                 for (const auto& color : selected_colors) {
                     if (!serialized.empty()) serialized += ' ';
-                    serialized += wxString::Format("#%02X%02X%02X%02X", color.Red(), color.Green(), color.Blue(), color.Alpha()).ToStdString();
+                    serialized += Slic3r::GUI::FilamentColorAppearance::format_hex(color).ToStdString();
                 }
                 multi->values[m_data.index] = serialized;
                 types->values[m_data.index] = is_gradient ? "0" : "1";

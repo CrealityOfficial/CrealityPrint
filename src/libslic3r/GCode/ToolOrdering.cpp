@@ -1722,7 +1722,7 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
             if(ignore_inner_color && layerm->all_inner)
                 continue;
                 
-            if (! layerm->perimeters.entities.empty()) {
+            if (layerm->has_printable_perimeters()) {
                 bool something_nonoverriddable = true;
 
                 if (m_print_config_ptr) { // in this case print->config().print_sequence != PrintSequence::ByObject (see ToolOrdering constructors)

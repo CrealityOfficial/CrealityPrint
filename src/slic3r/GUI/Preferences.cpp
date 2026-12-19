@@ -1,4 +1,5 @@
 #include "Preferences.hpp"
+#include "print_manage/Device/LanPrinterProxy.hpp"
 #include "OptionsGroup.hpp"
 #include "GUI_App.hpp"
 #include "slic3r/GUI/WebViewDialog.hpp"
@@ -858,6 +859,8 @@ wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *pa
      //// save config
     checkbox->Bind(wxEVT_TOGGLEBUTTON, [this, checkbox, param](wxCommandEvent &e) {
         app_config->set_bool(param, checkbox->GetValue());
+        if (param == RemotePrint::LanPrinterProxy::config_key)
+            RemotePrint::LanPrinterProxy::bypass.store(checkbox->GetValue());
         app_config->save();
 
         // if (param == "staff_pick_switch") {
@@ -1602,6 +1605,10 @@ wxWindow* PreferencesDialog::create_general_page()
     sizer_page->Add(item_save_presets, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));
     sizer_page->Add(item_save_choise, 0, wxTOP, FromDIP(3));
+    sizer_page->AddSpacer(FromDIP(5));
+    sizer_page->Add(create_item_checkbox(_L("Bypass proxy for LAN printers"), page,
+        _L("Connect directly to LAN printers. Turn this off to use your proxy settings."), 50,
+        RemotePrint::LanPrinterProxy::config_key), 0, wxTOP, FromDIP(3));
 
     page->SetSizer(sizer_page);
     page->Fit();

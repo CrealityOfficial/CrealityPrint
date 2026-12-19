@@ -1,4 +1,5 @@
 #include "OctoPrintInterface.hpp"
+#include "LanPrinterProxy.hpp"
 #include "../RemotePrinterManager.hpp"
 #include <curl/curl.h>
 #include <fstream>
@@ -27,6 +28,7 @@ void OctoPrintInterface::sendFileToDevice(const std::string& strServerIp, const 
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, strUrl.c_str());
+    curl_easy_setopt(curl, CURLOPT_NOPROXY, LanPrinterProxy::no_proxy_list());
     curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
     curl_easy_setopt(curl, CURLOPT_READDATA, &file);
     curl_easy_setopt(curl, CURLOPT_READFUNCTION, RemotePrint::read_callback);

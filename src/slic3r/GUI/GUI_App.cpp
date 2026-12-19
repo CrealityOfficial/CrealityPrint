@@ -7,6 +7,7 @@
 #include "BaseColorSpectraCache.hpp"
 #include "OfficialMaterialColorCache.hpp"
 #include "ProfileUpdatePolicy.hpp"
+#include "print_manage/Device/LanPrinterProxy.hpp"
 #include "ProfilePackageIO.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include <nlohmann/json.hpp>
@@ -65,6 +66,7 @@
 #include <regex>
 #include <thread>
 #include <string_view>
+#include <filesystem>
 #include <fstream>
 #include <chrono>
 #include <iomanip>
@@ -785,104 +787,52 @@ static void apply_gtk_dark_preference(bool dark)
         g_object_set(settings, "gtk-application-prefer-dark-theme", dark ? TRUE : FALSE, nullptr);
 }
 
-static void ensure_flatpak_user_launcher()
+// Flatpak exports the launcher. Older releases shadowed it with a fixed template in HOME.
+static void remove_legacy_flatpak_launcher()
 {
-    static const std::string app_id = "io.github.crealityofficial.CrealityPrint";
-    static const std::string app_name = "CrealityPrint";
-
-    const char *flatpak_id = std::getenv("FLATPAK_ID");
-    if (flatpak_id == nullptr || app_id != flatpak_id)
-        return;
-
+    const char *app_id = std::getenv("FLATPAK_ID");
     const char *home = std::getenv("HOME");
-    if (home == nullptr || home[0] == '\0') {
-        BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair skipped: HOME is empty";
+    if (!app_id || std::string(app_id) != "io.github.crealityofficial.CrealityPrint" || !home || !*home)
         return;
-    }
 
-    try {
-        const boost::filesystem::path data_home = boost::filesystem::path(home) / ".local" / "share";
-        const boost::filesystem::path applications_dir = data_home / "applications";
-        const boost::filesystem::path icons_dir = data_home / "icons";
-        boost::system::error_code ec;
+    const auto desktop = std::filesystem::path(home) / ".local/share/applications/io.github.crealityofficial.CrealityPrint.desktop";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(desktop, ec)))
+        return;
 
-        boost::filesystem::create_directories(applications_dir, ec);
-        if (ec) {
-            BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair failed to create applications directory: " << ec.message();
-            return;
-        }
+    // Match the complete old file, including the installer and relocated binary variants.
+    // A customized desktop entry or a symlink to a Flatpak export belongs to the user.
+    const std::string prefix =
+        "[Desktop Entry]\n"
+        "Name=CrealityPrint\n"
+        "GenericName=3D Printing Software\n"
+        "Icon=io.github.crealityofficial.CrealityPrint\n"
+        "Exec=";
+    const std::string suffix =
+        " run --branch=master --arch=x86_64 --command=entrypoint --file-forwarding "
+        "io.github.crealityofficial.CrealityPrint @@u %U @@\n"
+        "Terminal=false\n"
+        "Type=Application\n"
+        "MimeType=model/stl;model/3mf;application/vnd.ms-3mfdocument;application/prs.wavefront-obj;application/x-amf;x-scheme-handler/crealityprintlink;\n"
+        "Categories=Graphics;Utility;3DGraphics;Engineering;\n"
+        "Keywords=3D;Printing;Slicer;slice;3D;printer;convert;gcode;stl;obj;amf;SLA\n"
+        "StartupNotify=false\n"
+        "StartupWMClass=CrealityPrint\n"
+        "X-Flatpak=io.github.crealityofficial.CrealityPrint\n";
 
-        const boost::filesystem::path desktop_path = applications_dir / (app_id + ".desktop");
-        std::ofstream desktop_file(desktop_path.string(), std::ios::out | std::ios::trunc);
-        if (!desktop_file) {
-            BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair failed to open desktop file: " << desktop_path.string();
-            return;
-        }
-
-        desktop_file
-            << "[Desktop Entry]\n"
-            << "Name=" << app_name << "\n"
-            << "GenericName=3D Printing Software\n"
-            << "Icon=" << app_id << "\n"
-            << "Exec=/usr/bin/flatpak run --branch=master --arch=x86_64 --command=entrypoint --file-forwarding "
-            << app_id << " @@u %U @@\n"
-            << "Terminal=false\n"
-            << "Type=Application\n"
-            << "MimeType=model/stl;model/3mf;application/vnd.ms-3mfdocument;application/prs.wavefront-obj;application/x-amf;x-scheme-handler/crealityprintlink;\n"
-            << "Categories=Graphics;Utility;3DGraphics;Engineering;\n"
-            << "Keywords=3D;Printing;Slicer;slice;3D;printer;convert;gcode;stl;obj;amf;SLA\n"
-            << "StartupNotify=false\n"
-            << "StartupWMClass=" << app_name << "\n"
-            << "X-Flatpak=" << app_id << "\n";
-        desktop_file.close();
-
-        boost::filesystem::permissions(desktop_path,
-            boost::filesystem::owner_read | boost::filesystem::owner_write |
-            boost::filesystem::group_read | boost::filesystem::others_read, ec);
-        ec.clear();
-
-        const boost::filesystem::path src_icons_root("/app/share/icons");
-        if (boost::filesystem::exists(src_icons_root)) {
-            boost::filesystem::create_directories(icons_dir, ec);
-            if (ec) {
-                BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair failed to create icons directory: " << ec.message();
-                ec.clear();
-            } else {
-                size_t copied_icons = 0;
-                for (boost::filesystem::recursive_directory_iterator it(src_icons_root), end; it != end; ++it) {
-                    if (!boost::filesystem::is_regular_file(it->path()))
-                        continue;
-
-                    const std::string filename = it->path().filename().string();
-                    if (!boost::starts_with(filename, app_id + ".") && !boost::starts_with(filename, app_name + "."))
-                        continue;
-
-                    const std::string src_root = src_icons_root.string();
-                    const std::string src_path = it->path().string();
-                    const std::string rel_path = src_path.size() > src_root.size() + 1 ? src_path.substr(src_root.size() + 1) : filename;
-                    const boost::filesystem::path dst_path = icons_dir / rel_path;
-                    boost::filesystem::create_directories(dst_path.parent_path(), ec);
-                    if (ec) {
-                        BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair failed to create icon directory: " << ec.message();
-                        ec.clear();
-                        continue;
-                    }
-
-                    std::string error_message;
-                    if (Slic3r::copy_file(src_path, dst_path.string(), error_message, false) == Slic3r::SUCCESS)
-                        ++copied_icons;
-                    else
-                        BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair failed to copy icon " << src_path << ": " << error_message;
-                }
-                BOOST_LOG_TRIVIAL(info) << "Flatpak launcher repair copied " << copied_icons << " icons";
-            }
-        } else {
-            BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair icon source does not exist: " << src_icons_root.string();
-        }
-
-        BOOST_LOG_TRIVIAL(info) << "Flatpak launcher repair wrote " << desktop_path.string();
-    } catch (const std::exception &e) {
-        BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair failed: " << e.what();
+    std::ifstream file(desktop, std::ios::binary);
+    // Read one extra byte so a customized file with appended keys cannot match.
+    std::string content(prefix.size() + sizeof("/usr/bin/flatpak") + suffix.size(), '\0');
+    file.read(content.data(), content.size());
+    if (!file.eof() || file.bad())
+        return;
+    content.resize(file.gcount());
+    if (content == prefix + "/usr/bin/flatpak" + suffix ||
+        content == prefix + "././/bin/flatpak" + suffix ||
+        content == prefix + "flatpak" + suffix) {
+        std::filesystem::remove(desktop, ec);
+        if (ec)
+            BOOST_LOG_TRIVIAL(warning) << "Could not remove legacy Flatpak launcher: " << ec.message();
     }
 }
 #endif
@@ -3679,6 +3629,7 @@ void GUI_App::init_app_config()
         }
 #endif // _WIN32
     }
+    RemotePrint::LanPrinterProxy::bypass.store(app_config->get_bool(RemotePrint::LanPrinterProxy::config_key));
     set_logging_level(Slic3r::level_string_to_boost(app_config->get("log_severity_level")));
 
     if (printerPresetConfig == nullptr) {
@@ -4478,7 +4429,7 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
     BaseColorSpectraCache::initialize();
     OfficialMaterialColors::initialize_from_resources();
 #ifdef __linux__
-    ensure_flatpak_user_launcher();
+    remove_legacy_flatpak_launcher();
 #endif
 #if BBL_RELEASE_TO_PUBLIC
     wxLog::SetLogLevel(wxLOG_Message);

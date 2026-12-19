@@ -1,0 +1,82 @@
+# Stage only the two branch-owned libraries. The shared dependency prefix may
+# belong to another release, and is also used by concurrent packaging jobs.
+function(_creality_stage_closed_file source destination)
+    if(NOT EXISTS "${source}" OR IS_DIRECTORY "${source}")
+        message(FATAL_ERROR "[closed-deps] Missing file in this checkout: ${source}")
+    endif()
+    if(source MATCHES "\\.(lib|a)$")
+        file(READ "${source}" magic LIMIT 8 HEX)
+        if(NOT magic STREQUAL "213c617263683e0a") # !<arch>\n
+            message(FATAL_ERROR "[closed-deps] Not a static archive: ${source}")
+        endif()
+    endif()
+
+    # COPYONLY tracks the input for incremental builds and preserves the
+    # destination timestamp when the bytes already match.
+    configure_file("${source}" "${destination}" COPYONLY)
+    file(SHA256 "${source}" expected)
+    file(SHA256 "${destination}" actual)
+    if(NOT actual STREQUAL expected)
+        message(FATAL_ERROR "[closed-deps] SHA-256 mismatch: ${destination}")
+    endif()
+    message(STATUS "[closed-deps] ${destination} SHA256=${actual}")
+endfunction()
+
+function(creality_sync_closed_deps deps_dir)
+    set(arch "${CMAKE_SYSTEM_PROCESSOR}")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES arch_count)
+        if(arch_count GREATER 1)
+            message(FATAL_ERROR "[closed-deps] Build macOS arm64 and x86_64 separately before combining them.")
+        endif()
+        set(arch "${CMAKE_OSX_ARCHITECTURES}")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        # Ninja and Visual Studio can target a different CPU than the host.
+        if(CMAKE_GENERATOR_PLATFORM)
+            string(REGEX REPLACE ",.*" "" arch "${CMAKE_GENERATOR_PLATFORM}")
+        elseif(CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+            set(arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+        endif()
+    endif()
+    string(TOLOWER "${arch}" arch)
+    if(arch MATCHES "^(amd64|x64|x86_64)$")
+        set(arch x86_64)
+    elseif(arch MATCHES "^(arm64|aarch64)$")
+        set(arch arm64)
+    endif()
+
+    set(prefix lib)
+    set(suffix .a)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Windows" AND arch STREQUAL "x86_64")
+        set(platform win64)
+        set(prefix "")
+        set(suffix .lib)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND arch MATCHES "^(arm64|x86_64)$")
+        set(platform "mac/${arch}")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND arch MATCHES "^(arm64|x86_64)$")
+        set(platform "linux/${arch}")
+    else()
+        # No vendored binaries for e.g. Windows ARM64. Preserve external
+        # toolchain lookup on those targets and never substitute win64.
+        message(STATUS "[closed-deps] No bundled pair for ${CMAKE_SYSTEM_NAME}/${arch}, using external dependencies")
+        return()
+    endif()
+
+    set(root "${CMAKE_BINARY_DIR}/closed-deps/${platform}")
+    set(km "${deps_dir}/CR_KM_RECIPE/cr_km_recipe")
+    set(tensor "${deps_dir}/CR_CLOSED/CR_FILLTENSOR/cr_FillTensor")
+    set(km_lib "${prefix}cr_km_recipe${suffix}")
+    set(tensor_lib "${prefix}cr_FillTensor_library${suffix}")
+    _creality_stage_closed_file("${km}/include/cr_km_recipe.h" "${root}/include/cr_km_recipe.h")
+    _creality_stage_closed_file("${km}/lib/${platform}/${km_lib}" "${root}/lib/${km_lib}")
+    _creality_stage_closed_file("${tensor}/include/cr_FillTensor_library.h" "${root}/include/cr_FillTensor_library.h")
+    _creality_stage_closed_file("${tensor}/lib/${platform}/${tensor_lib}" "${root}/lib/${tensor_lib}")
+
+    # Override stale find_library results without leaving branch-specific
+    # paths in CMakeCache.txt when switching back to an older checkout.
+    unset(CP_KM_Recipe CACHE)
+    unset(CP_FILLTENSOR_Gradual CACHE)
+    set(CP_KM_Recipe "${root}/lib/${km_lib}" PARENT_SCOPE)
+    set(CP_FILLTENSOR_Gradual "${root}/lib/${tensor_lib}" PARENT_SCOPE)
+    set(CP_CLOSED_INCLUDE_DIR "${root}/include" PARENT_SCOPE)
+endfunction()

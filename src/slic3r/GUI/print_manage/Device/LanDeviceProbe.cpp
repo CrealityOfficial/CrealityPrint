@@ -1,4 +1,5 @@
 #include "LanDeviceProbe.hpp"
+#include "LanPrinterProxy.hpp"
 
 #include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/Http.hpp"
@@ -113,7 +114,8 @@ ProbeError classify_request_error(const std::string& detail, unsigned http_statu
     return ProbeError::NetworkError;
 }
 
-ProbeAttempt request_info(const std::string& address, ProbeSource source, const ProbeOptions& options)
+ProbeAttempt request_info(const std::string& address, ProbeSource source, const ProbeOptions& options,
+                          bool bypass_proxy)
 {
     if (probe_cancelled(options))
         return cancelled_attempt(source);
@@ -129,8 +131,9 @@ ProbeAttempt request_info(const std::string& address, ProbeSource source, const 
 
     try {
         auto request = Slic3r::Http::get(url);
-        request.noproxy("*")
-            .size_limit(options.response_size_limit)
+        if (bypass_proxy)
+            request.noproxy();
+        request.size_limit(options.response_size_limit)
             .timeout_connect(options.connect_timeout_seconds)
             .timeout_max(https ? options.https_timeout_seconds : options.http_timeout_seconds)
             .on_complete([&](std::string body, unsigned http_status) {
@@ -311,7 +314,8 @@ ProbeAttempt closed_port_attempt(ProbeSource source)
 ProbeResult probe_impl(const std::string& address,
                        ProbePolicy policy,
                        const ProbeOptions& options,
-                       const std::optional<PortAvailability>& availability)
+                       const std::optional<PortAvailability>& availability,
+                       bool bypass_proxy)
 {
     ProbeResult result;
     if (probe_cancelled(options))
@@ -326,7 +330,7 @@ ProbeResult probe_impl(const std::string& address,
     auto try_source = [&](ProbeSource source, bool port_open) -> std::optional<LanConnectionProfile> {
         ProbeAttempt attempt = probe_cancelled(options)
                                    ? cancelled_attempt(source)
-                                   : (port_open ? request_info(address, source, options)
+                                   : (port_open ? request_info(address, source, options, bypass_proxy)
                                                 : closed_port_attempt(source));
         auto profile = normalize_info(address, attempt);
         result.attempts.push_back(std::move(attempt));
@@ -458,7 +462,7 @@ ProbeResult LanDeviceProbe::probe(const std::string& address,
                                           ProbePolicy policy,
                                           const ProbeOptions& options) const
 {
-    return probe_impl(address, policy, options, std::nullopt);
+    return probe_impl(address, policy, options, std::nullopt, LanPrinterProxy::bypass.load());
 }
 
 std::vector<ProbeResult> LanDeviceProbe::probe_many(
@@ -475,8 +479,10 @@ std::vector<ProbeResult> LanDeviceProbe::probe_many(
         return results;
     }
 
+    const bool bypass_proxy = LanPrinterProxy::bypass.load();
     std::vector<PortAvailability> port_results;
-    if (options.preflight_ports)
+    // A printer reachable through a proxy can fail a direct TCP port check.
+    if (options.preflight_ports && bypass_proxy)
         port_results = probe_ports_many(addresses, policy, options);
 
     if (probe_cancelled(options)) {
@@ -498,10 +504,10 @@ std::vector<ProbeResult> LanDeviceProbe::probe_many(
                 const std::size_t index = next_index.fetch_add(1);
                 if (index >= addresses.size())
                     break;
-                const std::optional<PortAvailability> availability = options.preflight_ports
+                const std::optional<PortAvailability> availability = !port_results.empty()
                     ? std::optional<PortAvailability>(port_results[index])
                     : std::nullopt;
-                results[index] = probe_impl(addresses[index], policy, options, availability);
+                results[index] = probe_impl(addresses[index], policy, options, availability, bypass_proxy);
             }
         });
     }
