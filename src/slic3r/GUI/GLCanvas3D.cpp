@@ -2058,10 +2058,64 @@ void GLCanvas3D::zoom_to_volumes()
     m_apply_zoom_to_volumes_filter = false;
 }
 
-void GLCanvas3D::zoom_to_selection()
+bool GLCanvas3D::_selection_navigation_enabled() const
 {
-    if (!m_selection.is_empty())
-        _zoom_to_box(m_selection.get_bounding_box());
+    return m_canvas_type != CanvasPreview && wxGetApp().app_config->get_bool("zoom_to_mouse");
+}
+
+const BoundingBoxf3* GLCanvas3D::_camera_selection_box() const
+{
+    if (m_canvas_type == CanvasPreview || m_selection.is_empty())
+        return nullptr;
+    const BoundingBoxf3& box = m_selection.get_bounding_box();
+    return box.defined ? &box : nullptr;
+}
+
+PartPlate* GLCanvas3D::_clicked_zoom_plate() const
+{
+    if (m_canvas_type != CanvasView3D || !m_zoom_plate_id.valid())
+        return nullptr;
+    auto* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+    return plate && plate->id() == m_zoom_plate_id ? plate : nullptr;
+}
+
+std::optional<Vec3d> GLCanvas3D::_camera_zoom_center() const
+{
+    if (!_selection_navigation_enabled())
+        return std::nullopt;
+    if (const auto* box = _camera_selection_box())
+        return box->center();
+    if (auto* plate = _clicked_zoom_plate())
+        return plate->get_center_origin();
+    return std::nullopt;
+}
+
+void GLCanvas3D::reset_view()
+{
+    const auto from = wxGetApp().plater()->get_camera().get_view();
+    select_view("topfront");
+    if (!_selection_navigation_enabled()) {
+        zoom_to_bed();
+        return;
+    }
+    if (!zoom_to_selection()) {
+        if (auto* plate = _clicked_zoom_plate())
+            _zoom_to_box(plate->get_bounding_box(), DefaultCameraZoomToBedMarginFactor);
+        else {
+            zoom_to_bed();
+            return;
+        }
+    }
+    _start_camera_transition(from, std::chrono::milliseconds(230));
+}
+
+bool GLCanvas3D::zoom_to_selection()
+{
+    const auto* box = _camera_selection_box();
+    if (!box)
+        return false;
+    _zoom_to_box(*box);
+    return true;
 }
 
 void GLCanvas3D::zoom_to_gcode() { _zoom_to_box(m_gcode_viewer.get_paths_bounding_box(), 1.05); }
@@ -2091,6 +2145,7 @@ void GLCanvas3D::zoom_to_plate(int plate_idx)
 
 void GLCanvas3D::select_view(const std::string& direction)
 {
+    m_camera_transition.reset();
     wxGetApp().plater()->get_camera().select_view(direction);
     if (m_canvas != nullptr)
         m_canvas->Refresh();
@@ -2340,6 +2395,7 @@ void GLCanvas3D::render(bool only_init)
         camera.requires_zoom_to_volumes = false;
     }
 
+    _advance_camera_transition(CameraClock::now());
     BoundingBoxf3 projection_box = _max_bounding_box(true, true, true);
     // Preview copies are not yet part of the scene volumes. Include their
     // actual bounds before computing the camera's near and far clipping planes.
@@ -2742,6 +2798,8 @@ void GLCanvas3D::select_all()
 
 void GLCanvas3D::deselect_all()
 {
+    m_zoom_plate_id = {};
+    m_camera_transition.reset();
     m_selection.remove_all();
     // BBS
     // wxGetApp().obj_manipul()->set_dirty();
@@ -3818,6 +3876,7 @@ void GLCanvas3D::unbind_event_handlers()
 
 void GLCanvas3D::on_size(wxSizeEvent& evt)
 {
+    m_camera_transition.reset();
     m_dirty    = true;
     m_inresize = true;
     _refresh_if_shown_on_screen(); // The canvas refreshes in real-time when the size of the form changes, otherwise you will see the parent form
@@ -3828,6 +3887,9 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
 {
     if (!m_initialized)
         return;
+
+    if (m_camera_transition && !_is_shown_on_screen())
+        m_camera_transition.reset();
 
     if(wxGetApp().easy_mode()) {
         m_dirty |= m_easymode_main_toolbar.update_items_state_simple();
@@ -4064,8 +4126,7 @@ void GLCanvas3D::on_char(wxKeyEvent& evt)
             break;
         }
         case '0': {
-            select_view("plate");
-            zoom_to_bed();
+            reset_view();
             break;
         }
         case '1': {
@@ -4479,8 +4540,7 @@ void GLCanvas3D::on_key(wxKeyEvent& evt)
                     case '0':
                     case WXK_NUMPAD0: // 0 on numpad
                     {
-                        select_view("plate");
-                        zoom_to_bed();
+                        reset_view();
                         break;
                     }
                     case '1':
@@ -4737,24 +4797,11 @@ void GLCanvas3D::on_mouse_wheel(wxMouseEvent& evt)
         return;
     }
     // Calculate the zoom delta and apply it to the current zoom factor
-    double direction_factor = wxGetApp().app_config->get_bool("reverse_mouse_wheel_zoom") ? -1.0 : 1.0;
-    auto   delta            = direction_factor * (double) evt.GetWheelRotation() / (double) evt.GetWheelDelta();
-    bool   zoom_to_mouse    = wxGetApp().app_config->get("zoom_to_mouse") == "true";
-    if (!zoom_to_mouse) { // zoom to center
-        _update_camera_zoom(delta);
-    } else {
-        auto  cnv_size = get_canvas_size();
-        float z{0.f};
-        auto  screen_center_3d_pos = _mouse_to_3d({cnv_size.get_width() * 0.5, cnv_size.get_height() * 0.5}, &z);
-        auto  mouse_3d_pos         = _mouse_to_3d({evt.GetX(), evt.GetY()}, &z);
-        Vec3d displacement         = mouse_3d_pos - screen_center_3d_pos;
-
-        wxGetApp().plater()->get_camera().translate(displacement);
-        auto origin_zoom = wxGetApp().plater()->get_camera().get_zoom();
-        _update_camera_zoom(delta);
-        auto new_zoom = wxGetApp().plater()->get_camera().get_zoom();
-        wxGetApp().plater()->get_camera().translate((-displacement) / (new_zoom / origin_zoom));
-    }
+    if (evt.GetWheelDelta() == 0 || evt.GetWheelRotation() == 0)
+        return;
+    const double direction = wxGetApp().app_config->get_bool("reverse_mouse_wheel_zoom") ? -1.0 : 1.0;
+    const Point mouse_pos(evt.GetX(), evt.GetY());
+    _update_camera_zoom(direction * evt.GetWheelRotation() / evt.GetWheelDelta(), &mouse_pos);
 }
 
 void GLCanvas3D::on_timer(wxTimerEvent& evt)
@@ -4860,6 +4907,7 @@ void GLCanvas3D::on_gesture(wxGestureEvent& evt)
 
     auto& camera = wxGetApp().plater()->get_camera();
     if (evt.GetEventType() == wxEVT_GESTURE_PAN) {
+        m_camera_transition.reset();
         auto         p  = evt.GetPosition();
         auto         d  = static_cast<wxPanGestureEvent&>(evt).GetDelta();
         float        z  = 0;
@@ -4867,11 +4915,27 @@ void GLCanvas3D::on_gesture(wxGestureEvent& evt)
         const Vec3d& p1 = _mouse_to_3d({p.x - d.x, p.y - d.y}, &z);
         camera.set_target(camera.get_target() + p1 - p2);
     } else if (evt.GetEventType() == wxEVT_GESTURE_ZOOM) {
-        static float zoom_start = 1;
-        if (evt.IsGestureStart())
-            zoom_start = camera.get_zoom();
-        camera.set_zoom(zoom_start * static_cast<wxZoomGestureEvent&>(evt).GetZoomFactor());
+        const auto& gesture = static_cast<wxZoomGestureEvent&>(evt);
+        if (evt.IsGestureStart()) {
+            m_camera_transition.reset();
+            m_pinch_start_zoom = camera.get_zoom();
+        }
+        const double previous_zoom = camera.get_zoom();
+        camera.set_zoom(m_pinch_start_zoom * gesture.GetZoomFactor());
+        if (camera.get_zoom() == previous_zoom)
+            return;
+        const auto from = camera.get_view();
+        if (const auto center = _camera_zoom_center()) {
+            if (m_camera_transition && (m_camera_transition->to.target - *center).squaredNorm() < 1e-14) {
+                // Pinch scale follows the fingers while the focus moves independently.
+                m_camera_transition->from.zoom = m_camera_transition->to.zoom = m_camera_transition->displayed.zoom = from.zoom;
+            } else if ((from.target - *center).squaredNorm() >= 1e-14) {
+                camera.set_target(*center);
+                _start_camera_transition(from, std::chrono::milliseconds(160));
+            }
+        }
     } else if (evt.GetEventType() == wxEVT_GESTURE_ROTATE) {
+        m_camera_transition.reset();
         PartPlate*    plate        = wxGetApp().plater()->get_partplate_list().get_curr_plate();
         bool          rotate_limit = current_printer_technology() != ptSLA;
         static double last_rotate  = 0;
@@ -4879,8 +4943,11 @@ void GLCanvas3D::on_gesture(wxGestureEvent& evt)
             last_rotate = 0;
         auto rotate = static_cast<wxRotateGestureEvent&>(evt).GetRotationAngle() - last_rotate;
         last_rotate += rotate;
-        if (plate)
-            camera.rotate_on_sphere_with_target(-rotate, 0, rotate_limit, plate->get_bounding_box().center());
+        const auto* box = _selection_navigation_enabled() ? _camera_selection_box() : nullptr;
+        if (box)
+            camera.rotate_on_sphere_with_target(-rotate, 0, rotate_limit, box->center());
+        else if (plate)
+            camera.rotate_on_sphere_with_target(-rotate, 0, rotate_limit, camera.bed_rotation_target(plate->get_bounding_box().center()));
         else
             camera.rotate_on_sphere(-rotate, 0, rotate_limit);
     }
@@ -4891,6 +4958,9 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
 {
     if (!m_initialized || !_set_current())
         return;
+
+    if (evt.ButtonDown() || is_camera_rotate(evt) || is_camera_pan(evt))
+        m_camera_transition.reset();
 
     // BBS: single snapshot
     Plater::SingleSnapshot single(wxGetApp().plater());
@@ -5225,6 +5295,7 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                 // during the scene manipulation.
 
                 if (m_picking_enabled && (!any_gizmo_active || !evt.CmdDown()) && (!m_hover_volume_idxs.empty())) {
+                    m_zoom_plate_id = {};
                     if (evt.LeftDown() && !m_hover_volume_idxs.empty()) {
                         int  volume_idx       = get_first_hover_volume_idx();
                         bool already_selected = m_selection.contains_volume(volume_idx);
@@ -5348,33 +5419,33 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         else if (is_camera_rotate(evt)) {
             // Right click rotation of the mouse
             if (m_mouse.is_start_position_3D_defined()) {
-                const Vec3d rot = (Vec3d(pos.x(), pos.y(), 0.) - m_mouse.drag.start_position_3D) * (PI * TRACKBALLSIZE / 180.);
+                const Vec3d rot           = (Vec3d(pos.x(), pos.y(), 0.) - m_mouse.drag.start_position_3D) * (PI * TRACKBALLSIZE / 180.);
+                Camera&     camera        = wxGetApp().plater()->get_camera();
+                const auto* selection_box = _camera_selection_box();
+                const bool focus_selection = selection_box && _selection_navigation_enabled();
                 if (this->m_canvas_type == ECanvasType::CanvasAssembleView || m_gizmos.get_current_type() == GLGizmosManager::FdmSupports ||
                     m_gizmos.get_current_type() == GLGizmosManager::Seam ||
                     m_gizmos.get_current_type() == GLGizmosManager::MmuSegmentation ||
                     m_gizmos.get_current_type() == GLGizmosManager::FuzzySkin) {
-                    Camera& camera        = wxGetApp().plater()->get_camera();
-                    Vec3d   rotate_target = Vec3d::Zero();
-                    if (!m_selection.is_empty())
-                        rotate_target = m_selection.get_bounding_box().center();
-                    else
-                        rotate_target = volumes_bounding_box().center();
+                    const Vec3d pivot = selection_box ? selection_box->center() : volumes_bounding_box().center();
+                    const Vec3d rotate_target = focus_selection ? pivot : camera.bed_rotation_target(pivot);
                     camera.rotate_on_sphere_with_target(rot.x(), rot.y(), false, rotate_target);
                 } else {
-                    if (wxGetApp().app_config->get_bool("use_free_camera"))
+                    if (wxGetApp().app_config->get_bool("use_free_camera")) {
                         // Virtual track ball (similar to the 3DConnexion mouse).
-                        wxGetApp().plater()->get_camera().rotate_local_around_target(Vec3d(rot.y(), rot.x(), 0.));
-                    else {
+                        const Vec3d rotate_target = focus_selection ? selection_box->center() : camera.get_target();
+                        camera.rotate_local_with_target(Vec3d(rot.y(), rot.x(), 0.), rotate_target);
+                    } else {
                         // Forces camera right vector to be parallel to XY plane in case it has been misaligned using the 3D mouse free
                         // rotation. It is cheaper to call this function right away instead of testing
                         // wxGetApp().plater()->get_mouse3d_controller().connected(), which checks an atomics (flushes CPU caches). See GH
                         // issue #3816.
-                        Camera& camera = wxGetApp().plater()->get_camera();
-
                         bool rotate_limit = current_printer_technology() != ptSLA;
 
                         camera.recover_from_free_camera();
-                        if (evt.ControlDown() || evt.CmdDown()) {
+                        if (focus_selection) {
+                            camera.rotate_on_sphere_with_target(rot.x(), rot.y(), rotate_limit, selection_box->center());
+                        } else if (evt.ControlDown() || evt.CmdDown()) {
                             if ((m_rotation_center.x() == 0.f) && (m_rotation_center.y() == 0.f) && (m_rotation_center.z() == 0.f)) {
                                 auto  canvas_w = float(get_canvas_size().get_width());
                                 auto  canvas_h = float(get_canvas_size().get_height());
@@ -5382,29 +5453,20 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
                                 m_rotation_center    = _mouse_to_3d(screen_center);
                                 m_rotation_center(2) = 0.f;
                             }
-                            camera.rotate_on_sphere_with_target(rot.x(), rot.y(), rotate_limit, m_rotation_center);
+                            camera.rotate_on_sphere_with_target(rot.x(), rot.y(), rotate_limit,
+                                                                camera.bed_rotation_target(m_rotation_center));
                         } else {
                             Vec3d rotate_target = Vec3d::Zero();
-                            if (m_canvas_type == ECanvasType::CanvasPreview) {
-                                PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
-                                if (plate)
-                                    rotate_target = plate->get_bounding_box().center();
-                            } else {
-                                if (!m_selection.is_empty())
-                                    rotate_target = m_selection.get_bounding_box().center();
-                                else
-                                // rotate_target = volumes_bounding_box(true).center();
-                                {
-                                    PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
-                                    if (plate)
-                                        rotate_target = plate->get_bounding_box().center();
-                                    else
-                                        rotate_target = volumes_bounding_box().center();
-                                }
-                            }
+                            if (selection_box)
+                                rotate_target = selection_box->center();
+                            else if (PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate())
+                                rotate_target = plate->get_bounding_box().center();
+                            else if (m_canvas_type != CanvasPreview)
+                                rotate_target = volumes_bounding_box().center();
 
                             if (!rotate_target.isZero())
-                                camera.rotate_on_sphere_with_target(rot.x(), rot.y(), rotate_limit, rotate_target);
+                                camera.rotate_on_sphere_with_target(rot.x(), rot.y(), rotate_limit,
+                                                                    camera.bed_rotation_target(rotate_target));
                             else
                                 camera.rotate_on_sphere(rot.x(), rot.y(), rotate_limit);
                         }
@@ -5480,11 +5542,14 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         else if (evt.LeftUp() && !m_mouse.dragging && m_mouse.drag.move_volume_idx == -1 && m_picking_enabled && !m_hover_plate_idxs.empty() && (m_canvas_type == CanvasView3D) &&
                  !is_layers_editing_enabled()) {
             int hover_idx = m_hover_plate_idxs.front();
-            wxGetApp().plater()->select_plate_by_hover_id(hover_idx);
-            // wxGetApp().plater()->get_partplate_list().select_plate_view();
+            const int result = wxGetApp().plater()->select_plate_by_hover_id(hover_idx);
             // deselect all the objects
             if (m_gizmos.get_current_type() != GLGizmosManager::MeshBoolean && m_hover_volume_idxs.empty())
                 deselect_all();
+            if (result == 0 && hover_idx % PartPlate::GRABBER_COUNT == PartPlate::e_at_unlock_triangle) {
+                if (auto* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate())
+                    m_zoom_plate_id = plate->id();
+            }
         } else if (evt.RightUp() && !is_layers_editing_enabled()) {
             // MeshBoolean uses right click for selection toggling; suppress the global context menu while active.
             if (m_gizmos.get_current_type() == GLGizmosManager::MeshBoolean) {
@@ -8167,7 +8232,8 @@ void GLCanvas3D::_render_3d_navigator()
         }
         // Rotate back
         m = m * (coord_mapping_transform.inverse());
-        camera.set_rotation(m);
+        const auto* box = _selection_navigation_enabled() ? _camera_selection_box() : nullptr;
+        camera.set_rotation(m, box ? box->center() : camera.bed_rotation_target(camera.get_target()));
         request_extra_frame();
     }
 
@@ -8185,9 +8251,7 @@ void GLCanvas3D::_render_3d_navigator()
             // auto size = config.getWindowSize(DispConfig::e_wt_reset, sc);
             if (ImGui::ImageButton3(config.getTextureId(DispConfig::e_tt_home, false), config.getTextureId(DispConfig::e_tt_home, true),
                                     home_icon_size)) {
-                camera.select_view("topfront"); // plate
-
-                zoom_to_bed();
+                reset_view();
                 request_extra_frame();
             }
             if (ImGui::IsItemHovered()) {
@@ -9873,13 +9937,78 @@ BoundingBoxf3 GLCanvas3D::_max_bounding_box(bool include_gizmos, bool include_be
 
 void GLCanvas3D::_zoom_to_box(const BoundingBoxf3& box, double margin_factor)
 {
+    m_camera_transition.reset();
     wxGetApp().plater()->get_camera().zoom_to_box(box, margin_factor);
     m_dirty = true;
 }
 
-void GLCanvas3D::_update_camera_zoom(double zoom)
+void GLCanvas3D::_start_camera_transition(const Camera::View& from, std::chrono::milliseconds duration)
 {
-    wxGetApp().plater()->get_camera().update_zoom(zoom);
+    Camera& camera = wxGetApp().plater()->get_camera();
+    const auto to = camera.get_view();
+    const bool continuing = m_camera_transition && from.matches(m_camera_transition->displayed);
+    m_camera_transition.reset();
+    if (!from.matches(to)) {
+        m_camera_transition = CameraTransition{from, to, from, CameraClock::now(), duration, !continuing};
+        camera.set_view(from);
+        m_dirty = true;
+        request_extra_frame();
+    }
+}
+
+void GLCanvas3D::_advance_camera_transition(CameraClock::time_point now)
+{
+    if (!m_camera_transition)
+        return;
+    Camera& camera = wxGetApp().plater()->get_camera();
+    auto& transition = *m_camera_transition;
+    // A different navigation command may have changed the shared camera since the last frame.
+    const auto focus = _camera_zoom_center();
+    if (!focus || !transition.displayed.matches(camera.get_view()) || (*focus - transition.to.target).squaredNorm() > 1e-12) {
+        m_camera_transition.reset();
+        return;
+    }
+    const double progress = std::chrono::duration<double>(now - transition.start) /
+                            std::chrono::duration<double>(transition.duration);
+    if (progress >= 1.0) {
+        camera.set_view(transition.to);
+        m_camera_transition.reset();
+    } else {
+        const double t = std::max(progress, 0.0);
+        const double remaining = 1.0 - t;
+        // Ease in for a new focus. A wheel retarget is already in motion.
+        const double weight = transition.ease_in ? t * t * (3.0 - 2.0 * t) : 1.0 - remaining * remaining * remaining;
+        transition.displayed = transition.from.interpolate(transition.to, weight);
+        camera.set_view(transition.displayed);
+        request_extra_frame();
+    }
+}
+
+void GLCanvas3D::_update_camera_zoom(double zoom, const Point* mouse_pos)
+{
+    Camera& camera = wxGetApp().plater()->get_camera();
+    const auto from = camera.get_view();
+    const auto center = _camera_zoom_center();
+    if (center && m_camera_transition && from.matches(m_camera_transition->displayed))
+        camera.set_zoom(m_camera_transition->to.zoom);
+    const double previous_zoom = camera.get_zoom();
+    camera.update_zoom(zoom);
+    if (camera.get_zoom() == previous_zoom) {
+        camera.set_view(from);
+        return;
+    }
+
+    if (center) {
+        camera.set_target(*center);
+        _start_camera_transition(from, std::chrono::milliseconds(160));
+    } else if (mouse_pos && wxGetApp().app_config->get_bool("zoom_to_mouse")) {
+        // The view and projection still describe the last rendered frame.
+        const auto size = get_canvas_size();
+        float z = 0.f;
+        const Vec3d center = _mouse_to_3d({size.get_width() * 0.5, size.get_height() * 0.5}, &z);
+        const Vec3d mouse = _mouse_to_3d(*mouse_pos, &z);
+        camera.translate((mouse - center) * (1.0 - previous_zoom / camera.get_zoom()));
+    }
     m_dirty = true;
 }
 

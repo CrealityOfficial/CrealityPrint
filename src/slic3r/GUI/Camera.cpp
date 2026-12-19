@@ -53,6 +53,28 @@ void Camera::select_next_type()
     set_type((EType)next);
 }
 
+bool Camera::View::matches(const View& other) const
+{
+    return (target - other.target).squaredNorm() < 1e-14 && rotation.angularDistance(other.rotation) < 1e-8 &&
+           std::abs(zoom - other.zoom) < 1e-9;
+}
+
+Camera::View Camera::View::interpolate(const View& other, double weight) const
+{
+    return {target + weight * (other.target - target), rotation.slerp(weight, other.rotation),
+            zoom * std::pow(other.zoom / zoom, weight)};
+}
+
+void Camera::set_view(const View& view)
+{
+    m_target = view.target;
+    m_view_rotation = view.rotation;
+    m_zoom = view.zoom;
+    const Vec3d translation = -(m_view_rotation * m_target) - m_distance * Vec3d::UnitZ();
+    m_view_matrix.fromPositionOrientationScale(translation, m_view_rotation, Vec3d::Ones());
+    update_zenit();
+}
+
 void Camera::translate(const Vec3d& displacement) {
     if (!displacement.isApprox(Vec3d::Zero())) {
         m_view_matrix.translate(-displacement);
@@ -365,14 +387,15 @@ void Camera::debug_render() const
 }
 #endif // ENABLE_CAMERA_STATISTICS
 
-void Camera::rotate_on_sphere_with_target(double delta_azimut_rad, double delta_zenit_rad, bool apply_limits, Vec3d target)
+Vec3d Camera::bed_rotation_target(const Vec3d& fallback) const
 {
     if (wxGetApp().preset_bundle->machine_is_belt())
-    {
-        auto roate_center = wxGetApp().plater()->get_partplate_list().belt_machine_get_bed_rotate_center();
-        target             = roate_center + Vec3d{0.0, m_cr30_rotate_y_offset, 0.0};
-    }
+        return wxGetApp().plater()->get_partplate_list().belt_machine_get_bed_rotate_center() + Vec3d{0.0, m_cr30_rotate_y_offset, 0.0};
+    return fallback;
+}
 
+void Camera::rotate_on_sphere_with_target(double delta_azimut_rad, double delta_zenit_rad, bool apply_limits, const Vec3d& target)
+{
     m_zenit += Geometry::rad2deg(delta_zenit_rad);
     if (apply_limits) {
         if (m_zenit > 90.0f) {
@@ -395,23 +418,7 @@ void Camera::rotate_on_sphere_with_target(double delta_azimut_rad, double delta_
 
 void Camera::rotate_on_sphere(double delta_azimut_rad, double delta_zenit_rad, bool apply_limits)
 {
-    m_zenit += Geometry::rad2deg(delta_zenit_rad);
-    if (apply_limits) {
-        if (m_zenit > 90.0f) {
-            delta_zenit_rad -= Geometry::deg2rad(m_zenit - 90.0f);
-            m_zenit = 90.0f;
-        }
-        else if (m_zenit < -90.0f) {
-            delta_zenit_rad -= Geometry::deg2rad(m_zenit + 90.0f);
-            m_zenit = -90.0f;
-        }
-    }
-
-    const Vec3d translation = m_view_matrix.translation() + m_view_rotation * m_target;
-    const auto rot_z = Eigen::AngleAxisd(delta_azimut_rad, Vec3d::UnitZ());
-    m_view_rotation *= rot_z * Eigen::AngleAxisd(delta_zenit_rad, rot_z.inverse() * get_dir_right());
-    m_view_rotation.normalize();
-    m_view_matrix.fromPositionOrientationScale(m_view_rotation * (- m_target) + translation, m_view_rotation, Vec3d(1., 1., 1.));
+    rotate_on_sphere_with_target(delta_azimut_rad, delta_zenit_rad, apply_limits, get_target());
 }
 
 //BBS rotate with target
@@ -442,13 +449,8 @@ void Camera::rotate_local_around_target(const Vec3d& rotation_rad)
 	}
 }
 
-void Camera::set_rotation(const Transform3d& rotation)
+void Camera::set_rotation(const Transform3d& rotation, const Vec3d& target)
 {
-    auto        target      = m_target;
-    if (wxGetApp().preset_bundle->machine_is_belt()) {
-        auto roate_center = wxGetApp().plater()->get_partplate_list().belt_machine_get_bed_rotate_center();
-        target            = roate_center + Vec3d{0.0, m_cr30_rotate_y_offset, 0.0};
-    }
     const Vec3d translation = m_view_matrix.translation() + m_view_rotation * target;
     m_view_rotation = Eigen::Quaterniond(rotation.matrix().template block<3, 3>(0, 0));
     m_view_rotation.normalize();

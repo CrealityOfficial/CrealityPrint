@@ -69,6 +69,17 @@ public:
 
     void enable_update_config_on_type_change(bool enable) { m_update_config_on_type_change_enabled = enable; }
 
+    struct View {
+        Vec3d target;
+        Eigen::Quaterniond rotation;
+        double zoom;
+
+        bool matches(const View& other) const;
+        View interpolate(const View& other, double weight) const;
+    };
+    View get_view() { return {get_target(), m_view_rotation, m_zoom}; }
+    void set_view(const View& view);
+
     void translate(const Vec3d& displacement);
     const Vec3d& get_target()  { 
         update_target();
@@ -136,8 +147,11 @@ public:
     // translate the camera in world space
     void translate_world(const Vec3d& displacement) { set_target(m_target + displacement); }
 
-    // BBS rotate the camera on a sphere having center == target
-    void rotate_on_sphere_with_target(double delta_azimut_rad, double delta_zenit_rad, bool apply_limits, Vec3d target);
+    // Belt beds have their own orbit center, adjusted for panning along the belt.
+    Vec3d bed_rotation_target(const Vec3d& fallback) const;
+
+    // Rotate around a point in world coordinates, keeping its position in the view.
+    void rotate_on_sphere_with_target(double delta_azimut_rad, double delta_zenit_rad, bool apply_limits, const Vec3d& target);
     void rotate_local_with_target(const Vec3d& rotation_rad, Vec3d target);
 
     // rotate the camera on a sphere having center == m_target and radius == m_distance
@@ -148,7 +162,7 @@ public:
     // rotate the camera around three axes parallel to the camera local axes and passing through m_target
     void rotate_local_around_target(const Vec3d& rotation_rad);
 
-    void set_rotation(const Transform3d& rotation);
+    void set_rotation(const Transform3d& rotation, const Vec3d& target);
 
     // returns true if the camera z axis (forward) is pointing in the negative direction of the world z axis
     bool is_looking_downward() const { return get_dir_forward().dot(Vec3d::UnitZ()) < 0.0; }
