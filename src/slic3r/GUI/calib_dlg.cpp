@@ -7,10 +7,54 @@
 #include <wx/dcgraph.h>
 #include <wx/filefn.h>
 #include "MainFrame.hpp"
+#include <algorithm>
 #include <string>
 namespace Slic3r { namespace GUI {
 
 static constexpr int MAX_PA_PATTERN_COUNT = 21;
+
+// Calibration dialogs sizing on GTK.
+//
+// These dialogs cap their own size with SetMaxSize() so that they do not grow beyond
+// their content. On GTK that cap is the size of the *whole* window, the window manager
+// decoration included, so with the constants below the client area ends up 30-40 px
+// shorter than the sizer needs: the last row of the dialog (the OK / Confirm button) is
+// laid out below the visible window and, as the dialogs cannot be resized, there is no
+// way to reach it. Keep the width cap (the layout relies on it), but let GTK decide the
+// height from the content.
+static void set_calib_dialog_max_size(wxWindow* dlg, int width_dip, int height_dip)
+{
+#ifdef __WXGTK__
+    (void)height_dip;
+    dlg->SetMaxSize(wxSize(dlg->FromDIP(width_dip), wxDefaultCoord));
+#else
+    dlg->SetMaxSize(wxSize(dlg->FromDIP(width_dip), dlg->FromDIP(height_dip)));
+#endif
+}
+
+// The size wx computes before the dialog is mapped can be too small for its own sizer on
+// GTK: the decoration (title bar) size is only known once the window is on screen. Grow
+// the client area to the sizer minimum when the fitting size came out short.
+static void grow_calib_dialog_to_content(wxWindow* dlg)
+{
+#ifdef __WXGTK__
+    dlg->Bind(wxEVT_SHOW, [dlg](wxShowEvent& evt) {
+        evt.Skip();
+        if (!evt.IsShown())
+            return;
+        dlg->CallAfter([dlg]() {
+            if (!dlg->GetSizer())
+                return;
+            const wxSize needed = dlg->GetSizer()->ComputeFittingClientSize(dlg);
+            const wxSize have   = dlg->GetClientSize();
+            if (have.x < needed.x || have.y < needed.y)
+                dlg->SetClientSize(std::max(have.x, needed.x), std::max(have.y, needed.y));
+        });
+    });
+#else
+    wxUnusedVar(dlg);
+#endif
+}
     
 wxBoxSizer* create_item_checkbox(wxString title, wxWindow* parent, bool* value, CheckBox*& checkbox)
 {
@@ -43,7 +87,8 @@ PA_Calibration_Dlg::PA_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* 
 {
     iExtruderTypeSeletion = 0;
     imethod               = 0;
-    SetMaxSize(wxSize(FromDIP(612), FromDIP(320)));
+    set_calib_dialog_max_size(this, 612, 320);
+    grow_calib_dialog_to_content(this);
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
@@ -414,7 +459,8 @@ Temp_Calibration_Dlg::Temp_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plat
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(wxColour("#FFFFFF"));
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(320)));
+    set_calib_dialog_max_size(this, 600, 320);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
     wxBoxSizer* choice_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -638,7 +684,8 @@ MaxVolumetricSpeed_Test_Dlg::MaxVolumetricSpeed_Test_Dlg(wxWindow* parent, wxWin
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -815,7 +862,8 @@ VFA_Test_Dlg::VFA_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -988,7 +1036,8 @@ Retraction_Test_Dlg::Retraction_Test_Dlg(wxWindow* parent, wxWindowID id, Plater
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
     // Settings
@@ -1167,7 +1216,8 @@ Retraction_Speed_Dlg::Retraction_Speed_Dlg(wxWindow* parent, wxWindowID id, Plat
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(240)));
+    set_calib_dialog_max_size(this, 600, 240);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -1346,7 +1396,8 @@ Limit_Speed_Dlg::Limit_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plater
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(260)));
+    set_calib_dialog_max_size(this, 600, 260);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -1536,7 +1587,8 @@ Speed_Tower_Dlg::Speed_Tower_Dlg(wxWindow* parent, wxWindowID id, Plater* plater
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -1725,7 +1777,8 @@ Jitter_Speed_Dlg::Jitter_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plat
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -1915,7 +1968,8 @@ Fan_Speed_Dlg::Fan_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(230)));
+    set_calib_dialog_max_size(this, 600, 230);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -2107,7 +2161,8 @@ Limit_Acceleration_Dlg::Limit_Acceleration_Dlg(wxWindow* parent, wxWindowID id, 
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(260)));
+    set_calib_dialog_max_size(this, 600, 260);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -2299,7 +2354,8 @@ Acceleration_Tower_Dlg::Acceleration_Tower_Dlg(wxWindow* parent, wxWindowID id, 
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(260)));
+    set_calib_dialog_max_size(this, 600, 260);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -2496,7 +2552,8 @@ Dec_Acceleration_Dlg::Dec_Acceleration_Dlg(wxWindow* parent, wxWindowID id, Plat
 {
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
-    SetMaxSize(wxSize(FromDIP(600), FromDIP(260)));
+    set_calib_dialog_max_size(this, 600, 260);
+    grow_calib_dialog_to_content(this);
     wxBoxSizer* v_sizer = new wxBoxSizer(wxVERTICAL);
     SetSizer(v_sizer);
 
@@ -2684,8 +2741,16 @@ High_Flowrate_Dlg::High_Flowrate_Dlg(wxWindow* parent, wxWindowID id, Plater* pl
     SetFont(wxGetApp().normal_font());
     SetBackgroundColour(*wxWHITE);
     this->SetSize(wxSize(FromDIP(559), FromDIP(507)));
+#ifdef __WXGTK__
+    // Same reason as set_calib_dialog_max_size() below: a fixed height does not fit the
+    // content once the window manager decoration is counted, so let GTK size it.
+    this->SetMinSize(wxSize(FromDIP(559), wxDefaultCoord));
+    this->SetMaxSize(wxSize(FromDIP(559), wxDefaultCoord));
+#else
     this->SetMinSize(wxSize(FromDIP(559), FromDIP(507)));
     this->SetMaxSize(wxSize(FromDIP(559), FromDIP(507)));
+#endif
+    grow_calib_dialog_to_content(this);
 
     wxSize btnSize = wxSize(FromDIP(144), FromDIP(115));
     m_btn0         = new ImgBtn(this, wxEmptyString, "calib_-20", wxDefaultPosition, btnSize, wxTE_PROCESS_ENTER);
