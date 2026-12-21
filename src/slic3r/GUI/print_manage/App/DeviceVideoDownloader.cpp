@@ -1,4 +1,5 @@
 #include "DeviceVideoDownloader.hpp"
+#include "../Device/LanPrinterProxy.hpp"
 
 #include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/DeviceTlsPolicy.hpp"
@@ -451,7 +452,7 @@ DownloadResult DeviceVideoDownloader::Download(const DownloadRequest&   request,
     set_option(CURLOPT_FAILONERROR, 0L, "CURLOPT_FAILONERROR");
     set_option(CURLOPT_NOSIGNAL, 1L, "CURLOPT_NOSIGNAL");
     set_option(CURLOPT_TCP_NODELAY, 1L, "CURLOPT_TCP_NODELAY");
-    set_option(CURLOPT_NOPROXY, "*", "CURLOPT_NOPROXY");
+    set_option(CURLOPT_NOPROXY, RemotePrint::LanPrinterProxy::no_proxy_list(), "CURLOPT_NOPROXY");
     set_option(CURLOPT_PATH_AS_IS, 1L, "CURLOPT_PATH_AS_IS");
     set_option(CURLOPT_CONNECTTIMEOUT, request.connect_timeout_seconds, "CURLOPT_CONNECTTIMEOUT");
     set_option(CURLOPT_TIMEOUT, request.total_timeout_seconds, "CURLOPT_TIMEOUT");

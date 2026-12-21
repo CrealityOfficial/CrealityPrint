@@ -1,4 +1,5 @@
 #include "KlipperInterface.hpp"
+#include "LanPrinterProxy.hpp"
 #include "../RemotePrinterManager.hpp"
 #include <curl/curl.h>
 #include <fstream>
@@ -50,6 +51,7 @@ std::future<void> KlipperInterface::sendFileToDevice(const std::string& serverIp
             return;
         }
         auto http = Slic3r::Http::post(urlUpload);
+        LanPrinterProxy::apply(http);
         http.enable_active_cancel();
         UploadRequestCancelWatcher cancel_watcher(cancelToken, [&http] { http.cancel(); });
 

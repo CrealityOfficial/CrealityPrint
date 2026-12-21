@@ -45,6 +45,14 @@ wxColour parse(const std::string& value)
     return wxColour(value);
 }
 
+wxString format_hex(const wxColour& color)
+{
+    wxString hex = wxString::Format("#%02X%02X%02X", color.Red(), color.Green(), color.Blue());
+    if (color.Alpha() < 255)
+        hex += wxString::Format("%02X", color.Alpha());
+    return hex;
+}
+
 bool equal(const wxColour& a, const wxColour& b)
 {
     return a.IsOk() && b.IsOk() && a.Red() == b.Red() && a.Green() == b.Green() &&
@@ -282,7 +290,7 @@ bool OfficialFilamentColorDialog::load_entries(const std::string& filament_id)
             }
             if (entry.colors.empty()) continue;
             const std::string name = OfficialMaterialColors::localized_color_name(item, language);
-            entry.name = name.empty() ? wxString::Format("#%02X%02X%02X%02X", entry.colors.front().Red(), entry.colors.front().Green(), entry.colors.front().Blue(), entry.colors.front().Alpha()) : wxString::FromUTF8(name);
+            entry.name = name.empty() ? FilamentColorAppearance::format_hex(entry.colors.front()) : wxString::FromUTF8(name);
             entry.gradient = FilamentColorAppearance::is_gradient(item);
             m_entries.push_back(std::move(entry));
         }
@@ -532,7 +540,7 @@ void OfficialFilamentColorDialog::update_preview(const ColorEntry* entry, const 
     } else {
         const wxColour color = custom_color.IsOk() ? custom_color : *wxBLACK;
         m_preview->SetBitmap(make_swatch(color, FromDIP(wxSize(60, 60))));
-        m_color_label->SetLabel(wxString::Format("#%02X%02X%02X%02X", color.Red(), color.Green(), color.Blue(), color.Alpha()));
+        m_color_label->SetLabel(FilamentColorAppearance::format_hex(color));
     }
     Layout();
 }

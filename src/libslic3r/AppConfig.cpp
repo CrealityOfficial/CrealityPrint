@@ -606,6 +606,9 @@ void AppConfig::set_defaults()
          set("units", "0");
     }
 
+    if (get("bypass_lan_printer_proxy").empty())
+        set_bool("bypass_lan_printer_proxy", true);
+
     if (get("sync_user_preset").empty()) {
         set_bool("sync_user_preset", false);
     }

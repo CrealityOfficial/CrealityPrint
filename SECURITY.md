@@ -1,7 +1,7 @@
 POLICY: Our security policy is to avoid leaving the ecosystem worse than we found it. Meaning we are not planning to introduce vulnerabilities into the ecosystem.
 The CrealityPrint team and community take all security bugs in CrealityPrint seriously. Thank you for improving the security of CrealityPrint. We appreciate your efforts to disclose the issue responsibly, and will make every effort to acknowledge your contributions.
 
-Report security bugs by emailing the lead maintainer at softfeverever@gmail.com and include the word "SECURITY" in the subject line.
+Report security bugs by emailing the lead maintainer at hemiao@creality.com and include the word "SECURITY" in the subject line.
 
 The lead maintainer will acknowledge your email within a week (7 days), and will send a more detailed response up to 48 hours after that indicating the next steps in handling your report. After the initial reply to your report, the security team will endeavor to keep you informed of the progress towards a fix and an announcement. We may ask for additional information or guidance.
 
@@ -15,7 +15,7 @@ Please give detailed steps on how to disclose the vulnerability. Keep these OWAS
 
 Below are some recommendations for security disclosures:
 
-CrealityPrint security contact { contact: mailto:softfeverever@gmail.com] }
+CrealityPrint security contact { contact: mailto:hemiao@creality.com] }
 When disclosing vulnerabilities please do the following:
 Your name and affiliation (if any).
 Include scope of vulnerability. Let us know who could use this exploit.

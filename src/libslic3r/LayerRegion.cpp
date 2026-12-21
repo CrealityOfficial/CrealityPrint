@@ -19,6 +19,35 @@
 
 namespace Slic3r {
 
+// Other entity types may emit open paths, which do not use loop clipping.
+static bool perimeter_survives_seam_gap(const ExtrusionEntity &entity, double gap)
+{
+    if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity))
+        return loop->length() > gap;
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity))
+        return std::any_of(collection->entities.begin(), collection->entities.end(), [gap](const ExtrusionEntity *child) {
+            return perimeter_survives_seam_gap(*child, gap);
+        });
+    return true;
+}
+
+bool LayerRegion::has_printable_perimeters() const
+{
+    if (perimeters.empty())
+        return false;
+    const auto &config = layer()->object()->print()->config();
+    const auto &region_config = region().config();
+    if (config.enable_prime_tower || config.spiral_mode || region_config.seam_slope_type.value != SeamScarfType::None ||
+        region_config.seam_gap.value <= 0. || config.nozzle_diameter.values.empty())
+        return true;
+
+    // A wipe override can select a different nozzle. Only skip a region if
+    // every loop disappears even with the smallest possible seam gap.
+    const auto &diameters = config.nozzle_diameter.values;
+    const double gap = scale_(region_config.seam_gap.get_abs_value(*std::min_element(diameters.begin(), diameters.end())));
+    return perimeter_survives_seam_gap(perimeters, gap);
+}
+
 Flow LayerRegion::flow(FlowRole role) const
 {
     return this->flow(role, m_layer->height);

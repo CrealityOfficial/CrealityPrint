@@ -18,6 +18,8 @@
 #include "boost/date_time/posix_time/posix_time_duration.hpp"
 
 #include "bbs_3mf.hpp"
+#include "ThreeMFArchive.hpp"
+#include <cstring>
 
 #include <algorithm>
 #include <limits>
@@ -97,20 +99,6 @@ struct ZipUnicodePathExtraField
             extra.append(u8path);
         }
         return extra;
-    }
-    static std::string decode(std::string const& extra, std::string const& path = {}) {
-        char const * p = extra.data();
-        char const * e = p + extra.length();
-        while (p + 4 < e) {
-            boost::uint16_t len = ((boost::uint16_t)p[2]) | ((boost::uint16_t)p[3] << 8);
-            if (p[0] == '\x75' && p[1] == '\x70' && len >= 5 && p + 4 + len < e && p[4] == '\x01') {
-                return std::string(p + 9, p + 4 + len);
-            }
-            else {
-                p += 4 + len;
-            }
-        }
-        return Slic3r::decode_path(path.c_str());
     }
 };
 
@@ -195,9 +183,6 @@ const std::string PROJECT_EMBEDDED_SLICE_PRESETS_FILE = "Metadata/process_settin
 const std::string PROJECT_EMBEDDED_FILAMENT_PRESETS_FILE = "Metadata/filament_settings_";
 const std::string PROJECT_EMBEDDED_PRINTER_PRESETS_FILE = "Metadata/machine_settings_";
 const std::string CUT_INFORMATION_FILE = "Metadata/cut_information.xml";
-
-const unsigned int AUXILIARY_STR_LEN = 12;
-const unsigned int METADATA_STR_LEN = 9;
 
 
 static constexpr const char* MODEL_TAG = "model";
@@ -676,7 +661,7 @@ static Creality3MFConfigInfo parse_creality_3mf_config(const std::string &xml)
 static Creality3MFConfigInfo read_creality_3mf_config_from_archive(mz_zip_archive &archive)
 {
     Creality3MFConfigInfo info;
-    int index = mz_zip_reader_locate_file(&archive, CREALITY_CONFIG_FILE.c_str(), nullptr, 0);
+    int index = ThreeMFArchive::locate_part(archive, CREALITY_CONFIG_FILE);
     if (index < 0)
         return info;
 
@@ -1784,8 +1769,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         //BBS: extract project embedded presets
         void _extract_project_embedded_presets_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::vector<Preset*>&project_presets, Model& model, Preset::Type type, bool use_json = true);
 
-        void _extract_auxiliary_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, Model& model);
-        void _extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat);
+        bool _extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat,
+                                        const std::string& path, const std::string& directory);
         void _extract_embossed_svg_shape_file(const std::string &filename, mz_zip_archive &archive, const mz_zip_archive_file_stat &stat);
 
         // handlers to parse the .model file
@@ -2092,6 +2077,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             ~close_lock() { close(); }
         } lock{&archive};
 
+        std::vector<std::string> entry_paths;
+        if (!ThreeMFArchive::validated_paths(archive, entry_paths, Slic3r::decode_path)) {
+            add_error("Invalid or unsafe file path in 3MF archive");
+            return false;
+        }
+
         // BBS: load relationships
         if (!_extract_xml_from_archive(archive, RELATIONSHIPS_FILE, _handle_start_relationships_element, _handle_end_relationships_element))
             return false;
@@ -2137,8 +2128,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         mz_zip_archive_file_stat stat;
         for (mz_uint i = 0; i < num_entries; ++i) {
             if (mz_zip_reader_file_stat(&archive, i, &stat)) {
-                std::string name(stat.m_filename);
-                std::replace(name.begin(), name.end(), '\\', '/');
+                const std::string name = ThreeMFArchive::package_name(stat.m_filename);
 
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format("extract %1%th file %2%, total=%3%\n")%(i+1)%name%num_entries;
 
@@ -2302,6 +2292,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             return false;
         }
 
+        std::vector<std::string> entry_paths;
+        if (!ThreeMFArchive::validated_paths(archive, entry_paths, Slic3r::decode_path)) {
+            add_error("Invalid or unsafe file path in 3MF archive");
+            return false;
+        }
+
         mz_uint num_entries = mz_zip_reader_get_num_files(&archive);
 
         mz_zip_archive_file_stat stat;
@@ -2354,7 +2350,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         if (sub_rels.front() == '/') sub_rels = sub_rels.substr(1);
 
         //check whether sub relation file is exist or not
-        int sub_index = mz_zip_reader_locate_file(&archive, sub_rels.c_str(), nullptr, 0);
+        int sub_index = ThreeMFArchive::locate_part(archive, sub_rels);
         if (sub_index == -1) {
             //no submodule files found, use only one 3dmodel.model
         }
@@ -2525,15 +2521,9 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                         return false;
                 }
 
-                std::string name(stat.m_filename);
-                std::replace(name.begin(), name.end(), '\\', '/');
+                const std::string name = ThreeMFArchive::package_name(stat.m_filename);
 
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format("extract %1%th file %2%, total=%3%")%(i+1)%name%num_entries;
-
-                if (name.find("/../") != std::string::npos) {
-                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", find file path including /../, not valid, skip it\n");
-                    continue;
-                }
 
                 if (boost::algorithm::iequals(name, BBS_LAYER_HEIGHTS_PROFILE_FILE)) {
                     // extract slic3r layer heights profile file
@@ -2610,21 +2600,16 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                     m_parsing_slice_info = false;
                 }
                 else if (boost::algorithm::istarts_with(name, AUXILIARY_DIR)) {
-                    // extract auxiliary directory to temp directory, do nothing for restore
-                    if (m_load_aux && !m_load_restore)
-                        _extract_auxiliary_file_from_archive(archive, stat, model);
+                    if (m_load_aux && !m_load_restore &&
+                        !_extract_file_from_archive(archive, stat, entry_paths[i], AUXILIARY_DIR))
+                        return false;
                 }
-                else if (!dont_load_config && boost::algorithm::istarts_with(name, METADATA_DIR) && boost::algorithm::iends_with(name, GCODE_EXTENSION)) {
-                    //load gcode files
-                    _extract_file_from_archive(archive, stat);
-                }
-                else if (!dont_load_config && boost::algorithm::istarts_with(name, METADATA_DIR) && boost::algorithm::iends_with(name, THUMBNAIL_EXTENSION)) {
-                    //BBS parsing pattern thumbnail and plate thumbnails
-                    _extract_file_from_archive(archive, stat);
-                }
-                else if (!dont_load_config && boost::algorithm::istarts_with(name, METADATA_DIR) && boost::algorithm::iends_with(name, CALIBRATION_INFO_EXTENSION)) {
-                    //BBS parsing pattern config files
-                    _extract_file_from_archive(archive, stat);
+                else if (!dont_load_config && boost::algorithm::istarts_with(name, METADATA_DIR) &&
+                         (boost::algorithm::iends_with(name, GCODE_EXTENSION) ||
+                          boost::algorithm::iends_with(name, THUMBNAIL_EXTENSION) ||
+                          boost::algorithm::iends_with(name, CALIBRATION_INFO_EXTENSION))) {
+                    if (!_extract_file_from_archive(archive, stat, entry_paths[i], METADATA_DIR))
+                        return false;
                 }
                 else {
                     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format(", %1% skipped, already parsed or a directory or not supported\n")%name;
@@ -3148,8 +3133,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             mz_zip_archive_file_stat stat;
             if (mz_zip_reader_file_stat(&archive, i, &stat))
             {
-                std::string entry_name(stat.m_filename);
-                std::replace(entry_name.begin(), entry_name.end(), '\\', '/');
+                const std::string entry_name = ThreeMFArchive::package_name(stat.m_filename);
                 if (boost::algorithm::istarts_with(entry_name, "Metadata/"))
                 {
                     has_metadata = true;
@@ -3160,7 +3144,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         // 3. 检查3dmodel.model文件
         const char* model_file = "3D/3dmodel.model";
-        int file_index = mz_zip_reader_locate_file(&archive, model_file, nullptr, 0);
+        int file_index = ThreeMFArchive::locate_part(archive, model_file);
         if (file_index < 0)
         {
             close_zip_reader(&archive);
@@ -3209,7 +3193,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             return false;
         }
 
-        if (!mz_zip_reader_extract_file_to_mem(&archive, model_file,
+        if (!mz_zip_reader_extract_to_mem(&archive, stat.m_file_index,
             buffer, (size_t)stat.m_uncomp_size, 0))
         {
             close_zip_reader(&archive);
@@ -3234,20 +3218,22 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         mz_uint num_entries = mz_zip_reader_get_num_files(&archive);
         mz_zip_archive_file_stat stat;
         std::string path2 = path;
-        if (path2.front() == '/') path2 = path2.substr(1);
+        if (!path2.empty() && path2.front() == '/') path2.erase(0, 1);
+        path2 = ThreeMFArchive::package_name(path2);
         // try utf8 encoding
-        int index = mz_zip_reader_locate_file(&archive, path2.c_str(), nullptr, 0);
+        int index = ThreeMFArchive::locate_part(archive, path2);
         if (index < 0) {
             // try native encoding
             std::string native_path = encode_path(path2.c_str());
-            index = mz_zip_reader_locate_file(&archive, native_path.c_str(), nullptr, 0);
+            index = ThreeMFArchive::locate_part(archive, native_path);
         }
         if (index < 0) {
-            // try unicode path extra
-            std::string extra(1024, 0);
-            for (mz_uint i = 0; i < archive.m_total_files; ++i) {
-                size_t n = mz_zip_reader_get_extra(&archive, i, extra.data(), extra.size());
-                if (n > 0 && path2 == ZipUnicodePathExtraField::decode(extra.substr(0, n))) {
+            // Try the complete, bounds-checked Unicode path extra field.
+            std::string unicode;
+            for (mz_uint i = 0; i < num_entries; ++i) {
+                if (mz_zip_reader_file_stat(&archive, i, &stat) &&
+                    ThreeMFArchive::central_unicode_path(archive, stat, unicode) &&
+                    !unicode.empty() && path2 == ThreeMFArchive::package_name(unicode)) {
                     index = i;
                     break;
                 }
@@ -3328,9 +3314,10 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             return false;
         }
 
-        bool bNeedCheckModel = std::string(stat.m_filename) == "3D/_rels/3dmodel.model.rels";
-        bool bNeedCheckModelSetting = std::string(stat.m_filename) == "Metadata/model_settings.config";
-        bool bNeedCheckSliceInfo = std::string(stat.m_filename) == "Metadata/slice_info.config";
+        const auto part_name = ThreeMFArchive::package_name(stat.m_filename);
+        bool bNeedCheckModel = part_name == "3D/_rels/3dmodel.model.rels";
+        bool bNeedCheckModelSetting = part_name == "Metadata/model_settings.config";
+        bool bNeedCheckSliceInfo = part_name == "Metadata/slice_info.config";
         int datalen = (int)stat.m_uncomp_size;
         if (!XML_ParseBuffer(m_xml_parser, datalen, 1)) {
             if(bNeedCheckModel || bNeedCheckModelSetting || bNeedCheckSliceInfo)
@@ -3542,9 +3529,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         if (stat.m_uncomp_size > 0) {
             const std::string& temp_path = model.get_backup_path();
 
-            std::string dest_file = temp_path + std::string("/") + "_temp_3.config";;
-            std::string dest_zip_file = encode_path(dest_file.c_str());
-            mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_zip_file.c_str(), 0);
+            const std::string dest_file = temp_path + "/_temp_3.config";
+            const bool res = ThreeMFArchive::extract(archive, stat.m_file_index, temp_path, "_temp_3.config");
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_file % stat.m_filename % res;
             if (res == 0) {
                 add_error("Error while extract project config file to file");
@@ -3582,15 +3568,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     void _BBS_3MF_Importer::_extract_project_embedded_presets_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, std::vector<Preset*>&project_presets, Model& model, Preset::Type type, bool use_json)
     {
         if (stat.m_uncomp_size > 0) {
-            /*std::string src_file = decode_path(stat.m_filename);
-            std::size_t found = src_file.find(METADATA_DIR);
-            if (found != std::string::npos)
-                src_file = src_file.substr(found + METADATA_STR_LEN);
-            else
-                return;*/
-            std::string dest_file = m_backup_path + std::string("/") + "_temp_2.config";;
-            std::string dest_zip_file = encode_path(dest_file.c_str());
-            mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_zip_file.c_str(), 0);
+            const std::string dest_file = m_backup_path + "/_temp_2.config";
+            const bool res = ThreeMFArchive::extract(archive, stat.m_file_index, m_backup_path, "_temp_2.config");
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_file % stat.m_filename % res;
             if (res == 0) {
                 add_error("Error while extract auxiliary file to file");
@@ -3676,62 +3655,21 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
     }
 
-    void _BBS_3MF_Importer::_extract_auxiliary_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, Model& model)
+    bool _BBS_3MF_Importer::_extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat,
+                                                       const std::string& path, const std::string& directory)
     {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", stat.m_uncomp_size is %1%")%stat.m_uncomp_size;
-        if (stat.m_uncomp_size > 0) {
-            std::string dest_file;
-            if (stat.m_is_utf8) {
-                dest_file = stat.m_filename;
-            } else {
-                std::string extra(1024, 0);
-                size_t n = mz_zip_reader_get_extra(&archive, stat.m_file_index, extra.data(), extra.size());
-                dest_file = ZipUnicodePathExtraField::decode(extra.substr(0, n), stat.m_filename);
-            }
-            std::string temp_path = model.get_auxiliary_file_temp_path();
-            //aux directory from model
-            boost::filesystem::path dir = boost::filesystem::path(temp_path);
-            std::size_t found = dest_file.find(AUXILIARY_DIR);
-            if (found != std::string::npos)
-                dest_file = dest_file.substr(found + AUXILIARY_STR_LEN);
-            else
-                return;
-
-            if (dest_file.find('/') != std::string::npos) {
-                boost::filesystem::path src_path = boost::filesystem::path(dest_file);
-                boost::filesystem::path parent_path = src_path.parent_path();
-                std::string temp_path = dir.string() + std::string("/") + parent_path.string();
-                boost::filesystem::path parent_full_path =  boost::filesystem::path(temp_path);
-                if (!boost::filesystem::exists(parent_full_path))
-                    boost::filesystem::create_directories(parent_full_path);
-            }
-            dest_file = dir.string() + std::string("/") + dest_file;
-            std::string dest_zip_file = encode_path(dest_file.c_str());
-            mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_zip_file.c_str(), 0);
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_file % stat.m_filename % res;
-            if (res == 0) {
-                add_error("Error while extract auxiliary file to file");
-                return;
-            }
+        if (stat.m_uncomp_size == 0 || stat.m_is_directory)
+            return true;
+        // Dispatch uses the central-directory filename. Its Unicode alias must
+        // stay in the same package directory, even if both paths are relative.
+        const char *extension = std::strrchr(stat.m_filename, '.');
+        if (!boost::algorithm::istarts_with(path, directory) ||
+            (directory == METADATA_DIR && (!extension || !boost::algorithm::iends_with(path, extension))) ||
+            !ThreeMFArchive::extract(archive, stat.m_file_index, m_backup_path, path)) {
+            add_error("Cannot safely extract 3MF file to the project directory");
+            return false;
         }
-    }
-
-    void _BBS_3MF_Importer::_extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)
-    {
-        if (stat.m_uncomp_size > 0) {
-            std::string src_file = decode_path(stat.m_filename);
-            // BBS: use backup path
-            //aux directory from model
-            boost::filesystem::path dest_path = boost::filesystem::path(m_backup_path + "/" + src_file);
-            std::string dest_zip_file = encode_path(dest_path.string().c_str());
-            mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_zip_file.c_str(), 0);
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_path % stat.m_filename % res;
-            if (res == 0) {
-                add_error("Error while extract file to temp directory");
-                return;
-            }
-        }
-        return;
+        return true;
     }
 
     void _BBS_3MF_Importer::_extract_layer_heights_profile_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)

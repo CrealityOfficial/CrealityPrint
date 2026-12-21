@@ -1,4 +1,5 @@
 #include "LanPrinterInterface.hpp"
+#include "LanPrinterProxy.hpp"
 #include "../RemotePrinterManager.hpp"
 #include <curl/curl.h>
 #include <fstream>
@@ -89,6 +90,7 @@ std::future<void> LanPrinterInterface::sendFileToDevice(const std::string&      
         // 4. 配置基础FTP选项
         const std::string url = "ftp://" + strIp + "/mmcblk0p1/creality/gztemp/" + sFileName;
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_NOPROXY, LanPrinterProxy::no_proxy_list());
         curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
         curl_easy_setopt(curl, CURLOPT_READDATA, fd);
         curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, fileSize);

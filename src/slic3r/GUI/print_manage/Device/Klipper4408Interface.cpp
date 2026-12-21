@@ -1,4 +1,5 @@
 #include "Klipper4408Interface.hpp"
+#include "LanPrinterProxy.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include "libslic3r/Utils.hpp"
 #include <boost/log/trivial.hpp>
@@ -48,6 +49,7 @@ std::future<void> Klipper4408Interface::sendFileToDevice(const std::string& serv
         return;
     }
     auto http = Slic3r::Http::post(urlUpload);
+    LanPrinterProxy::apply(http);
     if (secureConnection) {
         http.ca_file(Slic3r::resources_dir() + "/cert/ca.crt")
             .ssl_verify_peer(true)

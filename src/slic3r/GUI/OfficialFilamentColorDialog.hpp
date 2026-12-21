@@ -25,6 +25,7 @@ struct Appearance {
 };
 
 wxColour parse(const std::string& value);
+wxString format_hex(const wxColour& color);
 bool equal(const wxColour& a, const wxColour& b);
 bool is_gradient(const nlohmann::json& item);
 Appearance resolve(size_t slot, const wxColour& base);

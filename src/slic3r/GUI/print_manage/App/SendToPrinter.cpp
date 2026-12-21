@@ -1,4 +1,5 @@
 #include "SendToPrinter.hpp"
+#include "../Device/LanPrinterProxy.hpp"
 
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/wxExtensions.hpp"
@@ -843,6 +844,7 @@ void CxSentToPrinterDialog::handle_get_webrtc_local_param(const nlohmann::json& 
 
     try {
         Http http = Http::post(url);
+        RemotePrint::LanPrinterProxy::apply(http);
         http.timeout_connect(5)
             .timeout_max(15)
             .header("Content-Type", "plain/text")
