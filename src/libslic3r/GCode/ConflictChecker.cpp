@@ -317,15 +317,17 @@ ToolpathOutsideResultOpt ConflictChecker::find_toolpath_outside(const PrintObjec
             ObjectExtrusions obj_extrusions = getAllLayersExtrusionPathsFromObject(obj);
 
             for (const PrintInstance& instance : obj->instances()) {
-                Point shift = instance.shift; 
+                // printable_area is plate-local, while instance.shift includes the
+                // plate's scene offset. Compare toolpaths in the bed's coordinates.
+                const Point shift = instance.shift_without_plate_offset();
 
                 auto check_layers = [&](const ExtrusionLayers& layers) -> bool {
                     for (const auto& layer : layers) {
                         for (const auto& path : layer.paths) {
                             for (const Point& pt_local : path.polyline.points) {
-                                Point pt_world = pt_local + shift;
+                                Point pt_bed = pt_local + shift;
 
-                                if (!is_point_inside_bed(pt_world)) {
+                                if (!is_point_inside_bed(pt_bed)) {
                                     return true; 
                                 }
                             }
