@@ -16,6 +16,41 @@ namespace Slic3r {
 class PrintObject;
 class SupportLayer;
 
+// Subdivide the span between fixed support surfaces. Keep the requested step
+// until the final layer, sharing a very short remainder with its neighbor.
+struct SupportLayerSpan {
+    SupportLayerSpan(coordf_t distance, coordf_t automatic_max, coordf_t target, coordf_t minimum)
+    {
+        if (distance <= 0.)
+            return;
+        const bool custom = target > 0. && target <= automatic_max + EPSILON;
+        count = custom ? size_t(std::max(1., std::ceil((distance - EPSILON) / target)))
+                       : size_t(std::ceil(distance / automatic_max));
+        step = custom && count > 1 ? target : distance / coordf_t(count);
+        tail_height = custom ? distance - coordf_t(count - 1) * step : step;
+        split_tail = custom && count > 1 && tail_height < minimum - EPSILON;
+        if (split_tail)
+            tail_height = (step + tail_height) / 2.;
+    }
+
+    coordf_t height(size_t index) const
+    {
+        return (index + 1 == count || (split_tail && index + 2 == count)) ? tail_height : step;
+    }
+
+    coordf_t offset(size_t index) const
+    {
+        return split_tail && index + 1 == count ? coordf_t(index - 1) * step + tail_height : coordf_t(index) * step;
+    }
+
+    size_t count { 0 };
+
+private:
+    coordf_t step { 0. };
+    coordf_t tail_height { 0. };
+    bool split_tail { false };
+};
+
 // Turn some of the base layers into base interface layers.
 // For soluble interfaces with non-soluble bases, print maximum two first interface layers with the base
 // extruder to improve adhesion of the soluble filament to the base.

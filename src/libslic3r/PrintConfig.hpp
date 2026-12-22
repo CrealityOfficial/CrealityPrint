@@ -1751,6 +1751,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionString,             thumbnails))
     // BBS: move from PrintObjectConfig
     ((ConfigOptionBool, independent_support_layer_height))
+    ((ConfigOptionFloat, support_layer_height))
     // SoftFever
     ((ConfigOptionPercents,            filament_shrink)) 
     ((ConfigOptionPercents, filament_shrinkage_compensation_z))

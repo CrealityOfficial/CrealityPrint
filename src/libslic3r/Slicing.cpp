@@ -144,6 +144,10 @@ SlicingParameters SlicingParameters::create_from_config(const PrintConfig&      
         apply_configured_filament_layer_height_limits(object_config.support_filament.value);
         apply_configured_filament_layer_height_limits(object_config.support_interface_filament.value);
         params.max_suport_layer_height = params.max_layer_height;
+        if (print_config.independent_support_layer_height &&
+            (object_config.enable_support || object_config.enforce_support_layers > 0) &&
+            !(is_tree(object_config.support_type) && object_config.support_style == smsTreeOrganic))
+            params.support_layer_height = print_config.support_layer_height.value;
     }
     if (object_extruders.empty()) {
         apply_filament_layer_height_limits(0);

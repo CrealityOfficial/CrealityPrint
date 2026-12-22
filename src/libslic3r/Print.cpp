@@ -926,7 +926,8 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             }
         } else if (opt_key == "filament_soluble"
                 || opt_key == "filament_is_support"
-                || opt_key == "independent_support_layer_height") {
+                || opt_key == "independent_support_layer_height"
+                || opt_key == "support_layer_height") {
             steps.emplace_back(psWipeTower);
             // Soluble support interface / non-soluble base interface produces non-soluble interface layers below soluble interface layers.
             // Thus switching between soluble / non-soluble interface layer material may require recalculation of supports.
@@ -3054,6 +3055,16 @@ StringObjectException Print::validate_impl(StringObjectException* warning, Polyg
         };
         for (PrintObject *object : m_objects) {
             if (object->has_support_material()) {
+                const SlicingParameters &slicing = object->slicing_parameters();
+                if (slicing.support_layer_height != 0.) {
+                    if (!std::isfinite(slicing.support_layer_height) || slicing.support_layer_height < 0.)
+                        return {L("Support layer height must be zero or a positive number."), object, "support_layer_height"};
+                    const double multiple = std::round(slicing.support_layer_height / slicing.layer_height);
+                    if (multiple < 1. || std::abs(slicing.support_layer_height - multiple * slicing.layer_height) > EPSILON)
+                        return {L("Support layer height must be a whole multiple of the model layer height."), object, "support_layer_height"};
+                    if (!before_filament_mapping && slicing.support_layer_height > slicing.max_suport_layer_height + EPSILON)
+                        return {L("Support layer height exceeds the maximum layer height of the support nozzle."), object, "support_layer_height"};
+                }
                 // GUI preflight may still replace the mapping in the grouping dialog.
                 if (!before_filament_mapping && mixed_nozzle_diameters &&
                     (object->config().support_filament == 0 || object->config().support_interface_filament == 0)) {
@@ -3235,12 +3246,13 @@ StringObjectException Print::validate_impl(StringObjectException* warning, Polyg
                     }
                 }
                 if (object->has_support() || object->has_raft()) {
+                    const double support_height = std::max(layer_height, object->slicing_parameters().support_layer_height);
                     for (bool is_interface : {false, true}) {
                         // SupportParameters replaces interface Flow with base Flow
                         // when interface layers are disabled (except raft geometry).
                         if (is_interface && object->config().support_interface_top_layers.value == 0 && !object->has_raft())
                             continue;
-                        const auto error = validate_width(resolve_support_flow_width(*object, is_interface), layer_height, object);
+                        const auto error = validate_width(resolve_support_flow_width(*object, is_interface), support_height, object);
                         if (!error.string.empty())
                             return error;
                     }

@@ -3126,11 +3126,15 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::raft_and_intermediate_supp
             }
         } else {
             // Insert intermediate layers.
-            size_t        n_layers_extra = size_t(ceil(dist / m_slicing_params.max_suport_layer_height)); 
+            const auto plan_span = [this](coordf_t distance) {
+                return SupportLayerSpan(distance, m_slicing_params.max_suport_layer_height,
+                                        m_slicing_params.support_layer_height, m_support_params.support_layer_height_min);
+            };
+            SupportLayerSpan span = plan_span(dist);
+            size_t n_layers_extra = span.count;
             assert(n_layers_extra > 0);
-            coordf_t      step   = dist / coordf_t(n_layers_extra);
             if (extr1 != nullptr && extr1->layer_type == sltTopContact &&
-                extr1->print_z + m_support_params.support_layer_height_min > extr1->bottom_z + step) {
+                extr1->print_z + m_support_params.support_layer_height_min > extr1->bottom_z + span.height(0)) {
                 // The bottom extreme is a bottom of a top surface. Ensure that the gap 
                 // between the 1st intermediate layer print_z and extr1->print_z is not too small.
                 assert(extr1->bottom_z + m_support_params.support_layer_height_min < extr1->print_z + EPSILON);
@@ -3141,36 +3145,28 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::raft_and_intermediate_supp
                 layer_new.height   = extr1->height;
                 intermediate_layers.push_back(&layer_new);
                 dist = extr2z - extr1z;
-                n_layers_extra = size_t(ceil(dist / m_slicing_params.max_suport_layer_height));
+                span = plan_span(dist);
+                n_layers_extra = span.count;
                 if (n_layers_extra == 0)
                     continue;
-                // Continue printing the other layers up to extr2z.
-                step = dist / coordf_t(n_layers_extra);
             }
             if (! m_slicing_params.soluble_interface && extr2->layer_type == sltTopContact) {
                 // This is a top interface layer, which does not have a height assigned yet. Do it now.
                 assert(extr2->height == 0.);
                 assert(extr1z > m_slicing_params.first_print_layer_height - EPSILON);
-                extr2->height = step;
-                extr2->bottom_z = extr2z = extr2->print_z - step;
+                extr2->height = span.height(n_layers_extra - 1);
+                extr2->bottom_z = extr2z = extr2->print_z - extr2->height;
                 if (-- n_layers_extra == 0)
                     continue;
             }
-            coordf_t extr2z_large_steps = extr2z;
-            // Take the largest allowed step in the Z axis until extr2z_large_steps is reached.
             for (size_t i = 0; i < n_layers_extra; ++ i) {
                 SupportGeneratorLayer &layer_new = layer_storage.allocate(sltIntermediate);
+                layer_new.bottom_z = extr1z + span.offset(i);
+                layer_new.height = span.height(i);
+                layer_new.print_z = layer_new.bottom_z + layer_new.height;
                 if (i + 1 == n_layers_extra) {
-                    // Last intermediate layer added. Align the last entered layer with extr2z_large_steps exactly.
-                    layer_new.bottom_z = (i == 0) ? extr1z : intermediate_layers.back()->print_z;
-                    layer_new.print_z = extr2z_large_steps;
-                    layer_new.height = layer_new.print_z - layer_new.bottom_z;
-                }
-                else {
-                    // Intermediate layer, not the last added.
-                    layer_new.height = step;
-                    layer_new.bottom_z = extr1z + i * step;
-                    layer_new.print_z = layer_new.bottom_z + step;
+                    layer_new.print_z = extr2z;
+                    layer_new.height = extr2z - layer_new.bottom_z;
                 }
                 assert(intermediate_layers.empty() || intermediate_layers.back()->print_z <= layer_new.print_z);
                 intermediate_layers.push_back(&layer_new);

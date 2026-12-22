@@ -433,6 +433,8 @@ void add_slicing_parameters(Hasher &hasher, const SlicingParameters &parameters)
     hasher.add_floating_point(parameters.min_layer_height);
     hasher.add_floating_point(parameters.max_layer_height);
     hasher.add_floating_point(parameters.max_suport_layer_height);
+    if (parameters.support_layer_height > 0.)
+        hasher.add_floating_point(parameters.support_layer_height);
     hasher.add_floating_point(parameters.first_print_layer_height);
     hasher.add_floating_point(parameters.first_object_layer_height);
     hasher.add_boolean(parameters.first_object_layer_bridging);
