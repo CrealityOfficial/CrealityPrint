@@ -370,6 +370,8 @@ private:
     void perform_cut(const Selection&selection);
     void set_center_pos(const Vec3d&center_pos, bool update_tbb = false);
     void update_bb();
+    void set_grabber_connection_len(double len);
+    void update_grabber_connection_len();
     void init_picking_models();
     void init_rendering_items();
     void render_clipper_cut();

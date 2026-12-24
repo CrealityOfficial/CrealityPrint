@@ -1809,6 +1809,38 @@ BoundingBoxf3 GLGizmoCut3D::transformed_bounding_box(const Vec3d& plane_center, 
     return ret;
 }
 
+void GLGizmoCut3D::set_grabber_connection_len(double len)
+{
+    m_grabber_connection_len = len;
+    m_grabber_radius = m_grabber_connection_len * 0.85;
+
+    m_snap_coarse_in_radius   = m_grabber_radius / 3.0;
+    m_snap_coarse_out_radius  = m_snap_coarse_in_radius * 2.;
+    m_snap_fine_in_radius     = m_grabber_connection_len * 0.85;
+    m_snap_fine_out_radius    = m_grabber_connection_len * 1.15;
+}
+
+void GLGizmoCut3D::update_grabber_connection_len()
+{
+    // The grabber stands half the object's radius above the cut plane. On a large object seen up close that is
+    // far off screen, so keep it within a fraction of the viewport: it comes closer as the camera zooms in.
+    if (m_dragging || m_radius <= 0.0)
+        return;
+    const std::array<int, 4>& viewport = wxGetApp().plater()->get_camera().get_viewport();
+    const double max_len = 0.15 * double(std::min(viewport[2], viewport[3])) * GLGizmoBase::INV_ZOOM;
+    const double len = max_len > 0.0 ? std::min(0.5 * m_radius, max_len) : 0.5 * m_radius;
+    if (std::abs(len - m_grabber_connection_len) <= 0.02 * m_grabber_connection_len)
+        return;
+
+    set_grabber_connection_len(len);
+    // Rebuilt by init_rendering_items() with the new radius.
+    m_circle.reset();
+    m_scale.reset();
+    m_snap_radii.reset();
+    m_reference_radius.reset();
+    m_angle_arc.reset();
+}
+
 void GLGizmoCut3D::update_bb()
 {
     const BoundingBoxf3 box = bounding_box();
@@ -1839,13 +1871,7 @@ void GLGizmoCut3D::update_bb()
         m_contour_width = CutMode(m_mode) == CutMode::cutTongueAndGroove ? 0.f : 0.4f;
 
         m_radius = box.radius();
-        m_grabber_connection_len = 0.5 * m_radius;// std::min<double>(0.75 * m_radius, 35.0);
-        m_grabber_radius = m_grabber_connection_len * 0.85;
-
-        m_snap_coarse_in_radius   = m_grabber_radius / 3.0;
-        m_snap_coarse_out_radius  = m_snap_coarse_in_radius * 2.;
-        m_snap_fine_in_radius     = m_grabber_connection_len * 0.85;
-        m_snap_fine_out_radius    = m_grabber_connection_len * 1.15;
+        set_grabber_connection_len(0.5 * m_radius);// std::min<double>(0.75 * m_radius, 35.0);
 
         // input params for cut with tongue and groove
         m_groove.depth = m_groove.depth_init = std::max(1.f , 0.5f * float(get_grabber_mean_size(m_bounding_box)));
@@ -2226,6 +2252,7 @@ void GLGizmoCut3D::on_render()
 
     init_picking_models();
 
+    update_grabber_connection_len();
     init_rendering_items();
 
     render_connectors();
