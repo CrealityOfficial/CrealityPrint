@@ -675,6 +675,10 @@ public:
     //update printable state for item from objects model
     void update_printable_state(int obj_idx, int instance_idx);
     void toggle_printable_state();
+    // Auto-drop of the selected objects: whether they are put back on the bed after each move, rotation or scaling.
+    // It is switched off by "Split to objects" when the user keeps the parts' Z positions.
+    bool get_auto_drop_state() const;
+    void toggle_auto_drop_state();
 
     bool on_char(wxKeyEvent& evt);
     void on_key(wxKeyEvent& evt);
