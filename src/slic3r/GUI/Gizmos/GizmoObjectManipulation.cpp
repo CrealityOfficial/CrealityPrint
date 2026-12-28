@@ -99,6 +99,7 @@ GizmoObjectManipulation::GizmoObjectManipulation(GLCanvas3D& glcanvas)
 {
     m_imperial_units = wxGetApp().app_config->get("use_inches") == "1";
     m_new_unit_string = m_imperial_units ? L("in") : L("mm");
+    m_object_coordinates = wxGetApp().app_config->get("gizmo_object_coordinates") == "1";
 }
 
 void GizmoObjectManipulation::reset_move_analytics_state()
@@ -517,7 +518,34 @@ void GizmoObjectManipulation::set_coordinates_type(ECoordinatesType type)
 
 ECoordinatesType GizmoObjectManipulation::get_coordinates_type() const
 {
-    return m_coordinates_type;
+    if (!m_object_coordinates)
+        return ECoordinatesType::World;
+
+    const GLGizmosManager::EType gizmo = m_glcanvas.get_gizmos_manager().get_current_type();
+    if (gizmo != GLGizmosManager::Move && gizmo != GLGizmosManager::Rotate)
+        return ECoordinatesType::World;
+
+    const Selection& selection = m_glcanvas.get_selection();
+    if (selection.is_empty() || selection.is_wipe_tower())
+        return ECoordinatesType::World;
+    if (selection.is_single_full_instance())
+        return ECoordinatesType::Instance;
+    if (selection.is_single_volume_or_modifier())
+        return ECoordinatesType::Local;
+    return ECoordinatesType::World;
+}
+
+void GizmoObjectManipulation::render_object_coordinates_checkbox(ImGuiWrapper* imgui_wrapper)
+{
+    bool object_coordinates = m_object_coordinates;
+    if (imgui_wrapper->bbl_checkbox(_L("Object coordinates"), object_coordinates, true, wxGetApp().dark_mode())) {
+        m_object_coordinates = object_coordinates;
+        wxGetApp().app_config->set("gizmo_object_coordinates", m_object_coordinates ? "1" : "0");
+        m_glcanvas.set_as_dirty();
+        m_glcanvas.request_extra_frame();
+    }
+    if (ImGui::IsItemHovered())
+        imgui_wrapper->tooltip(_L("Orient the gizmo along the selected object's axes instead of the world axes"), ImGui::GetFontSize() * 20.0f);
 }
 
 void GizmoObjectManipulation::reset_position_value()
@@ -739,6 +767,8 @@ void GizmoObjectManipulation::do_render_move_window(ImGuiWrapper *imgui_wrapper,
     update(current_active_id, "position", original_position, m_buffered_position);
     // the init position values are not zero, won't add reset button
 
+    render_object_coordinates_checkbox(imgui_wrapper);
+
     // send focus to m_glcanvas
     bool focued_on_text = false;
     for (int j = 0; j < 3; j++) {
@@ -898,6 +928,8 @@ void GizmoObjectManipulation::do_render_rotate_window(ImGuiWrapper *imgui_wrappe
     ImGui::Dummy({0.0f, 0.0f});
 
     ImGui::PopStyleVar(1);
+
+    render_object_coordinates_checkbox(imgui_wrapper);
 
     // send focus to m_glcanvas
     bool focued_on_text = false;
