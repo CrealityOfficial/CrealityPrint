@@ -2,11 +2,46 @@
 
 #include "nlohmann/json.hpp"
 
+#include <cmath>
+#include <string>
 #include <utility>
 
 namespace Slic3r {
 
 using nlohmann::json;
+
+namespace {
+constexpr size_t MaxAssemblyJsonBytes      = 64u * 1024u * 1024u;
+constexpr size_t MaxAssemblyTreeNodes      = 100000u;
+constexpr size_t MaxAssemblyTreeReferences = 500000u;
+}
+
+static bool validate_tree_document_version(const json &root, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!root.is_object()) {
+        if (error != nullptr)
+            *error = "assembly tree root must be an object";
+        return false;
+    }
+    const auto version_it = root.find("version");
+    if (version_it == root.end())
+        return true; // Legacy pre-version document: schema 1.
+    if (!version_it->is_number()) {
+        if (error != nullptr)
+            *error = "assembly tree version must be numeric";
+        return false;
+    }
+    const double version = version_it->get<double>();
+    if (!std::isfinite(version) || std::abs(version - 1.0) > 1e-9) {
+        if (error != nullptr)
+            *error = std::string("unsupported assembly tree version ") + std::to_string(version) +
+                     " (supported 1.0)";
+        return false;
+    }
+    return true;
+}
 
 static json node_to_json(const AssemblyTreeNodeData& node)
 {
@@ -50,8 +85,59 @@ std::string AssemblyTreeData::to_json_string() const
 
 bool AssemblyTreeData::from_json_string(const std::string& json_string, AssemblyTreeData& tree, std::string* error)
 {
+    if (json_string.size() > MaxAssemblyJsonBytes) {
+        if (error != nullptr)
+            *error = "assembly tree JSON exceeds the 64 MiB safety limit";
+        return false;
+    }
     try {
         json j = json::parse(json_string);
+        if (!validate_tree_document_version(j, error))
+            return false;
+        if (!j.contains("nodes") || !j["nodes"].is_array()) {
+            if (error != nullptr)
+                *error = "assembly tree nodes must be an array";
+            return false;
+        }
+        const auto &nodes_json = j["nodes"];
+        if (nodes_json.size() > MaxAssemblyTreeNodes) {
+            if (error != nullptr)
+                *error = "assembly tree contains too many nodes";
+            return false;
+        }
+
+        size_t reference_count = 0;
+        const auto count_references = [&](const json &value) -> bool {
+            if (!value.is_array() || value.size() > MaxAssemblyTreeReferences - reference_count)
+                return false;
+            reference_count += value.size();
+            return true;
+        };
+        const auto roots_it = j.find("roots");
+        if (roots_it != j.end() && !count_references(*roots_it)) {
+            if (error != nullptr)
+                *error = "assembly tree contains too many node references";
+            return false;
+        }
+        const auto checked_it = j.find("checked_node_indices");
+        if (checked_it != j.end() && !count_references(*checked_it)) {
+            if (error != nullptr)
+                *error = "assembly tree contains too many node references";
+            return false;
+        }
+        for (const json &node_json : nodes_json) {
+            if (!node_json.is_object()) {
+                if (error != nullptr)
+                    *error = "assembly tree node must be an object";
+                return false;
+            }
+            const auto children_it = node_json.find("children");
+            if (children_it != node_json.end() && !count_references(*children_it)) {
+                if (error != nullptr)
+                    *error = "assembly tree contains too many node references";
+                return false;
+            }
+        }
         AssemblyTreeData parsed;
         parsed.roots = j.value("roots", std::vector<int>());
         const auto checked_node_indices_it = j.find("checked_node_indices");

@@ -57,6 +57,19 @@ namespace Slic3r
         bool get_acceleration_limit_mess_enable();
         bool get_acceleration_limit_height_enable();
 
+        // Speed and acceleration limits retain their minima across layer boundaries.
+        // Record all mass queries, including temporary peaks before a retraction.
+        struct ReplayState {
+            double speed;
+            double acceleration;
+            double peak_weight_g;
+
+            void rebase_peak(double live_peak_g, double weight_shift_g);
+        };
+        ReplayState replay_state() const;
+        bool can_replay(const ReplayState& start, const ReplayState& end, double weight_shift_g) const;
+        void restore_replay(ReplayState end, double weight_shift_g);
+
         void detect_speed(double& speed, const double value_e, const double current_layer_z);
         void detect_speed_min(double& speed, const double value_e, const double current_layer_z);
         void detect_acc(double& acc, const double value_e, const double current_layer_z);
@@ -75,6 +88,7 @@ namespace Slic3r
 
         std::vector<LimitData> vctacceleration_limit_mass;
         std::vector<LimitData> vctacceleration_limit_height;
+        double peak_weight_g = 0.;
         double current_limit_Temp = -1.0f;
         double current_limit_Acc = -1.0f;
         double current_limit_speed = -1.0f;

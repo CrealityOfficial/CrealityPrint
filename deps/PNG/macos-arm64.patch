@@ -6,6 +6,15 @@ also added patch from PS2.4 (PNG.pach) in pngrutil.c
  pngrutil.c     |  7 -------
  2 files changed, 20 insertions(+), 15 deletions(-)
 
+diff --git a/pngpriv.h b/pngpriv.h
+--- a/pngpriv.h
++++ b/pngpriv.h
+@@ -517,4 +517,4 @@
+ #  if (defined(__MWERKS__) && defined(macintosh)) || defined(applec) || \
+-    defined(THINK_C) || defined(__SC__) || defined(TARGET_OS_MAC)
++    defined(THINK_C) || defined(__SC__) || (defined(TARGET_OS_MAC) && !defined(__APPLE__))
+    /* We need to check that <math.h> hasn't already been included earlier
+     * as it seems it doesn't agree with <fp.h>, yet we should really use
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 4db9bb87d..9099d1edf 100644
 --- a/CMakeLists.txt

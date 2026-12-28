@@ -4,6 +4,7 @@
 #include "TickCode.hpp"
 #include <imgui/imgui.h>
 #include <wx/slider.h>
+#include <wx/weakref.h>
 
 #include <set>
 
@@ -59,7 +60,7 @@ public:
 
     bool init_texture(bool onelayer);
 
-    ~IMSlider() {}
+    ~IMSlider();
 
     int    GetMinValue() const;
     int    GetMaxValue() const;
@@ -82,11 +83,12 @@ public:
     void SetHigherValue(const int higher_val);
 
     void SetSelectionSpan(const int lower_val, const int higher_val);
+    void reset_selection();
     void SetMaxValue(const int max_value);
     void SetKoefForLabels(const double koef);
 
-    void SetSliderValues(const std::vector<double> &values);
-    void SetSliderAlternateValues(const std::vector<double> &values);
+    void SetSliderValues(std::vector<double> values);
+    void SetSliderAlternateValues(std::vector<double> values);
 
     Info GetTicksValues() const;
     void SetTicksValues(const Info &custom_gcode_per_print_z);
@@ -159,6 +161,7 @@ protected:
     void draw_tick_on_mouse_position(const ImRect& slideable_region);
     void show_tooltip(const TickCode& tick); //menu
     void show_tooltip(const std::string tooltip); //menu
+    void show_help_tooltip(const ImRect& anchor);
     bool vertical_slider(const char* str_id, int* higher_value, int* lower_value,
         std::string& higher_label, std::string& lower_label,
         int v_min, int v_max, const ImVec2& size,
@@ -185,6 +188,7 @@ private:
     std::array<int, 2> get_active_extruders_for_tick(int tick) const;
 
     // Use those values to disable selection of active extruders
+    wxWeakRef<wxWindow> m_help_tooltip;
     bool m_is_dark = false;
     float m_scale = 1.0;
     bool is_osx{false};
@@ -198,6 +202,7 @@ private:
 
     SelectedSlider m_selection;
     bool m_higher_handle_selected = true;
+    ImVec4 m_vertical_track_bounds{};
     bool m_is_one_layer       = false;
     bool m_menu_enable        = true; //menu
     bool m_show_menu          = false; //menu

@@ -1,6 +1,8 @@
 #ifndef SLIC3R_WIPE_TOWER_PRE_FLUSH_HPP
 #define SLIC3R_WIPE_TOWER_PRE_FLUSH_HPP
 
+#include "WipeTowerStart.hpp"
+#include "WipeTowerPurge.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -84,9 +86,10 @@ inline Layout make_layout(const Parameters& p)
         throw std::invalid_argument("Invalid wipe tower pre-flush geometry.");
 
     const double cap = p.layer_height * (1. - std::acos(-1.) / 4.);
-    const double fine_width = p.base_width * (p.first_layer ? 1. : p.extra_flow);
+    const WipeTowerPurge purge{p.extra_flow, p.spacing};
+    const double fine_width = purge.width(p.base_width, p.first_layer);
     const double coarse_width = std::max(p.coarse_width > 0. ? p.coarse_width : coarse_base_width(p.nozzle_diameter), fine_width);
-    const double gap = p.first_layer ? 0. : fine_width * (p.spacing - 1.);
+    const double gap = p.first_layer ? 0. : fine_width * (purge.spacing - 1.);
     const double coarse_gap =
         p.first_layer ? 0. : fine_width * (std::max(p.spacing, 1.2) - 1.);
     auto geometry = [&](double width, double pitch, bool coarse) {
@@ -112,8 +115,7 @@ inline Layout make_layout(const Parameters& p)
     result.coarse_volume = coarse_volume;
     const auto& initial = coarse_e > 0. ? result.coarse : result.fine;
     const double initial_width = initial.e_per_mm * p.filament_area / p.layer_height + cap;
-    Point current{initial.left + std::min(std::max(0., p.start_offset),
-                     0.5 * (initial.right - initial.left)), initial_width * 0.5};
+    Point current{initial.left + WipeTowerStart::offset(initial.right - initial.left, p.start_offset), initial_width * 0.5};
     result.start = current;
     double min_y = 0.;
     double max_y = initial_width;

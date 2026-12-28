@@ -65,29 +65,10 @@ bool add_filament_like_sidebar_button()
     if (!plater || !bundle)
         return false;
 
-    // Keep behavior aligned with Plater.cpp add_btn->Bind(wxEVT_LEFT_DOWN, ...).
-    int filament_count = plater->sidebar().filament_size();
-    if (filament_count <= 0)
-        filament_count = static_cast<int>(bundle->filament_presets.size());
-
-    if (filament_count >= FILAMENT_SYSTEM_COLORS_NUM)
-        return false;
-
-    ++filament_count;
-    const wxColour new_col = Plater::get_next_color_for_filament();
-    const std::string new_color = new_col.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
-
-    bundle->set_num_filaments(static_cast<unsigned int>(filament_count), new_color);
-    plater->on_filaments_change(filament_count);
-
-    if (auto* print_tab = wxGetApp().get_tab(Preset::TYPE_PRINT))
-        print_tab->update();
-
-    if (wxGetApp().app_config)
-        bundle->export_selections(*wxGetApp().app_config);
-
-    plater->sidebar().auto_calc_flushing_volumes(filament_count - 1);
-    return true;
+    // Sidebar owns the protected-document and total-runtime-channel checks.
+    const size_t before_count = bundle->filament_presets.size();
+    plater->sidebar().add_filament();
+    return bundle->filament_presets.size() == before_count + 1;
 }
 
 bool parse_bool_param(const json& params, const char* key, bool fallback)

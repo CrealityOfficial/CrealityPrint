@@ -1,29 +1,35 @@
-#ifndef slic3r_GUI_SingleChoice_hpp_
-#define slic3r_GUI_SingleChoice_hpp_
+#pragma once
 
-#include "GUI_Utils.hpp"
-#include "Widgets/Button.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "Widgets/ComboBox.hpp"
 
-namespace Slic3r { namespace GUI {
+#include <vector>
 
-class SingleChoiceDialog : public DPIDialog
+class CheckBox;
+
+namespace Slic3r::GUI {
+
+class SingleChoiceDialog : public StyledInputDialog
 {
 public:
-    SingleChoiceDialog(const wxString &message, const wxString &caption, const wxArrayString &choices, int initialSelectionwx, wxWindow *parent = nullptr);
-    ~SingleChoiceDialog();
+    SingleChoiceDialog(const wxString& message, const wxString& caption, const wxArrayString& choices,
+                       int initial_selection, wxWindow* parent = nullptr);
+    int GetSingleChoiceIndex();
+    ComboBox* GetTypeComboBox() { return m_choices; }
 
-    int       GetSingleChoiceIndex();
-    ComboBox *GetTypeComboBox() { return type_comboBox; };
-
-    void on_dpi_changed(const wxRect &suggested_rect) override;
-
-protected:
-    ComboBox *type_comboBox   = nullptr;
-    Button *  m_button_ok     = nullptr;
-    Button *  m_button_cancel = nullptr;
+private:
+    ComboBox* m_choices;
 };
 
-}} // namespace Slic3r::GUI
+class MultiChoiceDialog : public StyledInputDialog
+{
+public:
+    MultiChoiceDialog(wxWindow* parent, const wxString& message, const wxString& title, const wxArrayString& choices);
+    void SetSelections(const wxArrayInt& selections);
+    wxArrayInt GetSelections() const;
 
-#endif
+private:
+    std::vector<CheckBox*> m_choices;
+};
+
+} // namespace Slic3r::GUI

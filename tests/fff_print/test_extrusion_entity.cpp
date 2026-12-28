@@ -1,5 +1,6 @@
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
@@ -124,6 +125,213 @@ TEST_CASE("Floating shell smoothing respects support boundaries and path topolog
             line.set_smoothed_floating_edges(std::vector<bool>(5, true), true);
             CHECK(line.floating_edges == std::vector<bool>(4, side >= 0.5));
         }
+    }
+}
+
+TEST_CASE("Floating shell detection preserves a variable-width line outside and across the unsupported mask", "[FloatingShell]")
+{
+    struct TestFill : FillFloatingConcentric {
+        using FillFloatingConcentric::detect_floating_line;
+        using FillFloatingConcentric::resplit_order_loops;
+    } fill;
+    PrintObjectConfig config;
+    config.detect_floating_vertical_shell.value = true;
+    fill.print_object_config = &config;
+
+    FloatingShellSupport support;
+    support.unsupported_areas.emplace_back(Points{
+        shell_point_mm(3, -2), shell_point_mm(9, -2), shell_point_mm(9, 2), shell_point_mm(3, 2)});
+    support.unsupported_bounds = get_extents(support.unsupported_areas);
+    double y = 0.;
+    SECTION("An open line crosses 6 mm of unsupported material") {}
+    SECTION("A disjoint line keeps its original widths and edge marks") { y = 4.; }
+    SECTION("Disabling detection keeps the crossing line unchanged") { config.detect_floating_vertical_shell.value = false; }
+
+    Arachne::ExtrusionLine line;
+    line.junctions = {{shell_point_mm(0, y), scaled<coord_t>(0.4), 0},
+                      {shell_point_mm(6, y), scaled<coord_t>(0.5), 0},
+                      {shell_point_mm(12, y), scaled<coord_t>(0.6), 0}};
+    const ThickPolyline original = Arachne::to_thick_polyline(line);
+    const coord_t nominal_width = scaled<coord_t>(0.5);
+    const auto paths = fill.resplit_order_loops(line.junctions.front().p, {&line}, support, nominal_width);
+    REQUIRE(paths.size() == 1);
+    const auto &path = paths.front();
+    REQUIRE(path.points.size() == path.floating_edges.size() + 1);
+    REQUIRE(path.width.size() == 2 * path.floating_edges.size());
+    if (y != 0. || !config.detect_floating_vertical_shell.value) {
+        CHECK(path.points == original.points);
+        CHECK(path.width == original.width);
+        CHECK(path.floating_edges == std::vector<bool>(original.points.size() - 1, false));
+    } else {
+        // Bypassing the bounds and grid checks gives the exact clipping result, including widths at new cuts.
+        const auto clipped = TestFill::detect_floating_line(original, support.unsupported_areas, nominal_width, false, false);
+        CHECK(path.points == clipped.points);
+        CHECK(path.width == clipped.width);
+        CHECK(path.floating_edges == clipped.floating_edges);
+        coord_t marked = 0, total = 0;
+        for (size_t i = 0; i < path.floating_edges.size(); ++i) {
+            const auto x1 = path.points[i].x(), x2 = path.points[i + 1].x();
+            if (x1 == x2)
+                continue;
+            CAPTURE(x1, x2, support.unsupported_bounds.min.x(), support.unsupported_bounds.max.x());
+            const bool inside = std::min(x1, x2) >= support.unsupported_bounds.min.x() &&
+                                std::max(x1, x2) <= support.unsupported_bounds.max.x();
+            CHECK(path.floating_edges[i] == inside);
+            total += std::abs(x2 - x1);
+            if (path.floating_edges[i])
+                marked += std::abs(x2 - x1);
+        }
+        CHECK(total == scaled<coord_t>(12.));
+        CHECK(marked == scaled<coord_t>(6.));
+    }
+}
+
+TEST_CASE("Narrow floating infill refits adjacent paths within the original geometry and material limits", "[FloatingShell]")
+{
+    const Flow flow(0.42f, 0.2f, 0.4f);
+    PrintRegionConfig config;
+    config.small_area_infill_flow_compensation.value = false;
+    const double spacing[] = {0.40, 0.38, 0.42, 0.48};
+    FloatingThickPolyline line;
+    line.points = {shell_point_mm(0, 0)};
+    const auto edge = [&](double x, double y, double spacing, bool floating = false) {
+        line.points.push_back(shell_point_mm(x, y));
+        line.width.insert(line.width.end(), 2, scale_(spacing));
+        line.floating_edges.push_back(floating);
+    };
+
+    SECTION("A refit across an earlier split preserves local width and cumulative material") {
+        for (size_t i = 0; i < 4; ++i)
+            edge((i + 1) * 0.1, 0, spacing[i]);
+        const auto paths = line.to_extrusion_paths(erFloatingVerticalShell, flow, 0.012, &config);
+        REQUIRE(paths.size() == 2);
+        CHECK(paths[0].first_point() == line.points[0]);
+        CHECK(paths[0].last_point() == line.points[3]);
+        CHECK(paths[1].first_point() == line.points[3]);
+        CHECK(paths[1].last_point() == line.points[4]);
+        CHECK(paths[0].mm3_per_mm == Approx(0.08));
+        double target = 0., deposited = 0.;
+        for (size_t i = 0; i < 4; ++i) {
+            const auto& path = paths[i < 3 ? 0 : 1];
+            const double printed_spacing = Flow::rounded_rectangle_extrusion_spacing(path.width, path.height);
+            CHECK(std::abs(printed_spacing - spacing[i]) <= flow.nozzle_diameter() / 8.);
+            target += 0.1 * flow.height() * spacing[i];
+            deposited += 0.1 * path.mm3_per_mm;
+            CHECK(std::abs(deposited - target) <= flow.height() * flow.nozzle_diameter() * flow.nozzle_diameter() / 64.);
+        }
+        CHECK(paths[0].total_volume() + paths[1].total_volume() == Approx(0.0336));
+    }
+
+    SECTION("Length-dependent compensation and missing settings retain the original three paths") {
+        for (size_t i = 0; i < 4; ++i)
+            edge((i + 1) * 0.1, 0, spacing[i]);
+        const auto original = line.to_extrusion_paths(erFloatingVerticalShell, flow, 0.012);
+        REQUIRE(original.size() == 3);
+        const double rates[] = {0.078, 0.084, 0.096};
+        for (size_t i = 0; i < original.size(); ++i) {
+            CHECK(original[i].last_point() == line.points[i + 2]);
+            CHECK(original[i].mm3_per_mm == Approx(rates[i]));
+        }
+        config.small_area_infill_flow_compensation.value = true;
+        const PrintRegionConfig* settings[] = {&config, nullptr};
+        for (const auto* setting : settings) {
+            const auto paths = line.to_extrusion_paths(erFloatingVerticalShell, flow, 0.012, setting);
+            REQUIRE(paths.size() == original.size());
+            for (size_t i = 0; i < paths.size(); ++i) {
+                CHECK(paths[i].polyline.points == original[i].polyline.points);
+                CHECK(paths[i].width == original[i].width);
+                CHECK(paths[i].height == original[i].height);
+                CHECK(paths[i].mm3_per_mm == original[i].mm3_per_mm);
+                CHECK(paths[i].role() == original[i].role());
+                CHECK(paths[i].get_customize_flag() == original[i].get_customize_flag());
+            }
+        }
+    }
+
+    SECTION("An isolated floating edge retains both boundaries and its extrusion flag") {
+        edge(0.1, 0, 0.40);
+        edge(0.2, 0, 0.38, true);
+        edge(0.3, 0, 0.42);
+        edge(0.4, 0, 0.48);
+        const auto paths = line.to_extrusion_paths(erFloatingVerticalShell, flow, 0.012, &config);
+        size_t marked = 0;
+        for (const auto& path : paths) {
+            CHECK(path.role() == erFloatingVerticalShell);
+            if (path.get_customize_flag() == CustomizeFlag::cfFloatingVerticalShell) {
+                CHECK(path.first_point() == line.points[1]);
+                CHECK(path.last_point() == line.points[2]);
+                ++marked;
+            } else {
+                CHECK((path.last_point().x() <= line.points[1].x() || path.first_point().x() >= line.points[2].x()));
+            }
+        }
+        CHECK(marked == 1);
+    }
+
+    SECTION("A collinear hairpin shorter than the geometry tolerance still reverses direction") {
+        edge(0.1, 0, 0.40);
+        edge(0.09, 0, 0.38);
+        edge(0.19, 0, 0.42);
+        edge(0.29, 0, 0.48);
+        const auto paths = line.to_extrusion_paths(erFloatingVerticalShell, flow, 0.012, &config);
+        double length = 0.;
+        for (const auto& path : paths)
+            length += unscale<double>(path.length());
+        REQUIRE_FALSE(paths.empty());
+        CHECK(paths.front().first_point() == line.points.front());
+        CHECK(paths.back().last_point() == line.points.back());
+        CHECK(length == Approx(0.31));
+    }
+
+    SECTION("A refit on a closed loop retains a shallow non-collinear corner") {
+        edge(0.1, 0, 0.40);
+        edge(0.2, 0.006, 0.38);
+        edge(0.3, 0, 0.42);
+        edge(0.4, 0, 0.48);
+        edge(0.4, 0.3, 0.40, true);
+        edge(0, 0.3, 0.40, true);
+        edge(0, 0, 0.40, true);
+        const auto paths = line.to_extrusion_paths(erFloatingVerticalShell, flow, 0.012, &config);
+        REQUIRE(paths.size() >= 2);
+        CHECK(paths.front().first_point() == line.points.front());
+        CHECK(paths[0].last_point() == line.points[2]);
+        CHECK(paths[1].first_point() == line.points[2]);
+        CHECK(paths.back().last_point() == line.points.front());
+    }
+
+    SECTION("A linear spacing ramp respects the volume budget inside each emitted segment") {
+        const bool floating = GENERATE(false, true);
+        edge(1, 0, 0.34, floating);
+        line.width.back() = scale_(0.44);
+        const auto paths = line.to_extrusion_paths(erFloatingVerticalShell, flow, 0.012, &config);
+        REQUIRE_FALSE(paths.empty());
+        const double limit = flow.height() * flow.nozzle_diameter() * flow.nozzle_diameter() / (floating ? 128. : 64.);
+        // Width increases linearly with x. The maximum volume error lies at an endpoint or where the flow rates match.
+        const auto expected = [&](double x) { return flow.height() * x * (0.34 + 0.05 * x); };
+        double deposited = 0., start = 0.;
+        for (const auto& path : paths) {
+            CHECK(unscale<double>(path.first_point().x()) == Approx(start));
+            const double end = unscale<double>(path.last_point().x());
+            REQUIRE(end > start);
+            const double extremum = std::clamp((path.mm3_per_mm / flow.height() - 0.34) / 0.1, start, end);
+            CHECK(std::abs(deposited + path.mm3_per_mm * (extremum - start) - expected(extremum)) <= limit + 1e-8);
+            deposited += path.total_volume();
+            CHECK(std::abs(deposited - expected(end)) <= limit + 1e-8);
+            start = end;
+        }
+        CHECK(start == Approx(1.));
+        CHECK(deposited == Approx(expected(1.)));
+    }
+
+    SECTION("A refit never combines more than 256 original spans") {
+        for (size_t i = 0; i < 257; ++i)
+            edge((i + 1) * 0.005, 0., i % 2 ? 0.38 : 0.46);
+        const auto paths = line.to_extrusion_paths(erFloatingVerticalShell, flow, 0.012, &config);
+        REQUIRE_FALSE(paths.empty());
+        for (const auto& path : paths)
+            CHECK(path.last_point().x() - path.first_point().x() <= shell_point_mm(256 * 0.005, 0).x());
+        CHECK(paths.front().first_point() == line.points.front());
+        CHECK(paths.back().last_point() == line.points.back());
     }
 }
 

@@ -53,6 +53,7 @@ __pycache__
 /cmmid
 /customized
 /_tmp
+/.tmp
 /docs/cmake_structure.md
 /docs/filament_parameters_validation.md
 /docs/gcode_output_post_process_notes_summary.md
@@ -67,6 +68,7 @@ flatbuild
 /.edge-zentao-profile
 /resources/web/chat/node_modules/
 /tools/updater/*.syso
+/semantic-review
 
 # Local satisfaction-survey service credentials.
 /用户满意度调查需求/.env
@@ -74,3 +76,5 @@ flatbuild
 # Local AI-agent project guide symlinks.
 /AGENTS.md
 /CLAUDE.md
+/doc/analytics/business_overview
+/doc/analytics/ai_dashboard

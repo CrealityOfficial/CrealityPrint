@@ -22,13 +22,11 @@ MultiTaskItem::MultiTaskItem(wxWindow* parent, MachineObject* obj, int type)
     Bind(wxEVT_PAINT, &MultiTaskItem::paintEvent, this);
     Bind(wxEVT_ENTER_WINDOW, &MultiTaskItem::OnEnterWindow, this);
     Bind(wxEVT_LEAVE_WINDOW, &MultiTaskItem::OnLeaveWindow, this);
-    Bind(wxEVT_LEFT_DOWN, &MultiTaskItem::OnLeftDown, this);
-    Bind(wxEVT_MOTION, &MultiTaskItem::OnMove, this);
+    bind_selection_box(TASK_LEFT_PADDING_LEFT,
+        [this] { return (m_task_type == 0 && state_local_task <= 1) || (m_task_type == 1 && state_cloud_task == 0); },
+        [this] { post_event(wxCommandEvent(EVT_MULTI_DEVICE_SELECTED)); });
     Bind(EVT_MULTI_DEVICE_SELECTED, &MultiTaskItem::OnSelectedDevice, this);
 
-    m_bitmap_check_disable = ScalableBitmap(this, "check_off_disabled", 18);
-    m_bitmap_check_off = ScalableBitmap(this, "check_off_focused", 18);
-    m_bitmap_check_on = ScalableBitmap(this, "check_on", 18);
 
     wxBoxSizer* main_sizer = new wxBoxSizer(wxVERTICAL);
     wxBoxSizer* item_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -246,43 +244,6 @@ void MultiTaskItem::OnSelectedDevice(wxCommandEvent& evt)
     Refresh();
 }
 
-void MultiTaskItem::OnLeftDown(wxMouseEvent& evt)
-{
-    int left = FromDIP(15);
-    auto mouse_pos = ClientToScreen(evt.GetPosition());
-    auto item = this->ClientToScreen(wxPoint(0, 0));
-
-    if (mouse_pos.x > (item.x + left) &&
-        mouse_pos.x < (item.x + left + m_bitmap_check_disable.GetBmpWidth()) &&
-        mouse_pos.y > item.y &&
-        mouse_pos.y < (item.y + DEVICE_ITEM_MAX_HEIGHT)) {
-
-        if (m_task_type == 0 && state_local_task <= 1) {
-            post_event(wxCommandEvent(EVT_MULTI_DEVICE_SELECTED));
-        }
-        else if (m_task_type == 1 && state_cloud_task == 0) {
-            post_event(wxCommandEvent(EVT_MULTI_DEVICE_SELECTED));
-        }
-    }
-}
-
-void MultiTaskItem::OnMove(wxMouseEvent& evt)
-{
-    int left = FromDIP(15);
-    auto mouse_pos = ClientToScreen(evt.GetPosition());
-    auto item = this->ClientToScreen(wxPoint(0, 0));
-
-    if (mouse_pos.x > (item.x + left) &&
-        mouse_pos.x < (item.x + left + m_bitmap_check_disable.GetBmpWidth()) &&
-        mouse_pos.y > item.y &&
-        mouse_pos.y < (item.y + DEVICE_ITEM_MAX_HEIGHT)) {
-        SetCursor(wxCURSOR_HAND);
-    }
-    else {
-        SetCursor(wxCURSOR_ARROW);
-    }
-}
-
 void MultiTaskItem::paintEvent(wxPaintEvent& evt)
 {
     wxPaintDC dc(this);
@@ -316,36 +277,7 @@ void MultiTaskItem::doRender(wxDC& dc)
     dc.SetPen(wxPen(*wxBLACK));
 
     int left = FromDIP(TASK_LEFT_PADDING_LEFT);
-
-
-    //checkbox
-    if (m_task_type == 0) {
-        if (state_local_task >= 2) {
-            dc.DrawBitmap(m_bitmap_check_disable.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2));
-        }
-        else {
-            if (state_selected == 0) {
-                dc.DrawBitmap(m_bitmap_check_off.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2));
-            }
-            else if (state_selected == 1) {
-                dc.DrawBitmap(m_bitmap_check_on.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2));
-            }
-        }
-    }
-    else if(m_task_type == 1){
-        if (state_cloud_task != 0) {
-            dc.DrawBitmap(m_bitmap_check_disable.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2));
-        }
-        else {
-            if (state_selected == 0) {
-                dc.DrawBitmap(m_bitmap_check_off.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2));
-            }
-            else if (state_selected == 1) {
-                dc.DrawBitmap(m_bitmap_check_on.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2));
-            }
-        }
-    }
-
+    draw_selection_box(dc);
 
     left += FromDIP(TASK_LEFT_PRINTABLE);
 
@@ -1079,7 +1011,7 @@ CloudTaskManagerPage::CloudTaskManagerPage(wxWindow* parent)
 
     m_flipping_page_sizer = new wxBoxSizer(wxHORIZONTAL);
     m_page_sizer = new wxBoxSizer(wxVERTICAL);
-    btn_last_page = new Button(m_flipping_panel, "", "go_last_plate", wxBORDER_NONE, FromDIP(20));
+    btn_last_page = new Button(m_flipping_panel, "", "go_last_plate", wxBORDER_NONE, bitmap_px_cnt(20, this));
     btn_last_page->SetMinSize(wxSize(FromDIP(20), FromDIP(20)));
     btn_last_page->SetMaxSize(wxSize(FromDIP(20), FromDIP(20)));
     btn_last_page->SetBackgroundColor(head_bg);
@@ -1099,7 +1031,7 @@ CloudTaskManagerPage::CloudTaskManagerPage(wxWindow* parent)
         Layout();*/
     });
     st_page_number = new wxStaticText(m_flipping_panel, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize);
-    btn_next_page = new Button(m_flipping_panel, "", "go_next_plate", wxBORDER_NONE, FromDIP(20));
+    btn_next_page = new Button(m_flipping_panel, "", "go_next_plate", wxBORDER_NONE, bitmap_px_cnt(20, this));
     btn_next_page->SetMinSize(wxSize(FromDIP(20), FromDIP(20)));
     btn_next_page->SetMaxSize(wxSize(FromDIP(20), FromDIP(20)));
     btn_next_page->SetBackgroundColor(head_bg);
@@ -1129,7 +1061,7 @@ CloudTaskManagerPage::CloudTaskManagerPage(wxWindow* parent)
         page_num_enter_evt();
     });
 
-    m_page_num_enter = new Button(m_flipping_panel, _("Go"));
+    m_page_num_enter = new Button(m_flipping_panel, _L("Go"));
     m_page_num_enter->SetMinSize(wxSize(FromDIP(25), FromDIP(25)));
     m_page_num_enter->SetMaxSize(wxSize(FromDIP(25), FromDIP(25)));
     m_page_num_enter->SetBackgroundColor(ctrl_bg);

@@ -18,8 +18,9 @@ std::string cool_preview_gcode(const std::string& input, bool parse = true)
     editor.set_current_extruder(0);
     editor.reset(Vec3d(0.0, 0.0, 0.2));
     std::vector<PerExtruderAdjustments> adjustments;
-    std::string parsed = parse ? editor.process_layer(std::string(input), 0, adjustments, {}, true, false) : input;
-    return editor.write_layer_gcode(parsed, 0, 60.0f, adjustments);
+    float layer_end_z = 0.2f;
+    std::string parsed = parse ? editor.process_layer(std::string(input), 0, adjustments, {}, true, false, layer_end_z) : input;
+    return editor.write_layer_gcode(parsed, 0, 60.0f, adjustments, layer_end_z);
 }
 
 std::string preview_gcode(const std::string& first_z, const std::string& second_z)
@@ -133,8 +134,8 @@ TEST_CASE("Cooling tracks motion Z without reading comment or macro payloads", "
     // Start below zero so comment-only Z values cannot enable zero-Z cleanup.
     editor.reset(Vec3d(0.0, 0.0, -0.2));
     std::vector<PerExtruderAdjustments> adjustments;
-    editor.write_layer_gcode("; calibration Z9\nSET_GCODE_OFFSET Z9\nG1 X1 ; Z9\n", 0, 60.0f, adjustments);
-    CHECK(editor.write_layer_gcode("G1 X2 Z0\n", 0, 60.0f, adjustments).find("G1 X2 Z0\n") != std::string::npos);
-    editor.write_layer_gcode("G1 Z0.2\n", 0, 60.0f, adjustments);
-    CHECK(editor.write_layer_gcode("G1 X3 Z0\n", 0, 60.0f, adjustments).find("G1 X3 \n") != std::string::npos);
+    editor.write_layer_gcode("; calibration Z9\nSET_GCODE_OFFSET Z9\nG1 X1 ; Z9\n", 0, 60.0f, adjustments, -0.2f);
+    CHECK(editor.write_layer_gcode("G1 X2 Z0\n", 0, 60.0f, adjustments, 0.0f).find("G1 X2 Z0\n") != std::string::npos);
+    editor.write_layer_gcode("G1 Z0.2\n", 0, 60.0f, adjustments, 0.2f);
+    CHECK(editor.write_layer_gcode("G1 X3 Z0\n", 0, 60.0f, adjustments, 0.0f).find("G1 X3 \n") != std::string::npos);
 }

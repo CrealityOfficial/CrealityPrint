@@ -1,15 +1,27 @@
 #include "libslic3r/libslic3r.h"
+#include "libslic3r/AppConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/NozzlePreset.hpp"
+#include "libslic3r/FilamentCompatibility.hpp"
+#include "libslic3r/Utils.hpp"
 #include "GUI_ObjectList.hpp"
+#include "PrepareToolbarLayout.hpp"
+#include "Widgets/ControlAppearance.hpp"
+#include "imgui/control_feedback.h"
+#include "FilamentSelection.hpp"
+#include <cfloat>
 #include "slic3r/Utils/PrinterCover.hpp"
 #include "OfficialFilamentColorDialog.hpp"
 #include "GUI_Factories.hpp"
 // #include "GUI_ObjectLayers.hpp"
+#include "GUI.hpp"
 #include "GUI_App.hpp"
+#include "GUI_Colors.hpp"
 #include "UITour.hpp"
 #include "I18N.hpp"
 #include "Plater.hpp"
 #include "BitmapComboBox.hpp"
+#include "BitmapCache.hpp"
 #include "MainFrame.hpp"
 #include "AnalyticsDataUploadManager.hpp"
 
@@ -25,20 +37,45 @@
 #include "format.hpp"
 #include "NotificationManager.hpp"
 #include "MsgDialog.hpp"
+#include "Widgets/ComboBox.hpp"
+#include "Widgets/StyledDialog.hpp"
+#include "Widgets/ButtonPaint.hpp"
+#include "Widgets/Button.hpp"
 #include "Widgets/ProgressDialog.hpp"
+#include "Widgets/PopupWindow.hpp"
+#include "Widgets/PopupListStyle.hpp"
+#include "Widgets/Label.hpp"
 #include "SingleChoiceDialog.hpp"
 
 #include <boost/algorithm/string.hpp>
 #include <boost/log/utility/setup/common_attributes.hpp>
 #include <boost/log/trivial.hpp>
+#include <algorithm>
 #include <cmath>  // for std::isnan, std::isinf
+#include <cstdint>
 
+#include <wx/bmpbndl.h>
+#include <wx/button.h>
+#include <wx/dialog.h>
+#include <wx/dcbuffer.h>
+#include <wx/dcgraph.h>
+#include <wx/display.h>
+#include <wx/graphics.h>
+#include <wx/toplevel.h>
+#include <wx/sizer.h>
+#include <wx/control.h>
+#include <wx/image.h>
+#include <wx/panel.h>
+#include <functional>
+#include <map>
 #include <wx/progdlg.h>
 #include <wx/listbook.h>
 #include <wx/numformatter.h>
 #include <wx/headerctrl.h>
 #include <glad/gl.h>
+#include <wx/glcanvas.h>
 #include <cstring>
+#include <optional>
 
 #include "slic3r/Utils/FixModelByWin10.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
@@ -47,6 +84,7 @@
 #ifdef __WXMSW__
 #include "wx/uiaction.h"
 #include <wx/renderer.h>
+#include <wx/weakref.h>
 #endif /* __WXMSW__ */
 #include "Gizmos/GLGizmoScale.hpp"
 
@@ -92,7 +130,75 @@ static const Selection& scene_selection()
 // Config from current edited printer preset
 static DynamicPrintConfig& printer_config() { return wxGetApp().preset_bundle->printers.get_edited_preset().config; }
 
-static int filaments_count() { return wxGetApp().filaments_cnt(); }
+static size_t current_physical_filaments_count()
+{
+    if (const PresetBundle *bundle = wxGetApp().preset_bundle;
+        bundle != nullptr)
+        return bundle->filament_presets.size();
+    const int count = wxGetApp().filaments_cnt();
+    return count > 0 ? size_t(count) : size_t(0);
+}
+
+static size_t structured_filaments_count(size_t num_physical)
+{
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr)
+        return num_physical;
+
+    const size_t mixed_count = bundle->mixed_filaments.public_virtual_span();
+    if (num_physical > kMaxPhysicalFilaments ||
+        mixed_count > kMaxPaintFilamentId - num_physical)
+        return num_physical;
+    return num_physical + mixed_count;
+}
+
+static int filaments_count()
+{
+    return int(structured_filaments_count(
+        current_physical_filaments_count()));
+}
+
+static bool structured_filament_id_is_assignable(int filament_id_1based)
+{
+    if (filament_id_1based <= 0)
+        return true;
+
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr)
+        return size_t(filament_id_1based) <= current_physical_filaments_count();
+
+    const size_t num_physical = current_physical_filaments_count();
+    if (size_t(filament_id_1based) <= num_physical)
+        return true;
+    if (!bundle->mixed_filaments.is_mixed(
+            unsigned(filament_id_1based), num_physical))
+        return false;
+    const MixedFilament *mixed =
+        bundle->mixed_filaments.mixed_filament_from_id(
+            unsigned(filament_id_1based), num_physical);
+    return mixed != nullptr && mixed->is_available(num_physical) &&
+        is_user_visible_filament(unsigned(filament_id_1based), num_physical, bundle->mixed_filaments);
+}
+
+// Keep the source identity columns with shared business values even when the
+// settings menu filters those internal columns out of its visible option list.
+static bool merge_object_setting_options(DynamicPrintConfig& target, const DynamicPrintConfig& source,
+                                         const t_config_option_keys& keys, bool copy_nil = true)
+{
+    try {
+        const auto& reference = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+        if (printer_technology() == ptFFF &&
+            has_nozzle_type_parameters(reference))
+            merge_local_process_parameter_overrides(target, source, reference, keys, copy_nil);
+        else
+            target.apply_only(source, keys, true);
+        return true;
+    } catch (const ConfigurationError& error) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": " << error.what();
+        show_error(nullptr, wxString::FromUTF8(error.what()));
+        return false;
+    }
+}
 
 // Whether the last ImGui item asks for its context menu. On GTK a popup menu opened while the right
 // button is still down closes when that button is released, so the menu only stayed open while the
@@ -113,15 +219,148 @@ static void take_snapshot(const std::string& snapshot_name)
         plater->take_snapshot(snapshot_name);
 }
 
-class wxRenderer : public wxDelegateRendererNative
+// Track the cell rectangle instead of retaining a data item across reloads.
+// Native data views already send their own pointer feedback.
+void bind_checkbox_column(wxDataViewCtrl& view, unsigned int column)
+{
+#ifdef __WXMSW__
+    auto* body = view.GetMainWindow();
+    auto previous = std::make_shared<wxRect>();
+    const auto update = [&view, body, column, previous](wxMouseEvent& event) {
+        wxRect next;
+        if (!event.Leaving()) {
+            wxDataViewItem item;
+            wxDataViewColumn* hit = nullptr;
+            view.HitTest(view.ScreenToClient(body->ClientToScreen(event.GetPosition())), item, hit);
+            if (item.IsOk() && hit && hit->GetModelColumn() == column) {
+                next = view.GetItemRect(item, hit);
+                next.SetPosition(body->ScreenToClient(view.ClientToScreen(next.GetPosition())));
+            }
+        }
+        if (next != *previous || event.LeftDown() || event.LeftUp()) {
+            if (!previous->IsEmpty())
+                body->RefreshRect(*previous, false);
+            if (!next.IsEmpty() && next != *previous)
+                body->RefreshRect(next, false);
+            *previous = next;
+        }
+        event.Skip();
+    };
+    body->Bind(wxEVT_MOTION, update);
+    body->Bind(wxEVT_LEFT_DOWN, update);
+    body->Bind(wxEVT_LEFT_UP, update);
+    body->Bind(wxEVT_LEAVE_WINDOW, update);
+#endif
+}
+
+static void draw_checkbox_cell(wxDataViewCtrl& view, wxDC& dc, const wxRect& rect, int flags)
+{
+#ifdef __WXMSW__
+    auto* body = view.GetMainWindow();
+    const auto mouse = wxGetMouseState();
+    const wxPoint pos = body->ScreenToClient(mouse.GetPosition());
+    if (view.IsEnabled() && body->GetClientRect().Contains(pos) && rect.Contains(dc.DeviceToLogical(pos))) {
+        flags |= wxCONTROL_CURRENT;
+        if (mouse.LeftIsDown())
+            flags |= wxCONTROL_PRESSED;
+    }
+#endif
+    paint_dialog_checkbox(dc, view, rect, flags);
+}
+
+// ObjectList handles selection and activation. Store the three printable
+// states in the model and draw at the current DPI, including after a theme change.
+class PrintableRenderer final : public wxDataViewCustomRenderer
 {
 public:
-    wxRenderer() : wxDelegateRendererNative(wxRendererNative::Get()) {}
-    virtual void DrawItemSelectionRect(wxWindow* win, wxDC& dc, const wxRect& rect, int flags = 0) wxOVERRIDE
+    PrintableRenderer()
+        : wxDataViewCustomRenderer("long", wxOSX ? wxDATAVIEW_CELL_EDITABLE : wxDATAVIEW_CELL_INERT, wxALIGN_CENTER)
+    {}
+    bool SetValue(const wxVariant& value) override
     {
+        m_printable = static_cast<PrintIndicator>(value.GetLong());
+        return true;
+    }
+    bool GetValue(wxVariant& value) const override
+    {
+        value = static_cast<long>(m_printable);
+        return true;
+    }
+    wxSize GetSize() const override { return GetView()->FromDIP(wxSize(16, 16)); }
+    bool Render(wxRect rect, wxDC* dc, int state) override
+    {
+        if (m_printable != piUndef) {
+            int flags = m_printable == piPrintable ? wxCONTROL_CHECKED : 0;
+            if (!enabled_for_paint(*GetView()) || !GetEnabled())
+                flags |= wxCONTROL_DISABLED;
+            if (state & wxDATAVIEW_CELL_PRELIT)
+                flags |= wxCONTROL_CURRENT;
+            draw_checkbox_cell(*GetView(), *dc, rect, flags);
+        }
+        return true;
+    }
+private:
+    PrintIndicator m_printable = piUndef;
+};
+
+#ifdef __WXMSW__
+class wxRenderer : public wxDelegateRendererNative
+{
+    // wx installs this renderer application-wide. A generic data view may
+    // pass either its control or the internal scrolling window to it.
+    static bool dialog_view(wxWindow* win)
+    {
+        return win && (dynamic_cast<wxDataViewCtrl*>(win) || dynamic_cast<wxDataViewCtrl*>(win->GetParent())) &&
+               DialogStyle::IsStyled(win);
+    }
+
+public:
+    wxRenderer() : wxDelegateRendererNative(wxRendererNative::Get()) {}
+
+    void DrawItemSelectionRect(wxWindow* win, wxDC& dc, const wxRect& rect, int flags) override
+    {
+        if (dialog_view(win) && (flags & wxCONTROL_SELECTED)) {
+            wxDCPenChanger pen(dc, *wxTRANSPARENT_PEN);
+            wxDCBrushChanger brush(dc, wxBrush(DialogStyle::SelectedRow()));
+            dc.DrawRectangle(rect);
+            return;
+        }
         GetGeneric().DrawItemSelectionRect(win, dc, rect, flags);
     }
+
+    wxSize GetCheckBoxSize(wxWindow* win, int flags) override
+    {
+        return dialog_view(win) ? win->FromDIP(wxSize(16, 16)) : wxDelegateRendererNative::GetCheckBoxSize(win, flags);
+    }
+
+    void DrawCheckBox(wxWindow* win, wxDC& dc, const wxRect& rect, int flags) override
+    {
+        if (auto* view = dynamic_cast<wxDataViewCtrl*>(win); view && dialog_view(win))
+            draw_checkbox_cell(*view, dc, rect, flags);
+        else
+            wxDelegateRendererNative::DrawCheckBox(win, dc, rect, flags);
+    }
+
+    void DrawTreeItemButton(wxWindow* win, wxDC& dc, const wxRect& rect, int flags) override
+    {
+        if (!dialog_view(win)) {
+            wxDelegateRendererNative::DrawTreeItemButton(win, dc, rect, flags);
+            return;
+        }
+
+        const int d = win->FromDIP(3);
+        const wxPoint centre(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        wxDCPenChanger pen(dc, wxPen(DialogStyle::Text(), win->FromDIP(1)));
+        if (flags & wxCONTROL_EXPANDED) {
+            wxPoint arrow[]{{-d, -d / 2}, {0, d / 2}, {d, -d / 2}};
+            dc.DrawLines(3, arrow, centre.x, centre.y);
+        } else {
+            wxPoint arrow[]{{-d / 2, -d}, {d / 2, 0}, {-d / 2, d}};
+            dc.DrawLines(3, arrow, centre.x, centre.y);
+        }
+    }
 };
+#endif
 
 ObjectList::ObjectList(wxWindow* parent) : wxDataViewCtrl(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxDV_MULTIPLE)
 {
@@ -142,6 +381,7 @@ ObjectList::ObjectList(wxWindow* parent) : wxDataViewCtrl(parent, wxID_ANY, wxDe
 
     // create control
     create_objects_ctrl();
+    bind_checkbox_column(*this, colPrint);
 
     m_device_list_data.set_object_list(this);
 
@@ -284,7 +524,8 @@ ObjectList::ObjectList(wxWindow* parent) : wxDataViewCtrl(parent, wxID_ANY, wxDe
             this->Bind(
                 wxEVT_MENU,
                 [this, i](wxCommandEvent& evt) {
-                    if (filaments_count() > 1 && i <= filaments_count())
+                    if (filaments_count() > 1 && i <= filaments_count() &&
+                        structured_filament_id_is_assignable(i))
                         this->set_extruder_for_selected_items(i);
                 },
                 wxID_LAST + i);
@@ -368,12 +609,24 @@ ObjectList::ObjectList(wxWindow* parent) : wxDataViewCtrl(parent, wxID_ANY, wxDe
         m_device_list_dirty_mark = true;
         m_device_list_dirty_mark_fluidd = true;
 
+        auto *bundle = wxGetApp().preset_bundle;
+        auto *app_config = wxGetApp().app_config;
+        const auto *printer = bundle != nullptr ? &bundle->printers.get_selected_preset() : nullptr;
+        if (DM::k3_cfs_grouping_enabled && printer && has_independent_nozzle_mapping(printer->config) && app_config) {
+            const std::string mac = get_preset_bound_device_mac(*printer);
+            const auto saved = app_config->get_k3_offline_cfs_connection(*printer, mac);
+            const auto reported = DM::DataCenter::Ins().reported_cfs_connection(mac);
+            if (reported.has_value() && reported != saved)
+                app_config->set_k3_offline_cfs_connection(*printer, mac, reported);
+        }
+
         if (m_pending_nozzle_sync_request_id != 0) {
             const bool response_handled = sync_nozzle_information_from_bound_device();
             if (response_handled || --m_pending_nozzle_sync_updates_left <= 0) {
                 m_pending_nozzle_sync_device_mac.clear();
                 m_pending_nozzle_sync_request_id = 0;
                 m_pending_nozzle_sync_updates_left = 0;
+                m_filament_menu_nozzles_ready = {};
             }
         }
 
@@ -403,8 +656,13 @@ ObjectList::~ObjectList()
     if (m_objects_model)
         m_objects_model->DecRef();
     m_png_textures.reset();
+    IMTexture::release_texture(m_toolbar_printer_edit_texture);
+    IMTexture::release_texture(m_toolbar_printer_settings_texture);
     IMTexture::release_texture(m_printer_setting_svg_texture);
     IMTexture::release_texture(m_printer_collapse_svg_texture);
+    IMTexture::release_texture(m_nozzle_card_svg_texture);
+    IMTexture::release_texture(m_nozzle_sync_svg_texture);
+    IMTexture::release_texture(m_nozzle_setting_svg_texture);
 }
 
 bool ObjectList::ObjList_Texture::init_svg_texture()
@@ -534,8 +792,7 @@ void ObjectList::create_objects_ctrl()
     // name_col->SetBitmap(create_scaled_bitmap("organize", nullptr, FromDIP(18)));
     AppendColumn(name_col);
 
-    // column PrintableProperty (Icon) of the view control:
-    AppendBitmapColumn(" ", colPrint, wxOSX ? wxDATAVIEW_CELL_EDITABLE : wxDATAVIEW_CELL_INERT, 3 * em, wxALIGN_CENTER_HORIZONTAL, 0);
+    AppendColumn(new wxDataViewColumn(" ", new PrintableRenderer(), colPrint, 3 * em, wxALIGN_CENTER_HORIZONTAL, 0));
 
     // column Extruder of the view control:
     BitmapChoiceRenderer* bmp_choice_renderer = new BitmapChoiceRenderer();
@@ -718,12 +975,11 @@ MeshErrorsInfo ObjectList::get_mesh_errors_info(const int obj_idx,
         tooltip += auto_repaired_info + "\n";
     }
     if (!stats.manifold()) {
-        remaining_info = format_wxstr(_L_PLURAL("Error: %1$d non-manifold edge.", "Error: %1$d non-manifold edges.", stats.open_edges),
+        remaining_info = format_wxstr(_L_PLURAL("%1$d non-manifold edge", "%1$d non-manifold edges", stats.open_edges),
                                       stats.open_edges);
 
         tooltip += _L("Remaining errors") + ":\n";
-        tooltip += "\t" + format_wxstr(_L_PLURAL("%1$d non-manifold edge", "%1$d non-manifold edges", stats.open_edges), stats.open_edges) +
-                   "\n";
+        tooltip += "\t" + remaining_info + "\n";
     }
 
     if (sidebar_info) {
@@ -846,9 +1102,14 @@ ModelConfig& ObjectList::get_item_config(const wxDataViewItem& item) const
 
 void ObjectList::update_filament_values_for_items(const size_t filaments_count)
 {
-    // BBS: Use total filament count (physical + enabled mixed) for validation,
-    // so that mixed filament extruder values are not reset to 1.
-    const size_t total_filaments = wxGetApp().preset_bundle->mixed_filaments.total_filaments(filaments_count);
+    // Generic object, volume, layer and support assignments use the structured
+    // N+M namespace only. Texture Mapping IDs are valid solely for wall roles
+    // and must never be exposed through the generic extruder column.
+    const size_t structured_filaments =
+        structured_filaments_count(filaments_count);
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    const bool preserve_unknown_texture_assignments =
+        bundle != nullptr && bundle->texture_mapping.read_only_protected();
     for (size_t i = 0; i < m_objects->size(); ++i) {
         wxDataViewItem item = m_objects_model->GetItemById(i);
         if (!item)
@@ -856,9 +1117,12 @@ void ObjectList::update_filament_values_for_items(const size_t filaments_count)
 
         auto     object = (*m_objects)[i];
         wxString extruder;
-        if (!object->config.has("extruder") || size_t(object->config.extruder()) > total_filaments) {
+        if (!object->config.has("extruder") ||
+            (!preserve_unknown_texture_assignments &&
+             size_t(object->config.extruder()) > structured_filaments)) {
             extruder = "1";
-            object->config.set_key_value("extruder", new ConfigOptionInt(1));
+            if (!preserve_unknown_texture_assignments)
+                object->config.set_key_value("extruder", new ConfigOptionInt(1));
         } else {
             extruder = wxString::Format("%d", object->config.extruder());
         }
@@ -866,7 +1130,9 @@ void ObjectList::update_filament_values_for_items(const size_t filaments_count)
 
         static const char* keys[] = {"support_filament", "support_interface_filament"};
         for (auto key : keys)
-            if (object->config.has(key) && object->config.opt_int(key) > total_filaments)
+            if (!preserve_unknown_texture_assignments &&
+                object->config.has(key) &&
+                object->config.opt_int(key) > structured_filaments)
                 object->config.erase(key);
 
         if (object->volumes.size() > 1) {
@@ -874,8 +1140,12 @@ void ObjectList::update_filament_values_for_items(const size_t filaments_count)
                 item = m_objects_model->GetItemByVolumeId(i, id);
                 if (!item)
                     continue;
-                if (!object->volumes[id]->config.has("extruder") || size_t(object->volumes[id]->config.extruder()) > total_filaments) {
-                    extruder = wxString::Format("%d", object->config.extruder());
+                if (!object->volumes[id]->config.has("extruder") ||
+                    (!preserve_unknown_texture_assignments &&
+                     size_t(object->volumes[id]->config.extruder()) >
+                         structured_filaments)) {
+                    const int object_extruder = object->config.has("extruder") ? object->config.extruder() : 1;
+                    extruder = wxString::Format("%d", object_extruder);
                 } else {
                     extruder = wxString::Format("%d", object->volumes[id]->config.extruder());
                 }
@@ -883,7 +1153,10 @@ void ObjectList::update_filament_values_for_items(const size_t filaments_count)
                 m_objects_model->SetExtruder(extruder, item);
 
                 for (auto key : keys)
-                    if (object->volumes[id]->config.has(key) && object->volumes[id]->config.opt_int(key) > total_filaments)
+                    if (!preserve_unknown_texture_assignments &&
+                        object->volumes[id]->config.has(key) &&
+                        object->volumes[id]->config.opt_int(key) >
+                            structured_filaments)
                         object->volumes[id]->config.erase(key);
             }
         }
@@ -915,7 +1188,9 @@ void ObjectList::update_filament_values_for_items(const size_t filaments_count)
                     int layer_extruder = layer_range_cfg.option("extruder")->getInt();
                     // Bound check against the current total filament count; an
                     // out-of-range id falls back to the object default.
-                    if (layer_extruder < 0 || size_t(layer_extruder) > total_filaments) {
+                    if (!preserve_unknown_texture_assignments &&
+                        (layer_extruder < 0 ||
+                         size_t(layer_extruder) > structured_filaments)) {
                         layer_extruder = 0;
                         layer_range_cfg.set("extruder", 0);
                     }
@@ -1170,7 +1445,9 @@ void ObjectList::update_objects_list_filament_column(size_t filaments_count)
     update_filament_colors();
 
     // set show/hide for this column
-    set_filament_column_hidden(filaments_count == 1);
+    const size_t visible_filaments = printer_technology() == ptSLA ?
+        size_t(1) : structured_filaments_count(filaments_count);
+    set_filament_column_hidden(visible_filaments == 1);
     // a workaround for a wrong last column width updating under OSX
     GetColumn(colEditing)->SetWidth(25);
 
@@ -1189,7 +1466,9 @@ void ObjectList::update_objects_list_filament_column_when_delete_filament(size_t
     update_filament_colors();
 
     // set show/hide for this column
-    set_filament_column_hidden(filaments_count == 1);
+    const size_t visible_filaments = printer_technology() == ptSLA ?
+        size_t(1) : structured_filaments_count(filaments_count);
+    set_filament_column_hidden(visible_filaments == 1);
     // a workaround for a wrong last column width updating under OSX
     GetColumn(colEditing)->SetWidth(25);
 
@@ -1270,9 +1549,15 @@ void ObjectList::update_filament_in_config(const wxDataViewItem& item)
     if (!m_config)
         return;
 
-    take_snapshot("Change Filament");
-
     const int extruder = m_objects_model->GetExtruderNumber(item);
+    if (!structured_filament_id_is_assignable(extruder)) {
+        const int previous = m_config->has("extruder") ? m_config->extruder() :
+            ((item_type & (itVolume | itLayer)) ? 0 : 1);
+        m_objects_model->SetExtruder(previous <= 0 ? _(L("default")) : wxString::Format("%d", previous), item);
+        return;
+    }
+
+    take_snapshot("Change Filament");
     m_config->set_key_value("extruder", new ConfigOptionInt(extruder));
 
     // BBS
@@ -1320,6 +1605,7 @@ void ObjectList::update_name_in_model(const wxDataViewItem& item) const
             if (obj->volumes.size() == 1)
                 obj->volumes[0]->name = obj->name;
             Slic3r::save_object_mesh(*obj);
+            wxGetApp().sidebar().refresh_texture_mapping_object_list();
         }
         return;
     }
@@ -1342,6 +1628,71 @@ void ObjectList::update_name_in_list(int obj_idx, int vol_idx) const
         return;
 
     m_objects_model->SetName(new_name, item);
+}
+
+void ObjectList::sync_name_from_model(int obj_idx, int vol_idx)
+{
+    if (m_objects_model == nullptr || m_objects == nullptr || obj_idx < 0 || obj_idx >= static_cast<int>(m_objects->size()))
+        return;
+    ModelObject* object = (*m_objects)[obj_idx];
+    if (object == nullptr)
+        return;
+
+    wxDataViewItem item;
+    wxString new_name;
+    if (vol_idx < 0) {
+        item = m_objects_model->GetItemById(obj_idx);
+        new_name = from_u8(object->name);
+    } else {
+        if (vol_idx >= static_cast<int>(object->volumes.size()) || object->volumes[vol_idx] == nullptr)
+            return;
+        item = m_objects_model->GetItemByVolumeId(obj_idx, vol_idx);
+        if (!item)
+            item = m_objects_model->GetItemById(obj_idx);
+        new_name = from_u8(object->volumes[vol_idx]->name);
+    }
+    if (item && !new_name.IsEmpty() && m_objects_model->GetName(item) != new_name)
+        m_objects_model->SetName(new_name, item);
+}
+
+void ObjectList::sync_filament_from_model()
+{
+    if (m_objects_model == nullptr || m_objects == nullptr)
+        return;
+
+    auto extruder_str = [](const ModelConfig& cfg, int fallback) {
+        if (!cfg.has("extruder"))
+            return wxString::Format("%d", fallback);
+        const int extruder = cfg.extruder();
+        return wxString::Format("%d", extruder <= 0 ? fallback : extruder);
+    };
+
+    for (size_t object_idx = 0; object_idx < m_objects->size(); ++object_idx) {
+        ModelObject* object = (*m_objects)[object_idx];
+        if (object == nullptr)
+            continue;
+
+        wxDataViewItem object_item = m_objects_model->GetItemById(static_cast<int>(object_idx));
+        if (!object_item)
+            continue;
+        const wxString object_extruder = extruder_str(object->config, 1);
+        m_objects_model->SetExtruder(object_extruder, object_item);
+
+        if (object->volumes.size() <= 1)
+            continue;
+        const int fallback = wxAtoi(object_extruder);
+        for (size_t volume_idx = 0; volume_idx < object->volumes.size(); ++volume_idx) {
+            ModelVolume* volume = object->volumes[volume_idx];
+            if (volume == nullptr)
+                continue;
+            const int ui_volume_idx = m_objects_model->get_real_volume_index_in_ui(static_cast<int>(volume_idx));
+            wxDataViewItem volume_item = m_objects_model->GetItemByVolumeId(
+                static_cast<int>(object_idx), ui_volume_idx);
+            if (volume_item)
+                m_objects_model->SetExtruder(extruder_str(volume->config, fallback), volume_item);
+        }
+    }
+    Refresh();
 }
 
 void ObjectList::selection_changed()
@@ -1465,14 +1816,18 @@ void ObjectList::paste_settings_into_list()
     auto keys         = config_cache.keys();
     auto part_options = SettingsFactory::get_options(true);
 
+    t_config_option_keys copied_keys;
     for (const std::string& opt_key : keys) {
         if (item_type & (itVolume | itLayer) && std::find(part_options.begin(), part_options.end(), opt_key) == part_options.end())
             continue; // we can't to add object specific options for the part's(itVolume | itLayer) config
-
-        const ConfigOption* option = config_cache.option(opt_key);
-        if (option)
-            m_config->set_key_value(opt_key, option->clone());
+        copied_keys.push_back(opt_key);
     }
+    ModelConfig& target = get_item_config(item);
+    DynamicPrintConfig updated = target.get();
+    if (!merge_object_setting_options(updated, config_cache, copied_keys))
+        return;
+    target.assign_config(std::move(updated));
+    m_config = &target;
 
     // Add settings item for object/sub-object and show them
     show_settings(add_settings_item(item, &m_config->get()));
@@ -1728,9 +2083,19 @@ void ObjectList::extruder_editing()
     pos.x        = GetColumn(colName)->GetWidth() + GetColumn(colPrint)->GetWidth() + 5;
     pos.y -= GetTextExtent("m").y;
 
-    apply_extruder_selector(&m_extruder_editor, this, "1", pos, size);
+    const bool has_default = m_objects_model->GetVolumeType(item) == ModelVolumeType::PARAMETER_MODIFIER;
+    apply_extruder_selector(&m_extruder_editor, this, has_default ? "default" : "", pos, size);
 
-    m_extruder_editor->SetSelection(m_objects_model->GetExtruderNumber(item));
+    const int current_filament = m_objects_model->GetExtruderNumber(item);
+    int selected_row = wxNOT_FOUND;
+    for (unsigned int row = 0; row < m_extruder_editor->GetCount(); ++row) {
+        const int filament_id = static_cast<int>(reinterpret_cast<std::uintptr_t>(m_extruder_editor->GetClientData(row)));
+        if (filament_id == current_filament) {
+            selected_row = static_cast<int>(row);
+            break;
+        }
+    }
+    m_extruder_editor->SetSelection(selected_row);
     m_extruder_editor->Show();
 
     auto set_extruder = [this]() {
@@ -1739,10 +2104,12 @@ void ObjectList::extruder_editing()
             return;
 
         const int selection = m_extruder_editor->GetSelection();
-        if (selection >= 0)
-            m_objects_model->SetExtruder(m_extruder_editor->GetString(selection), item);
-
         m_extruder_editor->Hide();
+        if (selection < 0)
+            return;
+
+        const int filament_id = static_cast<int>(reinterpret_cast<std::uintptr_t>(m_extruder_editor->GetClientData(selection)));
+        m_objects_model->SetExtruder(filament_id == 0 ? _(L("default")) : wxString::Format("%d", filament_id), item);
         update_filament_in_config(item);
     };
 
@@ -1848,7 +2215,9 @@ void ObjectList::key_event(wxKeyEvent& event)
         wxChar              key_char = event.GetUnicodeKey();
         if (std::find(numbers.begin(), numbers.end(), key_char) != numbers.end()) {
             long extruder_number;
-            if (wxNumberFormatter::FromString(wxString(key_char), &extruder_number) && filaments_count() >= extruder_number)
+            if (wxNumberFormatter::FromString(wxString(key_char), &extruder_number) &&
+                filaments_count() >= extruder_number &&
+                structured_filament_id_is_assignable(int(extruder_number)))
                 set_extruder_for_selected_items(int(extruder_number));
         } else
             event.Skip();
@@ -2075,7 +2444,6 @@ void ObjectList::add_category_to_settings_from_selection(const std::vector<std::
         m_config = &get_item_config(item);
 
     assert(m_config);
-    auto opt_keys = m_config->keys();
 
     const std::string snapshot_text = item_type & itLayer  ? "Layer setting added" :
                                       item_type & itVolume ? "Part setting added" :
@@ -2085,21 +2453,25 @@ void ObjectList::add_category_to_settings_from_selection(const std::vector<std::
     const DynamicPrintConfig& from_config = printer_technology() == ptFFF ? wxGetApp().preset_bundle->prints.get_edited_preset().config :
                                                                             wxGetApp().preset_bundle->sla_prints.get_edited_preset().config;
 
-    for (auto& opt : category_options) {
-        auto& opt_key = opt.first;
-        if (find(opt_keys.begin(), opt_keys.end(), opt_key) != opt_keys.end() && !opt.second)
-            m_config->erase(opt_key);
-
-        if (find(opt_keys.begin(), opt_keys.end(), opt_key) == opt_keys.end() && opt.second) {
-            const ConfigOption* option = from_config.option(opt_key);
-            if (!option) {
-                // if current option doesn't exist in prints.get_edited_preset(),
-                // get it from default config values
-                option = DynamicPrintConfig::new_from_defaults_keys({opt_key})->option(opt_key);
+    DynamicPrintConfig updated = m_config->get();
+    DynamicPrintConfig source = from_config;
+    t_config_option_keys added_keys;
+    for (const auto& opt : category_options) {
+        const auto& opt_key = opt.first;
+        if (!opt.second)
+            updated.erase(opt_key);
+        else if (!updated.has(opt_key)) {
+            if (!source.has(opt_key)) {
+                const auto* definition = print_config_def.get(opt_key);
+                if (definition && definition->default_value)
+                    source.set_key_value(opt_key, definition->default_value->clone());
             }
-            m_config->set_key_value(opt_key, option->clone());
+            added_keys.push_back(opt_key);
         }
     }
+    if (!merge_object_setting_options(updated, source, added_keys))
+        return;
+    m_config->assign_config(std::move(updated));
 
     // Add settings item for object/sub-object and show them
     if (!(item_type & (itPlate | itObject | itVolume | itLayer)))
@@ -2115,7 +2487,6 @@ void ObjectList::add_category_to_settings_from_frequent(const std::vector<std::s
         m_config = &get_item_config(item);
 
     assert(m_config);
-    auto opt_keys = m_config->keys();
 
     const std::string snapshot_text = item_type & itLayer  ? "Height range settings added" :
                                       item_type & itVolume ? "Part settings added" :
@@ -2123,17 +2494,22 @@ void ObjectList::add_category_to_settings_from_frequent(const std::vector<std::s
     take_snapshot(snapshot_text);
 
     const DynamicPrintConfig& from_config = wxGetApp().preset_bundle->prints.get_edited_preset().config;
-    for (auto& opt_key : options) {
-        if (find(opt_keys.begin(), opt_keys.end(), opt_key) == opt_keys.end()) {
-            const ConfigOption* option = from_config.option(opt_key);
-            if (!option) {
-                // if current option doesn't exist in prints.get_edited_preset(),
-                // get it from default config values
-                option = DynamicPrintConfig::new_from_defaults_keys({opt_key})->option(opt_key);
+    DynamicPrintConfig updated = m_config->get();
+    DynamicPrintConfig source = from_config;
+    t_config_option_keys added_keys;
+    for (const auto& opt_key : options) {
+        if (!updated.has(opt_key)) {
+            if (!source.has(opt_key)) {
+                const auto* definition = print_config_def.get(opt_key);
+                if (definition && definition->default_value)
+                    source.set_key_value(opt_key, definition->default_value->clone());
             }
-            m_config->set_key_value(opt_key, option->clone());
+            added_keys.push_back(opt_key);
         }
     }
+    if (!merge_object_setting_options(updated, source, added_keys))
+        return;
+    m_config->assign_config(std::move(updated));
 
     // Add settings item for object/sub-object and show them
     if (!(item_type & (itPlate | itObject | itVolume | itLayer)))
@@ -2219,7 +2595,7 @@ void ObjectList::load_subobject(ModelVolumeType type, bool from_galery /* = fals
     // BBS: notify partplate the modify
     notify_instance_updated(obj_idx);
     
-    // 【新增】标记几何体修改（按类型区分�?
+    // 【新增】标记几何体修改（按类型区分）
     {
         using MT = AnalyticsDataUploadManager::ModelModifyType;
         auto& tracker = AnalyticsDataUploadManager::ProjectModificationTracker::getInstance();
@@ -2305,7 +2681,7 @@ void ObjectList::load_modifier(const wxArrayString&       input_files,
 
     wxWindow* parent = wxGetApp().tab_panel()->GetPage(0);
 
-    ProgressDialog dlg(_L("Loading") + dots, "", 100, wxGetApp().mainframe, wxPD_AUTO_HIDE);
+    StyledProgressDialog dlg(wxGetApp().mainframe, _L("Loading") + dots, StyledProgressDialog::Mode::ModifierImport);
 
     wxBusyCursor busy;
 
@@ -2336,9 +2712,8 @@ void ObjectList::load_modifier(const wxArrayString&       input_files,
     for (size_t i = 0; i < input_files.size(); ++i) {
         const std::string input_file = input_files.Item(i).ToUTF8().data();
 
-        dlg.Update(static_cast<int>(100.0f * static_cast<float>(i) / static_cast<float>(input_files.size())),
-                   _L("Loading file") + ": " + from_path(boost::filesystem::path(input_file).filename()));
-        dlg.Fit();
+        dlg.SetProgress(static_cast<int>(100.0f * static_cast<float>(i) / static_cast<float>(input_files.size())),
+                        _L("Loading file") + ": " + from_path(boost::filesystem::path(input_file).filename()));
 
         Model model;
         try {
@@ -2534,7 +2909,7 @@ void ObjectList::load_generic_subobject(const std::string& type_name, const Mode
     // BBS Switch to Objects List after add a modifier
     wxGetApp().params_panel()->switch_to_object(true);
 
-    // 【新增】标记几何体修改（按类型区分�?
+    // 【新增】标记几何体修改（按类型区分）
     {
         using MT = AnalyticsDataUploadManager::ModelModifyType;
         auto& tracker = AnalyticsDataUploadManager::ProjectModificationTracker::getInstance();
@@ -2632,9 +3007,8 @@ void ObjectList::load_mesh_object(const TriangleMesh& mesh, const wxString& name
     
     new_object->ensure_on_bed();
 
-    // BBS init assmeble transformation
-    Geometry::Transformation t = new_object->instances[0]->get_transformation();
-    new_object->instances[0]->set_assemble_transformation(t);
+    // The assembly preview is project-wide and must not inherit a plate offset.
+    model.set_assembly_pos(new_object);
 
     object_idxs.push_back(model.objects.size() - 1);
 #ifdef _DEBUG
@@ -2895,6 +3269,13 @@ bool ObjectList::del_subobject_from_object(const int obj_idx, const int idx, con
             return false;
         }
 
+        DynamicPrintConfig remaining_settings;
+        if (object->volumes.size() == 2) {
+            const auto* remaining = object->volumes[idx == 0 ? 1 : 0];
+            remaining_settings = object->config.get();
+            if (!merge_object_setting_options(remaining_settings, remaining->config.get(), remaining->config.keys(), false))
+                return false;
+        }
         take_snapshot("Delete part");
 
         object->delete_volume(idx);
@@ -2902,7 +3283,7 @@ bool ObjectList::del_subobject_from_object(const int obj_idx, const int idx, con
         if (object->volumes.size() == 1) {
             const auto last_volume = object->volumes[0];
             if (!last_volume->config.empty()) {
-                object->config.apply(last_volume->config);
+                object->config.assign_config(std::move(remaining_settings));
                 last_volume->config.reset();
 
                 // update extruder color in ObjectList
@@ -2961,7 +3342,7 @@ void ObjectList::split()
     const ConfigOptionStrings* filament_colors = config.option<ConfigOptionStrings>("filament_colour", false);
     const auto                 filament_cnt    = (filament_colors == nullptr) ? size_t(1) : filament_colors->size();
     if (!volume->is_splittable()) {
-        wxMessageBox(_(L("The target object contains only one part and can not be splited.")));
+        show_dialog_message(_(L("The target object contains only one part and can not be splited.")));
         return;
     }
 
@@ -2999,7 +3380,7 @@ void ObjectList::split()
     // BBS: notify partplate the modify
     notify_instance_updated(obj_idx);
     
-    // 【新增】标记几何体修改（拆分到部件成功�?
+    // 【新增】标记几何体修改（拆分到部件成功）
     AnalyticsDataUploadManager::ProjectModificationTracker::getInstance()
         .mark_modified(AnalyticsDataUploadManager::ModelModifyType::SPLIT_PARTS);
     
@@ -3102,11 +3483,36 @@ void ObjectList::merge(bool to_multipart_object)
 
         get_object_idxs(obj_idxs, sels);
 
+        // Validate the complete settings merge before adding or deleting objects.
+        DynamicPrintConfig assembly_settings;
+        const auto& process = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+        if (printer_technology() == ptFFF &&
+            has_nozzle_type_parameters(process)) {
+            // First object wins on the same identity; distinct specification
+            // overrides from later objects must not be discarded with the whole key.
+            for (auto it = obj_idxs.rbegin(); it != obj_idxs.rend(); ++it) {
+                const auto& source = (*m_objects)[*it]->config.get();
+                if (!merge_object_setting_options(assembly_settings, source, source.keys(), false))
+                    return;
+            }
+        } else {
+            for (int obj_idx : obj_idxs) {
+                const auto& source = (*m_objects)[obj_idx]->config.get();
+                t_config_option_keys missing_keys;
+                for (const auto& key : source.keys())
+                    if (!assembly_settings.has(key))
+                        missing_keys.push_back(key);
+                if (!merge_object_setting_options(assembly_settings, source, missing_keys))
+                    return;
+            }
+        }
+
         // resulted objects merge to the one
         Model*       model      = (*m_objects)[0]->get_model();
         ModelObject* new_object = model->add_object();
         new_object->name        = _u8L("Assembly");
         ModelConfig& config     = new_object->config;
+        config.assign_config(std::move(assembly_settings));
 
         Slic3r::SaveObjectGaurd gaurd(*new_object);
 
@@ -3169,22 +3575,9 @@ void ObjectList::merge(bool to_multipart_object)
             }
             new_object->sort_volumes(true);
 
-            // merge settings
-            auto               new_opt_keys = config.keys();
-            const ModelConfig& from_config  = object->config;
-            auto               opt_keys     = from_config.keys();
-
-            for (auto& opt_key : opt_keys) {
-                if (find(new_opt_keys.begin(), new_opt_keys.end(), opt_key) == new_opt_keys.end()) {
-                    const ConfigOption* option = from_config.option(opt_key);
-                    if (!option) {
-                        // if current option doesn't exist in prints.get_edited_preset(),
-                        // get it from default config values
-                        option = DynamicPrintConfig::new_from_defaults_keys({opt_key})->option(opt_key);
-                    }
-                    config.set_key_value(opt_key, option->clone());
-                }
-            }
+            // Shared rows were merged by identity before constructing the assembly.
+            const ModelConfig& from_config = object->config;
+            const auto opt_keys = from_config.keys();
             // save extruder value if it was set
             if (object->volumes.size() == 1 && find(opt_keys.begin(), opt_keys.end(), "extruder") != opt_keys.end()) {
                 ModelVolume*        volume = new_object->volumes.back();
@@ -3236,6 +3629,26 @@ void ObjectList::merge(bool to_multipart_object)
 
         changed_object(obj_idx);
     }
+}
+
+void ObjectList::merge_objects(const std::vector<size_t>& obj_idxs)
+{
+    if (obj_idxs.size() <= 1)
+        return;
+
+    wxDataViewItemArray selections;
+    for (const size_t obj_idx : obj_idxs) {
+        if (obj_idx >= m_objects->size())
+            continue;
+        const wxDataViewItem item = m_objects_model->GetItemById(static_cast<int>(obj_idx));
+        if (item.IsOk())
+            selections.Add(item);
+    }
+    if (selections.GetCount() < 2)
+        return;
+
+    select_items(selections);
+    merge(true);
 }
 
 /*void ObjectList::merge_volumes()
@@ -3313,7 +3726,7 @@ void ObjectList::layers_editing()
     wxGetApp().obj_layers()->reset_selection();
     wxGetApp().plater()->canvas3D()->handle_sidebar_focus_event("", false);
 
-    // 【新增】标记几何体修改（开启高度范围修改器�?
+    // 【新增】标记几何体修改（开启高度范围修改器）
     AnalyticsDataUploadManager::ProjectModificationTracker::getInstance()
         .mark_modified(AnalyticsDataUploadManager::ModelModifyType::HEIGHT_RANGE);
 
@@ -3804,9 +4217,6 @@ void ObjectList::part_selection_changed()
 
     update_min_height();
 
-    Sidebar& panel = wxGetApp().sidebar();
-    panel.Freeze();
-
     const ItemType type = m_objects_model->GetItemType(item);
     if (!(type & itLayer)) {
         wxGetApp().plater()->canvas3D()->handle_sidebar_focus_event("", false);
@@ -3823,8 +4233,8 @@ void ObjectList::part_selection_changed()
     wxGetApp().obj_layers()->UpdateAndShow(update_and_show_layers);
     wxGetApp().plater()->show_object_info();
 
-    panel.Layout();
-    panel.Thaw();
+    // Thawing the entire sidebar invalidates even the unchanged preset and filament controls.
+    wxGetApp().sidebar().Layout();
 }
 
 // Add new SettingsItem for parent_item if it doesn't exist, or just update a digest according to new config
@@ -3913,7 +4323,7 @@ void ObjectList::update_info_items(size_t obj_idx, wxDataViewItemArray* selectio
     wxDataViewItem     item_obj     = m_objects_model->GetItemById(obj_idx);
    // assert(item_obj.IsOk());
     if (!item_obj.IsOk()) {
-        // Boolean / rebuild �?UI 尚未同步，跳过本�?info 更新
+        // Boolean / rebuild 后 UI 尚未同步，跳过本次 info 更新
         return;
     }
 
@@ -4755,6 +5165,8 @@ void ObjectList::update_selections()
 {
     const Selection&    selection = scene_selection();
     wxDataViewItemArray sels;
+    wxDataViewItemArray previous_selection;
+    GetSelections(previous_selection);
 
 #if 0
     if (m_selection_mode == smUndef) {
@@ -4967,10 +5379,11 @@ void ObjectList::update_selections()
         ensure_current_item_visible();
     }
 
-    if (!sels.empty()) {
-        request_scroll_to_node_imgui(static_cast<ObjectDataViewModelNode*>(sels.back().GetID()));
-    }
-
+    wxDataViewItemArray current_selection;
+    GetSelections(current_selection);
+    if (!std::is_permutation(previous_selection.begin(), previous_selection.end(),
+                            current_selection.begin(), current_selection.end()))
+        request_scroll_to_node_imgui(sels.empty() ? nullptr : static_cast<ObjectDataViewModelNode*>(sels.back().GetID()));
 }
 
 void ObjectList::update_selections_on_canvas()
@@ -5729,7 +6142,10 @@ void ObjectList::rename_item()
     if (!item || !(m_objects_model->GetItemType(item) & (itVolume | itObject)))
         return;
 
-    const wxString new_name = wxGetTextFromUser(_(L("Enter new name")) + ":", _(L("Renaming")), m_objects_model->GetName(item), this);
+    StyledTextEntryDialog dialog(this, _(L("Enter new name")) + ":", _(L("Renaming")), m_objects_model->GetName(item));
+    if (dialog.ShowModal() != wxID_OK)
+        return;
+    const wxString new_name = dialog.GetValue();
 
     if (new_name.IsEmpty())
         return;
@@ -5765,6 +6181,10 @@ void ObjectList::fix_through_netfabb()
     // Do not fix anything when a gizmo is open. There might be issues with updates
     // and what is worse, the snapshot time would refer to the internal stack.
     if (!wxGetApp().plater()->get_view3D_canvas3D()->get_gizmos_manager().check_gizmos_closed_except(GLGizmosManager::Undefined))
+        return;
+    // Failed publication can release the logical painter while retaining an
+    // exact Page newer than Model. Do not reproject its stale annotation.
+    if (!wxGetApp().plater()->gpu_paint_legacy_annotation_consumer_admitted())
         return;
 
     //          model_name
@@ -5917,7 +6337,7 @@ void ObjectList::fix_through_netfabb()
                                                           NotificationManager::NotificationLevel::PrintInfoShortNotificationLevel,
                                                           boost::nowide::narrow(msg));
     
-    // 【新增】标记几何体修改（有成功的模型就标记�?
+    // 【新增】标记几何体修改（有成功的模型就标记）
     if (!succes_models.empty()) {
         AnalyticsDataUploadManager::ProjectModificationTracker::getInstance()
             .mark_modified(AnalyticsDataUploadManager::ModelModifyType::REPAIR);
@@ -6129,9 +6549,11 @@ void ObjectList::OnEditingDone(wxDataViewEvent& event)
 // BBS: remove "const" qualifier
 void ObjectList::set_extruder_for_selected_items(const int extruder)
 {
-    // BBS: check extruder id
+    // Generic assignments accept physical and available FullSpectrum slots.
+    // Texture slots remain addressable for persistence but are sidewall-only.
     std::vector<std::string> colors = wxGetApp().plater()->get_extruder_colors_from_plater_config();
-    if (extruder > colors.size())
+    if (extruder < 0 || size_t(extruder) > colors.size() ||
+        !structured_filament_id_is_assignable(extruder))
         return;
 
     wxDataViewItemArray sels;
@@ -6417,33 +6839,39 @@ void ObjectList::apply_object_instance_transfrom_to_all_volumes(ModelObject* mod
     wxGetApp().plater()->update();
 }
 
-void ObjectList::render_plate_tree_by_ImGui()
+void ObjectList::render_plate_tree_by_ImGui(float height_limit)
 {
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.0f, 0.0f, 0.0, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.0f, 0.0f, 0.0, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_Header, ImGuiWrapper::COL_CREALITY); // use for TreeNode be selected
-
     wxDataViewItemArray all_plates;
     m_objects_model->GetChildren(wxDataViewItem(nullptr), all_plates);
-
-    //****************************************************************************//
-
-    float                   pos_y    = ImGui::GetCursorPosY();
-    float                   canvas_h = wxGetApp().plater()->get_current_canvas3D()->get_canvas_size().get_height();
-    GLCanvas3D::ECanvasType type     = wxGetApp().plater()->get_current_canvas3D()->get_canvas_type();
-    float view_scale = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-    float                   table_h  = 0.0f;
-    ImGuiWindow* current_window = ImGui::GetCurrentWindow();
-    if (current_window != nullptr && std::strcmp(current_window->Name, "##obj_drawer") == 0) {
-        table_h = std::max(120.0f * view_scale, ImGui::GetContentRegionAvail().y);
-    } else if (type == GLCanvas3D::CanvasView3D) {
-        table_h = canvas_h * 0.65f - pos_y;
-    } else if (type == GLCanvas3D::CanvasPreview) {
-        table_h = canvas_h * 0.4f - pos_y;
+    if (all_plates.IsEmpty()) {
+        m_table_data = {};
+        return;
     }
 
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_Header, ImGuiWrapper::COL_CREALITY);
 
-    // m_obj_list_window_focus = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    const GLCanvas3D* canvas = wxGetApp().plater()->get_current_canvas3D();
+    const auto type = canvas->get_canvas_type();
+    const float view_scale = canvas->get_scale();
+    const bool in_drawer = std::strcmp(ImGui::GetCurrentWindow()->Name, "##obj_drawer") == 0;
+    const bool fit_content = !in_drawer && (type == GLCanvas3D::CanvasView3D || type == GLCanvas3D::CanvasPreview);
+    ImGuiStorage* const panel_state = ImGui::GetStateStorage();
+    const ImGuiID height_id = ImGui::GetID("##object_table_content_height");
+    float max_height = 0.0f;
+    float table_height = 0.0f;
+    if (in_drawer) {
+        table_height = std::max(120.0f * view_scale, ImGui::GetContentRegionAvail().y);
+    } else if (fit_content) {
+        const float fraction = type == GLCanvas3D::CanvasView3D ? 0.65f : 0.4f;
+        const float limit = height_limit >= 0.0f ? height_limit :
+            canvas->get_canvas_size().get_height() * fraction - ImGui::GetCursorPosY();
+        max_height = std::max(1.0f, std::floor(limit));
+        const float row_height = std::max(ImGui::GetFrameHeight(), 20.0f * view_scale) + 2.0f * ImGui::GetStyle().CellPadding.y;
+        const float initial_height = std::ceil(all_plates.size() * row_height);
+        table_height = std::min(max_height, panel_state->GetFloat(height_id, initial_height));
+    }
 
     static ImGuiTableFlags flags = ImGuiTableFlags_None | ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable | ImGuiTableFlags_ScrollY;
 
@@ -6494,8 +6922,13 @@ void ObjectList::render_plate_tree_by_ImGui()
         num_var_column = std::max(get_node_and_children_max_valid_column(node), num_var_column);
     }
 
-    // HelpMarker("See \"Columns flags\" section to configure how indentation is applied to individual columns.");
-    if (ImGui::BeginTable("##obj_table", num_var_column + 2, flags, ImVec2(ImGui::GetCurrentWindow()->Size.x - 15.0f * view_scale, table_h))) {
+    const float table_width = height_limit >= 0.0f ? ImGui::GetContentRegionAvail().x :
+        ImGui::GetWindowWidth() - 15.0f * view_scale;
+    if (ImGui::BeginTable("##obj_table", num_var_column + 2, flags, ImVec2(table_width, table_height))) {
+        // Manual scrolling takes precedence over a queued selection reveal.
+        if (ImGui::GetIO().MouseWheel != 0.0f && ImGui::IsWindowHovered())
+            request_scroll_to_node_imgui(nullptr);
+
         // The first column will use the default _WidthStretch when ScrollX is Off and _WidthFixed when ScrollX is On
         ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch);
 
@@ -6520,13 +6953,37 @@ void ObjectList::render_plate_tree_by_ImGui()
             render_plate(node);
         }
 
+        const ImGuiWindow* table_window = ImGui::GetCurrentWindow();
         ImGui::EndTable();
+
+        if (fit_content) {
+            // EndTable finalizes the content extent of the scrolling child, including clipped rows.
+            const float content_height = std::max(1.0f, std::ceil(table_window->DC.CursorMaxPos.y - table_window->DC.CursorStartPos.y));
+            panel_state->SetFloat(height_id, content_height);
+            if (table_height != std::min(max_height, content_height))
+                wxGetApp().imgui()->set_requires_extra_frame();
+        }
     }
 
-    m_table_data.table_height   = ImGui::GetItemRectSize().y;
+    const float new_height = ImGui::GetItemRectSize().y;
+    if (fit_content && m_table_data.table_height != new_height)
+        wxGetApp().imgui()->set_requires_extra_frame();
+    m_table_data.table_height = new_height;
     m_table_data.table_offset_y = ImGui::GetItemRectMin().y;
-    // ImGui::Text("Table Height: %.2f", table_size.y);
     ImGui::PopStyleColor(3);
+}
+
+// Normalize only the rendered label. Keep the original name for editing and serialization.
+static std::string object_list_display_name(std::string name)
+{
+    if (std::any_of(name.begin(), name.end(), [](unsigned char c) { return c >= 0x80; })) {
+        try {
+            return normalize_utf8_nfc(name.c_str());
+        } catch (const std::exception&) {
+            // A missing locale backend must not prevent rendering the object tree.
+        }
+    }
+    return name;
 }
 
 void ObjectList::render_plate(ObjectDataViewModelNode* plate)
@@ -6603,7 +7060,8 @@ void ObjectList::render_plate(ObjectDataViewModelNode* plate)
                                   (plate_selected ? ImVec4(1.0f, 1.0f, 1.0, 1.0f) : ImVec4(0.2f, 0.2f, 0.2f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Text, text_color);
 
-    bool open = ImGui::TreeNodeEx(plate_full_name.c_str(), tree_node_flags);
+    const std::string plate_label = object_list_display_name(plate_full_name);
+    bool open = ImGui::TreeNodeEx(plate_full_name.c_str(), tree_node_flags, "%s", plate_label.c_str());
 
     consume_scroll_request_imgui(plate);
 
@@ -6908,7 +7366,8 @@ void ObjectList::render_generic_columns(ObjectDataViewModelNode* node)
         volume_type = node->GetVolumeType();
     }
 
-    const char* node_name                    = node->GetName().ToUTF8().data();
+    const std::string name_utf8 = object_list_display_name(node->GetName().ToUTF8().data());
+    const char* node_name = name_utf8.c_str();
     auto        make_drag_drop_payload_label = [type, volume_type](ObjectDataViewModelNode* n) {
         std::string label;
         if (n == nullptr)
@@ -6950,7 +7409,7 @@ void ObjectList::render_generic_columns(ObjectDataViewModelNode* node)
 
             ImGui::PushID((node_label + "name_button").c_str());
 
-            left_clicked       = ImGui::ImageTextButton(type_icon_size, node_name, icon_id, type_icon_size, uv0, uv1, 0);
+            left_clicked       = ImGui::ImageTextButton(ImVec2(-FLT_MIN, type_icon_size.y), node_name, icon_id, type_icon_size, uv0, uv1, 0);
             bool right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
             const bool open_context_menu = imgui_item_context_menu_requested();
             bool left_draged   = false;
@@ -7034,7 +7493,7 @@ void ObjectList::render_generic_columns(ObjectDataViewModelNode* node)
         ImVec2 type_icon_size(16.0f * view_scale, 16.0f * view_scale);
         // Keep the original (larger) icon size for layer range items under the height range modifier.
         const ImVec2& label_icon_size = (type & ItemType::itLayer) ? icon_size : type_icon_size;
-        ImGui::ImageTextButton(label_icon_size, node_name, icon_id, label_icon_size, uv0, uv1, 0);
+        ImGui::ImageTextButton(ImVec2(-FLT_MIN, label_icon_size.y), node_name, icon_id, label_icon_size, uv0, uv1, 0);
 
         left_clicked       = ImGui::IsItemClicked(ImGuiMouseButton_Left);
         bool right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
@@ -7067,19 +7526,14 @@ void ObjectList::render_generic_columns(ObjectDataViewModelNode* node)
             ImGui::PushID((node_label + "cut_button").c_str());
 
             ObjList_Texture::IM_TEXTURE_NAME name = ObjList_Texture::IM_TEXTURE_NAME::texCut;
-            left_clicked                          = ImGui::ImageTextButton(icon_size, node_name, normal_id, icon_size,
+            left_clicked                          = ImGui::ImageTextButton(ImVec2(-FLT_MIN, icon_size.y), node_name, normal_id, icon_size,
                                                                            m_texture.get_texture_uv0(name, node_selected),
                                                                            m_texture.get_texture_uv1(name, node_selected), 0);
             ImGui::PopID();
         } 
         else {
-            // Preserve the original alignment
-            ImVec2 originalAlign = ImGui::GetStyle().ButtonTextAlign;
-            // Set left alignment (0.0f = left alignment, 0.5f = center)
             ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
-            // The button size is based on the window size.
-            left_clicked = ImGui::Button((node_name + node_label + "name_button").c_str(),
-                                          ImVec2(ImGui::GetWindowSize().x, 0));
+            left_clicked = ImGui::Button((node_name + node_label + "name_button").c_str(), ImVec2(-FLT_MIN, 0));
 
             // --- auto scroll to selection (one-shot) ---
             consume_scroll_request_imgui(node);
@@ -7392,7 +7846,9 @@ void ObjectList::render_generic_columns(ObjectDataViewModelNode* node)
             }
             std::vector<std::string> config_extruder_colors =
                 wxGetApp().plater()->get_extruder_colors_from_plater_config(); // like "#0834f1", ...
-            for (size_t i = 0; i < config_extruder_colors.size(); i++) {
+            const size_t structured_count = std::min(
+                config_extruder_colors.size(), size_t(filaments_count()));
+            for (size_t i = 0; i < structured_count; i++) {
                 const std::string& sub_string = config_extruder_colors.at(i);
                 extruder_colors.emplace_back(sub_string);
 
@@ -7452,8 +7908,16 @@ void ObjectList::render_generic_columns(ObjectDataViewModelNode* node)
 
                 for (int n = 0; n < ext_names.size(); n++) {
                     const std::string& cur_name = ext_names[n];
+                    const auto *bundle = wxGetApp().preset_bundle;
+                    if (cur_name != _u8L("default") && bundle != nullptr &&
+                        !is_user_visible_filament(unsigned(atoi(cur_name.c_str())),
+                                                  bundle->filament_presets.size(), bundle->mixed_filaments))
+                        continue;
 
                     const bool is_selected = (ext_idx == n);
+                    const int runtime_id = cur_name == _u8L("default") ? 0 : std::atoi(cur_name.c_str());
+                    const bool is_assignable =
+                        structured_filament_id_is_assignable(runtime_id);
 
                     const ImVec4  sub_color  = cur_name == _u8L("default") ? ImVec4(0, 0, 0, 0) : color_values.at(n);
                     const ImVec4& text_color = text_colors.at(n);
@@ -7470,7 +7934,12 @@ void ObjectList::render_generic_columns(ObjectDataViewModelNode* node)
 
                     ImVec2 sel_pos = ImGui::GetCursorPos();
 
-                    if (ImGui::Selectable(("##" + cur_name).c_str(), is_selected, ImGuiSelectableFlags_None, size)) {
+                    if (!is_assignable) {
+                        ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+                        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.5f);
+                    }
+
+                    if (ImGui::Selectable(("##" + cur_name).c_str(), is_selected, ImGuiSelectableFlags_None, size) && is_assignable) {
                         if (cur_name == _u8L("default")) {
                             node->SetExtruder(_(L("default")));
                         } else {
@@ -7501,6 +7970,10 @@ void ObjectList::render_generic_columns(ObjectDataViewModelNode* node)
                             badge_pos.y + (size.y - text_size.y) / 2), ImGui::ColorConvertFloat4ToU32(text_color), cur_name.c_str());
                     }
 
+                    if (!is_assignable) {
+                        ImGui::PopStyleVar();
+                        ImGui::PopItemFlag();
+                    }
                     ImGui::PopStyleColor(5);
 
                     // Set the initial focus when opening the combo (scrolling + keyboard navigation focus)
@@ -7753,13 +8226,65 @@ static std::string bound_device_mac_for_current_printer_preset()
     return get_preset_bound_device_mac(wxGetApp().preset_bundle->printers.get_selected_preset());
 }
 
-void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
+static void ensure_printer_svg_texture(ImTextureID& texture, unsigned& cached_size, const std::string& resource,
+                                       unsigned raster_size, bool linear_filter = false)
 {
-    float  scale     = wxGetApp().plater()->get_current_canvas3D()->get_scale();
+    if (texture != nullptr && cached_size == raster_size)
+        return;
+
+    IMTexture::release_texture(texture);
+    cached_size = 0;
+    if (!IMTexture::load_from_svg_file(Slic3r::resources_dir() + resource, raster_size, raster_size, texture))
+        return;
+    cached_size = raster_size;
+    if (linear_filter) {
+        GLint previous = 0;
+        glsafe(::glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous));
+        glsafe(::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(reinterpret_cast<intptr_t>(texture))));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+        glsafe(::glBindTexture(GL_TEXTURE_2D, previous));
+    }
+}
+
+static void draw_printer_hover_border(ImDrawList* draw_list, const ImVec2& min, const ImVec2& max, float scale)
+{
+    draw_list->AddRect(min, max, IM_COL32(21, 191, 89, 255),
+        6.0f * scale, ImDrawFlags_RoundCornersAll, 1.0f * scale);
+}
+
+static std::string fit_legacy_printer_combo_text(const char* value, float scale)
+{
+    const float width = 225.0f * scale - ImGui::GetCursorPosX() - ImGui::GetStyle().ItemSpacing.x;
+    if (ImGui::CalcTextSize(value).x <= width)
+        return value;
+
+    wxString text = from_u8(value);
+    while (!text.empty()) {
+        text.RemoveLast();
+        const std::string shortened = into_u8(text) + "...";
+        if (ImGui::CalcTextSize(shortened.c_str()).x <= width)
+            return shortened;
+    }
+    return value;
+}
+
+static size_t configurable_nozzle_count(const DynamicPrintConfig &printer)
+{
+    if (!has_nozzle_type_parameters(printer) || !supports_filament_nozzle_constraints(printer))
+        return 0;
+    const size_t count = physical_nozzle_count(printer);
+    return valid_compatibility_nozzle_count(count) && count > 1 ? count : 0;
+}
+
+void ObjectList::render_printer_preset_by_ImGui(bool folded_view, bool toolbar_summary, float* nozzle_top)
+{
+    auto*  canvas    = wxGetApp().plater()->get_current_canvas3D();
+    float  scale     = canvas->get_scale();
     ImVec2 icon_size = ImVec2(22 * scale, 22 * scale);
 
     const ImVec4 transparent(0.0f, 0.0f, 0.0f, 0.0f);
     bool         is_dark = wxGetApp().dark_mode();
+    const ImGuiWrapper::ComboListStyle combo_style(scale, is_dark);
     ImGui::PushStyleColor(ImGuiCol_Header, ImGuiWrapper::COL_CREALITY);
     ImVec4 text_color = is_dark ? ImVec4(1.0, 1.0, 1.0, 1.0) : ImVec4(0.2, 0.2, 0.2, 1.0);
     ImGui::PushStyleColor(ImGuiCol_Text, text_color);
@@ -7767,23 +8292,435 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     // Check if should disable printer preset selection (for gcode/gcode.3mf mode)
     bool should_disable_combo = wxGetApp().plater()->only_gcode_mode() || wxGetApp().plater()->using_exported_file();
 
-    // Title
+    // set preset bundle device by mac
+    auto cur_frame_preset_name = wxGetApp().preset_bundle->printers.get_selected_preset_name();
+    const bool changed_preset = !cur_frame_preset_name.empty() && m_last_preset_name != cur_frame_preset_name;
+    if (changed_preset) {
+        const bool first_rendered_preset = m_last_preset_name.empty();
+        m_last_preset_name = cur_frame_preset_name;
+        m_device_list_dirty_mark = m_device_list_dirty_mark_fluidd = true;
+        // The first rendered preset is startup state, not a user preset switch.
+        // Keep changed_preset true so the device list is loaded, but do not let an
+        // unbound preset overwrite the device restored from deviceInfo.json.
+        if (!first_rendered_preset)
+            set_cur_device_by_cur_preset();
+    }
+
+    static bool                    next_loop_open = false;
+    static PrinterMachineKey       pending_machine_key;
+    static bool                    management_action_pending = false;
+    static PrinterManagementAction pending_management_action = PrinterManagementAction::ManagePrinters;
+    if (next_loop_open) {
+        next_loop_open = false;
+        wxGetApp().plater()->sidebar_printer().select_machine(pending_machine_key);
+    }
+    if (management_action_pending) {
+        const PrinterManagementAction action = pending_management_action;
+        management_action_pending = false;
+        wxGetApp().plater()->sidebar_printer().execute_printer_management(action);
+    }
+    const auto draw_printer_options = [&](const PrinterSelectorModel& selector_model) {
+        for (const PrinterSelectorSection& section : selector_model.sections) {
+            ImGui::PushID(static_cast<int>(section.origin));
+            ImGui::Selectable(section.display_name.c_str(), false, ImGuiSelectableFlags_Disabled);
+            for (const PrinterMachineItem& item : section.machines) {
+                const bool is_selected = selector_model.has_selected_machine && item.key == selector_model.selected_machine;
+                ImGui::PushID(item.key.machine_id.c_str());
+                if (ImGui::Selectable(item.display_name.c_str(), is_selected)) {
+                    next_loop_open      = true;
+                    pending_machine_key = item.key;
+                }
+
+                if (is_selected)
+                    ImGui::SetItemDefaultFocus();
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+        }
+        for (const PrinterManagementItem& item : selector_model.management_items) {
+            ImGui::PushID(static_cast<int>(item.action));
+            if (ImGui::Selectable(item.display_name.c_str())) {
+                pending_management_action = item.action;
+                management_action_pending = true;
+                ImGui::CloseCurrentPopup();
+                wxGetApp().imgui()->set_requires_extra_frame();
+            }
+            ImGui::PopID();
+        }
+    };
+
+    const bool preview = canvas->get_canvas_type() == GLCanvas3D::ECanvasType::CanvasPreview;
+    const bool prepare_toolbar = toolbar_summary && !preview;
+    const float disclosure_size = (toolbar_summary && preview ? 26.0f : panel_disclosure_icon_size) * scale;
+    const unsigned disclosure_raster_size = std::max(1u, static_cast<unsigned>(std::ceil(disclosure_size)));
+    if (m_printer_collapse_svg_dark != is_dark) {
+        m_printer_collapse_svg_size = 0;
+        m_printer_collapse_svg_dark = is_dark;
+    }
+    if (m_printer_collapse_svg_size != disclosure_raster_size)
+        ensure_printer_svg_texture(m_printer_collapse_svg_texture, m_printer_collapse_svg_size,
+            std::string("/images/") + panel_disclosure_icon(false, is_dark) + ".svg", disclosure_raster_size);
+
+    const auto draw_disclosure = [&](ImDrawList* draw, const ImVec2& button_pos, const ImVec2& button_size, bool collapsed) {
+        const ImVec2 glyph_size(disclosure_size, disclosure_size);
+        const ImVec2 glyph_pos = button_pos + (button_size - glyph_size) * 0.5f;
+        draw->AddImage(m_printer_collapse_svg_texture, glyph_pos, glyph_pos + glyph_size,
+            ImVec2(0.0f, collapsed ? 1.0f : 0.0f), ImVec2(1.0f, collapsed ? 0.0f : 1.0f));
+    };
+
+    if (folded_view || toolbar_summary) {
+        // Preview keeps the selector and options in one glass window.
+        const bool inline_options = !folded_view;
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float heading_height = GLToolbar::Group_Heading_Height * scale;
+        const float model_font_size = 14.0f * scale;
+        const float row_width = ImGui::GetContentRegionAvail().x;
+        const std::string heading = _u8L("Printer settings");
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImU32 heading_color = is_dark ? IM_COL32(255, 255, 255, 255) :
+            ImGui::ColorConvertFloat4ToU32(LightTheme::imgui(LightTheme::Role::TextSecondary));
+        const float button_side = 28.0f * scale;
+        const float gap = GLToolbar::Prepare_Gap * scale;
+        const float toolbar_height = GLToolbar::Prepare_Height * scale;
+        const float icon_side = PreparePrinterLayout::action_side * scale;
+        const ImVec2 control_size = prepare_toolbar ? ImVec2(icon_side, icon_side) : ImVec2(button_side, heading_height);
+        const float controls_y = prepare_toolbar ? (toolbar_height - icon_side) * 0.5f : 0.0f;
+        const float rightmost_x = row_width - control_size.x;
+        const float disclosure_x = prepare_toolbar ? rightmost_x : rightmost_x - control_size.x;
+        const float gear_x = prepare_toolbar ? disclosure_x - gap - icon_side : rightmost_x;
+        const float wifi_x = prepare_toolbar ? gear_x - gap - icon_side : rightmost_x;
+        const bool folded_preview = preview && folded_view;
+        const float image_side = (prepare_toolbar ? PreparePrinterLayout::image_side : 38.0f) * scale;
+        const ImVec2 image_slot(image_side, image_side);
+        const float row_padding = (toolbar_height - image_side) * 0.5f;
+        if (prepare_toolbar) {
+            ImGui::SetCursorScreenPos(start + ImVec2(0, row_padding));
+        } else {
+            if (preview && !folded_view) {
+                wxGetApp().imgui()->draw_preview_heading(heading, start + ImVec2(0, heading_height * 0.5f),
+                                                        disclosure_x - gap, heading_color);
+            } else if (!preview) {
+                ImFont* font = ImGui::GetFont();
+                const ImVec2 size = font->CalcTextSizeA(model_font_size, FLT_MAX, 0.0f, heading.c_str());
+                const float x = std::max(0.0f, (row_width - size.x) * 0.5f);
+                draw->PushClipRect(start, start + ImVec2(row_width, heading_height), true);
+                draw->AddText(font, model_font_size, start + ImVec2(x, (heading_height - size.y) * 0.5f), heading_color, heading.c_str());
+                draw->PopClipRect();
+            }
+            ImGui::Dummy(ImVec2(row_width, folded_preview ? 8.0f * scale : heading_height));
+            if (toolbar_summary)
+                ImGui::SetCursorScreenPos(start + ImVec2(0.0f, heading_height + 2.0f * scale));
+        }
+        const ImVec2 row_start = ImGui::GetCursorScreenPos();
+
+        // Preserve the printer image's aspect ratio within its square slot.
+        update_printer_model_texture();
+        auto& texture = m_png_textures->get(ObjList_Png_Texture_Wrapper::pngTexPrinterModel);
+        if (!texture->vaild())
+            texture->load_from_png_file(Slic3r::resources_dir() + "/images/printer_default.png", true, GLTexture::None, false);
+        if (texture->vaild()) {
+            // Covers have different transparent margins. Align the visible printer
+            // with the action icons inside the 28 DIP slot on the Prepare toolbar.
+            const int w = texture->get_width(), h = texture->get_height();
+            const bool fit_cover = prepare_toolbar && !m_printer_cover_bounds.IsEmpty();
+            const wxRect source = fit_cover ? m_printer_cover_bounds : wxRect(0, 0, w, h);
+            const float image_scale = (fit_cover ? icon_side : image_side) / std::max(source.width, source.height);
+            const ImVec2 image_size(source.width * image_scale, source.height * image_scale);
+            const ImVec2 image_pos = row_start + (image_slot - image_size) * 0.5f;
+            const ImVec2 uv_min(float(source.x) / w, float(source.y) / h);
+            const ImVec2 uv_max(float(source.x + source.width) / w, float(source.y + source.height) / h);
+            draw->AddImage((ImTextureID) texture->get_id(), image_pos, image_pos + image_size, uv_min, uv_max);
+        }
+
+        const PrinterSelectorModel selector = wxGetApp().plater()->sidebar_printer().printer_selector_model();
+        const PrinterMachineItem* selected = selector.selected_machine_item();
+        const std::string model_name = selected != nullptr ? selected->display_name : cur_frame_preset_name;
+        const auto icon_feedback = [&](bool hovered, bool pressed) -> ImU32 {
+            if (pressed)
+                return is_dark ? IM_COL32(0, 0, 0, 36) : IM_COL32(31, 202, 99, 26);
+            if (hovered)
+                return is_dark ? IM_COL32(255, 255, 255, 15) : IM_COL32(0, 0, 0, 10);
+            return 0;
+        };
+        const auto draw_icon_feedback = [&](const ImVec2& pos, const ImVec2& size) {
+            const ImU32 feedback = icon_feedback(ImGui::IsItemHovered(), ImGui::IsItemActive());
+            if (feedback != 0)
+                draw->AddRectFilled(pos, pos + size, feedback, 4.0f * scale);
+        };
+        m_WifiBtn = wxRect();
+        m_PrintCombo = wxRect();
+        float options_y = row_start.y;
+
+        const auto guide_rect = [&](const ImVec2& pos, const ImVec2& size) {
+            const float dpi = canvas->get_canvas_size().get_scale_factor();
+            const wxPoint screen = canvas->get_wxglcanvas()->ClientToScreen(
+                wxPoint(int(std::round(pos.x / dpi)), int(std::round(pos.y / dpi))));
+            return wxRect(wxGetApp().mainframe->ScreenToClient(screen),
+                wxSize(int(std::round(size.x / dpi)), int(std::round(size.y / dpi))));
+        };
+        const float button_y = (image_slot.y - button_side) * 0.5f;
+        const float input_height = std::max(settings_process_input_height * scale, ImGui::GetTextLineHeight() + 2.0f * scale);
+        const ImVec2 frame_inset(0.0f, prepare_toolbar ? 0.0f : std::max(0.0f, (button_side - input_height) * 0.5f));
+        const auto draw_toolbar_button = [&](ImVec2 lo, ImVec2 hi, ImU32 feedback, bool focused, bool disabled) {
+            if (prepare_toolbar) {
+                if (feedback != 0)
+                    draw->AddRectFilled(lo, hi, feedback, 4.0f * scale);
+                return;
+            }
+            lo += frame_inset;
+            hi -= frame_inset;
+            ImGuiWrapper::draw_panel_input(draw, lo, hi, scale, is_dark, focused, false, disabled);
+            if (feedback != 0) {
+                const ImVec2 inset(scale, scale);
+                draw->AddRectFilled(lo + inset, hi - inset, feedback, 3.0f * scale);
+            }
+        };
+        if (toolbar_summary) {
+            const float field_x = image_side + (prepare_toolbar ? gap : 6.0f * scale);
+            const float field_width = std::min((prepare_toolbar ? PreparePrinterLayout::field_width : 208.0f) * scale,
+                                               wifi_x - gap - field_x);
+            if (field_width >= (prepare_toolbar ? 36.0f : 52.0f) * scale) {
+                const ImVec2 lo = row_start + ImVec2(field_x, button_y);
+                const ImVec2 hi = lo + ImVec2(field_width, button_side);
+                const float edit_width = prepare_toolbar ? std::min(button_side, field_width * 0.5f) : button_side;
+                const ImVec2 edit_lo(hi.x - edit_width, lo.y);
+                const ImVec2 field_hi(edit_lo.x, hi.y);
+                if (prepare_toolbar) {
+                    m_PrintCombo = guide_rect(lo, field_hi - lo);
+                } else if (inline_options) {
+                    const float dpi = canvas->get_canvas_size().get_scale_factor();
+                    m_PrintCombo = wxRect(int(lo.x / dpi), int((hi.y + 8.0f * scale) / dpi),
+                                          int((field_hi.x - lo.x) / dpi), int((hi.y - lo.y) / dpi));
+                }
+                const ImRect field_frame(lo + frame_inset, field_hi - frame_inset);
+                const auto button_flags = should_disable_combo ? ImGuiButtonFlags_Disabled : ImGuiButtonFlags_None;
+                ImGui::PushItemFlag(ImGuiItemFlags_Disabled, should_disable_combo);
+                ImGui::SetCursorScreenPos(lo);
+                const bool open = ImGui::InvisibleButton("##toolbar_printers", field_hi - lo, button_flags);
+                const bool hovered = !should_disable_combo && ImGui::IsItemHovered();
+                const bool pressed = hovered && ImGui::IsItemActive();
+
+                ImGui::SetCursorScreenPos(edit_lo);
+                const bool edit_clicked = ImGui::InvisibleButton("##toolbar_edit_printer", hi - edit_lo, button_flags);
+                const bool edit_hovered = !should_disable_combo && ImGui::IsItemHovered();
+                const bool edit_pressed = !should_disable_combo && ImGui::IsItemActive();
+                ImGui::PopItemFlag();
+
+                if (open)
+                    ImGui::OpenPopup("##toolbar_printer_list");
+                const bool popup_open = ImGui::IsPopupOpen("##toolbar_printer_list");
+                if (prepare_toolbar) {
+                    // The selector and pencil share one input frame but keep independent hit targets.
+                    ImGuiWrapper::draw_panel_input(draw, lo, hi, scale, is_dark, popup_open, pressed || edit_pressed, should_disable_combo);
+                    if ((hovered && !pressed && !popup_open) || edit_hovered) {
+                        const ImVec2 inset(scale, scale);
+                        draw->AddRectFilled((edit_hovered ? edit_lo : lo) + inset, (edit_hovered ? hi : field_hi) - inset,
+                                            icon_feedback(true, pressed || edit_pressed), 3.0f * scale);
+                    }
+                    const ImVec2 text_pos(lo.x + gap, lo.y + (button_side - ImGui::GetTextLineHeight()) * 0.5f);
+                    const float text_end = field_hi.x - icon_side;
+                    if (should_disable_combo)
+                        ImGui::PushStyleColor(ImGuiCol_Text, is_dark ? IM_COL32(124, 135, 148, 255) : IM_COL32(145, 153, 166, 255));
+                    if (text_end > text_pos.x)
+                        ImGui::RenderTextEllipsis(draw, text_pos, ImVec2(text_end, hi.y), text_end, text_end, model_name.c_str(), nullptr, nullptr);
+                    const ImVec2 arrow(field_hi.x - icon_side * 0.5f, lo.y + button_side * 0.5f);
+                    const ImVec2 chevron[] = {arrow + ImVec2(-4, -2) * scale, arrow + ImVec2(0, 2) * scale,
+                                             arrow + ImVec2(4, -2) * scale};
+                    const ImU32 arrow_ink = should_disable_combo
+                        ? (is_dark ? IM_COL32(66, 76, 89, 255) : IM_COL32(197, 209, 220, 255))
+                        : ImGui::GetColorU32(ImGuiCol_Text);
+                    draw->AddPolyline(chevron, 3, arrow_ink, 0, scale);
+                    if (should_disable_combo)
+                        ImGui::PopStyleColor();
+                    if (hovered && !popup_open && ImGui::CalcTextSize(model_name.c_str()).x > text_end - text_pos.x)
+                        ImGui::SetTooltip("%s", model_name.c_str());
+                    draw->AddLine(edit_lo + ImVec2(0, gap), ImVec2(edit_lo.x, hi.y - gap),
+                                  is_dark ? IM_COL32(61, 71, 84, 255) : IM_COL32(214, 217, 226, 255), scale);
+                } else {
+                    ImGuiWrapper::draw_panel_selector(draw, field_frame.Min, field_frame.Max, scale, is_dark, model_name.c_str(),
+                        {hovered, pressed, popup_open, should_disable_combo});
+                    draw_toolbar_button(edit_lo, hi, icon_feedback(edit_hovered, edit_pressed), false, should_disable_combo);
+                }
+                if (!should_disable_combo && !popup_open)
+                    ImGui::RenderNavHighlight(field_frame, ImGui::GetID("##toolbar_printers"), ImGuiNavHighlightFlags_TypeThin);
+
+                if (popup_open) {
+                    const float popup_y = prepare_toolbar ? start.y + toolbar_height : field_frame.Max.y + 8.0f * scale;
+                    ImGui::SetNextWindowPos(ImVec2(field_frame.Min.x, popup_y), ImGuiCond_Appearing);
+                    ImGui::SetNextWindowSizeConstraints(ImVec2(field_hi.x - lo.x, 0.0f),
+                        ImVec2(FLT_MAX, ImGui::CalcComboListMaxHeight(13)));
+                    if (ImGuiWrapper::begin_combo_list_popup("##toolbar_printer_list")) {
+                        if (should_disable_combo)
+                            ImGui::CloseCurrentPopup();
+                        else
+                            draw_printer_options(selector);
+                        ImGui::EndPopup();
+                    }
+                }
+                // The pencil occupies 11.7 of its 20 viewBox units. Match the visible
+                // Wi-Fi/text height, keeping the full button as the hit target.
+                const float edit_side = std::max(1.0f, std::round(prepare_toolbar ? std::min(edit_width, icon_side) : 18.0f * scale));
+                // At an integral 2:1 reduction each sample averages four SVG texels.
+                ensure_printer_svg_texture(m_toolbar_printer_edit_texture, m_toolbar_printer_edit_size,
+                    "/images/prepare_printer_edit.svg", 2u * static_cast<unsigned>(edit_side), true);
+                if (m_toolbar_printer_edit_texture != nullptr) {
+                    const ImVec2 glyph_min(std::round(edit_lo.x + (edit_width - edit_side) * 0.5f),
+                                           std::round(edit_lo.y + (button_side - edit_side) * 0.5f));
+                    const ImU32 edit_color = is_dark ? IM_COL32(219, 219, 219, 255) : IM_COL32(65, 69, 80, 255);
+                    draw->AddImage(m_toolbar_printer_edit_texture, glyph_min, glyph_min + ImVec2(edit_side, edit_side),
+                                   ImVec2(0, 0), ImVec2(1, 1), edit_color);
+                }
+                if (edit_clicked)
+                    wxGetApp().plater()->sidebar_printer().edit_filament();
+            }
+        } else {
+            wxString short_name = from_u8(model_name);
+            const float label_width = std::max(1.0f, row_width - 80.0f * scale);
+            bool shortened = false;
+            while (!short_name.empty()) {
+                const std::string candidate = into_u8(short_name) + (shortened ? "..." : "");
+                if (ImGui::GetFont()->CalcTextSizeA(model_font_size, FLT_MAX, 0.0f, candidate.c_str()).x <= label_width)
+                    break;
+                short_name.RemoveLast();
+                shortened = true;
+            }
+            const std::string label = into_u8(short_name) + (shortened ? "..." : "");
+            const ImVec2 label_min = row_start + ImVec2(48.0f * scale, 0.0f);
+            const ImVec2 label_max = label_min + ImVec2(label_width, image_slot.y);
+            draw->PushClipRect(label_min, label_max, true);
+            draw->AddText(ImGui::GetFont(), model_font_size,
+                label_min + ImVec2(0.0f, (image_slot.y - model_font_size) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+            draw->PopClipRect();
+        }
+
+        if (toolbar_summary) {
+            const ImVec2 wifi_min = prepare_toolbar ? start + ImVec2(wifi_x, controls_y) : row_start + ImVec2(wifi_x, button_y);
+            const ImVec2 wifi_size(control_size.x, control_size.x);
+            const ImVec2 wifi_max = wifi_min + wifi_size;
+            options_y = prepare_toolbar ? start.y + toolbar_height : wifi_max.y + 8.0f * scale;
+            // The bed selector occupies the same first row when there is no nozzle group.
+            if (nozzle_top)
+                *nozzle_top = options_y;
+            ImGui::SetCursorScreenPos(wifi_min);
+            const bool wifi_clicked = ImGui::InvisibleButton("##toolbar_connect_device", wifi_size);
+            const bool wifi_hovered = ImGui::IsItemHovered();
+            const bool wifi_pressed = ImGui::IsItemActive();
+
+            if (wxGetApp().preset_bundle->is_cx_vendor())
+                update_printer_device_list_data("Creality", changed_preset);
+            else
+                update_other_printer_device_list_data(changed_preset);
+
+            const DM::Device& device = DM::DataCenter::Ins().get_current_device_data();
+            const bool has_device = device.valid && !device.address.empty();
+            if (wifi_clicked) {
+                ADD_TEST_RESPONE("WIFI", "ENTRY", 0, "");
+                ImGui::OpenPopup("##DeviceList");
+            } else if (m_device_list_popup_open_request && !has_device) {
+                ImGui::OpenPopup("##DeviceList");
+            }
+            m_device_list_popup_open_request = false;
+
+            const bool wifi_open = ImGui::IsPopupOpen("##DeviceList");
+            const ImU32 wifi_feedback = icon_feedback(wifi_hovered || (prepare_toolbar && wifi_open), wifi_pressed);
+            draw_toolbar_button(wifi_min, wifi_max, wifi_feedback, wifi_open, false);
+
+            // Match the Prepare panel's disclosure chevrons. The dark Wi-Fi bitmap is a white mask.
+            const ImU32 action_color = is_dark ? IM_COL32(178, 186, 198, 255) : IM_COL32(51, 51, 51, 255);
+            const bool show_bound_icon = has_device && !m_device_list_data.datas.empty();
+            const bool use_white_wifi = prepare_toolbar || is_dark;
+            const auto wifi_icon = show_bound_icon ? ObjList_Png_Texture_Wrapper::pngTexOnlineDevice :
+                (use_white_wifi ? ObjList_Png_Texture_Wrapper::pngTexOnlineDeviceDarkGray : ObjList_Png_Texture_Wrapper::pngTexOnlineDeviceGray);
+            const char* wifi_resource = show_bound_icon ? "/images/wifi.png" : (use_white_wifi ? "/images/wifi_dark_gray.png" : "/images/wifi_gray.png");
+            auto& wifi_texture = m_png_textures->get(wifi_icon);
+            if (!wifi_texture->vaild())
+                wifi_texture->load_from_png_file(Slic3r::resources_dir() + wifi_resource, true, GLTexture::None, false);
+            if (wifi_texture->vaild()) {
+                const ImVec2 glyph_size(icon_side, icon_side);
+                const ImVec2 glyph_min = wifi_min + (wifi_size - glyph_size) * 0.5f;
+                draw->AddImage((ImTextureID)wifi_texture->get_id(), glyph_min, glyph_min + glyph_size,
+                               ImVec2(0, 0), ImVec2(1, 1), prepare_toolbar && !show_bound_icon ? action_color : IM_COL32_WHITE);
+            }
+            if (wifi_hovered && !wifi_open) {
+                const auto current = std::find_if(m_device_list_data.datas.begin(), m_device_list_data.datas.end(),
+                    [](const auto& item) { return item.second.isCurrent; });
+                const std::string tooltip = current == m_device_list_data.datas.end() ? _u8L("Click to bind the device") :
+                    (current->second.name.empty() ? current->second.address : current->second.name);
+                ImGui::SetTooltip("%s", tooltip.c_str());
+            }
+            m_WifiBtn = guide_rect(wifi_min, wifi_size);
+            render_device_list_popup(ImVec2(wifi_min.x, prepare_toolbar ? options_y : wifi_max.y), scale, is_dark);
+
+            const ImVec2 gear_min = start + ImVec2(gear_x, controls_y);
+            ImGui::SetCursorScreenPos(gear_min);
+            const bool gear_clicked = ImGui::InvisibleButton("##toolbar_manage_printers", control_size);
+            draw_icon_feedback(gear_min, control_size);
+            if (prepare_toolbar && ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", heading.c_str());
+
+            ensure_printer_svg_texture(m_toolbar_printer_settings_texture, m_toolbar_printer_settings_size,
+                "/images/prepare_printer_settings.svg",
+                std::max(1u, static_cast<unsigned>(std::ceil(icon_side))));
+            if (m_toolbar_printer_settings_texture != nullptr) {
+                const ImVec2 glyph_size(icon_side, icon_side);
+                const ImVec2 glyph_min = gear_min + (control_size - glyph_size) * 0.5f;
+                draw->AddImage(m_toolbar_printer_settings_texture, glyph_min, glyph_min + glyph_size,
+                    ImVec2(0, 0), ImVec2(1, 1), prepare_toolbar ? action_color : heading_color);
+            }
+            if (prepare_toolbar) {
+                const float divider_x = ImGui::GetWindowPos().x + ImGui::GetWindowWidth();
+                const float divider_width = prepare_separator_line_width(scale);
+                const ImU32 divider_color = is_dark ? IM_COL32(61, 71, 84, 128) : IM_COL32(214, 217, 226, 128);
+                ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(divider_x, wifi_min.y),
+                    ImVec2(divider_x + divider_width, wifi_max.y), divider_color);
+            }
+
+            if (gear_clicked)
+                wxGetApp().run_wizard(ConfigWizard::RR_USER, ConfigWizard::SP_PRINTERS);
+        }
+        const ImVec2 expand_pos = toolbar_summary ? start + ImVec2(disclosure_x, controls_y) :
+            row_start + ImVec2(row_width - 26.0f * scale, 0);
+        ImGui::SetCursorScreenPos(expand_pos);
+        const ImVec2 expand_size = toolbar_summary ? control_size : ImVec2(26, 38) * scale;
+        const bool expand = ImGui::InvisibleButton("##expand_printer_settings", expand_size);
+        const ImVec2 button_min = ImGui::GetItemRectMin();
+        draw_icon_feedback(button_min, expand_size);
+        if (m_printer_collapse_svg_texture != nullptr)
+            draw_disclosure(draw, button_min, expand_size, m_left_panel_fold);
+        if (expand) {
+            m_left_panel_fold = !m_left_panel_fold;
+            canvas->set_as_dirty();
+            canvas->request_extra_frames(3);
+            wxGetApp().imgui()->set_requires_extra_frame();
+        }
+        if (inline_options) {
+            ImGui::PopStyleColor(2);
+            ImGui::SetCursorScreenPos(ImVec2(row_start.x, options_y));
+            render_printer_options_by_ImGui(true);
+            return;
+        }
+        ImGui::SetCursorScreenPos(row_start + ImVec2(0.0f, image_side));
+        ImGui::Dummy(ImVec2(row_width, prepare_toolbar ? row_padding : (folded_preview ? 8.0f : 10.0f) * scale));
+        ImGui::PopStyleColor(2);
+        return;
+    }
+
+    // The expanded panel retains all original printer controls.
     float row_start_y = ImGui::GetCursorPosY();
     ImGui::AlignTextToFramePadding();
-    // ImGuiWrapper::title(_u8L("Printer"));
     ImGui::SetWindowFontScale(1.2f);
-    ImGuiWrapper& imgui = *wxGetApp().imgui();
-    imgui.title(_u8L("Printer"), true);
+    wxGetApp().imgui()->title(_u8L("Printer"), true);
     ImGui::SetWindowFontScale(1.0f);
 
     ImVec2 collapse_size = ImVec2(24.0f * scale, 24.0f * scale);
     float  buttons_width = icon_size.x + collapse_size.x + ImGui::GetStyle().ItemSpacing.x;
-    float  right_edge    = folded_view ? (300.0f * scale - ImGui::GetStyle().WindowPadding.x) : ImGui::GetWindowContentRegionMax().x;
+    float  right_edge    = ImGui::GetWindowContentRegionMax().x;
+    const float header_height = ImGui::GetFrameHeight();
 
     ImGui::SameLine();
 
-    float setting_y  = row_start_y + (ImGui::GetFrameHeight() - icon_size.y) * 0.5f;
-    float collapse_y = row_start_y + (ImGui::GetFrameHeight() - collapse_size.y) * 0.5f;
+    float setting_y  = row_start_y + (header_height - icon_size.y) * 0.5f;
+    float collapse_y = row_start_y + (header_height - collapse_size.y) * 0.5f;
 
     ImGui::SetCursorPos(ImVec2(right_edge - buttons_width, setting_y));
 
@@ -7794,33 +8731,16 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     ImTextureID normal_id = m_texture.get_texture_id();
     const ImU32 icon_tint = is_dark ? IM_COL32(214, 214, 220, 255) : IM_COL32(51, 51, 51, 255);
 
-    auto ensure_svg_texture = [](ImTextureID& texture, unsigned& cached_size, const std::string& resource, unsigned raster_size) {
-        if (texture != nullptr && cached_size == raster_size)
-            return;
-
-        IMTexture::release_texture(texture);
-        cached_size = 0;
-        if (IMTexture::load_from_svg_file(Slic3r::resources_dir() + resource, raster_size, raster_size, texture))
-            cached_size = raster_size;
-    };
 
     const float setting_glyph_size = 18.0f * scale;
-    const float collapse_canvas_size = 22.0f * scale;
     const unsigned setting_raster_size = std::max(1u, static_cast<unsigned>(std::ceil(setting_glyph_size)));
-    const unsigned collapse_raster_size = std::max(1u, static_cast<unsigned>(std::ceil(collapse_canvas_size)));
-    ensure_svg_texture(m_printer_setting_svg_texture, m_printer_setting_svg_size, "/images/setting_dark_default.svg", setting_raster_size);
-    ensure_svg_texture(m_printer_collapse_svg_texture, m_printer_collapse_svg_size, "/images/fold_dark_default.svg", collapse_raster_size);
+    ensure_printer_svg_texture(m_printer_setting_svg_texture, m_printer_setting_svg_size, "/images/setting_dark_default.svg", setting_raster_size);
 
     ImDrawList* header_draw_list = ImGui::GetWindowDrawList();
-    auto draw_hover_border = [scale](ImDrawList* draw_list, const ImVec2& min, const ImVec2& max) {
-        draw_list->AddRect(min, max, IM_COL32(21, 191, 89, 255),
-            6.0f * scale, ImDrawFlags_RoundCornersAll, 1.0f * scale);
-    };
-
+    const ImVec2 setting_btn_pos = ImGui::GetCursorScreenPos();
     ImGui::PushID(ObjList_Texture::IM_TEXTURE_NAME::texSetting);
     bool setting_pressed = false;
     bool setting_hovered = false;
-    const ImVec2 setting_btn_pos = ImGui::GetCursorScreenPos();
     if (m_printer_setting_svg_texture != nullptr) {
         setting_pressed = ImGui::InvisibleButton("##printer_setting_svg", icon_size);
         setting_hovered = ImGui::IsItemHovered();
@@ -7838,7 +8758,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
 
     if (setting_hovered) {
         const ImVec2 setting_btn_max(setting_btn_pos.x + icon_size.x, setting_btn_pos.y + icon_size.y);
-        draw_hover_border(header_draw_list, setting_btn_pos, setting_btn_max);
+        draw_printer_hover_border(header_draw_list, setting_btn_pos, setting_btn_max, scale);
     }
 
     if (setting_pressed)
@@ -7846,23 +8766,16 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     ImGui::PopID();
 
     ImGui::SameLine();
+    ImGui::SetCursorPosY(collapse_y);
 
     // collapse button
     ImGui::PushID(ObjList_Texture::IM_TEXTURE_NAME::texCollapse);
-    ImGui::SetCursorPosY(collapse_y);
     ImVec2 btn_pos = ImGui::GetCursorScreenPos();
     ImVec2 btn_size = collapse_size;
     bool pressed = ImGui::InvisibleButton("##collapse_btn_rotated", btn_size);
     const bool hovered = ImGui::IsItemHovered();
     if (m_printer_collapse_svg_texture != nullptr) {
-        const float canvas_inset = (btn_size.x - collapse_canvas_size) * 0.5f;
-        const ImVec2 canvas_min = btn_pos + ImVec2(canvas_inset, canvas_inset);
-        const ImVec2 canvas_max = canvas_min + ImVec2(collapse_canvas_size, collapse_canvas_size);
-        const float uv_top = folded_view ? 1.0f : 0.0f;
-        const float uv_bottom = folded_view ? 0.0f : 1.0f;
-        const ImU32 arrow_tint = is_dark ? IM_COL32_WHITE : IM_COL32(65, 65, 65, 255);
-        header_draw_list->AddImage(m_printer_collapse_svg_texture, canvas_min, canvas_max,
-            ImVec2(0.0f, uv_top), ImVec2(1.0f, uv_bottom), arrow_tint);
+        draw_disclosure(header_draw_list, btn_pos, btn_size, false);
     } else if (m_texture.valid()) {
         ImVec2 uv0 = m_texture.get_texture_uv0(ObjList_Texture::IM_TEXTURE_NAME::texCollapse, false);
         ImVec2 uv1 = m_texture.get_texture_uv1(ObjList_Texture::IM_TEXTURE_NAME::texCollapse, false);
@@ -7877,7 +8790,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     }
     if (hovered) {
         const ImVec2 btn_max(btn_pos.x + btn_size.x, btn_pos.y + btn_size.y);
-        draw_hover_border(header_draw_list, btn_pos, btn_max);
+        draw_printer_hover_border(header_draw_list, btn_pos, btn_max, scale);
     }
     if (pressed) {
         m_left_panel_fold = !folded_view;
@@ -7891,11 +8804,6 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     }
     ImGui::PopID();
 
-    if (folded_view) {
-        ImGui::PopStyleColor(2);
-        return;
-    }
-
     const float device_name_max_right = 300.0f * scale;
     //render_current_device_name(device_name_max_right);
 
@@ -7904,13 +8812,14 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     /**************************************************************************************/
     // is Creality vendor
     bool isCrealityVendor = wxGetApp().preset_bundle->is_cx_vendor();
-    //ImVec2 wifi_icon_size = isCrealityVendor ? icon_size : ImVec2{0, 0};
-    ImVec2 wifi_icon_size = icon_size ;
+    const float wifi_icon_width = icon_size.x;
 
 
     // printer model img
     update_printer_model_texture();
     auto& printerTextures = m_png_textures->get(ObjList_Png_Texture_Wrapper::pngTexPrinterModel);
+    if (!printerTextures->vaild())
+        printerTextures->load_from_png_file(Slic3r::resources_dir() + "/images/printer_default.png", true, GLTexture::None, false);
     ImVec2 modelIconSize   = {24 * scale, 32 * scale};
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, 0});
     if (printerTextures->vaild())
@@ -7945,11 +8854,11 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     float  rounding            = 4.0f * scale;
     float  item_height         = 22.0f * scale;
     float  pading              = 2.0f * scale;
-    float  printer_combo_width = (250.0f * scale - modelIconSize[0] - wifi_icon_size[0]);
+    float  printer_combo_width = (250.0f * scale - modelIconSize[0] - wifi_icon_width);
 
     window->DC.CursorPos += {0, modelIconSize[1] / 2 - (item_height + pading * 2.0f) / 2};
     ImVec2 p_min = window->DC.CursorPos; 
-    ImVec2 p_max = ImVec2(p_min.x + (280 * scale - modelIconSize[0] - wifi_icon_size[0]), p_min.y + item_height + pading * 2.0f);
+    ImVec2 p_max = ImVec2(p_min.x + (280 * scale - modelIconSize[0] - wifi_icon_width), p_min.y + item_height + pading * 2.0f);
     // ImGui::RenderFrameBorder(p_min, p_max, rounding);
 
     window->DrawList->AddLine(ImVec2(p_min.x + printer_combo_width + 1, p_min.y), ImVec2(p_min.x + printer_combo_width + 1, p_max.y - 1.0),
@@ -7964,32 +8873,6 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     ImGui::PushItemWidth(printer_combo_width);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, transparent);
     ImGui::PushStyleColor(ImGuiCol_Header, ImGuiWrapper::COL_CREALITY);
-
-    static bool                    next_loop_open = false;
-    static PrinterMachineKey       pending_machine_key;
-    static bool                    management_action_pending = false;
-    static PrinterManagementAction pending_management_action = PrinterManagementAction::ManagePrinters;
-    if (next_loop_open) {
-        next_loop_open = false;
-        bar.select_machine(pending_machine_key);
-    }
-    if (management_action_pending) {
-        const PrinterManagementAction action = pending_management_action;
-        management_action_pending = false;
-        bar.execute_printer_management(action);
-    }
-    // set preset bundle device by mac
-    auto cur_frame_preset_name = wxGetApp().preset_bundle->printers.get_selected_preset_name();
-    const bool changed_preset = !cur_frame_preset_name.empty() && m_last_preset_name != cur_frame_preset_name;
-    if (changed_preset) {
-        const bool first_rendered_preset = m_last_preset_name.empty();
-        m_last_preset_name = cur_frame_preset_name;
-        // The first rendered preset is startup state, not a user preset switch.
-        // Keep changed_preset true so the device list is loaded, but do not let an
-        // unbound preset overwrite the device restored from deviceInfo.json.
-        if (!first_rendered_preset)
-            set_cur_device_by_cur_preset();
-    }
 
     bool selected_match = false;
 
@@ -8018,31 +8901,6 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
         ImGui::PushStyleColor(ImGuiCol_Text, ImGuiWrapper::COL_CREALITY);
     }
 
-    auto remake_text_to_fit_size = [scale](const std::string& input_text) {
-        const float device_label_max_right   = 225.0f * scale;
-        const float device_label_max_width   = device_label_max_right - ImGui::GetCursorPosX() - ImGui::GetStyle().ItemSpacing.x;
-        const float origin_device_name_width = ImGui::CalcTextSize(input_text.c_str()).x;
-
-        if (origin_device_name_width <= device_label_max_width) {
-            return input_text;
-        } else {
-            const char* ellipsis       = "...";
-            const float ellipsis_width = ImGui::CalcTextSize(ellipsis).x;
-            wxString wxText = from_u8(input_text);
-            size_t      name_length    = wxText.length();
-
-            for (size_t i = name_length - 1; i >= 0; i--) {
-                wxText.erase(wxText.end() - 1);
-                wxString name_with_ellipsis = wxText + ellipsis;
-                const float sub_width          = ImGui::CalcTextSize(name_with_ellipsis.ToUTF8().data()).x;
-                if (sub_width <= device_label_max_width) {
-                    return std::string(name_with_ellipsis.ToUTF8().data());
-                }
-            }
-        }
-        return input_text;
-    };
-
     auto   p  = ImGui::GetCursorScreenPos(); // ImGui::GetCursorPos();
     #ifdef __APPLE__
     p = ImVec2(p.x/scale,p.y/scale);
@@ -8058,7 +8916,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     // For older ImGui versions, we skip the combo rendering entirely but still show the preview text
     bool click = false;
     if (!should_disable_combo) {
-        click = ImGui::CPBBLBeginCombo("##combo_printer", remake_text_to_fit_size(combo_preview_value).c_str(),
+        click = ImGui::CPBBLBeginCombo("##combo_printer", fit_legacy_printer_combo_text(combo_preview_value, scale).c_str(),
                                             ImGuiComboFlags_HeightLargest, 225.0f * scale, 30.0f * scale);
     } else {
         // Show disabled preview text (gray color)
@@ -8070,7 +8928,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
         // Add left padding to align with the combo box text (accounting for the dropdown arrow area)
         float current_x = ImGui::GetCursorPosX();
         ImGui::SetCursorPosX(current_x + 8.0f * scale);
-        ImGui::TextUnformatted(remake_text_to_fit_size(combo_preview_value).c_str());
+        ImGui::TextUnformatted(fit_legacy_printer_combo_text(combo_preview_value, scale).c_str());
         ImGui::SetCursorPosY(current_y + 30.0f * scale);
         ImGui::PopStyleColor();
     }
@@ -8079,58 +8937,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
     }
     m_PrintCombo = rect;
     if (click) {
-        const auto draw_printer_option = [scale, transparent](const char* label, bool is_selected) {
-            const ImVec4 option_hover_background = is_selected ? ImGuiWrapper::COL_CREALITY : transparent;
-            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, option_hover_background);
-            ImGui::PushStyleColor(ImGuiCol_HeaderActive, option_hover_background);
-            const bool pressed = ImGui::CPSelectable(label, is_selected);
-            if (ImGui::IsItemHovered() && !is_selected) {
-                ImVec2 hover_min = ImGui::GetItemRectMin();
-                ImVec2 hover_max = ImGui::GetItemRectMax();
-                const float horizontal_inset = std::max(1.0f, scale) * 0.3f;
-                const float vertical_inset = std::max(1.0f, scale);
-                hover_min.x += horizontal_inset;
-                hover_max.x -= horizontal_inset;
-                hover_min.y += vertical_inset;
-                hover_max.y -= vertical_inset;
-                ImDrawList* hover_draw_list = ImGui::GetWindowDrawList();
-                hover_draw_list->PushClipRect(ImGui::GetWindowPos(), ImGui::GetWindowPos() + ImGui::GetWindowSize(), false);
-                hover_draw_list->AddRect(hover_min, hover_max,
-                                         ImGui::GetColorU32(ImGuiWrapper::COL_CREALITY), 0.0f,
-                                         ImDrawFlags_RoundCornersAll, std::max(1.0f, scale));
-                hover_draw_list->PopClipRect();
-            }
-            ImGui::PopStyleColor(2);
-            return pressed;
-        };
-
-        for (const PrinterSelectorSection& section : selector_model.sections) {
-            ImGui::PushID(static_cast<int>(section.origin));
-            ImGui::CPSelectable(section.display_name.c_str(), false, ImGuiSelectableFlags_Disabled);
-            for (const PrinterMachineItem& item : section.machines) {
-                const bool is_selected = selector_model.has_selected_machine && item.key == selector_model.selected_machine;
-                ImGui::PushID(item.key.machine_id.c_str());
-                if (draw_printer_option(item.display_name.c_str(), is_selected)) {
-                    next_loop_open      = true;
-                    pending_machine_key = item.key;
-                }
-
-                if (is_selected)
-                    ImGui::SetItemDefaultFocus();
-                ImGui::PopID();
-            }
-            ImGui::PopID();
-        }
-        for (const PrinterManagementItem& item : selector_model.management_items) {
-            ImGui::PushID(static_cast<int>(item.action));
-            if (draw_printer_option(item.display_name.c_str(), false)) {
-                pending_management_action = item.action;
-                management_action_pending = true;
-                ImGui::CloseCurrentPopup();
-                wxGetApp().imgui()->set_requires_extra_frame();
-            }
-            ImGui::PopID();
-        }
+        draw_printer_options(selector_model);
         ImGui::EndCombo();
     }
 
@@ -8139,7 +8946,6 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
 
     {
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", combo_preview_value);
             ImGui::PushStyleColor(ImGuiCol_Border, ImGuiWrapper::COL_CREALITY);
         } else {
             ImGui::PushStyleColor(ImGuiCol_Border, border_color);
@@ -8187,7 +8993,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
                                    !(params_dlg != nullptr && params_dlg->IsShown());
 
     if (edit_hover_active) {
-        draw_hover_border(header_draw_list, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        draw_printer_hover_border(header_draw_list, ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), scale);
     }
 
     if (edit_pressed) {
@@ -8278,7 +9084,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
         }
         ImGui::PopStyleVar(1);
         if (wifi_hovered) {
-            draw_hover_border(header_draw_list, wifi_btn_min, wifi_btn_max);
+            draw_printer_hover_border(header_draw_list, wifi_btn_min, wifi_btn_max, scale);
         }
         const auto current_item = std::find_if(
             m_device_list_data.datas.begin(), m_device_list_data.datas.end(),
@@ -8294,25 +9100,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
             }
         }
         
-        // draw device list popup
-        ImVec2 popupSize{(336 + 15) * scale, 360 * scale};
-        ImGui::SetNextWindowPos({p_max.x, window->DC.CursorPos.y - 5 * scale});
-        if (m_device_list_data.datas.empty())
-            ImGui::SetNextWindowSize({popupSize.x, 80 * scale});
-        else
-            ImGui::SetNextWindowSize(popupSize);
-
-        ImVec4 dark_sep_color(80 / 255.0, 80 / 255.0, 82 / 255.0, 1.0);
-        ImVec4 light_sep_color(214.0 / 255, 214.0 / 255, 220.0 / 255, 1.0f);
-        ImGui::PushStyleColor(ImGuiCol_Separator, is_dark ? dark_sep_color : light_sep_color);
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, is_dark ? ImVec4{0.1922f, 0.1922f, 0.1922f, 1.0f} : ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 6 * scale);
-        if (m_device_list_popup_opened = ImGui::BeginPopup(deviceListID)) {
-            draw_device_list_popup();
-            ImGui::EndPopup();
-        }
-        ImGui::PopStyleColor(2);
-        ImGui::PopStyleVar(1);
+        render_device_list_popup(ImVec2(p_max.x, window->DC.CursorPos.y - 5.0f * scale), scale, is_dark);
 
         window->DC.CursorPos.y = originCursorY;
         ImGui::Dummy(ImVec2{0, p_max.y - p_min.y});
@@ -8333,18 +9121,76 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
 
     ImGui::Dummy(ImVec2(0, 0));
 
-    ImVec2 t_pos         = window->DC.CursorPos;
-    window->DC.CursorPos = window->DC.CursorPos + ImVec2(0.0f, pading);
+    ImGui::PopStyleColor(2);
+    render_printer_options_by_ImGui(false);
+}
 
-    /**************************************************************************************/
+void ObjectList::render_printer_options_by_ImGui(bool attached)
+{
+    const float scale = wxGetApp().plater()->get_current_canvas3D()->get_scale();
+    const bool is_dark = wxGetApp().dark_mode();
+    const ImGuiWrapper::ComboListStyle combo_style(scale, is_dark);
+    const bool should_disable_combo = wxGetApp().plater()->only_gcode_mode() || wxGetApp().plater()->using_exported_file();
+    SidebarPrinter& bar = wxGetApp().plater()->sidebar_printer();
+    const ImVec4 transparent;
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float rounding = 4.0f * scale;
+    const float item_height = 22.0f * scale;
+    const float padding = 2.0f * scale;
+    const ImVec4 border_color(110.0f / 255.0f, 110.0f / 255.0f, 114.0f / 255.0f, 1.0f);
+    const ImVec4 text_color = is_dark ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : ImVec4(0.2f, 0.2f, 0.2f, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_Header, ImGuiWrapper::COL_CREALITY);
+    ImGui::PushStyleColor(ImGuiCol_Text, text_color);
+
+    // Type-based printers show the nozzle group above the bed selector.
+    const bool type_nozzle_controls = render_type_nozzle_controls(scale, is_dark);
+    if (type_nozzle_controls)
+        ImGui::SetCursorPosY(ImGui::GetItemRectMax().y - ImGui::GetWindowPos().y + ImGui::GetScrollY() + 8.0f * scale);
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    const ImVec2 t_pos = window->DC.CursorPos;
+    if (!attached)
+        window->DC.CursorPos.y += padding;
+
+    const std::string bed_label = _u8L("Bed type");
+    const std::string nozzle_label_text = _u8L("Nozzle diameter");
+    const float content_width = ImGui::GetContentRegionAvail().x;
+    const float combo_height = std::max(26.0f * scale, ImGui::GetTextLineHeight() + 2.0f * scale);
+    const float label_width = std::min(
+        std::max({ImGui::CalcTextSize(bed_label.c_str()).x + 10.0f * scale,
+                  ImGui::CalcTextSize(nozzle_label_text.c_str()).x + 10.0f * scale, content_width * 0.40f}),
+        content_width * 0.52f);
+    const auto draw_field_label = [&](const std::string& label) {
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const float text_end = pos.x + label_width - 6.0f * scale;
+        const bool clipped = ImGui::CalcTextSize(label.c_str()).x > text_end - pos.x;
+        ImGui::PushStyleColor(ImGuiCol_Text, is_dark ? IM_COL32(183, 191, 201, 255) :
+            ImGui::ColorConvertFloat4ToU32(LightTheme::imgui(LightTheme::Role::TextSecondary)));
+        ImGui::RenderTextEllipsis(window->DrawList,
+            pos + ImVec2(0.0f, (combo_height - ImGui::GetTextLineHeight()) * 0.5f),
+            ImVec2(text_end, pos.y + combo_height), text_end, text_end, label.c_str(), nullptr, nullptr);
+        ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(label_width, combo_height));
+        if (clipped && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", label.c_str());
+        ImGui::SameLine(0.0f, 0.0f);
+    };
+
+    const auto begin_attached_combo = [&](const char* id, const char* preview, float width, bool enabled) {
+        return ImGuiWrapper::begin_panel_combo(id, preview, width, scale, is_dark, enabled, ImGuiComboFlags_HeightLargest);
+    };
 
     std::vector<std::string> bed_types = bar.texts_of_bed_type_list();
     if (!bed_types.empty()) {
         // Bed type
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text(_u8L("Bed type").c_str());
-        ImGui::SameLine();
-        float bed_type_combo_width = 280 * scale - ImGui::GetItemRectSize().x - style.FramePadding.x * 2;
+        if (attached) {
+            draw_field_label(bed_label);
+        } else {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(bed_label.c_str());
+            ImGui::SameLine();
+        }
+        const float bed_type_combo_width = attached ? content_width - label_width :
+            280.0f * scale - ImGui::GetItemRectSize().x - style.FramePadding.x * 2.0f;
         {
             ImGui::PushItemWidth(bed_type_combo_width);
             ImGui::PushStyleColor(ImGuiCol_FrameBg, transparent);
@@ -8354,8 +9200,6 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
             // Pass in the preview value visible before opening the combo (it could technically be different contents or not pulled
             // from items[])
             const char* combo_preview_value = "";
-            void*       original_data_ptr   = bed_types.data();     // 记录原始数据指针
-            size_t      original_capacity   = bed_types.capacity(); // 记录原始容量
             if (0 <= bed_type_selected_idx && bed_type_selected_idx < bed_types.size()) {
                 combo_preview_value = bed_types[bed_type_selected_idx].c_str();
             } else {
@@ -8368,40 +9212,22 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
             }
 
             bool bed_type_enabled = bar.get_bed_type_enable_status();
-            if (!bed_type_enabled) {
+            if (!attached && !bed_type_enabled) {
                 ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4, 0.4, 0.4, 1.0));
             }
 
-            if (ImGui::BBLBeginCombo("##combo_bed_type", remake_text_to_fit_size(combo_preview_value).c_str(),
-                                     ImGuiComboFlags_HeightLargest, 200.0f * scale, 30.0f * scale)) {
+            const bool bed_open = attached
+                ? begin_attached_combo("##combo_bed_type", combo_preview_value, bed_type_combo_width, bed_type_enabled)
+                : ImGui::BBLBeginCombo("##combo_bed_type", fit_legacy_printer_combo_text(combo_preview_value, scale).c_str(),
+                                     ImGuiComboFlags_HeightLargest, 200.0f * scale, 30.0f * scale);
+            if (bed_open) {
                 for (int n = 0; n < bed_types.size(); n++) {
                     const bool is_selected = (bed_type_selected_idx == n);
-                    const ImVec4 option_hover_background = is_selected ? ImGuiWrapper::COL_CREALITY : transparent;
-                    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, option_hover_background);
-                    ImGui::PushStyleColor(ImGuiCol_HeaderActive, option_hover_background);
                     if (ImGui::Selectable(bed_types[n].c_str(), is_selected)) {
                         BOOST_LOG_TRIVIAL(warning) << "n=" << n << "; bed_types=" << bed_types[n].c_str();
                         bar.select_bed_type(n);
                     }
-                    if (ImGui::IsItemHovered() && !is_selected) {
-                        ImVec2 hover_min = ImGui::GetItemRectMin();
-                        ImVec2 hover_max = ImGui::GetItemRectMax();
-                        const float horizontal_inset = std::max(1.0f, scale) * 0.3f;
-                        const float vertical_inset = std::max(1.0f, scale);
-                        hover_min.x += horizontal_inset;
-                        hover_max.x -= horizontal_inset;
-                        hover_min.y += vertical_inset;
-                        hover_max.y -= vertical_inset;
-                        ImDrawList* hover_draw_list = ImGui::GetWindowDrawList();
-                        hover_draw_list->PushClipRect(ImGui::GetWindowPos(), ImGui::GetWindowPos() + ImGui::GetWindowSize(), false);
-                        hover_draw_list->AddRect(hover_min, hover_max,
-                                                 ImGui::GetColorU32(ImGuiWrapper::COL_CREALITY), 0.0f,
-                                                 ImDrawFlags_RoundCornersAll, std::max(1.0f, scale));
-                        hover_draw_list->PopClipRect();
-                    }
-                    ImGui::PopStyleColor(2);
-
                     // Set the initial focus when opening the combo (scrolling + keyboard navigation focus)
                     if (is_selected)
                         ImGui::SetItemDefaultFocus();
@@ -8409,7 +9235,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
 
                 ImGui::EndCombo();
             }
-            if (!bed_type_enabled) {
+            if (!attached && !bed_type_enabled) {
                 ImGui::PopStyleColor();
                 ImGui::PopItemFlag();
             }
@@ -8417,48 +9243,26 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
             ImGui::PopStyleColor(2);
             ImGui::PopItemWidth();
 
-            ImVec2 min  = ImGui::GetItemRectMin();
-            ImVec2 size = ImGui::GetItemRectSize();
-            // render border
-            if (ImGui::IsItemHovered()) {
-                if (bed_types.data() != original_data_ptr || bed_types.capacity() != original_capacity) {
-                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__
-                                             << " [BED_TYPE_DEBUG] Container reallocated! Original data=" << original_data_ptr
-                                             << ", Current data=" << bed_types.data() << ", Original capacity=" << original_capacity
-                                             << ", Current capacity=" << bed_types.capacity();
-                    boost::log::core::get()->flush();
-                }
-                const char* current_ptr = "";
-                if (0 <= bed_type_selected_idx && bed_type_selected_idx < bed_types.size()) {
-                    current_ptr = bed_types[bed_type_selected_idx].c_str();
-                }
+            if (!attached) {
+                const ImVec2 min = ImGui::GetItemRectMin();
+                const bool hovered = ImGui::IsItemHovered();
+                if (hovered)
+                    ImGui::SetTooltip("%s", combo_preview_value);
 
-                if (combo_preview_value != current_ptr) {
-                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__
-                                             << " [BED_TYPE_DEBUG] Pointer mismatch detected! Original=" << (void*) combo_preview_value
-                                             << ";Current=" << (void*) current_ptr;
-                    boost::log::core::get()->flush();
-                }
-                if (!combo_preview_value) {
-                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " combo_preview_value is null!!!" ;
-                    boost::log::core::get()->flush();
-                }
-
-                ImGui::SetTooltip("%s", combo_preview_value);
-                ImGui::PushStyleColor(ImGuiCol_Border, ImGuiWrapper::COL_CREALITY);
-            } else {
-                ImGui::PushStyleColor(ImGuiCol_Border, border_color);
+                ImGui::PushStyleColor(ImGuiCol_Border, hovered ? ImGuiWrapper::COL_CREALITY : border_color);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+                const ImVec2 frame_min(min.x - 1.0f, t_pos.y);
+                const ImVec2 frame_max = frame_min + ImVec2(bed_type_combo_width + 2.0f, item_height + padding * 2.0f);
+                ImGui::RenderFrameBorder(frame_min, frame_max, rounding);
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
             }
-
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0);
-
-            ImVec2 p_min = ImVec2(min.x - 1, t_pos.y);
-            ImVec2 p_max = ImVec2(p_min.x + bed_type_combo_width + 2, p_min.y + item_height + pading * 2.0f);
-            ImGui::RenderFrameBorder(p_min, p_max, rounding);
-
-            ImGui::PopStyleVar(1);
-            ImGui::PopStyleColor(1);
         }
+    }
+
+    if (type_nozzle_controls) {
+        ImGui::PopStyleColor(2);
+        return;
     }
 
     // Nozzle diameter selection. A single-extruder selection switches the
@@ -8473,7 +9277,7 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
             (boost::format("%.1f") % variant.nozzle_diameter).str();
         return specification + "-" + _u8L("Standard");
     };
-    const float nozzle_combo_height = 24.0f * scale;
+    const float nozzle_combo_height = attached ? combo_height : 24.0f * scale;
     auto draw_nozzle_combo = [&](int physical_extruder_id, float width) {
         const std::vector<NozzleVariantInfo> variants = bar.nozzle_items(physical_extruder_id);
         if (variants.empty()) {
@@ -8488,50 +9292,49 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
         const std::string preview = selected == variants.end() ? std::string() : nozzle_label(*selected);
 
         ImGui::PushID(physical_extruder_id);
-        const ImVec4 combo_border = is_dark ? ImVec4(0.39f, 0.40f, 0.43f, 1.0f)
-                                             : ImVec4(0.64f, 0.67f, 0.71f, 1.0f);
-        const float vertical_padding = std::max(1.0f, (nozzle_combo_height - ImGui::GetTextLineHeight()) * 0.5f);
-        ImGui::SetNextItemWidth(width);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * scale, vertical_padding));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * scale);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f * scale);
-        // Match the printer and bed selectors by showing the sidebar background.
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, transparent);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, transparent);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, transparent);
-        ImGui::PushStyleColor(ImGuiCol_Border, combo_border);
-        ImGui::PushStyleColor(ImGuiCol_Button, transparent);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, transparent);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, transparent);
-        ImGui::PushStyleColor(ImGuiCol_Header, ImGuiWrapper::COL_CREALITY);
-        if (should_disable_combo) {
-            ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        bool combo_open = false;
+        if (attached) {
+            combo_open = begin_attached_combo("##combo_nozzle_variant", preview.c_str(), width, !should_disable_combo);
+        } else {
+            const ImVec4 combo_border = is_dark ? ImVec4(0.39f, 0.40f, 0.43f, 1.0f)
+                                                 : ImVec4(0.64f, 0.67f, 0.71f, 1.0f);
+            const float vertical_padding = std::max(1.0f, (nozzle_combo_height - ImGui::GetTextLineHeight()) * 0.5f);
+            ImGui::SetNextItemWidth(width);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * scale, vertical_padding));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * scale);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f * scale);
+            // Match the printer and bed selectors by showing the sidebar background.
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, transparent);
+            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, transparent);
+            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, transparent);
+            ImGui::PushStyleColor(ImGuiCol_Border, combo_border);
+            ImGui::PushStyleColor(ImGuiCol_Button, transparent);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, transparent);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, transparent);
+            ImGui::PushStyleColor(ImGuiCol_Header, ImGuiWrapper::COL_CREALITY);
+            if (should_disable_combo) {
+                ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            }
+            const ImVec2 combo_min = ImGui::GetCursorScreenPos();
+            const ImVec2 combo_max = combo_min + ImVec2(width, nozzle_combo_height);
+            const float arrow_half_width = 4.0f * scale;
+            const float arrow_half_height = 2.5f * scale;
+            const ImVec2 arrow_center(combo_max.x - 11.0f * scale, (combo_min.y + combo_max.y) * 0.5f);
+            const ImU32 arrow_color = ImGui::GetColorU32(should_disable_combo ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+            const float arrow_thickness = std::max(1.0f, 1.4f * scale);
+            ImDrawList *combo_draw_list = ImGui::GetWindowDrawList();
+            combo_open = ImGui::BeginCombo("##combo_nozzle_variant", preview.c_str(),
+                                                      ImGuiComboFlags_HeightLargest | ImGuiComboFlags_NoArrowButton);
+            combo_draw_list->AddLine(arrow_center + ImVec2(-arrow_half_width, -arrow_half_height),
+                                     arrow_center + ImVec2(0.0f, arrow_half_height), arrow_color, arrow_thickness);
+            combo_draw_list->AddLine(arrow_center + ImVec2(0.0f, arrow_half_height),
+                                     arrow_center + ImVec2(arrow_half_width, -arrow_half_height), arrow_color, arrow_thickness);
         }
-        const ImVec2 combo_min = ImGui::GetCursorScreenPos();
-        const ImVec2 combo_max = combo_min + ImVec2(width, nozzle_combo_height);
-        const float arrow_half_width = 4.0f * scale;
-        const float arrow_half_height = 2.5f * scale;
-        const ImVec2 arrow_center(combo_max.x - 11.0f * scale, (combo_min.y + combo_max.y) * 0.5f);
-        const ImU32 arrow_color = ImGui::GetColorU32(should_disable_combo ? ImGuiCol_TextDisabled : ImGuiCol_Text);
-        const float arrow_thickness = std::max(1.0f, 1.4f * scale);
-        ImDrawList *combo_draw_list = ImGui::GetWindowDrawList();
-        const bool combo_open = ImGui::BeginCombo("##combo_nozzle_variant", preview.c_str(),
-                                                  ImGuiComboFlags_HeightLargest | ImGuiComboFlags_NoArrowButton);
-        combo_draw_list->AddLine(arrow_center + ImVec2(-arrow_half_width, -arrow_half_height),
-                                 arrow_center + ImVec2(0.0f, arrow_half_height), arrow_color, arrow_thickness);
-        combo_draw_list->AddLine(arrow_center + ImVec2(0.0f, arrow_half_height),
-                                 arrow_center + ImVec2(arrow_half_width, -arrow_half_height), arrow_color, arrow_thickness);
         if (combo_open) {
             for (const NozzleVariantInfo &variant : variants) {
                 const bool is_selected = variant.variant_index == selected_variant;
                 const std::string label = nozzle_label(variant);
-                // Keep the selected nozzle filled green. Other options use the
-                // same green outline hover treatment as the application's
-                // standard dropdowns instead of another filled background.
-                const ImVec4 option_hover_background = is_selected ? ImGuiWrapper::COL_CREALITY : transparent;
-                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, option_hover_background);
-                ImGui::PushStyleColor(ImGuiCol_HeaderActive, option_hover_background);
                 if (ImGui::Selectable(label.c_str(), is_selected)) {
                     const int target_extruder = physical_extruder_id;
                     const int target_variant = variant.variant_index;
@@ -8541,31 +9344,19 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
                                                                                        target_variant);
                     });
                 }
-                if (ImGui::IsItemHovered() && !is_selected) {
-                    ImVec2 hover_min = ImGui::GetItemRectMin();
-                    ImVec2 hover_max = ImGui::GetItemRectMax();
-                    const float horizontal_inset = std::max(1.0f, scale) * 0.6f;
-                    const float vertical_inset = std::max(1.0f, scale);
-                    hover_min.x += horizontal_inset;
-                    hover_max.x -= horizontal_inset;
-                    hover_min.y += vertical_inset;
-                    hover_max.y -= vertical_inset;
-                    ImGui::GetWindowDrawList()->AddRect(hover_min, hover_max,
-                                                        ImGui::GetColorU32(ImGuiWrapper::COL_CREALITY), 0.0f,
-                                                        ImDrawFlags_RoundCornersAll, std::max(1.0f, scale));
-                }
-                ImGui::PopStyleColor(2);
                 if (is_selected)
                     ImGui::SetItemDefaultFocus();
             }
             ImGui::EndCombo();
         }
-        if (should_disable_combo) {
-            ImGui::PopStyleColor();
-            ImGui::PopItemFlag();
+        if (!attached) {
+            if (should_disable_combo) {
+                ImGui::PopStyleColor();
+                ImGui::PopItemFlag();
+            }
+            ImGui::PopStyleColor(8);
+            ImGui::PopStyleVar(3);
         }
-        ImGui::PopStyleColor(8);
-        ImGui::PopStyleVar(3);
         ImGui::PopID();
     };
 
@@ -8584,18 +9375,23 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
         draw_list->AddText(badge_center - text_size * 0.5f, IM_COL32_WHITE, index_text.c_str());
     };
 
-    ImGui::Dummy(ImVec2(0.0f, 8.0f * scale));
+    if (!attached)
+        ImGui::Dummy(ImVec2(0.0f, 8.0f * scale));
     if (!multi_nozzle_printer) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(_u8L("Nozzle diameter").c_str());
-        ImGui::SameLine();
-        const float label_width = ImGui::CalcTextSize(_u8L("Nozzle diameter").c_str()).x;
-        draw_nozzle_combo(0, 280.0f * scale - label_width - style.FramePadding.x * 2.0f);
+        if (attached) {
+            draw_field_label(nozzle_label_text);
+            draw_nozzle_combo(0, content_width - label_width);
+        } else {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(nozzle_label_text.c_str());
+            ImGui::SameLine();
+            draw_nozzle_combo(0, 280.0f * scale - ImGui::CalcTextSize(nozzle_label_text.c_str()).x - style.FramePadding.x * 2.0f);
+        }
     } else {
-        const float total_width = 280.0f * scale;
+        const float total_width = attached ? content_width : 280.0f * scale;
         const float row_start_x = ImGui::GetCursorPosX();
-        const float header_y    = ImGui::GetCursorPosY();
-        ImGui::TextUnformatted(_u8L("Nozzle diameter").c_str());
+        float header_y = ImGui::GetCursorPosY();
+        ImGui::TextUnformatted(nozzle_label_text.c_str());
 
         const std::string bound_device_mac  = bound_device_mac_for_current_printer_preset();
         const DM::Device& bound_device      = DM::DataCenter::Ins().get_current_device_data();
@@ -8612,10 +9408,12 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
                                        std::max(sync_icon_size, sync_text_size.y));
         const ImVec2 sync_button_size(sync_content_size.x + sync_padding_x * 2.0f,
                                       sync_content_size.y + sync_padding_y * 2.0f);
-        const ImVec4 sync_color = has_bound_device ? ImGuiWrapper::COL_CREALITY :
+        const ImVec4 sync_color = has_bound_device ? ImVec4(21.0f / 255.0f, 192.0f / 255.0f, 89.0f / 255.0f, 1.0f) :
             (is_dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.4f) : ImVec4(0.188f, 0.216f, 0.239f, 0.4f));
 
-        ImGui::SetCursorPos(ImVec2(row_start_x + total_width - sync_button_size.x, header_y));
+        if (attached && ImGui::GetItemRectSize().x + 8.0f * scale + sync_button_size.x > total_width)
+            header_y = ImGui::GetCursorPosY();
+        ImGui::SetCursorPos(ImVec2(row_start_x + std::max(0.0f, total_width - sync_button_size.x), header_y));
         ImGui::PushID("nozzle_sync_information");
         const bool   sync_pressed = ImGui::InvisibleButton("##button", sync_button_size);
         const bool   sync_hovered = ImGui::IsItemHovered();
@@ -8623,12 +9421,12 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
         const ImVec2 sync_max     = ImGui::GetItemRectMax();
 
         if (sync_hovered && has_bound_device)
-            draw_hover_border(header_draw_list, sync_min, sync_max);
+            draw_printer_hover_border(window->DrawList, sync_min, sync_max, scale);
 
         const unsigned sync_raster_size = std::max(1u, static_cast<unsigned>(std::ceil(sync_icon_size)));
         static ImTextureID sync_texture      = nullptr;
         static unsigned    sync_texture_size = 0;
-        ensure_svg_texture(sync_texture, sync_texture_size, "/images/nozzle_sync.svg", sync_raster_size);
+        ensure_printer_svg_texture(sync_texture, sync_texture_size, "/images/nozzle_sync.svg", sync_raster_size);
 
         if (sync_texture != nullptr) {
             const float icon_offset_y = std::max(0.0f, (sync_content_size.y - sync_icon_size) * 0.5f);
@@ -8649,15 +9447,16 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
 
         ImGui::SetCursorPosY(header_y + sync_button_size.y);
         const float cell_spacing = 14.0f * scale;
-        const float cell_width = (total_width - cell_spacing) * 0.5f;
+        const int columns = attached && total_width < 194.0f * scale ? 1 : 2;
+        const float cell_width = (total_width - (columns - 1) * cell_spacing) / columns;
         const float grid_start_y = ImGui::GetCursorPosY() + 8.0f * scale;
         const float combo_height = nozzle_combo_height;
         const float row_spacing = 6.0f * scale;
         const float badge_width = 16.0f * scale;
         const float badge_combo_spacing = 7.0f * scale;
         for (int i = 0; i < nozzle_extruder_count; ++i) {
-            const int row = i / 2;
-            const int column = i % 2;
+            const int row = i / columns;
+            const int column = i % columns;
             ImGui::SetCursorPos(ImVec2(row_start_x + column * (cell_width + cell_spacing),
                                       grid_start_y + row * (combo_height + row_spacing)));
             ImGui::BeginGroup();
@@ -8667,24 +9466,1032 @@ void ObjectList::render_printer_preset_by_ImGui(bool folded_view)
             ImGui::EndGroup();
         }
 
-        const int nozzle_rows = (nozzle_extruder_count + 1) / 2;
+        const int nozzle_rows = (nozzle_extruder_count + columns - 1) / columns;
         const float grid_bottom_y = grid_start_y + nozzle_rows * combo_height +
                                     std::max(0, nozzle_rows - 1) * row_spacing;
-        ImGui::SetCursorPosY(grid_bottom_y);
+        ImGui::SetCursorPosY(grid_bottom_y + (attached ? style.ItemSpacing.y : 0.0f));
     }
 
     ImGui::PopStyleColor(2);
 }
 
-void ObjectList::request_nozzle_information_from_bound_device()
+static std::string nozzle_diameter_text(double diameter)
 {
-    const std::string device_mac = bound_device_mac_for_current_printer_preset();
-    const DM::Device& current_device = DM::DataCenter::Ins().get_current_device_data();
-    if (device_mac.empty() || !current_device.valid || current_device.address.empty() ||
-        current_device.mac != device_mac || wxGetApp().mainframe == nullptr ||
-        wxGetApp().mainframe->get_printer_mgr_view() == nullptr)
+    return (boost::format("%.1f") % diameter).str();
+}
+
+static wxString nozzle_flow_label(NozzleVolumeType flow)
+{
+    switch (flow) {
+    case nvtStandard: return _L("Standard");
+    case nvtHighFlow: return _L("High Flow");
+    case nvtTPUHighFlow: return _L("TPU High Flow");
+    default: return _L("Unknown");
+    }
+}
+
+class NozzleVariantMenu final : public PopupWindow
+{
+public:
+    using SelectionHandler = std::function<void(const NozzleVariantInfo &)>;
+
+    NozzleVariantMenu(wxWindow *card, std::vector<NozzleVariantInfo> options, const std::string &selected,
+                      const wxFont &font, bool is_dark, SelectionHandler on_select)
+        : PopupWindow(card, wxBORDER_NONE | wxFRAME_SHAPED | wxPU_CONTAINS_CONTROLS | wxWANTS_CHARS),
+          m_selected(selected), m_on_select(std::move(on_select)), m_dark(is_dark)
+    {
+        SetFont(font);
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        std::stable_sort(options.begin(), options.end(), [](const auto &a, const auto &b) {
+            return a.nozzle_diameter < b.nozzle_diameter;
+        });
+        for (auto &option : options) {
+            if (m_rows.empty() || std::abs(option.nozzle_diameter - m_rows.back().front().nozzle_diameter) >= EPSILON)
+                m_rows.emplace_back();
+            m_rows.back().push_back(std::move(option));
+        }
+
+        const int display = wxDisplay::GetFromWindow(card);
+        const wxRect work = wxDisplay(display == wxNOT_FOUND ? 0 : display).GetClientArea();
+        std::vector<int> type_counts;
+        type_counts.reserve(m_rows.size());
+        int diameter_width = 0, type_width = 0;
+        for (const auto &row : m_rows) {
+            type_counts.push_back(int(row.size()));
+            diameter_width = std::max(diameter_width, GetTextExtent(diameter_label(row)).x);
+            for (const auto &option : row)
+                type_width = std::max(type_width, GetTextExtent(nozzle_flow_label(option.nozzle_volume_type)).x);
+        }
+        m_layout.position(*this, card->GetScreenRect(), work, type_counts, false, NozzleMenuAnchor::BesideCard,
+                          diameter_width, type_width);
+
+        Bind(wxEVT_PAINT, &NozzleVariantMenu::paint, this);
+#ifdef __WXOSX__
+        // Cocoa may deliver motion to the modal owner until the popup becomes key.
+        m_pointer_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+            const auto point = ScreenToClient(wxGetMousePosition());
+            if (point != m_last_point) {
+                m_last_point = point;
+                update_pointer(point);
+            }
+        });
+        Bind(wxEVT_ACTIVATE, [this](wxActivateEvent& event) {
+            m_popup_active = event.GetActive();
+            if (!m_popup_active && IsShown() && !m_closing)
+                DismissAndNotify();
+            event.Skip();
+        });
+#else
+        Bind(wxEVT_MOTION, &NozzleVariantMenu::move_pointer, this);
+        Bind(wxEVT_ENTER_WINDOW, &NozzleVariantMenu::move_pointer, this);
+        Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent &) {
+            const wxPoint point = ScreenToClient(wxGetMousePosition());
+            if (m_active_diameter < 0 || m_types.Contains(point) || m_type_bridge.Contains(point)) return;
+            activate(-1);
+            m_highlight_diameter = false;
+            m_keyboard_in_types = false;
+            Refresh(false);
+        });
+#endif
+        Bind(wxEVT_LEFT_UP, &NozzleVariantMenu::click, this);
+        Bind(wxEVT_KEY_DOWN, &NozzleVariantMenu::key_down, this);
+    }
+
+    void show()
+    {
+        SetSize(m_layout.bounds);
+        m_layout.shape(*this, m_types, m_type_bridge);
+        PopupWindow::Popup(this);
+#ifdef __WXOSX__
+        m_pointer_timer.Start(20);
+#else
+        // Match the requested screen position after the window is mapped.
+        SetSize(m_layout.bounds);
+#endif
+        Refresh(false);
+    }
+
+protected:
+    void OnDismiss() override
+    {
+        if (m_closing) return;
+        m_closing = true;
+#ifdef __WXOSX__
+        m_pointer_timer.Stop();
+#endif
+        Destroy();
+    }
+
+#ifdef __WXOSX__
+    bool ShouldDismissOnTopWindowDeactivate() override
+    {
+        // The modal owner deactivates before the clicked popup receives activation.
+        CallAfter([this] {
+            if (!m_closing && IsShown() && !m_popup_active)
+                DismissAndNotify();
+        });
+        return false;
+    }
+#endif
+
+private:
+    using Variants = std::vector<NozzleVariantInfo>;
+
+    static wxString diameter_label(const Variants &row)
+    {
+        return wxString::FromUTF8(nozzle_diameter_text(row.front().nozzle_diameter)) + " mm";
+    }
+
+    int type_count() const { return m_active_diameter < 0 ? 0 : int(m_rows[m_active_diameter].size()); }
+
+    void activate(int row)
+    {
+        if (m_active_diameter == row) return;
+        m_active_diameter = row;
+        m_hover_type = -1;
+        m_types = m_layout.type_panel(row, type_count());
+        m_type_bridge = m_layout.type_bridge(row, m_types);
+        m_layout.shape(*this, m_types, m_type_bridge);
+    }
+
+    void move_pointer(wxMouseEvent &event) { update_pointer(event.GetPosition()); }
+
+    void update_pointer(const wxPoint& point)
+    {
+        const int previous_diameter = m_active_diameter;
+        const int previous_type = m_hover_type;
+        const bool previous_highlight = m_highlight_diameter;
+        const int row = m_layout.hit(m_layout.diameters, int(m_rows.size()), point);
+        if (row >= 0)
+            activate(row);
+        else if (!m_types.Contains(point) && !m_type_bridge.Contains(point))
+            activate(-1);
+        m_highlight_diameter = row >= 0;
+        m_hover_type = m_layout.hit(m_types, type_count(), point);
+        m_keyboard_in_types = m_hover_type >= 0;
+        if (m_active_diameter != previous_diameter || m_hover_type != previous_type || m_highlight_diameter != previous_highlight)
+            Refresh(false);
+    }
+
+    void select(int row)
+    {
+        if (m_closing) return;
+        const auto option = m_rows[m_active_diameter][row];
+        const auto on_select = m_on_select;
+        DismissAndNotify();
+        on_select(option);
+    }
+
+    void click(wxMouseEvent &event)
+    {
+        const int type = m_layout.hit(m_types, type_count(), event.GetPosition());
+        if (type >= 0) {
+            select(type);
+            return;
+        }
+        const int diameter = m_layout.hit(m_layout.diameters, int(m_rows.size()), event.GetPosition());
+        if (diameter >= 0) {
+            activate(diameter);
+            m_highlight_diameter = true;
+            m_hover_type = -1;
+            m_keyboard_in_types = false;
+            Refresh(false);
+        }
+    }
+
+    void key_down(wxKeyEvent &event)
+    {
+        const int key = event.GetKeyCode();
+        if (key == WXK_ESCAPE) {
+            DismissAndNotify();
+            return;
+        }
+        if (m_rows.empty()) {
+            event.Skip();
+            return;
+        }
+        switch (key) {
+        case WXK_UP:
+        case WXK_DOWN: {
+            const int step = key == WXK_UP ? -1 : 1;
+            const int types = type_count();
+            if (m_keyboard_in_types && types > 0) {
+                m_hover_type = m_hover_type < 0 ? (step > 0 ? 0 : types - 1) : (m_hover_type + step + types) % types;
+            } else {
+                const int count = int(m_rows.size());
+                activate(m_active_diameter < 0 ? (step > 0 ? 0 : count - 1) : (m_active_diameter + step + count) % count);
+            }
+            break;
+        }
+        case WXK_RETURN:
+        case WXK_NUMPAD_ENTER:
+            if (m_keyboard_in_types && m_hover_type >= 0) {
+                select(m_hover_type);
+                return;
+            }
+            [[fallthrough]];
+        case WXK_RIGHT:
+            if (m_active_diameter < 0) activate(0);
+            m_keyboard_in_types = true;
+            m_hover_type = 0;
+            break;
+        case WXK_LEFT:
+            m_keyboard_in_types = false;
+            m_hover_type = -1;
+            break;
+        default:
+            event.Skip();
+            return;
+        }
+        m_highlight_diameter = !m_keyboard_in_types;
+        Refresh(false);
+    }
+
+    void paint(wxPaintEvent &)
+    {
+        wxAutoBufferedPaintDC paint(this);
+        paint.SetBackground(wxBrush(nozzle_menu_background(m_dark)));
+        paint.Clear();
+        paint.SetFont(GetFont());
+        wxGCDC dc(paint);
+        NozzleMenuPainter painter(dc, m_layout, m_dark);
+
+        painter.panel(m_layout.diameters);
+        for (size_t i = 0; i < m_rows.size(); ++i) {
+            const auto &row = m_rows[i];
+            const bool selected = std::any_of(row.begin(), row.end(), [&](const auto &option) { return option.variant_id == m_selected; });
+            painter.row(m_layout.item_rect(m_layout.diameters, int(i)), diameter_label(row),
+                        NozzleMenuRow::Diameter, selected, m_highlight_diameter && m_active_diameter == int(i), true);
+        }
+
+        if (m_active_diameter >= 0) {
+            painter.panel(m_types);
+            const auto &row = m_rows[m_active_diameter];
+            for (size_t i = 0; i < row.size(); ++i)
+                painter.row(m_layout.item_rect(m_types, int(i)), nozzle_flow_label(row[i].nozzle_volume_type),
+                            NozzleMenuRow::Type, row[i].variant_id == m_selected, m_hover_type == int(i), true);
+        }
+        painter.draw_labels(paint);
+    }
+
+    std::vector<Variants> m_rows;
+    std::string m_selected;
+    SelectionHandler m_on_select;
+    bool m_dark;
+    NozzleMenuLayout m_layout;
+    wxRect m_types, m_type_bridge;
+    int m_active_diameter = -1;
+    int m_hover_type = -1;
+    bool m_closing = false;
+#ifdef __WXOSX__
+    wxTimer m_pointer_timer;
+    wxPoint m_last_point = wxDefaultPosition;
+    bool m_popup_active = false;
+#endif
+    bool m_highlight_diameter = false;
+    bool m_keyboard_in_types = false;
+};
+
+static void draw_nozzle_settings_text(wxDC &dc, const wxString &label, const wxFont &font,
+                                      const wxColour &color, const wxRect &rect, int align = wxALIGN_LEFT)
+{
+    if (rect.IsEmpty()) return;
+    dc.SetFont(font);
+    dc.SetBackgroundMode(wxTRANSPARENT);
+    dc.SetTextForeground(color);
+    const wxString text = wxControl::Ellipsize(label, dc, wxELLIPSIZE_END, rect.width);
+    const wxSize extent = dc.GetTextExtent(text);
+    int x = rect.x;
+    if (align == wxALIGN_RIGHT)
+        x += rect.width - extent.x;
+    else if (align == wxALIGN_CENTER_HORIZONTAL)
+        x += (rect.width - extent.x) / 2;
+    dc.DrawText(text, x, rect.y + (rect.height - extent.y) / 2);
+}
+
+struct NozzleSettingsButtonColors
+{
+    wxColour fill, hover, pressed, border, text, disabled;
+    bool show_focus_outline = true;
+};
+
+class NozzleSettingsButton final : public wxButton
+{
+public:
+    NozzleSettingsButton(wxWindow *parent, wxWindowID id, const wxString &label, const wxSize &size,
+                         const NozzleSettingsButtonColors &colors, const wxBitmapBundle &icon = wxBitmapBundle())
+        : wxButton(parent, id, label, wxDefaultPosition, size, wxBORDER_NONE | wxBU_EXACTFIT),
+          m_colors(colors), m_icon(icon)
+    {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetMinSize(size);
+        Bind(wxEVT_PAINT, &NozzleSettingsButton::paint, this);
+        Bind(wxEVT_ENTER_WINDOW, [this](wxMouseEvent &event) { m_hover = true; Refresh(); event.Skip(); });
+        Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent &event) { m_hover = m_pressed = false; Refresh(); event.Skip(); });
+        Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &event) { m_pressed = true; Refresh(); event.Skip(); });
+        Bind(wxEVT_LEFT_UP, [this](wxMouseEvent &event) { m_pressed = false; Refresh(); event.Skip(); });
+        Bind(wxEVT_SET_FOCUS, [this](wxFocusEvent &event) { Refresh(); event.Skip(); });
+        Bind(wxEVT_KILL_FOCUS, [this](wxFocusEvent &event) { m_pressed = false; Refresh(); event.Skip(); });
+    }
+
+private:
+    void paint(wxPaintEvent &)
+    {
+        wxAutoBufferedPaintDC paint(this);
+        paint.SetBackground(wxBrush(GetParent()->GetBackgroundColour()));
+        paint.Clear();
+        const wxRect rect = GetClientRect();
+        const wxColour fill = !Slic3r::GUI::enabled_for_paint(*this) ? m_colors.disabled :
+            IsEnabled() && m_pressed ? m_colors.pressed : IsEnabled() && m_hover ? m_colors.hover : m_colors.fill;
+        const wxColour border = m_colors.show_focus_outline && HasFocus() ? wxColour("#1FCA63") : m_colors.border;
+        {
+            wxGCDC dc(paint);
+            paint_nozzle_rounded_surface(dc, rect, fill, border, border.IsOk() ? FromDIP(1) : 0, FromDIP(4));
+            if (m_icon.IsOk()) {
+                const wxBitmap bitmap = m_icon.GetBitmapFor(this);
+                const int size = FromDIP(16);
+                dc.GetGraphicsContext()->DrawBitmap(bitmap, (rect.width - size) / 2, (rect.height - size) / 2, size, size);
+            }
+        }
+        if (!m_icon.IsOk())
+            draw_nozzle_settings_text(paint, GetLabel(), ::Label::Body_14, m_colors.text, rect, wxALIGN_CENTER_HORIZONTAL);
+    }
+
+    NozzleSettingsButtonColors m_colors;
+    wxBitmapBundle m_icon;
+    bool m_hover = false;
+    bool m_pressed = false;
+};
+
+class NozzleSettingsCard final : public wxPanel
+{
+public:
+    NozzleSettingsCard(wxWindow *parent, size_t index, const wxBitmapBundle &icon, bool is_dark)
+        : wxPanel(parent, wxID_ANY), m_number(wxString::Format("%u", static_cast<unsigned>(index + 1))),
+          m_icon(icon), m_dark(is_dark)
+    {
+        SetName(_L("Nozzle") + " " + m_number);
+        SetFont(::Label::Body_12);
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetBackgroundColour(DialogStyle::Sidebar());
+        SetMinSize(FromDIP(wxSize(102, 112)));
+        Bind(wxEVT_PAINT, &NozzleSettingsCard::paint, this);
+    }
+
+    void set_variant(const NozzleVariantInfo &variant)
+    {
+        m_diameter = wxString::FromUTF8(nozzle_diameter_text(variant.nozzle_diameter));
+        m_type = nozzle_flow_label(variant.nozzle_volume_type);
+        SetToolTip(m_type);
+        Refresh();
+    }
+
+private:
+    void paint(wxPaintEvent &)
+    {
+        wxAutoBufferedPaintDC paint(this);
+        paint.SetBackground(wxBrush(GetParent()->GetBackgroundColour()));
+        paint.Clear();
+        const wxColour fg = DialogStyle::Text();
+        const wxColour muted(m_dark ? "#B2BAC6" : "#546275");
+        const wxColour border = DialogStyle::Divider();
+        const wxPoint icon_pos = FromDIP(wxPoint(6, 8));
+        {
+            wxGCDC dc(paint);
+            paint_nozzle_rounded_surface(dc, GetClientRect(), GetBackgroundColour(), border, FromDIP(1), FromDIP(6));
+            if (m_icon.IsOk()) {
+                const wxBitmap bitmap = m_icon.GetBitmapFor(this);
+                const int icon_size = FromDIP(32);
+                dc.GetGraphicsContext()->DrawBitmap(bitmap, icon_pos.x, icon_pos.y, icon_size, icon_size);
+            } else {
+                dc.SetPen(*wxTRANSPARENT_PEN);
+                dc.SetBrush(*wxWHITE_BRUSH);
+                dc.DrawCircle(icon_pos + FromDIP(wxPoint(16, 18)), FromDIP(7));
+            }
+        }
+        // The supplied SVG's white disk is centred at (15.9, 18.2) in its 32-unit viewbox.
+        const wxSize number_size = FromDIP(wxSize(14, 16));
+        const wxPoint number_pos = icon_pos + FromDIP(wxPoint(16, 18)) - wxPoint(number_size.x / 2, number_size.y / 2);
+        draw_nozzle_settings_text(paint, m_number, ::Label::Body_10, wxColour("#383D40"),
+                                   wxRect(number_pos, number_size), wxALIGN_CENTER_HORIZONTAL);
+
+        const int card_width = GetClientSize().x;
+        auto value_row = [&](const wxString &label, const wxString &value, int y) {
+            const int x = FromDIP(8);
+            const int height = FromDIP(20);
+            const int gap = FromDIP(4);
+            const int text_width = card_width - 2 * x - gap;
+            if (text_width <= 0) return;
+            const int label_extent = paint.GetTextExtent(label).x + 1;
+            const int value_extent = paint.GetTextExtent(value).x + 1;
+            const int label_width = std::min(label_extent, std::max(text_width / 3, text_width - value_extent));
+            draw_nozzle_settings_text(paint, label, GetFont(), muted, wxRect(x, FromDIP(y), label_width, height));
+            draw_nozzle_settings_text(paint, value, GetFont(), fg,
+                                       wxRect(x + label_width + gap, FromDIP(y), text_width - label_width, height), wxALIGN_RIGHT);
+        };
+        paint.SetFont(GetFont());
+        value_row(_L("Diameter"), m_diameter, 46);
+        const int inset = FromDIP(6);
+        const int width = card_width - 2 * inset;
+        if (paint.GetTextExtent(_L("Type")).x + paint.GetTextExtent(m_type).x + FromDIP(22) <= card_width) {
+            value_row(_L("Type"), m_type, 74);
+        } else {
+            draw_nozzle_settings_text(paint, _L("Type"), ::Label::Body_12, muted,
+                                      wxRect(inset, FromDIP(68), width, FromDIP(18)));
+            draw_nozzle_settings_text(paint, m_type, ::Label::Body_12, fg,
+                                      wxRect(inset, FromDIP(86), width, FromDIP(20)), wxALIGN_RIGHT);
+        }
+    }
+
+    wxString m_number, m_diameter, m_type;
+    wxBitmapBundle m_icon;
+    bool m_dark;
+};
+
+static size_t nozzle_card_columns(size_t count)
+{
+    // At the existing panel width four cards fit per row. Balance partial rows.
+    constexpr size_t max_columns = 4;
+    const size_t rows = std::max<size_t>(1, (count + max_columns - 1) / max_columns);
+    return (count + rows - 1) / rows;
+}
+
+class NozzleSettingsDialog final : public StyledDialog
+{
+public:
+    explicit NozzleSettingsDialog(wxWindow* parent)
+        : StyledDialog(parent, wxID_ANY, _L("Nozzle settings"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+    {}
+
+    Button* finish_layout(wxSizer* layout)
+    {
+        auto* ok = AddConfirmFooter(*layout, _L("OK"), true);
+        ok->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
+        SetDialogContentSizer(layout, true);
+        SetDefaultItem(ok);
+        return ok;
+    }
+
+private:
+    void on_dpi_changed(const wxRect&) override
+    {
+        Fit();
+        RefreshDialogChrome();
+    }
+};
+
+static void show_native_nozzle_settings(const std::string &printer_name, const std::vector<std::string> &original)
+{
+    auto matching_plater = [&]() -> Plater * {
+        auto *plater = wxGetApp().plater();
+        auto *presets = wxGetApp().preset_bundle;
+        if (plater == nullptr || presets == nullptr || plater->only_gcode_mode() || plater->using_exported_file() ||
+            presets->printers.get_selected_preset_name() != printer_name ||
+            configurable_nozzle_count(presets->printers.get_edited_preset().config) != original.size())
+            return nullptr;
+        for (size_t i = 0; i < original.size(); ++i)
+            if (presets->get_selected_nozzle_variant(i).variant_id != original[i])
+                return nullptr;
+        return plater;
+    };
+
+    auto *plater = matching_plater();
+    auto *parent = wxGetApp().mainframe;
+    const wxString dialog_name("nozzle_settings_dialog");
+    if (plater == nullptr || parent == nullptr || wxWindow::FindWindowByName(dialog_name, parent) != nullptr) return;
+
+    auto &app_config = *wxGetApp().app_config;
+    const auto &opened_preset = wxGetApp().preset_bundle->printers.get_selected_preset();
+    const std::string device_mac = get_preset_bound_device_mac(opened_preset);
+    const bool cfs_supply = DM::k3_cfs_grouping_enabled && has_independent_nozzle_mapping(opened_preset.config);
+    const auto reported_cfs = cfs_supply ? DM::DataCenter::Ins().reported_cfs_connection(device_mac) : std::nullopt;
+    const auto configured_cfs = cfs_supply ? app_config.get_k3_offline_cfs_connection(opened_preset, device_mac) : std::nullopt;
+
+    auto targets = original;
+    std::vector<bool> valid_choices(original.size());
+    NozzleSettingsDialog dialog(parent);
+    dialog.SetName(dialog_name);
+    const bool is_dark = wxGetApp().dark_mode();
+    const wxColour foreground = DialogStyle::Text();
+    const wxColour muted(is_dark ? "#B2BAC6" : "#546275");
+
+    auto *outer = new wxBoxSizer(wxVERTICAL);
+    auto *hint = new wxStaticText(&dialog, wxID_ANY, _L("Set printer nozzle status"));
+    hint->SetFont(::Label::Body_13);
+    hint->SetForegroundColour(muted);
+    hint->SetBackgroundColour(DialogStyle::Surface());
+    outer->Add(hint, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, dialog.FromDIP(20));
+    outer->AddSpacer(dialog.FromDIP(12));
+
+    // The project disables wxWidgets' SVG backend; use the application's NanoSVG cache.
+    BitmapCache icon_cache;
+    auto load_icon = [&](const std::string &name, int size, const wxColour &tint = wxColour()) {
+        const auto *cached = icon_cache.load_svg(name, 0, dialog.FromDIP(size));
+        if (cached == nullptr || !cached->IsOk()) return wxBitmapBundle();
+
+        wxBitmap bitmap = *cached;
+        if (tint.IsOk()) {
+            wxImage image = bitmap.ConvertToImage();
+            if (image.IsOk()) {
+                // The pencil is monochrome. Replace its RGB and preserve the alpha edges.
+                image.SetRGB(wxRect(wxPoint(0, 0), image.GetSize()), tint.Red(), tint.Green(), tint.Blue());
+                bitmap = wxBitmap(image, -1, bitmap.GetScaleFactor());
+            }
+        }
+#ifdef __WXMSW__
+        bitmap.SetScaleFactor(dialog.GetDPIScaleFactor());
+#endif
+        return wxBitmapBundle::FromBitmap(bitmap);
+    };
+    const wxBitmapBundle nozzle_icon = load_icon("nozzle_cartridge", 32);
+    const wxBitmapBundle edit_icon = load_icon("nozzle_edit", 16, is_dark ? wxColour() : muted);
+
+    auto *cards = new wxGridSizer(int(nozzle_card_columns(original.size())), dialog.FromDIP(8), dialog.FromDIP(8));
+    outer->Add(cards, 0, wxALIGN_CENTER_HORIZONTAL | wxLEFT | wxRIGHT, dialog.FromDIP(20));
+
+    ComboBox *supply = nullptr;
+    if (cfs_supply) {
+        auto *supply_row = new wxBoxSizer(wxHORIZONTAL);
+        auto *supply_label = new wxStaticText(&dialog, wxID_ANY, _L("Filament supply"));
+        supply_label->SetFont(::Label::Body_14);
+        supply_label->SetForegroundColour(foreground);
+        supply_label->SetBackgroundColour(DialogStyle::Surface());
+        supply_row->Add(supply_label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, dialog.FromDIP(12));
+        const wxString supply_labels[] = { _L("Direct feed (no CFS)"), _L("CFS attached") };
+        supply = new ComboBox(&dialog, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                              dialog.FromDIP(wxSize(192, 28)), 2, supply_labels, wxCB_READONLY);
+        supply->SetSelection(reported_cfs.value_or(configured_cfs.value_or(false)) ? 1 : 0);
+        supply->Enable(!reported_cfs.has_value());
+        supply->SetToolTip(_L("Uses the printer's report when available. You can change the saved setting offline."));
+        supply_row->Add(supply, 0, wxALIGN_CENTER_VERTICAL);
+        outer->Add(supply_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, dialog.FromDIP(20));
+    }
+    outer->AddSpacer(dialog.FromDIP(20));
+
+    auto *ok = dialog.finish_layout(outer);
+    auto *footer = ok->GetParent();
+    const NozzleSettingsButtonColors edit_colors{
+        DialogStyle::Sidebar(), is_dark ? wxColour("#343C46") : wxColour("#E3E8EF"),
+        DialogStyle::SelectedRow(), wxColour(), muted, DialogStyle::Sidebar(), false};
+
+    const auto update_confirm = [&]() {
+        ok->Enable(std::all_of(valid_choices.begin(), valid_choices.end(), [](bool valid) { return valid; }));
+        ok->Refresh();
+    };
+
+    for (size_t i = 0; i < original.size(); ++i) {
+        auto choices = plater->sidebar_printer().nozzle_items(int(i));
+        valid_choices[i] = std::any_of(choices.begin(), choices.end(), [&](const NozzleVariantInfo &choice) {
+            return choice.variant_id == targets[i] && choice.variant_index >= 0;
+        });
+
+        auto *card = new NozzleSettingsCard(&dialog, i, nozzle_icon, is_dark);
+        card->set_variant(wxGetApp().preset_bundle->get_selected_nozzle_variant(i));
+        cards->Add(card, 0);
+        footer->MoveAfterInTabOrder(card);
+        auto *edit = new NozzleSettingsButton(card, wxID_ANY, _L("Edit"), card->FromDIP(wxSize(24, 24)), edit_colors, edit_icon);
+        edit->Move(card->FromDIP(wxPoint(74, 4)));
+        edit->SetToolTip(_L("Edit"));
+        edit->Enable(!choices.empty());
+        edit->Bind(wxEVT_BUTTON,
+            [card, &targets, &valid_choices, update_confirm, i, is_dark,
+             choices = std::move(choices)](wxCommandEvent &) {
+                auto *menu = new NozzleVariantMenu(card, choices, targets[i], card->GetFont(), is_dark,
+                    [card, &targets, &valid_choices, update_confirm, i](const NozzleVariantInfo &selected) {
+                        targets[i] = selected.variant_id;
+                        valid_choices[i] = selected.variant_index >= 0;
+                        update_confirm();
+                        card->set_variant(selected);
+                    });
+                menu->show();
+            });
+    }
+    if (supply != nullptr)
+        supply->MoveBeforeInTabOrder(footer);
+
+#ifdef __WXGTK__
+    // GTK may not know the title bar height yet on the first dialog.
+    // Fit the client area so the window decorations cannot clip the footer.
+    dialog.GetSizer()->Fit(&dialog);
+#else
+    dialog.Fit();
+#endif
+    dialog.SetAffirmativeId(wxID_OK);
+    dialog.SetEscapeId(wxID_CANCEL);
+    update_confirm();
+    dialog.CentreOnParent();
+    if (dialog.ShowModal() != wxID_OK) return;
+
+    plater = matching_plater();
+    if (plater == nullptr) return;
+    const auto &bundle = *wxGetApp().preset_bundle;
+    const auto &current_preset = bundle.printers.get_selected_preset();
+    if (get_preset_bound_device_mac(current_preset) != device_mac) return;
+
+    const int selection = supply != nullptr ? supply->GetSelection() : wxNOT_FOUND;
+    const std::optional<bool> selected_cfs = selection >= 0 ? std::optional<bool>(selection == 1) : std::nullopt;
+    if (selected_cfs && !reported_cfs.has_value() && selected_cfs != configured_cfs &&
+        !DM::DataCenter::Ins().reported_cfs_connection(device_mac).has_value()) {
+        app_config.set_k3_offline_cfs_connection(current_preset, device_mac, selected_cfs);
+        plater->schedule_background_process();
+    }
+    if (targets == original) return;
+
+    auto &sidebar = plater->sidebar_printer();
+    const bool multi = multi_nozzle_diameter_mode_enabled(bundle.project_config);
+    std::vector<NozzleVariantInfo> nozzles;
+    bool diameter_changed = false;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const auto choices = sidebar.nozzle_items(int(i));
+        const auto chosen = std::find_if(choices.begin(), choices.end(), [&](const NozzleVariantInfo &choice) {
+            return choice.variant_id == targets[i];
+        });
+        if (chosen == choices.end() || chosen->variant_index < 0) return;
+        nozzles.push_back(*chosen);
+        if (multi && std::abs(chosen->nozzle_diameter - bundle.get_selected_nozzle_variant(i).nozzle_diameter) >= EPSILON)
+            diameter_changed = true;
+    }
+    if (diameter_changed && nozzles.size() > 1) {
+        const double diameter = nozzles.front().nozzle_diameter;
+        if (std::all_of(nozzles.begin(), nozzles.end(), [diameter](const NozzleVariantInfo &nozzle) {
+                return std::abs(nozzle.nozzle_diameter - diameter) < EPSILON;
+            })) {
+            plater->set_nozzle_diameter_mode(false, nozzle_diameter_text(diameter), {}, &nozzles);
+            return;
+        }
+    }
+    sidebar.apply_manual_nozzle_settings(nozzles);
+}
+
+void ObjectList::open_nozzle_settings()
+{
+    auto* plater = wxGetApp().plater();
+    const auto* bundle = wxGetApp().preset_bundle;
+    if (m_nozzle_settings_dialog_active || plater == nullptr || bundle == nullptr ||
+        plater->only_gcode_mode() || plater->using_exported_file())
         return;
 
+    const auto& printer = bundle->printers.get_edited_preset();
+    const size_t count = configurable_nozzle_count(printer.config);
+    if (count == 0)
+        return;
+
+    const wxWeakRef<ObjectList> owner(this);
+    m_nozzle_settings_dialog_active = true;
+    wxGetApp().CallAfter([owner, printer_name = printer.name, count] {
+        auto* list = owner.get();
+        if (list == nullptr || list->IsBeingDeleted())
+            return;
+        const Slic3r::ScopeGuard reset_dialog([owner] {
+            if (auto* object_list = owner.get())
+                object_list->m_nozzle_settings_dialog_active = false;
+            if (auto* current_plater = wxGetApp().plater())
+                current_plater->set_current_canvas_as_dirty();
+        });
+
+        auto* current_plater = wxGetApp().plater();
+        auto* presets = wxGetApp().preset_bundle;
+        if (current_plater == nullptr || presets == nullptr ||
+            presets->printers.get_selected_preset_name() != printer_name)
+            return;
+
+        try {
+            if (configurable_nozzle_count(presets->printers.get_edited_preset().config) != count)
+                return;
+            std::vector<std::string> original;
+            original.reserve(count);
+            for (size_t i = 0; i < count; ++i)
+                original.push_back(presets->get_selected_nozzle_variant(i).variant_id);
+
+            // Paint without the old hover overlay before the modal disables the canvas.
+            if (auto* canvas = current_plater->get_current_canvas3D()) {
+                canvas->set_as_dirty();
+                canvas->render();
+            }
+            show_native_nozzle_settings(printer_name, original);
+        } catch (const ConfigurationError& error) {
+            MessageDialog(current_plater, from_u8(error.what()), _L("Nozzle settings"),
+                          wxOK | wxICON_ERROR).ShowModal();
+        }
+    });
+}
+
+bool ObjectList::render_type_nozzle_controls(float scale, bool is_dark)
+{
+    auto *plater = wxGetApp().plater();
+    auto *bundle = wxGetApp().preset_bundle;
+    const auto &printer = bundle->printers.get_edited_preset();
+    const size_t count = configurable_nozzle_count(printer.config);
+    if (count == 0)
+        return false;
+
+    SidebarPrinter &bar = plater->sidebar_printer();
+    const std::string printer_name = printer.name;
+    const bool multi = multi_nozzle_diameter_mode_enabled(bundle->project_config);
+    const bool read_only = plater->only_gcode_mode() || plater->using_exported_file();
+    const auto *base = printer.config.option<ConfigOptionString>("printer_variant");
+    const std::string base_diameter = base == nullptr ? std::string() : base->value;
+    std::vector<NozzleVariantInfo> installed;
+    std::vector<double> diameters;
+    for (size_t nozzle = 0; nozzle < count; ++nozzle) {
+        installed.push_back(bundle->get_selected_nozzle_variant(nozzle));
+        if (multi) continue;
+        for (const auto &variant : bar.nozzle_items(int(nozzle))) {
+            if (std::none_of(diameters.begin(), diameters.end(), [&](double diameter) {
+                    return std::abs(diameter - variant.nozzle_diameter) < EPSILON;
+                }))
+                diameters.push_back(variant.nozzle_diameter);
+        }
+    }
+    std::sort(diameters.begin(), diameters.end());
+
+    // All writes happen after the ImGui frame; changing the bundle here would
+    // invalidate the preset and option references used by the rest of this frame.
+    auto request_mode = [printer_name](bool use_multi, const std::string &diameter) {
+        wxGetApp().CallAfter([printer_name, use_multi, diameter]() {
+            auto *current = wxGetApp().plater();
+            if (current != nullptr && wxGetApp().preset_bundle->printers.get_selected_preset_name() == printer_name)
+                current->set_nozzle_diameter_mode(use_multi, diameter);
+        });
+    };
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float gap = 8.0f * scale;
+    const float inset = 8.0f * scale;
+    const float inner_width = width - inset * 2.0f;
+    const float header_y = inset;
+    const float header_height = 24.0f * scale;
+    const float diameter_y = header_y + header_height + inset;
+    const float diameter_height = 26.0f * scale;
+    const bool show_diameter_row = !multi && !diameters.empty();
+    const float cards_y = diameter_y + (show_diameter_row ? diameter_height + inset : 0.0f);
+    const float card_height = 99.0f * scale;
+    const float card_rounding = 4.0f * scale;
+    const size_t columns = nozzle_card_columns(count);
+    const size_t rows = (count + columns - 1) / columns;
+    const float group_height = cards_y + rows * card_height + (rows - 1) * gap + inset;
+    const ImU32 accent = IM_COL32(31, 202, 99, 255);
+    const ImU32 border = is_dark ? IM_COL32(67, 77, 89, 255) : IM_COL32(214, 224, 233, 255);
+    const ImU32 card_bg = is_dark ? IM_COL32(255, 255, 255, 15) : IM_COL32(32, 35, 45, 10);
+    const auto feedback = [is_dark](bool selected, bool pressed) {
+        const wxColour tint = selected ? scope_switch_feedback_colour(is_dark, true, pressed)
+                                       : toolbar_button_feedback_colour(is_dark, pressed);
+        return IM_COL32(tint.Red(), tint.Green(), tint.Blue(), tint.Alpha());
+    };
+    const std::string device_mac = bound_device_mac_for_current_printer_preset();
+    const DM::Device &device = DM::DataCenter::Ins().get_current_device_data();
+    const bool can_sync = !read_only && !device_mac.empty() && device.valid &&
+                          !device.address.empty() && device.mac == device_mac;
+    const auto is_nozzle_hovered = [this](ImGuiHoveredFlags flags = ImGuiHoveredFlags_None) {
+        return !m_nozzle_settings_dialog_active && ImGui::IsItemHovered(flags);
+    };
+    ImGui::PushID("type_nozzle_controls");
+    const ImVec2 group_start = ImGui::GetCursorScreenPos();
+    auto *draw = ImGui::GetWindowDrawList();
+    const ImVec2 group_end = group_start + ImVec2(width, group_height);
+    // Let the parent glass show through the nozzle group, including its corners.
+    draw->AddRect(group_start, group_end, ImGui::GetColorU32(border), card_rounding, 0, scale);
+    ImGui::BeginGroup();
+    if (read_only) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+    ImGui::SetCursorScreenPos(group_start + ImVec2(inset, header_y));
+    const std::string nozzle_title = _u8L("Nozzle");
+    draw->AddText(ImGui::GetCursorScreenPos() + ImVec2(0.0f, (header_height - ImGui::GetTextLineHeight()) * 0.5f),
+                  ImGui::GetColorU32(ImGuiCol_Text), nozzle_title.c_str());
+    const float title_width = ImGui::CalcTextSize(nozzle_title.c_str()).x;
+    const std::string single_label = _CTX_utf8(L_CONTEXT("Single", "Nozzle diameter mode"), "Nozzle diameter mode");
+    const std::string multiple_label = _CTX_utf8(L_CONTEXT("Multiple", "Nozzle diameter mode"), "Nozzle diameter mode");
+    const float settings_size = 22.0f * scale;
+    const float header_actions_width = 2.0f * settings_size + gap;
+    const float single_width = ImGui::CalcTextSize(single_label.c_str()).x + 12.0f * scale;
+    const float multiple_width = ImGui::CalcTextSize(multiple_label.c_str()).x + 12.0f * scale;
+    const float pill_width = std::min(inner_width - title_width - header_actions_width - 18.0f * scale,
+                                     single_width + multiple_width);
+    const ImVec2 pill_start = group_start + ImVec2(inset + title_width + 8.0f * scale, header_y);
+    const ImVec2 pill_end = pill_start + ImVec2(pill_width, header_height);
+    const ImVec2 rim(scale, scale);
+    ImGuiWrapper::draw_scope_switch_capsule(*draw, pill_start, pill_end,
+        is_dark ? IM_COL32(86, 99, 114, 255) : IM_COL32(219, 221, 229, 255));
+    ImGuiWrapper::draw_scope_switch_capsule(*draw, pill_start + rim, pill_end - rim,
+        is_dark ? IM_COL32(37, 42, 50, 255) : IM_COL32(247, 248, 250, 255));
+    const float first_segment = pill_width * single_width / (single_width + multiple_width);
+    for (int mode = 0; mode < 2; ++mode) {
+        const float offset = mode == 0 ? 0.0f : first_segment;
+        const float segment_width = mode == 0 ? first_segment : pill_width - first_segment;
+        ImGui::SetCursorScreenPos(pill_start + ImVec2(offset, 0.0f));
+        ImGui::PushID(mode);
+        const bool clicked = ImGui::InvisibleButton("##mode", ImVec2(segment_width, header_height));
+        const bool selected = multi == (mode == 1);
+        const ImVec2 min = ImGui::GetItemRectMin() + ImVec2(2.0f * scale, 2.0f * scale);
+        const ImVec2 max = ImGui::GetItemRectMax() - ImVec2(2.0f * scale, 2.0f * scale);
+        if (selected) {
+            ImGuiWrapper::draw_scope_switch_capsule(*draw, min, max, accent);
+        }
+        const bool hovered = is_nozzle_hovered();
+        const bool pressed = hovered && ImGui::IsItemActive();
+        if (hovered && (selected || pressed)) {
+            const wxColour tint = scope_switch_feedback_colour(is_dark, selected, pressed);
+            ImGuiWrapper::draw_scope_switch_capsule(*draw, min, max,
+                IM_COL32(tint.Red(), tint.Green(), tint.Blue(), tint.Alpha()));
+        }
+        const std::string &label = mode == 0 ? single_label : multiple_label;
+        const float font_size = ImGui::GetFontSize() * std::min(1.0f,
+            (segment_width - 6.0f * scale) / std::max(1.0f, ImGui::CalcTextSize(label.c_str()).x));
+        auto* font = ImGui::GetFont();
+        const ImVec2 extent = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, label.c_str());
+        const auto text_color = ControlFeedback::scope_text(is_dark, hovered && !pressed);
+        const ImU32 ink = selected ? IM_COL32_WHITE : IM_COL32(text_color.r, text_color.g, text_color.b, 255);
+        draw->AddText(font, font_size, (min + max - extent) * 0.5f, ImGui::GetColorU32(ink), label.c_str());
+        if (clicked && !selected) request_mode(mode == 1, {});
+        ImGui::PopID();
+    }
+    const ImVec2 settings_pos = group_start + ImVec2(width - inset - settings_size, header_y);
+    const ImVec2 sync_pos = settings_pos - ImVec2(settings_size + gap, 0.0f);
+    ImGui::SetCursorScreenPos(sync_pos);
+    if (!can_sync && !read_only) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+    if (ImGui::InvisibleButton("##sync_nozzles", ImVec2(settings_size, header_height)) && can_sync)
+        request_nozzle_information_from_bound_device();
+    if (!can_sync && !read_only) ImGui::PopItemFlag();
+    const bool sync_hovered = is_nozzle_hovered(ImGuiHoveredFlags_AllowWhenDisabled);
+    const auto draw_feedback = [&](bool selected) {
+        draw->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                            feedback(selected, ImGui::IsItemActive()), card_rounding);
+    };
+    if (sync_hovered && can_sync)
+        draw_feedback(false);
+    if (sync_hovered) ImGui::SetTooltip("%s", _u8L("Sync information").c_str());
+    const unsigned icon_raster_size = std::max(1u, unsigned(std::lround(16.0f * scale)));
+    if (m_nozzle_sync_svg_texture == nullptr || m_nozzle_sync_svg_size != icon_raster_size) {
+        IMTexture::release_texture(m_nozzle_sync_svg_texture);
+        m_nozzle_sync_svg_size = 0;
+        if (IMTexture::load_from_svg_file_recolor_green(resources_dir() + "/images/refresh.svg",
+                icon_raster_size, icon_raster_size, m_nozzle_sync_svg_texture, true))
+            m_nozzle_sync_svg_size = icon_raster_size;
+    }
+    if (m_nozzle_setting_svg_texture == nullptr || m_nozzle_setting_svg_size != icon_raster_size) {
+        IMTexture::release_texture(m_nozzle_setting_svg_texture);
+        m_nozzle_setting_svg_size = 0;
+        if (IMTexture::load_from_svg_file(resources_dir() + "/images/setting_dark_default.svg",
+                icon_raster_size, icon_raster_size, m_nozzle_setting_svg_texture))
+            m_nozzle_setting_svg_size = icon_raster_size;
+    }
+    const auto draw_header_icon = [&](ImTextureID texture, const ImVec2 &button_pos, ImU32 color) {
+        if (texture == nullptr) return;
+        const float size = float(icon_raster_size);
+        const ImVec2 pos(
+            std::round(button_pos.x + (settings_size - size) * 0.5f),
+            std::round(button_pos.y + (header_height - size) * 0.5f));
+        draw->AddImage(texture, pos, pos + ImVec2(size, size), ImVec2(0, 0), ImVec2(1, 1), color);
+    };
+    const ImU32 sync_color = can_sync ? ImGui::GetColorU32(accent) :
+                                       ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    draw_header_icon(m_nozzle_sync_svg_texture, sync_pos, sync_color);
+    ImGui::SetCursorScreenPos(settings_pos);
+    if (ImGui::InvisibleButton("##settings", ImVec2(settings_size, header_height))) open_nozzle_settings();
+    if (!read_only && is_nozzle_hovered()) {
+        draw_feedback(false);
+        ImGui::SetTooltip("%s", _u8L("Nozzle settings").c_str());
+    }
+    draw_header_icon(m_nozzle_setting_svg_texture, settings_pos, ImGui::GetColorU32(ImGuiCol_Text));
+
+    if (show_diameter_row) {
+        const float button_width = (inner_width - gap * (diameters.size() - 1)) / diameters.size();
+        for (size_t i = 0; i < diameters.size(); ++i) {
+            ImGui::SetCursorScreenPos(group_start + ImVec2(inset + i * (button_width + gap), diameter_y));
+            const std::string label = nozzle_diameter_text(diameters[i]);
+            const bool selected = label == base_diameter;
+            const bool available = std::any_of(installed.begin(), installed.end(), [&](const NozzleVariantInfo &nozzle) {
+                return std::abs(nozzle.nozzle_diameter - diameters[i]) < EPSILON;
+            });
+            if (!available) {
+                ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+                ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.35f);
+            }
+            const bool clicked = ImGui::InvisibleButton(label.c_str(), ImVec2(button_width, diameter_height));
+            const ImVec2 lo = ImGui::GetItemRectMin();
+            const ImVec2 hi = ImGui::GetItemRectMax();
+            if (selected)
+                draw->AddRectFilled(lo, hi, ImGui::GetColorU32(accent), card_rounding);
+            else
+                draw->AddRect(lo, hi, ImGui::GetColorU32(border), card_rounding, 0, scale);
+            if (available && !read_only && is_nozzle_hovered())
+                draw_feedback(selected);
+            const ImVec2 text_pos = (lo + hi - ImGui::CalcTextSize(label.c_str())) * 0.5f;
+            draw->AddText(text_pos, selected ? ImGui::GetColorU32(IM_COL32_WHITE) : ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+            if (clicked && !selected && available && !read_only)
+                request_mode(false, label);
+            if (!available) {
+                ImGui::PopStyleVar();
+                ImGui::PopItemFlag();
+                if (is_nozzle_hovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("%s", into_u8(wxString::Format(
+                        _L("The current printer has no %s mm nozzle configured. Configure it in Settings before slicing."), from_u8(label))).c_str());
+            }
+        }
+    }
+
+    const float card_width = (inner_width - (columns - 1) * gap) / columns;
+    const unsigned raster_size = std::max(1u, unsigned(std::ceil(36.0f * scale)));
+    if (m_nozzle_card_svg_texture == nullptr || m_nozzle_card_svg_size != raster_size) {
+        IMTexture::release_texture(m_nozzle_card_svg_texture);
+        m_nozzle_card_svg_size = 0;
+        if (IMTexture::load_from_svg_file(resources_dir() + "/images/nozzle_cartridge.svg", raster_size, raster_size, m_nozzle_card_svg_texture))
+            m_nozzle_card_svg_size = raster_size;
+    }
+    auto draw_nozzle_icon = [&](ImDrawList *list, ImVec2 pos, float size, size_t index, float opacity = 1.0f) {
+        // Center the position number on the white disk in the 32-unit SVG.
+        const ImVec2 center = pos + ImVec2(15.9f, 18.22f) * (size / 32.0f);
+        const ImU32 tint = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, opacity));
+        if (m_nozzle_card_svg_texture != nullptr)
+            list->AddImage(m_nozzle_card_svg_texture, pos, pos + ImVec2(size, size), ImVec2(0, 0), ImVec2(1, 1), tint);
+        else
+            list->AddCircleFilled(center, size * (6.7f / 32.0f), tint);
+        const std::string number = std::to_string(index + 1);
+        const float font_size = size * (10.0f / 32.0f);
+        ImFont *font = ImGui::GetFont();
+        const ImVec2 extent = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, number.c_str());
+        list->AddText(font, font_size, center - extent * 0.5f,
+                      ImGui::GetColorU32(ImVec4(0.22f, 0.24f, 0.25f, opacity)), number.c_str());
+    };
+    bool any_available = multi;
+    for (size_t i = 0; i < installed.size(); ++i) {
+        const auto &nozzle = installed[i];
+        const std::string diameter = nozzle_diameter_text(nozzle.nozzle_diameter);
+        const bool active = multi || diameter == base_diameter;
+        any_available |= active;
+        ImGui::SetCursorScreenPos(group_start + ImVec2(inset + (i % columns) * (card_width + gap),
+                                                        cards_y + (i / columns) * (card_height + gap)));
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(card_width, card_height));
+        const float opacity = active ? 1.0f : 0.28f;
+        ImVec4 background = ImGui::ColorConvertU32ToFloat4(card_bg);
+        if (!active)
+            background.w *= 0.35f;
+        ImVec4 foreground = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+        foreground.w *= opacity;
+        const ImU32 text = ImGui::GetColorU32(foreground);
+        draw->AddRectFilled(pos, pos + ImVec2(card_width, card_height), ImGui::GetColorU32(background), card_rounding);
+        const float center = pos.x + card_width * 0.5f;
+        auto centered_text = [&](const std::string &value, float y, ImU32 color) {
+            draw->AddText(ImVec2(center - ImGui::CalcTextSize(value.c_str()).x * 0.5f, pos.y + y * scale), color, value.c_str());
+        };
+        const float icon_size = 32.0f * scale;
+        const float icon_y = pos.y + 10.0f * scale;
+        draw_nozzle_icon(draw, ImVec2(center - icon_size * 0.5f, icon_y), icon_size, i, opacity);
+        centered_text(diameter, 56.0f, text);
+        const std::string flow = into_u8(nozzle_flow_label(nozzle.nozzle_volume_type));
+        const float flow_size = std::min(ImGui::GetFontSize(), ImGui::GetFontSize() *
+            (card_width - 6.0f * scale) / std::max(1.0f, ImGui::CalcTextSize(flow.c_str()).x));
+        const ImVec2 flow_extent = ImGui::GetFont()->CalcTextSizeA(flow_size, FLT_MAX, 0.0f, flow.c_str());
+        const float flow_y = pos.y + 78.0f * scale;
+        draw->AddText(ImGui::GetFont(), flow_size, ImVec2(center - flow_extent.x * 0.5f, flow_y), text, flow.c_str());
+        if (!active && is_nozzle_hovered())
+            ImGui::SetTooltip("%s", _u8L("Not used at the selected single diameter.").c_str());
+    }
+    ImGui::SetCursorScreenPos(group_start + ImVec2(0.0f, group_height));
+    ImGui::Dummy(ImVec2(width, 0.0f));
+    if (!any_available) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", _u8L("No installed nozzle matches the selected diameter.").c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (read_only) ImGui::PopItemFlag();
+    ImGui::EndGroup();
+
+    ImGui::PopID();
+    return true;
+}
+
+void ObjectList::request_bound_device_nozzles_for_filament_menu(std::function<void()> on_ready)
+{
+    const std::string mac = bound_device_mac_for_current_printer_preset();
+    if (mac.empty()) return;
+    const auto device = DM::DataCenter::Ins().find_printer_by_mac(mac);
+    if (!device.is_object()) return;
+    const auto list = device.find("nozzleList");
+    if (list != device.end() && list->is_object() && list->contains("nozzles") &&
+        (*list)["nozzles"].is_array() && !(*list)["nozzles"].empty())
+        return;
+    if (m_pending_nozzle_sync_request_id != 0 && m_pending_nozzle_sync_device_mac == mac &&
+        std::chrono::steady_clock::now() - m_nozzle_request_time < std::chrono::seconds(10)) {
+        m_filament_menu_nozzles_ready = std::move(on_ready);
+        return;
+    }
+    request_nozzle_information_from_bound_device(false);
+    if (m_pending_nozzle_sync_request_id != 0 && m_pending_nozzle_sync_device_mac == mac)
+        m_filament_menu_nozzles_ready = std::move(on_ready);
+}
+
+void ObjectList::request_nozzle_information_from_bound_device(bool apply_to_project)
+{
+    const std::string device_mac = bound_device_mac_for_current_printer_preset();
+    if (device_mac.empty() || wxGetApp().mainframe == nullptr ||
+        wxGetApp().mainframe->get_printer_mgr_view() == nullptr)
+        return;
+    const DM::Device& current_device = DM::DataCenter::Ins().get_current_device_data();
+    if (apply_to_project && (!current_device.valid || current_device.address.empty() || current_device.mac != device_mac))
+        return;
+
+    m_apply_nozzle_sync_to_project = apply_to_project;
+    m_nozzle_request_time = std::chrono::steady_clock::now();
     if (++m_nozzle_sync_request_serial == 0)
         ++m_nozzle_sync_request_serial;
     m_pending_nozzle_sync_device_mac  = device_mac;
@@ -8706,8 +10513,8 @@ bool ObjectList::sync_nozzle_information_from_bound_device()
     const DM::Device& current_device = DM::DataCenter::Ins().get_current_device_data();
     if (m_pending_nozzle_sync_request_id == 0 ||
         bound_device_mac_for_current_printer_preset() != m_pending_nozzle_sync_device_mac ||
-        !current_device.valid || current_device.address.empty() ||
-        current_device.mac != m_pending_nozzle_sync_device_mac)
+        (m_apply_nozzle_sync_to_project && (!current_device.valid || current_device.address.empty() ||
+            current_device.mac != m_pending_nozzle_sync_device_mac)))
         return true;
 
     const nlohmann::json device = DM::DataCenter::Ins().find_printer_by_mac(m_pending_nozzle_sync_device_mac);
@@ -8721,6 +10528,10 @@ bool ObjectList::sync_nozzle_information_from_bound_device()
         return false;
 
     const nlohmann::json& device_nozzles = device["nozzleList"]["nozzles"];
+    if (auto refresh_menu = std::move(m_filament_menu_nozzles_ready))
+        CallAfter(std::move(refresh_menu));
+    if (!m_apply_nozzle_sync_to_project)
+        return true;
     SidebarPrinter&       bar             = wxGetApp().plater()->sidebar_printer();
     const int extruder_count = std::max(1, wxGetApp().preset_bundle->get_printer_extruder_count());
     if (device_nozzles.size() < size_t(extruder_count))
@@ -9038,7 +10849,7 @@ void ObjectList::update_printer_model_texture()
         m_device_list_dirty_mark = m_device_list_dirty_mark_fluidd = true;
         printer_texture->reset();
         const auto cover = wxGetApp().app_config->get_printer_cover(printer_model);
-        if (!printer_texture->load_from_png_file(cover, true, GLTexture::None, false))
+        if (!printer_texture->load_from_png_file(cover, true, GLTexture::None, false, &m_printer_cover_bounds))
             printer_texture->load_from_png_file(Slic3r::resources_dir() + "/images/printer_default.png",
                                                 true, GLTexture::None, false);
     }
@@ -9174,41 +10985,109 @@ void ObjectList::update_other_printer_device_list_data(bool bForce)
     }
 }
 
+namespace {
+constexpr float device_popup_padding = 8.0f;
+constexpr float device_popup_header = 34.0f;
+constexpr float device_row_height = 52.0f;
+
+std::vector<std::string> device_popup_messages(bool empty)
+{
+    if (empty)
+        return {_u8L("There is no device of this type available at present."), _u8L("Please go to the device page to")};
+
+    std::vector<std::string> lines;
+    const bool creality = wxGetApp().preset_bundle->is_cx_vendor();
+    const DM::Device& current = DM::DataCenter::Ins().get_current_device_data();
+    if (!current.valid || current.address.empty()) {
+        if (!creality)
+            lines.emplace_back(_u8L("*After binding an \"Other\" device, you can send G-code files to the printer"));
+        lines.emplace_back(creality ? _u8L("Device List Not Connect Warning") :
+                                      _u8L("Note: \"Other\" devices do not support filament sync or mapping"));
+    }
+    return lines;
+}
+} // namespace
+
+void ObjectList::render_device_list_popup(const ImVec2& position, float scale, bool is_dark)
+{
+    if (!ImGui::IsPopupOpen("##DeviceList")) {
+        m_device_list_popup_opened = false;
+        return;
+    }
+
+    const ImGuiWrapper::ToolPopupStyle popup_style(scale, is_dark);
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float padding = std::round(device_popup_padding * scale);
+    const float width = std::min(viewport->WorkSize.x, std::round(320.0f * scale));
+    const auto& devices = m_device_list_data.datas;
+    const auto visible = std::count_if(devices.begin(), devices.end(), [](const auto& item) { return item.second.visible; });
+    const auto messages = device_popup_messages(devices.empty());
+    const float font_size = ImGui::ToolPopupFontPixelSize(scale);
+    const float wrap_width = std::max(1.0f, width - (devices.empty() ? 2 : 4) * padding);
+    float content_height = std::min(static_cast<float>(visible), 5.0f) * std::round(device_row_height * scale);
+    for (const auto& message : messages)
+        content_height += ImGui::GetFont()->CalcTextSizeA(font_size, FLT_MAX, wrap_width, message.c_str()).y;
+    if (devices.empty())
+        content_height += font_size + 2 * std::round(6 * scale);
+    else if (!messages.empty())
+        content_height += padding;
+    const float height = std::round(device_popup_header * scale) + 2 * padding + content_height;
+    const ImVec2 size(width, std::min(viewport->WorkSize.y, height));
+    ImGui::SetNextWindowPos(ImClamp(position, viewport->WorkPos, viewport->WorkPos + viewport->WorkSize - size));
+    ImGui::SetNextWindowSize(size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, padding));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 8.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 4.0f * scale);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32_BLACK_TRANS);
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, is_dark ? IM_COL32(102, 113, 126, 255) : IM_COL32(171, 180, 193, 255));
+    ImGui::PushStyleColor(ImGuiCol_Text, is_dark ? ImGui::TOOL_POPUP_DARK_TEXT : ImGui::TOOL_POPUP_TEXT_COLOR);
+    // ToolPopupModal enables the shared chrome. BeginPopup keeps click-away dismissal.
+    m_device_list_popup_opened = ImGui::BeginPopup("##DeviceList", ImGuiWindowFlags_ToolPopupModal | ImGuiWindowFlags_NoMove |
+                                                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    if (m_device_list_popup_opened) {
+        draw_device_list_popup();
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(4);
+}
+
 void ObjectList::draw_device_list_popup()
 {
-    float  scale     = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-    bool   is_dark   = wxGetApp().dark_mode();
+    const float scale = ImGui::GetStyle().ToolPopupScale;
+    const float header_height = std::round(device_popup_header * scale);
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    ImDrawList* draw = window->DrawList;
+    draw->PushClipRect(window->OuterRectClipped.Min, window->OuterRectClipped.Max);
+    ImGui::RenderToolPopupTitle(draw, ImRect(window->Pos, window->Pos + ImVec2(window->Size.x, header_height)), scale);
+    ImGui::PushToolPopupTitleText();
+    draw->AddText(window->Pos + ImVec2(12 * scale, (header_height - ImGui::GetFontSize()) * 0.5f),
+                  ImGui::GetColorU32(ImGuiCol_Text), _u8L("Device Lists").c_str());
+    ImGui::PopToolPopupTitleText();
+    draw->PopClipRect();
 
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 0});
-    auto originY = ImGui::GetCursorPosY();
-    // Title
-    ImGui::Dummy({0, 11 * scale});
-    ImGui::SameLine(32 * scale);
-    ImGui::AlignTextToFramePadding();
-    ImGuiWrapper& imgui = *wxGetApp().imgui();
-    imgui.title(_u8L("Device Lists"), true);
-    
-    if (m_device_list_data.datas.empty())
-    {
-        std::string label1 = _u8L("There is no device of this type available at present.");
-        std::string label11 = _u8L("Please go to the device page to");
-        std::string label2      = _u8L(" add printer");
-        auto label_size1 = ImGui::CalcTextSize(label1.c_str());
-        auto label_size11 = ImGui::CalcTextSize(label11.c_str());
-        auto label_size2 = ImGui::CalcTextSize(label2.c_str());
-        auto winWidth = ImGui::GetCurrentWindow()->Size.x;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + winWidth / 2 - label_size1.x / 2);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 40 * scale / 2 - ImGui::GetFontSize() / 2);
-        ImGui::Text("%s", label1.c_str());
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + winWidth / 2 - (label_size11.x + label_size2.x) / 2);
-        ImGui::Text("%s", label11.c_str());
-        ImGui::SameLine();
-        
-        ImVec4 label_color = {0.0824, 0.7529, 0.3490, 1.0000};
-        ImGui::PushStyleColor(ImGuiCol_Text, label_color);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, 0});
-        if (ImGui::Button(label2.c_str()))
-        {
+    ImGui::SetCursorPosY(header_height + ImGui::GetStyle().WindowPadding.y);
+    ImGui::BeginChild("##ScrollableContent", ImVec2(0, 0), false, ImGuiWindowFlags_NoBackground);
+    if (m_device_list_data.datas.empty()) {
+        const std::string link = _u8L(" add printer");
+        const float width = ImGui::GetContentRegionAvail().x;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, std::round(6 * scale)));
+        for (const auto& line : device_popup_messages(true)) {
+            ImGui::SetCursorPosX(std::max(0.0f, (width - ImGui::CalcTextSize(line.c_str()).x) * 0.5f));
+            ImGui::TextWrapped("%s", line.c_str());
+        }
+        const ImVec2 link_size = ImGui::CalcTextSize(link.c_str());
+        ImGui::SetCursorPosX(std::max(0.0f, (width - link_size.x) * 0.5f));
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const bool clicked = ImGui::InvisibleButton("##add_printer", link_size);
+        const ImU32 color = ImGui::GetStyle().ToolPopupDark > 0 ? IM_COL32(32, 216, 115, 255) : IM_COL32(0, 128, 67, 255);
+        ImGui::GetWindowDrawList()->AddText(pos, color, link.c_str());
+        if (ImGui::IsItemHovered())
+            ImGui::GetWindowDrawList()->AddLine(pos + ImVec2(0, link_size.y), pos + link_size, color, scale);
+        ImGui::PopStyleVar();
+        if (clicked) {
+            ImGui::CloseCurrentPopup();
             // click device mgr page button back home
             if (wxGetApp().mainframe->get_printer_mgr_view())
             {
@@ -9222,21 +11101,10 @@ void ObjectList::draw_device_list_popup()
             // jump to device page
             wxGetApp().mainframe->select_tab((int) MainFrame::tpDeviceMgr); 
         }
-        ImGui::PopStyleColor(1);
-        ImGui::PopStyleVar(1);
-        ImGui::SameLine();
-
-        ImGuiWindow* window = ImGui::GetCurrentWindow(); 
-        ImVec2       startPos{window->DC.CursorPos.x - label_size2.x, window->DC.CursorPos.y + label_size2.y};
-        ImVec2       endPos{window->DC.CursorPos.x, window->DC.CursorPos.y + label_size2.y};
-        ImU32        c      = IM_COL32(label_color.x * 255, label_color.y * 255, label_color.z * 255, label_color.w * 255);
-        window->DrawList->AddLine(startPos, endPos, c, 1.0);
-    }
-    else
-    {
+    } else {
         draw_device_list_content();
     }
-    ImGui::PopStyleVar(1);
+    ImGui::EndChild();
 }
 
 // Simple UI accessor: prepare and expose current device list
@@ -9249,201 +11117,83 @@ const ObjectList::device_list_data& ObjectList::get_device_list_data(bool force_
 
 void ObjectList::draw_device_list_content()
 {
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, 0});
-
-    float scale   = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-    bool  is_dark = wxGetApp().dark_mode();
-    // radio texture
-    auto& radio_sel_texture   = m_png_textures->get(ObjList_Png_Texture_Wrapper::pngTexRadioSel);
-    auto& radio_unsel_texture = m_png_textures->get(ObjList_Png_Texture_Wrapper::pngTexRadioUnSel);
-    if (!radio_sel_texture->vaild())
-        radio_sel_texture->load_from_png_file(Slic3r::resources_dir() + "/images/radio_sel.png", true, GLTexture::None, false);
-    if (!radio_unsel_texture->vaild())
-        radio_unsel_texture->load_from_png_file(Slic3r::resources_dir() + "/images/radio_unsel.png", true, GLTexture::None, false);
-
-    auto rowHeight               = 64 * scale;
-    auto max_width               = 152.0f * scale;
-    auto remake_text_to_fit_size = [max_width](const std::string& input_text) {
-        const float device_label_max_width   = max_width;
-        const float origin_device_name_width = ImGui::CalcTextSize(input_text.c_str()).x;
-
-        if (origin_device_name_width <= device_label_max_width) {
-            return input_text;
-        } else {
-            const char* ellipsis       = "...";
-            const float ellipsis_width = ImGui::CalcTextSize(ellipsis).x;
-            size_t      name_length    = input_text.length();
-
-            for (size_t i = name_length - 1; i >= 0; i--) {
-                std::string sub_name           = input_text.substr(0, i);
-                std::string name_with_ellipsis = sub_name + ellipsis;
-                const float sub_width          = ImGui::CalcTextSize((name_with_ellipsis).c_str()).x;
-                if (sub_width <= device_label_max_width) {
-                    return name_with_ellipsis;
-                }
-            }
-        }
-        return input_text;
-    };
-
-    // device not connect warning
-    bool isCrealityVendor = wxGetApp().preset_bundle->is_cx_vendor();
-    const DM::Device& current_device = DM::DataCenter::Ins().get_current_device_data();
-    if (!(current_device.valid && !current_device.address.empty())) {
-        auto originCursorY = ImGui::GetCursorPosY();
-        // auto label         = _u8L("Device List Not Connect Warning").c_str();
-        auto label_str     = _u8L("Device List Not Connect Warning");
-        const char* label         = label_str.c_str();
-        std::vector<std::string> lines;
-        if (!isCrealityVendor) {
-            //lines.push_back("*绑定Other设备�?可将Gcode文件发送到打印�?);
-            //lines.push_back("�?Other设备不可进行耗材同步和耗材映射");
-            lines.push_back( _u8L("*After binding an \"Other\" device, you can send G-code files to the printer"));
-            lines.push_back( _u8L("Note: \"Other\" devices do not support filament sync or mapping"));
-        } else {
-            lines.push_back(label);
-        }
-        float wrap_width        = (336 + 15 - 2.0f) * scale;
-        float line_height       = ImGui::GetTextLineHeight();
-        float total_text_height = 0.0f;
-        for (const auto& line : lines) {
-            ImVec2 line_size  = ImGui::CalcTextSize(line.c_str());
-            int    line_count = 1 + (int) (line_size.x / wrap_width);
-            total_text_height += line_count * line_height;
-        }
-        ImGui::SetCursorPosY(originCursorY + rowHeight / 2 - total_text_height / 2);
-        float current_y = ImGui::GetCursorPosY();
-
-        auto text_color = is_dark ? ImVec4{1.0f, 0.5294f, 0.0392f, 1.0f} : ImVec4{1.0f, 0.4902f, 0.0f, 1.0f};
-
-        for (size_t i = 0; i < lines.size(); ++i) 
-        {
-            const auto& line = lines[i];
-            ImGui::SetCursorPosY(current_y);
-
-            if (!isCrealityVendor) {
-                if (i == 0) {
-                    ImGui::TextWrapped(line.c_str());
-                } else {
-                    ImGui::PushStyleColor(ImGuiCol_Text, text_color);
-                    ImGui::TextWrapped(line.c_str());
-                    ImGui::PopStyleColor(1);
-                }
-            } else {
-                ImGui::PushStyleColor(ImGuiCol_Text, text_color);
-                ImGui::TextWrapped(line.c_str());
-                ImGui::PopStyleColor(1);
-            }
-
-            // 更新下一行的Y轴位置（加上当前行的高度�?
-            ImVec2 line_size  = ImGui::CalcTextSize(line.c_str());
-            int    line_count = 1 + (int) (line_size.x / wrap_width);
-            current_y += line_count * line_height;
-        }
-
-        ImGui::SetCursorPosY(originCursorY + rowHeight);
-        ImGui::Separator();
+    const float scale = ImGui::GetStyle().ToolPopupScale;
+    const bool dark = ImGui::GetStyle().ToolPopupDark > 0;
+    const ImU32 warning = dark ? IM_COL32(255, 165, 70, 255) : IM_COL32(177, 83, 0, 255);
+    const auto messages = device_popup_messages(false);
+    if (!messages.empty()) {
+        const float padding = std::round(device_popup_padding * scale);
+        ImGui::Indent(padding);
+        ImGui::PushTextWrapPos(ImGui::GetWindowContentRegionMax().x - padding);
+        if (messages.size() > 1)
+            ImGui::TextUnformatted(messages.front().c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, warning);
+        ImGui::TextUnformatted(messages.back().c_str());
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+        ImGui::Unindent(padding);
+        ImGui::Dummy(ImVec2(0, padding));
     }
 
-    //******************Device Info, Scroll Area*********************
-    ImGui::BeginChild("##ScrollableContent");
-    ImGui::SetItemDefaultFocus();    
-    ImGui::SetScrollX(0);
-
-    float colDesigneWidth[] = {56.0f * scale, 56.0f * scale, 152.0f * scale, 72.0f * scale};
-    int   col               = 0;
-    float curWidth          = 0;
-    int   count             = 0;
-    
-    std::set<std::string>* device_list[2] = {&m_device_list_data.online_device_list, &m_device_list_data.offline_device_list};
-    for (auto& current_list : device_list)
-    {
-        for (auto key : *current_list) {
-            auto it            = *(m_device_list_data.datas.find(key));
-            auto originCursorY = ImGui::GetCursorPosY();
-            curWidth           = 0;
-            count++;
-
-            if (it.second.visible == false)
+    const bool creality = wxGetApp().preset_bundle->is_cx_vendor();
+    const std::string online = _u8L("Online");
+    const std::string offline = _u8L("Offline");
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float height = std::round(device_row_height * scale);
+    const ImU32 accent = dark ? IM_COL32(24, 211, 110, 255) : IM_COL32(0, 145, 75, 255);
+    const ImU32 secondary = dark ? ImGui::TOOL_POPUP_DARK_DISABLED_TEXT : IM_COL32(86, 97, 112, 255);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    for (const auto* devices : {&m_device_list_data.online_device_list, &m_device_list_data.offline_device_list}) {
+        for (const auto& key : *devices) {
+            const auto& device = m_device_list_data.datas.at(key);
+            if (!device.visible)
                 continue;
 
-            if (ImGui::InvisibleButton(("##invisibleBtn" + std::to_string(count)).c_str(), {ImVec2{(336 + 15) * scale, rowHeight}}))
-            {
-                set_cur_device_by_mac(it.second.mac);
-                if (!isCrealityVendor) 
-                {
-                    set_cur_device_by_attribute(it.second.apiKey, it.second.address, it.second.caFile, it.second.hostType, it.second.ignoreCertRevocation);
-                }
+            const ImVec2 pos = ImGui::GetCursorScreenPos();
+            const ImVec2 end = pos + ImVec2(width, height);
+            if (ImGui::InvisibleButton(("##device_" + key).c_str(), ImVec2(width, height))) {
+                set_cur_device_by_mac(device.mac);
+                if (!creality)
+                    set_cur_device_by_attribute(device.apiKey, device.address, device.caFile, device.hostType, device.ignoreCertRevocation);
+            }
+            if (!ImGui::IsItemVisible())
+                continue;
+            const bool hovered = ImGui::IsItemHovered();
+            if (device.isCurrent || hovered) {
+                const ImU32 fill = device.isCurrent ? IM_COL32(15, 194, 100, hovered ? 50 : 32) :
+                                   dark ? IM_COL32(255, 255, 255, 18) : IM_COL32(30, 45, 65, 16);
+                draw->AddRectFilled(pos, end, fill, 6 * scale);
             }
 
-            col            = 0;
-            auto radioSize = ImVec2{(float) 20, (float) 20} * scale;
-            ImGui::SameLine(colDesigneWidth[col] / 2 - radioSize.x / 2);
-            ImGui::SetCursorPosY(originCursorY + rowHeight / 2 - radioSize.y / 2);
+            const float center = pos.y + height * 0.5f;
+            const ImVec2 radio(pos.x + 18 * scale, center);
+            draw->AddCircle(radio, 6.5f * scale, device.isCurrent ? accent : secondary, 0, 1.5f * scale);
+            if (device.isCurrent)
+                draw->AddCircleFilled(radio, 3.5f * scale, accent);
+            const auto texture = m_device_list_data.get_texture_id(device.cover_path);
+            if (texture != GLTexture::INVAILD_ID)
+                draw->AddImage(reinterpret_cast<ImTextureID>(static_cast<uintptr_t>(texture)), pos + ImVec2(30, 3) * scale, pos + ImVec2(70, 49) * scale);
 
-            std::string uid = "##selBtn" + std::to_string(count);
-            ImGui::PushID(uid.c_str());
-            if (it.second.isCurrent) {
-                ImGui::ImageButton((ImTextureID) radio_sel_texture->get_id(), radioSize);
-            } else {
-                if (ImGui::ImageButton((ImTextureID) radio_unsel_texture->get_id(), radioSize)) {
-                }
-            }
-            ImGui::PopID();
-            curWidth += colDesigneWidth[col];
+            const auto& state = device.online ? online : offline;
+            const float state_x = end.x - 12 * scale - ImGui::CalcTextSize(state.c_str()).x;
+            const float line = ImGui::GetTextLineHeight();
+            draw->AddText(ImVec2(state_x, center - line * 0.5f), device.online ? accent : warning, state.c_str());
 
-            ++col;
-            ImVec2 imageSize = {(56 - 4) * scale, (64 - 4) * scale};
-            ImGui::SameLine(curWidth + colDesigneWidth[col] / 2 - imageSize.x / 2);
-            ImGui::SetCursorPosY(originCursorY + rowHeight / 2 - imageSize.y / 2);
-            auto texId = m_device_list_data.get_texture_id(it.second.cover_path);
-            if (texId != GLTexture::INVAILD_ID)
-                ImGui::Image((ImTextureID) texId, imageSize);
-            else
-                ImGui::Dummy(imageSize);
-            curWidth += colDesigneWidth[col];
-
-            ++col;
-            auto device_name = remake_text_to_fit_size(it.second.name);
-            auto showText    = device_name.c_str();
-            auto showText2 = it.second.address.c_str();
-            auto textSize  = ImGui::CalcTextSize(showText);
-            auto textSize2  = ImGui::CalcTextSize(showText2);
-            ImGui::SameLine(curWidth + colDesigneWidth[col] / 2 - textSize.x / 2);
-            ImGui::SetCursorPosY(originCursorY + rowHeight / 2 - textSize.y);
-            ImGui::TextColored(is_dark ? ImVec4{1.0f, 1.0f, 1.0f, 1.0f} : ImVec4{0.1686f, 0.1686f, 0.1765f, 1.0f}, "%s", showText);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s", it.second.name.c_str());
-            }
-            ImGui::SameLine(curWidth + colDesigneWidth[col] / 2 - textSize2.x / 2);
-            ImGui::SetCursorPosY(originCursorY + rowHeight / 2);
-            ImGui::TextColored(is_dark ? ImVec4{0.6824, 0.6824, 0.6980, 1.0f} : ImVec4{0.3059f, 0.3490f, 0.4118f, 1.0f}, "%s", showText2);
-            curWidth += colDesigneWidth[col];
-
-            ++col;
-            // convert state
-            std::string stateList[] = {_u8L("Online"), _u8L("Offline")};
-            ImVec4      colorList[] = {ImVec4{0.2195, 0.4902, 1.0000, 1.0}, ImVec4{1.0000, 0.4902, 0.0000, 1.0000}};
-            int         stateText;
-            int         stateColor;
-            if (it.second.online) {
-                stateText  = 0;
-                stateColor = 0;
-            } else {
-                stateText  = 1;
-                stateColor = 1;
-            }
-            textSize = ImGui::CalcTextSize(stateList[stateText].c_str());
-            ImGui::SameLine(curWidth + colDesigneWidth[col] / 2 - ImGui::CalcTextSize(stateList[stateText].c_str()).x / 2);
-            ImGui::SetCursorPosY(originCursorY + rowHeight / 2 - textSize.y / 2);
-            ImGui::TextColored(colorList[stateColor], "%s", stateList[stateText].c_str());
-
-            ImGui::SetCursorPosY(originCursorY + rowHeight);
-            ImGui::Separator();
+            const float left = pos.x + 78 * scale;
+            const float right = state_x - 10 * scale;
+            auto draw_label = [&](const std::string& text, float y, ImU32 color) {
+                if (right <= left)
+                    return;
+                ImGui::PushStyleColor(ImGuiCol_Text, color);
+                ImGui::RenderTextEllipsis(draw, ImVec2(left, y), ImVec2(right, y + line), right, right,
+                                          text.c_str(), text.c_str() + text.size(), nullptr);
+                ImGui::PopStyleColor();
+            };
+            if (!device.name.empty())
+                draw_label(device.name, center - line - scale, ImGui::GetColorU32(ImGuiCol_Text));
+            draw_label(device.address, device.name.empty() ? center - line * 0.5f : center + scale, secondary);
         }
-    }    
-    ImGui::EndChild();
-    ImGui::PopStyleVar(1);
+    }
 }
 
 bool ObjectList::set_cur_device_by_cur_preset()
@@ -9478,7 +11228,9 @@ bool ObjectList::set_cur_device_by_mac(std::string mac_addr)
         auto  preset_name   = printer_collection.get_edited_preset().name;
         auto  printer_model = printer_collection.get_edited_preset().config.opt_string("printer_model");
         auto  nozzle_dia    = printer_collection.get_edited_preset().config.opt_serialize("nozzle_diameter");
-        if (nozzle_dia.empty()) {
+        if (nozzle_preset_capabilities(printer_collection.get_edited_preset().config).supports_multi_diameter()) {
+            cache["system_preset_bundle_deivce"][printer_model]["nozzle_modes"] = mac_addr;
+        } else if (nozzle_dia.empty()) {
             cache["system_preset_bundle_deivce"][printer_model]["unique"] = mac_addr;
         } else {
             cache["system_preset_bundle_deivce"][printer_model][nozzle_dia] = mac_addr;
@@ -9634,7 +11386,7 @@ void ObjectList::consume_scroll_request_imgui(ObjectDataViewModelNode* node, flo
     if (!m_scroll_req_imgui || m_scroll_target_imgui != node)
         return;
 
-    // 必须在该 node 的“主 item”绘制完成之后调�?
+    // 必须在该 node 的“主 item”绘制完成之后调用
     ImGui::SetScrollHereY(center);
 
     m_scroll_req_imgui = false;

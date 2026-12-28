@@ -1,0 +1,2039 @@
+{
+  "schema_version": 1,
+  "catalog_id": "gpu-paint-components-58-181-v7",
+  "required_counts": {
+    "tests": 58,
+    "metrics_suites": 19,
+    "metric_cases": 181,
+    "gl_profiles": 10
+  },
+  "inventory_policy": "Exact reviewed test/suite/case inventory. Additions and removals require a catalog review; report subsets and newly renamed cases do not pass silently. Case IDs are namespaced by test ID.",
+  "generated_from": {
+    "report": "out/gpu-paint-camera-regression-20261020/frustum-full-regression-20261021-v2/regression-report.json",
+    "report_sha256": "baa40a8261d8d6f79450aa2fd881701eb98a65b9784347b6c0922f971dbfa315",
+    "revision": "6f02e384269bc1da2d832b221e0ca18f7456caca",
+    "configuration": "Release",
+    "role": "inventory origin only, not an assertion that future binaries match this archived build",
+    "inventory_counts": {
+      "tests": 55,
+      "metrics_suites": 18,
+      "metric_cases": 167,
+      "gl_profiles": 10
+    },
+    "scope_note": "The frozen report is the runtime inventory source for the original 55 tests only. The application-pipeline addition has separate first-run and repeatability evidence below; this does not claim a new full-suite pass."
+  },
+  "classification_notes": {
+    "long": "Observed archived test-process wall time >=30 seconds; scheduling hint, not a performance budget.",
+    "cpu_policy": "Policy/input/queue contracts run on CPU; these labels do not establish real GUI or GPU execution.",
+    "business_coverage": "Component-level categories; read each scope and stable case IDs for the actual oracle.",
+    "real_gl": "Requires real nonempty allocation/deletion trace, exact lifetime pairing, and zero logical buffer bytes at process-scope end; not physical VRAM measurement.",
+    "performance": "Recorded timings without a reviewed workload/device threshold do not establish interactive FPS or a performance pass.",
+    "native_gpu": "Production compute and GL consumer bytes on owned WGL/EGL/CGL context. Does not claim the GL allocation profile, visible GUI, history, persistence or performance coverage of other tests."
+  },
+  "coverage_gaps": [
+    {
+      "id": "visible_application_lifecycle",
+      "covered_by_this_catalog": false,
+      "required_asset": "visible wx application and event automation",
+      "description": "Actual toolbar transitions, application undo stack, full clear/exit/reentry workflows and UI warning absence are not proven by component policy tests.",
+      "outer_gate_relation": "Checked separately by the outer GUI gate for its implemented workflows; not counted among the 56 component invocations and not supplied by the new data-pipeline test."
+    },
+    {
+      "id": "actual_3mf_file_roundtrip",
+      "covered_by_this_catalog": false,
+      "required_asset": "visible Plater file open/save automation and reviewed external project corpus for the remaining application scope",
+      "description": "The application-pipeline component passed real full ZIP3MF export/import, fresh-process model/config checks and Print::process/GCode on a generated two-material cube, with test-only process task_arena(1) for exact parity. Full visible Plater open/save behavior and an external project corpus remain outside this component inventory.",
+      "registered_component": "gpu_paint_application_pipeline",
+      "component_validation_status": "first_execution_and_six_child_repeatability_passed"
+    },
+    {
+      "id": "full_8461756_geometry_camera",
+      "covered_by_this_catalog": false,
+      "required_asset": "external original STL/3MF, exact camera fixture and GPU/device identity",
+      "description": "An 8461756-root domain with a local grid is not a full-source-mesh render/FPS benchmark; external diagnostic probes are not registered among these 56 component tests."
+    },
+    {
+      "id": "physical_memory_and_device_matrix",
+      "covered_by_this_catalog": false,
+      "required_asset": "reviewed low-memory machines and GPU/driver matrix",
+      "description": "Injected budget telemetry/requested GL allocation accounting does not establish physical VRAM residency, system paging behavior or hardware fallback coverage."
+    },
+    {
+      "id": "actual_cut_application_lifecycle",
+      "covered_by_this_catalog": false,
+      "required_asset": "dedicated real Plater/Cut action, resulting model and application-history automation",
+      "description": "Existing component Cut/reentry contracts and the new five persistence/slicing cases do not establish the complete visible direct-switch -> execute Cut -> select result -> repaint -> application Undo/Redo workflow. Keep executed-Cut application coverage explicit rather than inferring it from serialization or policy tests."
+    }
+  ],
+  "tests": [
+    {
+      "id": "gpu_paint_topology_admission",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "topology_annotation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1228.647
+    },
+    {
+      "id": "gpu_paint_streamed_compatibility",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "serialization_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 4053.298
+    },
+    {
+      "id": "gpu_paint_append_rebase",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "topology_annotation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 152.184
+    },
+    {
+      "id": "gpu_paint_uniform_hierarchy",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "topology_annotation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1259.201
+    },
+    {
+      "id": "gpu_paint_working_brush_capacity",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "brush_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "Generated root-count boundary cases; --large uses repeated synthetic facets; --frontier uses up to 12M distinct synthetic facets."
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Default CTest checks 80M Brush versus 4M HeightRange/RegionCells root admission, the unchanged 4M GPU queue growth ceiling, the 6 GiB scratch boundary and 64-bit byte arithmetic. Opt-in --frontier checks real CPU append to 12M distinct Brush facets, small GPU queue admission, bulk build, compaction and atomic rejection. --large additionally checks retained root history and slice counts. These opt-in runs are not part of this default inventory and do not execute GPU dispatch or the visible GUI.",
+      "baseline_observed_wall_ms": null
+    },
+    {
+      "id": "gpu_paint_fill_dirty",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "fill_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 274.206
+    },
+    {
+      "id": "gpu_paint_height_handoff",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "height_component",
+        "authority_publication_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 329.583
+    },
+    {
+      "id": "gpu_paint_height_range_input",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "height_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1720.116
+    },
+    {
+      "id": "gpu_paint_height_publication",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "height_component",
+        "authority_publication_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1643.706
+    },
+    {
+      "id": "gpu_paint_stroke_queue",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "queue_cancellation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1030.201
+    },
+    {
+      "id": "gpu_paint_single_stroke_input",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "erase_component",
+        "height_component",
+        "triangle_component",
+        "fill_component",
+        "gap_fill_component",
+        "undo_redo_component",
+        "render_navigation_component",
+        "authority_publication_component",
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_single_stroke_input",
+        "case_ids": [
+          "continuous_owned_drag_samples",
+          "circle_paint",
+          "sphere_paint",
+          "right_drag_erase",
+          "shift_drag_erase",
+          "height_paint",
+          "height_erase",
+          "fill",
+          "gap_fill",
+          "held_rejected_gesture_never_replays",
+          "owned_release_and_lost_up_recovery",
+          "published_display_history_tail_remains_busy",
+          "failed_input_undo_and_lifecycle_reset",
+          "512_cross_tool_lifecycles_release_owners",
+          "zero_budget_admission_failure",
+          "input_full_held_across_completion_then_fresh_gesture",
+          "fill_input_full_releases_region_capture_then_fresh_gesture",
+          "failed_fill_undo_before_release_never_replays",
+          "triangle_sparse_drag_navigation_and_owned_release"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "CPU input-policy and real queue; no wx events, GL execution, GPU memory or model benchmark"
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "CPU input-policy and real queue; no wx events, GL execution, GPU memory or model benchmark",
+      "baseline_observed_wall_ms": 950.921
+    },
+    {
+      "id": "gpu_paint_axis_constrained_brush_input",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "erase_component",
+        "queue_cancellation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_axis_constrained_brush_input",
+        "case_ids": [
+          "circle_paint_vertical_gpu_wire",
+          "circle_paint_horizontal_gpu_wire",
+          "circle_erase_vertical_gpu_wire",
+          "circle_erase_horizontal_gpu_wire",
+          "sphere_paint_vertical_gpu_wire",
+          "sphere_paint_horizontal_gpu_wire",
+          "sphere_erase_vertical_gpu_wire",
+          "sphere_erase_horizontal_gpu_wire",
+          "free_brush_preserves_raw_coordinates",
+          "origin_and_negative_anchor_are_valid",
+          "initial_miss_and_surface_gap_preserve_axis_contract",
+          "axis_mode_is_frozen_until_next_gesture",
+          "512_releases_cancel_and_new_anchors",
+          "outside_or_lost_up_then_rejected_held_gesture",
+          "axis_modes_keep_gpu_authority_scope",
+          "axis_modes_preserve_gpu_scope_negative_guards"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "CPU production axis/scope policies, real StrokeQueue, transformed planar input fixture and production GPU segment/wire ABI; no wx events, actual raycast, GL dispatch, GPU memory or model benchmark"
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "CPU production axis/scope policies, real StrokeQueue, transformed planar input fixture and production GPU segment/wire ABI; no wx events, actual raycast, GL dispatch, GPU memory or model benchmark",
+      "baseline_observed_wall_ms": 1023.393
+    },
+    {
+      "id": "gpu_paint_cone_penup_scratch_recovery",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "height_component",
+        "triangle_component",
+        "undo_redo_component",
+        "memory_budget_component",
+        "queue_cancellation_component",
+        "serialization_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_cone_penup_scratch_recovery",
+        "case_ids": [
+          "materialized_one_segment_overlap_cannot_checkpoint_again",
+          "fresh_ready_and_retirable_wire_keep_checkpoint_recovery",
+          "only_sealed_operation_histories_may_retire",
+          "materialized_brush_prefix_keeps_all_accepted_geometry",
+          "logged_2560000_frontier_fits_unchanged_256MiB_scratch",
+          "scratch_and_residency_budgets_are_intersected",
+          "preferred_frontier_cannot_discard_initial_roots",
+          "same_slice_keeps_overflow_observed_frontier_demand",
+          "invalid_slices_cannot_shrink_frontier",
+          "true_fixed_cost_and_root_floor_shortfalls_still_reject",
+          "capacity_and_byte_arithmetic_cannot_underflow_or_wrap",
+          "budget_recovery_retains_frozen_queue_and_releases_ledger",
+          "facet_batch_keeps_longest_original_descriptor_prefix",
+          "independent_multi_root_facets_remain_parallel",
+          "facet_batch_conflicts_only_with_new_operations",
+          "duplicate_facet_inside_one_descriptor_is_invalid",
+          "empty_and_invalid_descriptor_ranges_fail_closed",
+          "facet_batch_root_spans_and_counts_are_checked",
+          "facet_batch_ids_and_mixed_operations_fail_closed",
+          "height_and_region_keep_original_quantum_without_workspace",
+          "facet_workspace_uses_host_budget_and_releases_on_failure",
+          "ordered_packet_cap32_preserves_absolute_bit31_and_oracle",
+          "explicit_ordered64_preserves_absolute_bit63_and_legacy_modes",
+          "ordered_packet_invalid_inputs_release_workspace",
+          "ordered_partial_packet_and_non_brush_keep_contract",
+          "cache_growth_full_archive_charges_both_physical_phases",
+          "cache_growth_unknown_device_keeps_default",
+          "cache_default_exact_fit_and_no_headroom_are_checked",
+          "cache_partial_growth_follows_device_limit_and_real_demand",
+          "cache_old_new_overlap_and_next_shape_budgets_intersect",
+          "cache_byte_arithmetic_cannot_wrap_into_headroom",
+          "immutable_owned_cache_is_charged_once_and_borrowed_is_not_doubled",
+          "full_cow_hard_max_checkpoints_before_recomputing_slices",
+          "full_cow_checkpoint_needs_an_exhausted_hard_ceiling",
+          "full_cow_checkpoint_never_repeats_stalled_archived_prefix",
+          "full_cow_checkpoint_requires_verified_nonempty_ready_without_work",
+          "full_cow_checkpoint_cannot_hide_root_or_other_gpu_failures",
+          "incremental_patch_fee_matches_actual_factory_allocation",
+          "incremental_patch_peak_exact_budget_driver_and_overflow",
+          "incremental_patch_is_not_retained_or_next_dispatch_bytes",
+          "new_slice_frontier_fits_without_discarding_1200000_history_roots",
+          "cold_full_and_same_slice_preserve_real_root_floor",
+          "new_slice_invalid_root_spans_and_zero_floor_fail_closed"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "CPU production checkpoint-progress, smaller-slice frontier, independent-facet and ordered32 Brush batching, and checked cache growth/immutable ownership policies with logged cone capacities, unchanged budgets and real frozen input queue; CPU process/paint-host/queue ledgers only, no wx events, actual cone raycast, GL dispatch, VRAM or interactive latency measurement. Real GL execution is covered separately by gpu_paint_working_page_cache_gl."
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "CPU production checkpoint-progress, smaller-slice frontier, independent-facet and ordered32 Brush batching, and checked cache growth/immutable ownership policies with logged cone capacities, unchanged budgets and real frozen input queue; CPU process/paint-host/queue ledgers only, no wx events, actual cone raycast, GL dispatch, VRAM or interactive latency measurement. Real GL execution is covered separately by gpu_paint_working_page_cache_gl.",
+      "baseline_observed_wall_ms": 1016.52
+    },
+    {
+      "id": "gpu_paint_connected_fill_cells",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "erase_component",
+        "triangle_component",
+        "fill_component",
+        "memory_budget_component",
+        "queue_cancellation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_connected_fill_cells",
+        "case_ids": [
+          "unsplit_angle_and_different_color_reference",
+          "red_split_unequal_depth_cross_source_neighbors",
+          "disconnected_same_color_islands_multiseed_background_and_erase",
+          "reported_cone_after_three_split_painted_roots",
+          "conditioned_cone_source_hit_deep_cells_and_atomic_limits",
+          "target_noop_and_final_output_limit",
+          "illegal_seeds_target_and_angle_are_atomic",
+          "tiny_rejection_and_exact_workspace_budget",
+          "legacy_noncanonical_split_is_rejected_without_mutation",
+          "readonly_single_triangle_hit_is_current_leaf_and_atomic",
+          "million_leaf_uniform_tree_compresses_with_bounded_workspace",
+          "clipped_leaf_directed_seed_and_neighbor_contract"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "Production bounded read-only logical fill cells versus the original CPU bucket fill at every leaf, including reported 720-face cone and a 1.398M-node uniform tree; OS process counters at checkpoints; no wx, GL, actual 3MF importer or GPU-memory measurement"
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Production bounded read-only logical fill cells versus the original CPU bucket fill at every leaf, including reported 720-face cone and a 1.398M-node uniform tree; OS process counters at checkpoints; no wx, GL, actual 3MF importer or GPU-memory measurement",
+      "baseline_observed_wall_ms": 990.903
+    },
+    {
+      "id": "gpu_paint_region_span_transport",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "region_span_transport",
+        "case_ids": [
+          "bounded_descriptor_gate",
+          "prefix_free_mixed_depth_and_existing_limit",
+          "atomic_span_append_and_indivisible_partition",
+          "2360000_cell_producer_payload_and_memory"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "real CPU producer and wire admission; process memory, no physical VRAM"
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "real CPU producer and wire admission; process memory, no physical VRAM",
+      "baseline_observed_wall_ms": 1546.589
+    },
+    {
+      "id": "gpu_paint_large_brush_performance",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "large_brush_performance_cpu",
+        "case_ids": [
+          "distinct_8192_and_32768_keep_full_independent_quantum",
+          "repeat_boundaries_tie_single_and_absolute_ordered_packet",
+          "complete_packet_tail_validation_rejects_atomically",
+          "irregular_independent_and_non_brush_semantics",
+          "host_budget_denial_preserves_complete_input"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "real production adaptive packet planner on immutable wire; hard descriptor/workspace gates; CPU process and paint host memory, no GL or actual 8M source geometry"
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "real production adaptive packet planner on immutable wire; hard descriptor/workspace gates; CPU process and paint host memory, no GL or actual 8M source geometry",
+      "baseline_observed_wall_ms": 1018.701
+    },
+    {
+      "id": "gpu_paint_working_page_archive",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "serialization_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 18082.526
+    },
+    {
+      "id": "gpu_paint_working_page_cache_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl",
+        "long"
+      ],
+      "business_coverage": [
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 73015.318,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_cone_penup_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl",
+        "long"
+      ],
+      "business_coverage": [
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [
+          "tests/gpu_surface_paint/fixtures/cone_single_color.stl",
+          "tests/gpu_surface_paint/fixtures/cone_single_color.hpp"
+        ],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_cone_penup_gl",
+        "case_ids": [
+          "original_cone_horizontal_high_budget_exact_reference",
+          "original_cone_horizontal_256MiB_scratch_exact_bounded_result",
+          "original_cone_vertical_high_budget_exact_reference",
+          "original_cone_vertical_256MiB_scratch_exact_bounded_result"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "Real OpenGL production AABB raycast, topology, SegmentBuilder, frozen Brush wire, runtime drain, Page receipt/projection and Undo/Redo on the exact 720-facet STL; Sphere radius 4.66, two 24mm orthographic paths of 101 samples. Archived first-sample and logged 2560000 frontier preference are injected scheduling state; this is an approximate model replay, not the unavailable original GUI mouse trace or interactive latency/VRAM benchmark."
+      },
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "Real OpenGL production AABB raycast, topology, SegmentBuilder, frozen Brush wire, runtime drain, Page receipt/projection and Undo/Redo on the exact 720-facet STL; Sphere radius 4.66, two 24mm orthographic paths of 101 samples. Archived first-sample and logged 2560000 frontier preference are injected scheduling state; this is an approximate model replay, not the unavailable original GUI mouse trace or interactive latency/VRAM benchmark.",
+      "baseline_observed_wall_ms": 281651.267,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_brush_page_connected_fill_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl",
+        "long"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "erase_component",
+        "fill_component",
+        "undo_redo_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [
+          "tests/gpu_surface_paint/fixtures/cone_single_color.stl",
+          "tests/gpu_surface_paint/fixtures/cone_single_color.hpp"
+        ],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_brush_page_connected_fill_gl",
+        "case_ids": [
+          "brush_page_failed_hover_connected_fill_multiseed_erase_and_history",
+          "cone_three_gpu_drags_sealed_source_click_fill_and_history"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "Hidden OpenGL production Brush SegmentBuilder/work shader, native Page receipts, exact selector sync, same-color Fill resolve, RegionCells GPU commit and Page history; original CPU bucket-fill is the exact oracle. A failed same-revision hover cache is injected as the reported precondition. No wx painter event loop, actual 3MF import, large-model latency or physical VRAM measurement; GPU byte counters are requested allocations. The original 720-face cone uses three real queued GPU Capsule drags with bounded max_lod=9, then sealed source-ray clicks; this is a synthetic path, not the unavailable 13.8M-node user trajectory. Its angle=-1 CPU bucket oracle uses affine-conditioned geometry and independently mapped source barycentrics while topology and paint remain unchanged."
+      },
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "Hidden OpenGL production Brush SegmentBuilder/work shader, native Page receipts, exact selector sync, same-color Fill resolve, RegionCells GPU commit and Page history; original CPU bucket-fill is the exact oracle. A failed same-revision hover cache is injected as the reported precondition. No wx painter event loop, actual 3MF import, large-model latency or physical VRAM measurement; GPU byte counters are requested allocations. The original 720-face cone uses three real queued GPU Capsule drags with bounded max_lod=9, then sealed source-ray clicks; this is a synthetic path, not the unavailable 13.8M-node user trajectory. Its angle=-1 CPU bucket oracle uses affine-conditioned geometry and independently mapped source barycentrics while topology and paint remain unchanged.",
+      "baseline_observed_wall_ms": 83800.66,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_height_triangle_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl"
+      ],
+      "business_coverage": [
+        "height_component",
+        "triangle_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [
+          "tests/gpu_surface_paint/fixtures/cone_single_color.stl",
+          "tests/gpu_surface_paint/fixtures/cone_single_color.hpp"
+        ],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_height_triangle_gl",
+        "case_ids": [
+          "real_height_page_to_sealed_triangle_native_transition"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "Hidden OpenGL production722-face cone Height builder/shader/Page followed by sealed POINTER Triangle input, exact original single-leaf CPU oracle, native publication/history, real renderer/FBO pixels and subsequent tools. Isolated wx shader registry without OnInit/visible frame/event loop; no actual user mouse automation or3MF importer. Renderer residency reentry is tested; full gizmo close/entry and application Undo stack are not directly driven. Public mesh-buffer inventory excludes Page/runtime buffers and is not physical VRAM."
+      },
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "Hidden OpenGL production722-face cone Height builder/shader/Page followed by sealed POINTER Triangle input, exact original single-leaf CPU oracle, native publication/history, real renderer/FBO pixels and subsequent tools. Isolated wx shader registry without OnInit/visible frame/event loop; no actual user mouse automation or3MF importer. Renderer residency reentry is tested; full gizmo close/entry and application Undo stack are not directly driven. Public mesh-buffer inventory excludes Page/runtime buffers and is not physical VRAM.",
+      "baseline_observed_wall_ms": 6306.395,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_height_private_scratch_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl"
+      ],
+      "business_coverage": [
+        "height_component",
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [
+          "tests/gpu_surface_paint/fixtures/cone_single_color.stl",
+          "tests/gpu_surface_paint/fixtures/cone_single_color.hpp"
+        ],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_height_private_scratch_gl",
+        "case_ids": [
+          "real_height_private_prefix_scratch_after_checkpoint"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "Actual generated722-face cone/legal serialized root-uniform annotation -> actual AuthorityReloadImport/StoreProjection history0 -> three consecutive frozen Height8 erasures, third crosses real Page checkpoint/wire rebase then verified idle private candidate ahead of READY under fixed16MiB scratch. Exact same-wire no-pressure GPU reference for every stroke, distant painted band and three-step native Page UndoRedo. Test-only checkpoint/slice/scratch pressure; production precision unchanged. No visible GUI, wx gesture,3MF importer or physicalVRAM claim."
+      },
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "Actual generated722-face cone/legal serialized root-uniform annotation -> actual AuthorityReloadImport/StoreProjection history0 -> three consecutive frozen Height8 erasures, third crosses real Page checkpoint/wire rebase then verified idle private candidate ahead of READY under fixed16MiB scratch. Exact same-wire no-pressure GPU reference for every stroke, distant painted band and three-step native Page UndoRedo. Test-only checkpoint/slice/scratch pressure; production precision unchanged. No visible GUI, wx gesture,3MF importer or physicalVRAM claim.",
+      "baseline_observed_wall_ms": 6140.824,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_clipped_fill_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "height_component",
+        "fill_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_clipped_fill_gl",
+        "case_ids": [
+          "brush_then_edge_fill_with_clipping",
+          "brush_then_same_color_fill_with_clipping",
+          "height_then_edge_fill_with_clipping",
+          "height_then_same_color_fill_with_clipping"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "Real generated35mm/12-face cube Brush orHeight GPU Page -> changed/frozen clipping -> Edge orSameColor native Region GPU Page; original clipped CPU bucket full canonical oracle, clip17.5to8/noop/UndoRedo/branch, preserved hidden paint and real FBO current pixels. SFINAE calls actual old unclipped API for RED and new trailing clipping API for GREEN. Hidden shader registry withoutOnInit/visible app, no real wx slider/mouse or ObjectClipper cap generation. OS process/host ledger/requestedGL allocations are not physicalVRAM; oracle/render costs are not click latency. Production precision/budgets unchanged."
+      },
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "Real generated35mm/12-face cube Brush orHeight GPU Page -> changed/frozen clipping -> Edge orSameColor native Region GPU Page; original clipped CPU bucket full canonical oracle, clip17.5to8/noop/UndoRedo/branch, preserved hidden paint and real FBO current pixels. SFINAE calls actual old unclipped API for RED and new trailing clipping API for GREEN. Hidden shader registry withoutOnInit/visible app, no real wx slider/mouse or ObjectClipper cap generation. OS process/host ledger/requestedGL allocations are not physicalVRAM; oracle/render costs are not click latency. Production precision/budgets unchanged.",
+      "baseline_observed_wall_ms": 2935.906,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_imported_origin_history_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "height_component",
+        "fill_component",
+        "undo_redo_component",
+        "clear_all_component",
+        "entry_reentry_component",
+        "palette_component",
+        "authority_publication_component",
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_imported_origin_history_gl",
+        "case_ids": [
+          "exact_import_edge_fill_application_undo_close_reentry",
+          "empty_annotation_native_edge_fill_undo2_reentry",
+          "clear_all_empty_eager_selector_reentry_then_repaint_history",
+          "clear_reentry_circle_application_undo3_redo3",
+          "native_page_reentry_waits_for_metadata_without_palette_change",
+          "native_page_rgb_edit_reentry_waits_then_keeps_history",
+          "two_default_precision_height_strokes_close_reentry_metadata_pending",
+          "two_default_precision_capsule_drags_close_reentry_metadata_pending",
+          "lazy_source_geometry_two_height_close_reentry_and_budgeted_tool_handoff",
+          "lazy_source_geometry_detached_budget_refusal_preserves_exact_paint"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "Real exact-import Published StoreProjection origin -> two sealed EdgeFill30 inputs and GPU Page/Model publications -> production application direction policy and actual Model annotation assignment -> actual pipeline Prepared -> annotation baseline/Registry -> owner commit -> pipeline install. Exact canonical/FBO, durable close/reentry and Undo2Redo2. Hidden wx shader registry withoutOnInit; no real Plater undo event or full application serializer. Default precision/budgets; OS/host/requestedGL measurements are not VRAM or wx click latency."
+      },
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "Real exact-import Published StoreProjection origin -> two sealed EdgeFill30 inputs and GPU Page/Model publications -> production application direction policy and actual Model annotation assignment -> actual pipeline Prepared -> annotation baseline/Registry -> owner commit -> pipeline install. Exact canonical/FBO, durable close/reentry and Undo2Redo2. Hidden wx shader registry withoutOnInit; no real Plater undo event or full application serializer. Default precision/budgets; OS/host/requestedGL measurements are not VRAM or wx click latency.",
+      "baseline_observed_wall_ms": 5110.728,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_region_span_performance_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl"
+      ],
+      "business_coverage": [
+        "undo_redo_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "region_span_performance_gl",
+        "case_ids": [
+          "depth5_connected_mask_exact_page_history",
+          "depth6_multispan_checkpoint_rebase_exact_page_history",
+          "128_exact_cells_packed_vs_legacy_gpu_work"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "real hidden OpenGL exact Page/history; structural work assertions enforced; process and requested GPU budgets, no physical VRAM measurement"
+      },
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "real hidden OpenGL exact Page/history; structural work assertions enforced; process and requested GPU budgets, no physical VRAM measurement",
+      "baseline_observed_wall_ms": 4840.28,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_large_brush_performance_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl"
+      ],
+      "business_coverage": [
+        "brush_component",
+        "triangle_component",
+        "undo_redo_component",
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "large_brush_performance_gl",
+        "case_ids": [
+          "8461756_domain_8192_local_facets_warm_brush_exact_page_history",
+          "8461756_domain_32768_local_facets_warm_brush_exact_page_history",
+          "scratch_budget_preserves_uploaded_prefix_and_appends_only_suffix"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "real hidden OpenGL 8461756-root Page domain with actual local grid/production Brush builder and archive partition; not a full 8M mesh import/render benchmark; no fictitious external residency; hard GPU work and prefix-retention gates; OS process/host ledger/requested GPU budgets are separate"
+      },
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "real hidden OpenGL 8461756-root Page domain with actual local grid/production Brush builder and archive partition; not a full 8M mesh import/render benchmark; no fictitious external residency; hard GPU work and prefix-retention gates; OS process/host ledger/requested GPU budgets are separate",
+      "baseline_observed_wall_ms": 5174.297,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_height_compact_recipe_gl",
+      "required": true,
+      "execution": "real_gl",
+      "kind": "real_gl_component",
+      "tags": [
+        "real_gl"
+      ],
+      "business_coverage": [
+        "height_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "balanced_zero_required",
+        "expected_processes": 1,
+        "expected_scope_end_bytes": 0
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 2854.904,
+      "shader_resource_argument": 1
+    },
+    {
+      "id": "gpu_paint_compact_host_store",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 581.316
+    },
+    {
+      "id": "gpu_paint_memory_budget",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 617.999
+    },
+    {
+      "id": "gpu_paint_background_work",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu",
+        "worker",
+        "cancellation",
+        "backup",
+        "lifetime",
+        "production_worker"
+      ],
+      "business_coverage": [
+        "queue_cancellation_component",
+        "async_callback_retirement_component",
+        "backup_worker_unregister_component",
+        "backup_callback_replacement_component",
+        "backup_notification_ui_dispatch_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated small callback receivers and condition-variable barriers; actual bbs_3mf.cpp worker compiled by this target under a private test-only checkpoint macro; no app startup or external asset"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Real worker/GUI coordination primitives plus the production _BBS_Backup_Manager thread: normal action0 notification followed by GUI-side action1, unregister during unlocked background work, target replacement, and in-flight notification serialization. The regression uses barriers, not sleep timing, and preserves cancellation assertions. It does not run wxMainFrame destruction or the visible application event loop; natural GUI shutdown remains mandatory in the full gate.",
+      "baseline_observed_wall_ms": 686.877
+    },
+    {
+      "id": "gpu_paint_height_frozen_display_policy",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "height_component",
+        "render_navigation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 396.192
+    },
+    {
+      "id": "gpu_paint_height_compact_recipe_policy",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "height_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 432.057
+    },
+    {
+      "id": "gpu_paint_page_draw_policy",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "render_navigation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 655.998
+    },
+    {
+      "id": "gpu_paint_cpu_data_chain",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "topology_annotation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1414.97
+    },
+    {
+      "id": "gpu_paint_fill_region_input",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "fill_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1458.365
+    },
+    {
+      "id": "gpu_paint_fill_contour_cache",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "fill_component",
+        "memory_budget_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 428.059
+    },
+    {
+      "id": "gpu_paint_fill_label_index",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "fill_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 387.613
+    },
+    {
+      "id": "gpu_paint_deferred_selector",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "topology_annotation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1600.886
+    },
+    {
+      "id": "gpu_paint_lookup_fault_feedback",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "topology_annotation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1652.151
+    },
+    {
+      "id": "gpu_paint_complete_entry_import",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "entry_reentry_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [
+          "tests/gpu_surface_paint/fixtures/cone_multicolor_root_193.paint"
+        ],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 4889.66
+    },
+    {
+      "id": "gpu_paint_cone_multicolor_entry",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "entry_reentry_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [
+          "tests/gpu_surface_paint/fixtures/cone_multicolor_root_193.paint"
+        ],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 750.165
+    },
+    {
+      "id": "gpu_paint_entry_reentry_memory",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "undo_redo_component",
+        "clear_all_component",
+        "entry_reentry_component",
+        "authority_publication_component",
+        "memory_budget_component",
+        "queue_cancellation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_entry_reentry_memory",
+        "case_ids": [
+          "recorded_live_decode_recovery_and_ownership_policy",
+          "actual_long_root_decode_recovers_after_private_allocations",
+          "actual_live_decode_stops_for_pressure_missing_and_cancel",
+          "actual_live_decode_preserves_explicit_caps_and_opt_in",
+          "recorded_low_available_entry_budget_chain_policy",
+          "nonminimal_wire_folds_to_exact_single_node",
+          "folded_wire_fits_exact_gpu_publication_budget",
+          "folded_wire_fits_finite_tight_host_decode_budget",
+          "actual_worker_rejects_true_gpu_shortfall_after_decode",
+          "true_post_decode_host_and_gpu_boundaries_remain_strict",
+          "known_zero_gpu_rejects_before_input_copy",
+          "low_ram_overflow_and_cpu_fallback_remain_bounded",
+          "failed_decode_preserves_predecessor_annotation_and_history",
+          "durable_store_reentry_needs_no_new_projection_budget",
+          "durable_page_reentry_needs_no_new_projection_budget",
+          "legacy_model_consumer_checks_all_non_mmu_store_obligations",
+          "32_store_page_entry_release_cycles_leave_no_ledger_growth",
+          "serialization_deferred_entry_preserves_native_route",
+          "clear_all_empty_page_reentry_preserves_native_history",
+          "clear_reentry_unpublished_history_uses_published_annotation_predecessor",
+          "empty_annotation_enters_exact_native_origin",
+          "cpu_snapshot_before_first_native_import"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "CPU production two-phase admission, real exact decoder, asynchronous GPU-shortfall worker, retained Store/Page registry and allocator ledger; injected policy telemetry, no wx events, actual large-model GUI, GL dispatch or GPU VRAM measurement"
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "CPU production two-phase admission, real exact decoder, asynchronous GPU-shortfall worker, retained Store/Page registry and allocator ledger; injected policy telemetry, no wx events, actual large-model GUI, GL dispatch or GPU VRAM measurement",
+      "baseline_observed_wall_ms": 2466.981
+    },
+    {
+      "id": "gpu_paint_compact_display_reuse",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "render_navigation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 536.146
+    },
+    {
+      "id": "gpu_paint_compact_scene_handoff_policy",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "render_navigation_component",
+        "authority_publication_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1609.863
+    },
+    {
+      "id": "gpu_paint_scene_annotation_verification",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "render_navigation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 437.712
+    },
+    {
+      "id": "gpu_paint_page_encoded_artifacts",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "serialization_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 687.216
+    },
+    {
+      "id": "gpu_paint_page_final_publication",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "authority_publication_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1607.238
+    },
+    {
+      "id": "gpu_paint_filament_palette_append",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "undo_redo_component",
+        "palette_component",
+        "render_navigation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_filament_palette_append",
+        "case_ids": [
+          "native_paint_palette_append_next_material_undo_redo",
+          "busy_failed_stale_and_duplicate_callbacks_are_atomic",
+          "deletion_mixed_and_unproven_annotations_keep_boundary",
+          "actual_preset_append_preserves_annotation_backing_and_baseline",
+          "illegal_unknown_partial_nonidentity_and_shrink_keep_legacy_repair",
+          "append_permission_requires_strict_operation_and_complete_state_index",
+          "actual_mixed_and_delete_remaps_cannot_issue_append_proof",
+          "deferred_selector_palette_redraw_keeps_exact_paint",
+          "preset_lifecycle_does_not_replay_pending_append_permission",
+          "pending_request_tokens_do_not_clear_later_requests",
+          "old_palette_base_extruder_must_already_exist",
+          "configured_mixed_rows_require_current_manager",
+          "texture_suffix_requires_remap_boundary",
+          "physical_append_keeps_undo_namespace",
+          "unchanged_remap_keeps_inherited_baseline"
+        ],
+        "build_configuration_recorded": true,
+        "checkpoints_required": true,
+        "measurement_scope": "Production filament dispatcher, PresetBundle, ModelVolume, native Page receipts/history and selector palette; no wx event loop, GL execution, actual dialog, full 3MF import or GPU memory measurement"
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Production filament dispatcher, PresetBundle, ModelVolume, native Page receipts/history and selector palette; no wx event loop, GL execution, actual dialog, full 3MF import or GPU memory measurement",
+      "baseline_observed_wall_ms": 1441.428
+    },
+    {
+      "id": "gpu_paint_page_compatibility_handoff",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "authority_publication_component",
+        "serialization_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1434.042
+    },
+    {
+      "id": "gpu_paint_published_consumer_receipt",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "undo_redo_component",
+        "entry_reentry_component",
+        "authority_publication_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_published_consumer_receipt",
+        "case_ids": [
+          "durable_reentry_consumer",
+          "independent_witness_consumer",
+          "published_store_origin_consumer_and_legacy_admission",
+          "legacy_edit_page_owner_history_and_circuit_breaker"
+        ],
+        "build_configuration_recorded": false,
+        "checkpoints_required": true,
+        "measurement_scope": "Real canonical Page owners, Published consumer proofs and production legacy-edit admission; CPU process memory and wall time only"
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Real canonical Page owners, Published consumer proofs and production legacy-edit admission; CPU process memory and wall time only",
+      "baseline_observed_wall_ms": 1351.344
+    },
+    {
+      "id": "gpu_paint_page_history_publication_baseline",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "undo_redo_component",
+        "authority_publication_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1372.173
+    },
+    {
+      "id": "gpu_paint_page_projection_history_rebind",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "undo_redo_component",
+        "entry_reentry_component",
+        "authority_publication_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": {
+        "suite": "gpu_paint_page_projection_history_rebind",
+        "case_ids": [
+          "existing_projection_and_history_rebind_contracts",
+          "exact_import_origin_application_undo_close_reentry",
+          "exact_import_origin_full_topology_upgrade_and_rejection",
+          "fdm_support_page_projection_close_history_roundtrip",
+          "seam_page_projection_close_history_roundtrip",
+          "fuzzy_skin_page_projection_close_history_roundtrip",
+          "cross_annotation_registry_partition_rejected_atomic",
+          "invalid_annotation_target_rejected_atomic"
+        ],
+        "build_configuration_recorded": false,
+        "checkpoints_required": true,
+        "measurement_scope": "Existing five Registry/Page projection contracts plus real exact-import Published Store origin -> two native Page publications -> actual Model annotation assignment -> retained checkpoint/private annotation baseline/Registry rebind and close/reentry/UndoRedo. Genuine full-topology upgrade, published warm replacement recovery and actual invalid-token/epoch rejection. CPU production APIs; no GL, Plater wx event, full application serialization or VRAM measurement. Support, Seam and Fuzzy target-isolated exact Page/Store projection close publication, both private HistoryBridge baseline APIs, actual owner Undo/Redo and CPU binary-state annotation roundtrip. Wrong Registry partition and illegal targets (4 and 255) are rejected by the Registry claim and both HistoryBridge APIs without consuming the candidate or changing private outputs, owner history or any Model annotation payload/epoch."
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Existing five Registry/Page projection contracts plus real exact-import Published Store origin -> two native Page publications -> actual Model annotation assignment -> retained checkpoint/private annotation baseline/Registry rebind and close/reentry/UndoRedo. Genuine full-topology upgrade, published warm replacement recovery and actual invalid-token/epoch rejection. CPU production APIs; no GL, Plater wx event, full application serialization or VRAM measurement. Support, Seam and Fuzzy target-isolated exact Page/Store projection close publication, both private HistoryBridge baseline APIs, actual owner Undo/Redo and CPU binary-state annotation roundtrip. Wrong Registry partition and illegal targets (4 and 255) are rejected by the Registry claim and both HistoryBridge APIs without consuming the candidate or changing private outputs, owner history or any Model annotation payload/epoch.",
+      "baseline_observed_wall_ms": 1349.724
+    },
+    {
+      "id": "gpu_paint_deferred_project_page_action",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_policy",
+      "tags": [
+        "cpu",
+        "policy"
+      ],
+      "business_coverage": [
+        "topology_annotation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 277.194
+    },
+    {
+      "id": "gpu_paint_page_final_artifacts",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "serialization_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 769.213
+    },
+    {
+      "id": "gpu_paint_page_cold_read_window",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "topology_annotation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 336.85
+    },
+    {
+      "id": "gpu_paint_horizontal_camera",
+      "required": true,
+      "execution": "cpu",
+      "kind": "cpu_component",
+      "tags": [
+        "cpu"
+      ],
+      "business_coverage": [
+        "render_navigation_component"
+      ],
+      "actual_application_gui": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "generated or embedded small component fixtures; source files are part of build provenance"
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Registered component assertions and process exit. This entry does not drive the visible application event loop.",
+      "baseline_observed_wall_ms": 1337.248
+    },
+    {
+      "id": "gpu_paint_application_pipeline",
+      "required": true,
+      "execution": "application",
+      "shader_resource_argument": 1,
+      "kind": "application_data_integration",
+      "tags": [
+        "cpu",
+        "application_pipeline",
+        "persistence",
+        "actual_slice",
+        "fresh_process"
+      ],
+      "business_coverage": [
+        "cpu_annotation_persistence",
+        "canonical_authority_compatibility_publication",
+        "full_zip3mf_export_import",
+        "fresh_process_model_config_validation",
+        "actual_print_process_and_gcode",
+        "layer_material_semantic_parity"
+      ],
+      "actual_application_gui": false,
+      "actual_gpu_dispatch": false,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "Generated two-material cube, normal read-only application resources, isolated generated ZIP3MF and data directories; no external user project required."
+      },
+      "metrics": {
+        "suite": "gpu_paint_application_pipeline",
+        "case_ids": [
+          "cpu_annotation_full_zip3mf_export",
+          "canonical_authority_full_zip3mf_export",
+          "fresh_process_load_cpu_project_and_actual_slice",
+          "fresh_process_load_canonical_project_and_actual_slice",
+          "persisted_cpu_canonical_slice_material_parity"
+        ],
+        "build_configuration_recorded": false,
+        "checkpoints_required": true,
+        "measurement_scope": "Real full ZIP3MF save -> fresh full load -> Print::process in test-only task_arena(1) -> real GCode; exact CPU/canonical model and material parity. Normal workers for apply/export. Does not certify default-parallel slicing determinism, GPU dispatch or GUI operations.",
+        "configuration_note": "The current CMake target does not define GPU_PAINT_TEST_BUILD_CONFIG. Release identity is bound by outer build/executable provenance; do not claim this field was emitted."
+      },
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Real full ZIP3MF save -> actual new process full load -> real Print::process and GCode export; CPU Selector versus canonical GPU-authority compatibility publication, exact persisted Model and layer-material semantics. Test-only Print::process task_arena(1) provides repeatable region parity; apply/export retain normal workers. No production parallel-slicing determinism, GPU dispatch, Plater, GUI events or application Undo serializer. Fresh isolated data directories; resources only read; artifacts retained.",
+      "validation_status": "first_execution_and_six_child_repeatability_passed",
+      "runtime_evidence": "out/gpu-paint-verification-implementation-20261021/application-smoke-v6/regression-report.json and application-repeatability-arena-v1/repeatability-report.json; all five cases passed, plus CPU/canonical three fresh children each with identical exact material areas. This is not a full-suite or GUI acceptance claim.",
+      "baseline_observed_wall_ms": null
+    },
+    {
+      "id": "gpu_paint_compute_backend",
+      "required": true,
+      "execution": "native_gpu",
+      "shader_resource_argument": 1,
+      "kind": "native_compute_integration",
+      "tags": [
+        "native_gpu",
+        "native_compute"
+      ],
+      "business_coverage": [
+        "production_kernel_abi",
+        "exact_fill_components",
+        "ready_failed_publication",
+        "archive_directory_and_immediate_patch",
+        "core_render_shader_link"
+      ],
+      "actual_application_gui": false,
+      "actual_gpu_dispatch": true,
+      "assets": {
+        "external_required": false,
+        "bundled_references": [],
+        "other_inputs": "Generated integer fixtures and production shader resources; real hardware required."
+      },
+      "metrics": null,
+      "profile": {
+        "policy": "optional_diagnostic"
+      },
+      "scope": "Exact production GPU results and GL consumer bytes, direct/indirect dispatch and fence, working ABI 16 Control 80/96, READY/FAILED publication, immediate archive directory/CPU patch, five core render programs. On Metal additionally hard-budget rejection retains last-good buffer. No GUI/history/3MF/FPS claim.",
+      "baseline_observed_wall_ms": null
+    }
+  ],
+  "inventory_additions": [
+    {
+      "id": "application-pipeline-registration-v2",
+      "test_id": "gpu_paint_application_pipeline",
+      "case_ids": [
+        "cpu_annotation_full_zip3mf_export",
+        "canonical_authority_full_zip3mf_export",
+        "fresh_process_load_cpu_project_and_actual_slice",
+        "fresh_process_load_canonical_project_and_actual_slice",
+        "persisted_cpu_canonical_slice_material_parity"
+      ],
+      "source": "tests/gpu_surface_paint/test_application_pipeline.cpp",
+      "source_sha256": "ad5127d6d7187129a3e5553366250f372bbc0e0774967ebacb11cb04b56c3fb7",
+      "registration": "tests/gpu_surface_paint/CMakeLists.txt",
+      "evidence_kind": "source_registration_first_run_and_repeatability_review",
+      "runtime_validation_status": "first_execution_and_six_child_repeatability_passed",
+      "included_in_frozen_origin_report": false,
+      "note": "Required inventory is expanded before execution. This addition is not a claim of 56 runtime passes."
+    },
+    {
+      "id": "non-mmu-page-close-history-v1",
+      "test_id": "gpu_paint_page_projection_history_rebind",
+      "case_ids": [
+        "fdm_support_page_projection_close_history_roundtrip",
+        "seam_page_projection_close_history_roundtrip",
+        "fuzzy_skin_page_projection_close_history_roundtrip",
+        "cross_annotation_registry_partition_rejected_atomic",
+        "invalid_annotation_target_rejected_atomic"
+      ],
+      "source": "tests/gpu_surface_paint/test_page_projection_history_rebind.cpp",
+      "source_sha256": "c0ab5c8dbf4ea5715f22de0c99b32e1507d1e83ef5e7d74dd0d31a0f1fa1a14a",
+      "evidence_kind": "source_review_pre_fix_failure_and_targeted_native_pass",
+      "runtime_validation_status": "eight_case_native_suite_passed_after_fix; final_source_full_gate_required",
+      "included_in_frozen_origin_report": false,
+      "note": "Adds five cases to an existing executable. Runtime results are reported by the current-source gate, never inferred from inventory.",
+      "targeted_native_report": "out/gpu-paint-non-mmu-exit-20261021/native-green/regression-report.json",
+      "targeted_native_report_sha256": "a0be0d4aba11bc02ef5633a7541638ffd9435395f7e69f7a326f94591122d9b1"
+    }
+  ],
+  "coverage_updates": [
+    {
+      "test_id": "gpu_paint_application_pipeline",
+      "registered_scope": [
+        "actual full ZIP3MF exporter and importer",
+        "fresh owned child process model/config persistence check",
+        "real Print::process and GCode export",
+        "CPU/canonical layer-material parity"
+      ],
+      "runtime_validation_status": "first_execution_and_six_child_repeatability_passed",
+      "exclusions": [
+        "GPU dispatch",
+        "production default-parallel slicing determinism",
+        "visible GUI/Plater open/save",
+        "application Undo serializer",
+        "actual Cut UI or executed Cut workflow",
+        "external project corpus"
+      ]
+    },
+    {
+      "test_id": "gpu_paint_compact_display_reuse",
+      "registered_scope": [
+        "streamed physical Page visits versus exact deduplicated final words",
+        "bounded raw-root workspace; unchanged final GPU/word caps",
+        "old/new allocation overlap, private/global host quota and cancellation",
+        "canonical atomic append retry and immutable compact seed reuse"
+      ],
+      "inventory_note": "Additional assertion-only checks inside the existing test; no new metrics case IDs."
+    },
+    {
+      "test_id": "gpu_paint_height_compact_recipe_gl",
+      "registered_scope": [
+        "indexed_page_scene_without_compact: production source/Page transfer with independent RGBA/depth oracle",
+        "implicit unpainted source surface and exact original GL ownership without CPU Store materialization"
+      ],
+      "inventory_note": "Additional assertion-only fixture inside the existing real GL executable."
+    },
+    {
+      "test_id": "gpu_paint_compact_scene_handoff_policy",
+      "registered_scope": [
+        "page_scene_without_cpu_store_strict_lease: PublishedPage owner/annotation binding",
+        "Store-only lease remains rejected; wrong scope retains receipt and model state atomically"
+      ],
+      "inventory_note": "Additional assertion-only fixture; existing metric inventory unchanged."
+    },
+    {
+      "test_id": "gpu_paint_stroke_queue",
+      "registered_scope": [
+        "ordinary Clear metadata wait requires the exact real private candidate and shared current owner",
+        "provisional healthy predecessor is never a final-frame ACK",
+        "missing candidate, wrong identities, failed preparation, active capture and other execution remain rejected"
+      ],
+      "inventory_note": "Additional assertions retain the original ordinary Clear rejection without an exact candidate; no metric IDs changed."
+    },
+    {
+      "test_id": "gpu_paint_cpu_data_chain",
+      "registered_scope": [
+        "joint Painter Store publication with unchanged annotation still consumes the candidate and admits real Registry consumers",
+        "late Bridge rejection after private Registry publication retains live Registry, annotation and ready candidate",
+        "ordinary Project Store durable lease publication followed by exact AlreadyPublished replay without consuming the second candidate"
+      ],
+      "inventory_note": "Additional assertion-only workflows through the production compatibility publication interface; existing metric IDs and component invocation counts are unchanged."
+    },
+    {
+      "test_id": "gpu_paint_page_final_publication",
+      "registered_scope": [
+        "joint PageFinal publication without a target CPU Store, followed by real observe/admit consumers",
+        "annotation epoch drift rejects joint publication while retaining annotation, Registry, Page and candidate",
+        "Painter and Project PageProjection publication with a real projection witness; same-value publication remains Published and preserves annotation epoch"
+      ],
+      "inventory_note": "Additional assertion-only workflows at the shared CPU publication interface. These do not certify GUI lifecycle, physical allocation failure, GL completeness or GUI FPS."
+    }
+  ]
+}

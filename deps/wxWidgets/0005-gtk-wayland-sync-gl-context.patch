@@ -1,0 +1,27 @@
+diff --git a/include/wx/gtk/glcanvas.h b/include/wx/gtk/glcanvas.h
+--- a/include/wx/gtk/glcanvas.h
++++ b/include/wx/gtk/glcanvas.h
+@@ -13,3 +13,7 @@
+ #include "wx/unix/glcanvas.h"
+
++#if defined(__WXGTK3__) && defined(wxHAS_EGL)
++    #define wxHAS_WAYLAND_EGL_GDK_SYNC 1
++#endif
++
+ //---------------------------------------------------------------------------
+diff --git a/src/unix/glegl.cpp b/src/unix/glegl.cpp
+--- a/src/unix/glegl.cpp
++++ b/src/unix/glegl.cpp
+@@ -333,4 +333,12 @@ bool wxGLContextEGL::SetCurrent(const wxGLCanvas& win) const
+     auto const winEGL = static_cast<wxGLCanvasEGL*>(win.GetImpl());
+
++#if defined(GDK_WINDOWING_WAYLAND) && GTK_CHECK_VERSION(3, 16, 0)
++    // GTK 3 caches the current GL context per thread. Switching EGL behind
++    // GDK's back can make its next make-current call a no-op, leaving GTK
++    // painting into the canvas instead of the toplevel window.
++    if ( winEGL->m_wlEGLWindow )
++        gdk_gl_context_clear_current();
++#endif
++
+     return eglMakeCurrent(winEGL->GetEGLDisplay(), winEGL->GetEGLSurface(),
+                           winEGL->GetEGLSurface(), m_glContext);

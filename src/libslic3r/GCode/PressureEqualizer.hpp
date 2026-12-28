@@ -77,6 +77,7 @@ private:
     // Internal data.
     // X,Y,Z,E,F
     float                           m_current_pos[5];
+    double                          m_current_exact_e = 0.;
     std::array<bool, 3>              m_current_xyz_known{};
     size_t                          m_current_extruder;
     ExtrusionRole                   m_current_extrusion_role;
@@ -148,6 +149,9 @@ private:
         // If modified, the raw text has to be adapted by the new extrusion rate,
         // or maybe the line needs to be split into multiple lines.
         bool                modified;
+        double      exact_e_start = 0.;
+        double      exact_e_delta = 0.;
+        bool        relative_e = false;
 
         // X,Y,Z,E,F. Storing the state of the currently active extruder only.
         float       pos_start[5];
@@ -201,7 +205,7 @@ private:
 
     // Go back from the current circular_buffer_pos and lower the feedtrate to decrease the slope of the extrusion rate changes.
     // Then go forward and adjust the feedrate to decrease the slope of the extrusion rate changes.
-    void adjust_volumetric_rate(size_t first_line_idx, size_t last_line_idx);
+    void adjust_volumetric_rate(size_t first_line_idx, size_t last_line_idx, std::vector<float>& solve_lengths);
 
     // Push the text to the end of the output_buffer.
     inline void push_to_output(GCodeG1Formatter &formatter);
@@ -213,6 +217,7 @@ private:
         std::array<bool, 3>  start_xyz_known;
         float               feedrate;
         int64_t             relative_e_units;
+        int64_t             absolute_e_end_units;
         const char         *comment;
         bool                mergeable;
     };

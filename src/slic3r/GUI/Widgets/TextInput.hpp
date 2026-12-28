@@ -9,6 +9,7 @@ class TextInput : public wxNavigationEnabled<StaticBox>
 
     wxSize labelSize;
     ScalableBitmap icon;
+    ScalableBitmap trailing_icon;
     StateColor     label_color;
     StateColor     text_color;
     wxTextCtrl * text_ctrl;
@@ -46,6 +47,8 @@ public:
 
     void SetIcon(const wxString & icon);
 
+    void SetTrailingIcon(const wxString& icon, int icon_size = 16);
+
     void SetLabelColor(StateColor const &color);
 
     void SetTextColor(StateColor const &color);
@@ -66,6 +69,7 @@ protected:
     // Replace an already-rendered icon without calling the virtual Rescale().
     // Used by derived controls while they are inside their own Rescale() path.
     void SetIconBitmapWithoutRescale(const wxBitmap& bitmap);
+    void RescaleWithFont(const wxFont& editor_font);
 
     virtual void OnEdit() {}
 

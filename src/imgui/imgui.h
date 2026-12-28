@@ -978,7 +978,9 @@ enum ImGuiWindowFlags_
     ImGuiWindowFlags_Tooltip                = 1 << 25,  // Don't use! For internal use by BeginTooltip()
     ImGuiWindowFlags_Popup                  = 1 << 26,  // Don't use! For internal use by BeginPopup()
     ImGuiWindowFlags_Modal                  = 1 << 27,  // Don't use! For internal use by BeginPopupModal()
-    ImGuiWindowFlags_ChildMenu              = 1 << 28   // Don't use! For internal use by BeginMenu()
+    ImGuiWindowFlags_ChildMenu              = 1 << 28,  // Don't use! For internal use by BeginMenu()
+    ImGuiWindowFlags_ToolComboList          = 1 << 29,  // Dropdown list inside a tool window.
+    ImGuiWindowFlags_ToolPopupModal         = 1 << 30   // Modal popup using the tool window chrome.
 
     // [Obsolete]
     //ImGuiWindowFlags_ResizeFromAnySide    = 1 << 17,  // --> Set io.ConfigWindowsResizeFromEdges=true and make sure mouse cursors are supported by backend (io.BackendFlags & ImGuiBackendFlags_HasMouseCursors)
@@ -1513,6 +1515,11 @@ enum ImGuiStyleVar_
 {
     // Enum name --------------------- // Member in ImGuiStyle structure (see ImGuiStyle for descriptions)
     ImGuiStyleVar_Alpha,               // float     Alpha
+    ImGuiStyleVar_ToolPopupScale,      // float     ToolPopupScale
+    ImGuiStyleVar_ToolPopupDark,       // float     ToolPopupDark
+    ImGuiStyleVar_ComboListScale,      // float     ComboListScale
+    ImGuiStyleVar_ToolPopupInputLeftInset, // float ToolPopupInputLeftInset
+    ImGuiStyleVar_ToolPopupInputSuffixWidth, // float ToolPopupInputSuffixWidth
     ImGuiStyleVar_WindowPadding,       // ImVec2    WindowPadding
     ImGuiStyleVar_WindowRounding,      // float     WindowRounding
     ImGuiStyleVar_WindowBorderSize,    // float     WindowBorderSize
@@ -1756,6 +1763,11 @@ IM_MSVC_RUNTIME_CHECKS_RESTORE
 struct ImGuiStyle
 {
     float       Alpha;                      // Global alpha applies to everything in Dear ImGui.
+    float       ToolPopupScale;             // Design scale for tool windows. Zero uses the default style.
+    float       ToolPopupDark;              // 1.0 selects the dark tool window palette.
+    float       ComboListScale;             // Opt into the styled combo list without changing the trigger.
+    float       ToolPopupInputLeftInset;    // Space for step buttons to the left of a tool popup text input.
+    float       ToolPopupInputSuffixWidth;  // Space reserved at the right of a tool popup input for a unit.
     ImVec2      WindowPadding;              // Padding within a window.
     float       WindowRounding;             // Radius of window corners rounding. Set to 0.0f to have rectangular windows. Large values tend to lead to variety of artifacts and are not recommended.
     float       WindowBorderSize;           // Thickness of border around windows. Generally set to 0.0f or 1.0f. (Other values are not well tested and more CPU/GPU costly).

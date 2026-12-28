@@ -1,4 +1,5 @@
 #include "GUI.hpp"
+#include "SidebarLayout.hpp"
 #include "GUI_App.hpp"
 #include "I18N.hpp"
 #include "Field.hpp"
@@ -12,6 +13,7 @@
 #include "libslic3r/PrintConfig.hpp"
 
 #include <regex>
+#include <unordered_map>
 #include <wx/numformatter.h>
 #include <wx/valtext.h>
 #include <wx/tooltip.h>
@@ -19,6 +21,7 @@
 #include <wx/listbook.h>
 #include <wx/tokenzr.h>
 #include <wx/dcgraph.h>
+#include <wx/dcclient.h>
 #include <boost/algorithm/string/predicate.hpp>
 #include "OG_CustomCtrl.hpp"
 #include "MsgDialog.hpp"
@@ -28,6 +31,7 @@
 #include "Notebook.hpp"
 #include "Widgets/CheckBox.hpp"
 #include "Widgets/TextInput.hpp"
+#include "Widgets/InputMetrics.hpp"
 #include "Widgets/SpinInput.hpp"
 #include "Widgets/ComboBox.hpp"
 #include "Widgets/TextCtrl.h"
@@ -149,11 +153,7 @@ void Field::PostInitialize()
 	// For the mode, when settings are in non-modal dialog, neither dialog nor tabpanel doesn't receive wxEVT_KEY_UP event, when some field is selected.
 	// So, like a workaround check wxEVT_KEY_UP event for the Filed and switch between tabs if Ctrl+(1-4) was pressed
     if (getWindow()) {
-        if (m_opt.readonly) { 
-            this->disable();
-        } else {
-            this->enable();
-        }
+        toggle(true);
 		getWindow()->Bind(wxEVT_KEY_UP, [](wxKeyEvent& evt) {
 		    if ((evt.GetModifiers() & wxMOD_CONTROL) != 0) {
 			    int tab_id = -1;
@@ -212,19 +212,29 @@ void Field::on_change_field()
 
 void Field::on_back_to_initial_value()
 {
+    ScopedPaResetTrace reset_scope(is_pa_reset_key(m_opt_id));
     ParameterSwitchTrace trace("PAReset.click", this, trace_pa_reset(m_opt_id) ? 4 : 6);
     if (trace_pa_reset(m_opt_id))
         trace.note("DISPATCH", " key=", m_opt_id, " modified=", m_is_modified_value,
-                   " callback=", bool(m_back_to_initial_value));
+                   " callback=", bool(m_back_to_initial_value), " enabled=", is_enabled(),
+                   " ui_available=", m_ui_available, " requested_enabled=", m_requested_enabled);
     if (m_back_to_initial_value != nullptr && m_is_modified_value) {
         auto callback = m_back_to_initial_value;
         const auto opt_id = m_opt_id;
         callback(opt_id);
+        trace.note("CALLBACK_RETURNED"); // The callback may have destroyed this Field.
+    } else {
+        trace.note("BLOCKED", " reason=", m_back_to_initial_value == nullptr ? "missing_callback" : "not_modified");
     }
 }
 
 void Field::on_back_to_sys_value()
 {
+    ScopedPaResetTrace reset_scope(is_pa_reset_key(m_opt_id));
+    ParameterSwitchTrace trace("PAReset.system_click", this, trace_pa_reset(m_opt_id) ? 4 : 6);
+    if (trace_pa_reset(m_opt_id))
+        trace.note("DISPATCH", " key=", m_opt_id, " nonsys=", m_is_nonsys_value,
+                   " callback=", bool(m_back_to_sys_value), " enabled=", is_enabled());
     if (m_back_to_sys_value != nullptr && m_is_nonsys_value) {
         auto callback = m_back_to_sys_value;
         const auto opt_id = m_opt_id;
@@ -240,18 +250,24 @@ void Field::on_edit_value()
 
 void Field::initField()
 {
-    if (getWindow()) {
-        if (m_opt.readonly) {
-            this->disable();
-        }
-        else {
-            this->enable();
-        }
-    }
+    if (getWindow())
+        toggle(true);
 }
 /// Fires the enable or disable function, based on the input.
 
-void Field::toggle(bool en) { en && !m_opt.readonly ? enable() : disable(); }
+void Field::toggle(bool en)
+{
+    m_requested_enabled = en;
+    en && m_ui_available && !m_opt.readonly ? enable() : disable();
+}
+
+void Field::set_ui_available(bool available)
+{
+    if (m_ui_available == available)
+        return;
+    m_ui_available = available;
+    m_requested_enabled && available && !m_opt.readonly ? enable() : disable();
+}
 
 bool Field::is_enabled()
 {
@@ -614,6 +630,15 @@ void Field::sys_color_changed()
 
 std::vector<std::deque<wxWindow *>**> spools;
 std::vector<std::deque<wxWindow *>*> spools2;
+std::unordered_map<const wxWindow*, wxSize> s_pooled_window_dpi;
+bool s_pooled_window_dpi_mismatch = false;
+
+bool consume_pooled_window_dpi_mismatch()
+{
+    const bool mismatch = s_pooled_window_dpi_mismatch;
+    s_pooled_window_dpi_mismatch = false;
+    return mismatch;
+}
 
 void switch_window_pools()
 {
@@ -629,6 +654,8 @@ void release_window_pools()
         delete p;
     }
     spools2.clear();
+    s_pooled_window_dpi.clear();
+    s_pooled_window_dpi_mismatch = false;
 }
 
 template<typename T>
@@ -650,6 +677,11 @@ struct Builder
         }
         auto t = dynamic_cast<T*>(pool_->front());
         pool_->pop_front();
+        if (auto dpi_it = s_pooled_window_dpi.find(t); dpi_it != s_pooled_window_dpi.end()) {
+            if (dpi_it->second != p->GetDPI())
+                s_pooled_window_dpi_mismatch = true;
+            s_pooled_window_dpi.erase(dpi_it);
+        }
         t->Reparent(p);
         t->Enable();
         t->Show();
@@ -702,12 +734,15 @@ void free_window(wxWindow *win)
     for (auto c : win->GetChildren())
         if (dynamic_cast<wxTextCtrl*>(c))
             unbind_events(c);
+    const wxSize dpi = win->GetDPI();
     win->Hide();
     if (auto sizer = win->GetContainingSizer())
         sizer->Clear();
     win->Reparent(wxGetApp().mainframe);
-    if (win->GetClientData())
+    if (win->GetClientData()) {
         reinterpret_cast<std::deque<wxWindow *>*>(win->GetClientData())->push_back(win);
+        s_pooled_window_dpi[win] = dpi;
+    }
 // #else
 //     delete win; // Calling this will result in a secondary release of memory
 // #endif
@@ -721,9 +756,51 @@ bool is_defined_input_value(wxWindow* win, const ConfigOptionType& type)
     return true;
 }
 
+wxSize Field::process_input_size() const
+{
+    if (!m_opt.multiline && !m_opt.full_width && m_opt.width < 0 && m_opt.height < 0) {
+        if (preset_parameter_surface(m_parent))
+            return preset_input_size(*m_parent);
+        if (in_process_parameter_list(m_parent))
+            return m_parent->FromDIP(wxSize(settings_process_input_width, settings_process_input_height));
+    }
+    return wxDefaultSize;
+}
+
+namespace {
+
+bool is_preset_editor(const wxWindow* parent, const ConfigOptionDef& option)
+{
+    return option.multiline && option.full_width && preset_parameter_surface(parent);
+}
+
+bool is_process_full_width_editor(const wxWindow* parent, const ConfigOptionDef& option)
+{
+    return option.multiline && option.full_width && in_process_parameter_list(parent);
+}
+
+void size_process_text_input(::TextInput& input, wxSize size)
+{
+    auto* editor = input.GetTextCtrl();
+    const int editor_height = editor->GetBestSize().y;
+    const wxSize editor_size = editor->GetSize();
+    if (editor_size.y != editor_height)
+        editor->SetSize(wxSize(editor_size.x, editor_height));
+    size.y = std::max(size.y, editor_height + 2 * input.FromDIP(1));
+    input.SetMinSize(size);
+    input.SetSize(size);
+}
+
+} // namespace
+
 void TextCtrl::BUILD() {
-    auto size = wxSize(def_width_wider() * m_em_unit, wxDefaultCoord);
-    if (m_opt.height >= 0) size.SetHeight(m_opt.height*m_em_unit);
+    const wxSize process_size = process_input_size();
+    auto size = process_size == wxDefaultSize ? wxSize(def_width_wider() * m_em_unit, wxDefaultCoord) : process_size;
+    const bool preset_editor = is_preset_editor(m_parent, m_opt);
+    if (preset_editor)
+        size.y = m_parent->FromDIP(settings_process_input_height);
+    else if (m_opt.height >= 0)
+        size.y = m_opt.height * m_em_unit;
     if (m_opt.width >= 0) size.SetWidth(m_opt.width*m_em_unit);
 
 	wxString text_value = wxString("");
@@ -778,17 +855,37 @@ void TextCtrl::BUILD() {
 	// BBS: new param ui style
     // const long style = m_opt.multiline ? wxTE_MULTILINE : wxTE_PROCESS_ENTER/*0*/;
     static Builder<::TextInputCtrl> builder1;
+#ifdef __WXMSW__
+    static Builder<::TextInputCtrl> themed_multiline_builder;
+    const bool use_custom_scrollbar = m_opt.multiline &&
+        (preset_parameter_surface(m_parent) || in_process_parameter_list(m_parent));
+    auto& multiline_builder = use_custom_scrollbar ? themed_multiline_builder : builder1;
+#else
+    constexpr bool use_custom_scrollbar = false;
+    auto& multiline_builder = builder1;
+#endif
     static Builder<::TextInput> builder2;
+    // Keep the fixed-size process inputs separate from other pooled text inputs.
+    static Builder<::TextInput> process_builder;
+    auto& single_line_builder = process_size == wxDefaultSize ? builder2 : process_builder;
     auto temp = m_opt.multiline
-        ? (wxWindow*)builder1.build(m_parent, wxID_ANY, "", wxDefaultPosition, size, wxTE_MULTILINE)
-        : builder2.build(m_parent, "", "", "", wxDefaultPosition, size, wxTE_PROCESS_ENTER);
+        ? (wxWindow*)multiline_builder.build(m_parent, wxID_ANY, "", wxDefaultPosition, size,
+              wxTE_MULTILINE | (use_custom_scrollbar ? wxTE_NO_VSCROLL : 0))
+        : single_line_builder.build(m_parent, "", "", "", wxDefaultPosition, size, wxTE_PROCESS_ENTER);
     // The generic "min" translation means "minimum". Keep the minute symbol literal.
     temp->SetLabel(m_opt.sidetext == "min" ? wxString("min") : _L(m_opt.sidetext));
 	auto text_ctrl = m_opt.multiline ? ((TextInputCtrl *)temp)->text_ctrl : ((TextInput *) temp)->GetTextCtrl();
             // Use SetValue to initialize the visible text of the input control.
             // SetLabel does not reliably set the content for text-entry widgets.
             text_ctrl->SetValue(text_value);
-    temp->SetSize(size);
+    if (preset_editor || is_process_full_width_editor(m_parent, m_opt)) {
+        // Reused editors may still have the height of a previous preset.
+        if (!preset_editor && m_opt.height < 0)
+            size.y = temp->FromDIP(settings_process_input_height);
+        temp->SetMinSize(wxSize(-1, size.y));
+    }
+    if (process_size == wxDefaultSize)
+        temp->SetSize(size);
     m_combine_side_text = !m_opt.multiline;
     if (parent_is_custom_ctrl && m_opt.height < 0)
         opt_height = (double) text_ctrl->GetSize().GetHeight() / m_em_unit;
@@ -796,6 +893,10 @@ void TextCtrl::BUILD() {
         temp->SetFont(Label::Body_13);
 
     text_ctrl->SetFont(Label::Body_14);
+    if (process_size != wxDefaultSize) {
+        text_ctrl->InvalidateBestSize();
+        size_process_text_input(*static_cast<::TextInput*>(temp), process_size);
+    }
     temp->SetForegroundColour(StateColor::darkModeColorFor(*wxBLACK));
 	wxGetApp().UpdateDarkUI(temp);
 
@@ -819,7 +920,7 @@ void TextCtrl::BUILD() {
             EnterPressed enter(this);
             propagate_value();
         }), text_ctrl->GetId());
-    } else {
+    } else if (!use_custom_scrollbar) {
         // Orca: adds logic that scrolls the parent if the text control doesn't have focus
         text_ctrl->Bind(wxEVT_MOUSEWHEEL, [text_ctrl](wxMouseEvent& event) {
             if (text_ctrl->HasFocus() && text_ctrl->GetScrollRange(wxVERTICAL) != 1)
@@ -982,6 +1083,24 @@ boost::any& TextCtrl::get_value()
 void TextCtrl::msw_rescale()
 {
     Field::msw_rescale();
+    const wxSize process_size = process_input_size();
+    if (process_size != wxDefaultSize) {
+        auto& input = *static_cast<::TextInput*>(window);
+        input.Rescale();
+        size_process_text_input(input, process_size);
+        return;
+    }
+
+    const bool preset_editor = is_preset_editor(m_parent, m_opt);
+    if (preset_editor || is_process_full_width_editor(m_parent, m_opt)) {
+        auto& input = *static_cast<::TextInputCtrl*>(window);
+        input.Rescale();
+        const int height = preset_editor || m_opt.height < 0 ? input.GetContentHeight() : m_opt.height * m_em_unit;
+        input.SetMinSize(wxSize(-1, height));
+        input.SetSize(wxSize(input.GetSize().x, height));
+        return;
+    }
+
     auto size = wxSize(def_width_wider() * m_em_unit, wxDefaultCoord);
 
     if (m_opt.height >= 0)
@@ -1019,7 +1138,6 @@ void TextCtrl::msw_rescale()
             }
             else if (auto* input = dynamic_cast<::TextInputCtrl*>(window))
             {
-                // Do not change the current form size when displaying multiple lines.
                 input->Rescale();
             }
         }
@@ -1077,7 +1195,8 @@ void CheckBox::BUILD() {
 
 	// BBS: use ::CheckBox
     static Builder<::CheckBox> builder;
-	auto temp = builder.build(m_parent); 
+	auto temp = builder.build(m_parent);
+    temp->SetParameterSwitch();
 	if (!wxOSX) temp->SetBackgroundStyle(wxBG_STYLE_PAINT);
 	//temp->SetBackgroundColour(*wxWHITE);
 	temp->SetValue(check_value);
@@ -1173,7 +1292,8 @@ void CheckBox::msw_rescale()
 
 
 void SpinCtrl::BUILD() {
-    auto size = wxSize(def_width_wider() * m_em_unit, wxDefaultCoord);
+    const wxSize process_size = process_input_size();
+    auto size = process_size == wxDefaultSize ? wxSize(def_width_wider() * m_em_unit, wxDefaultCoord) : process_size;
     if (m_opt.height >= 0) size.SetHeight(m_opt.height*m_em_unit);
     if (m_opt.width >= 0) size.SetWidth(m_opt.width*m_em_unit);
 
@@ -1213,8 +1333,9 @@ void SpinCtrl::BUILD() {
 	const int max_val = m_opt.max < 2147483647 ? m_opt.max : 2147483647;
 
     static Builder<SpinInput> builder;
-	auto temp = builder.build(m_parent, "", "", wxDefaultPosition, size,
-		wxSP_ARROW_KEYS);
+    static Builder<SpinInput> process_builder;
+    auto& spin_builder = process_size == wxDefaultSize ? builder : process_builder;
+    auto* temp = spin_builder.build(m_parent, "", "", wxDefaultPosition, size, wxSP_ARROW_KEYS);
     temp->SetSize(size);
     temp->SetLabel(_L(m_opt.sidetext));
         // Ensure the text control shows the default value using SetValue.
@@ -1224,10 +1345,12 @@ void SpinCtrl::BUILD() {
     m_combine_side_text = true;
 #ifdef __WXGTK3__
 	wxSize best_sz = temp->GetBestSize();
-	if (best_sz.x > size.x)
-		temp->SetSize(wxSize(size.x + 2 * best_sz.y, best_sz.y));
+    if (process_size == wxDefaultSize && best_sz.x > size.x)
+        temp->SetSize(wxSize(size.x + 2 * best_sz.y, best_sz.y));
 #endif //__WXGTK3__
 	// temp->SetFont(Slic3r::GUI::wxGetApp().normal_font()); // BBS
+    if (process_size != wxDefaultSize)
+        temp->SetMinSize(temp->GetSize());
     if (!wxOSX) temp->SetBackgroundStyle(wxBG_STYLE_PAINT);
 	wxGetApp().UpdateDarkUI(temp);
 
@@ -1343,6 +1466,12 @@ void SpinCtrl::msw_rescale()
     Field::msw_rescale();
 
     SpinInput* field = dynamic_cast<SpinInput*>(window);
+    const wxSize process_size = process_input_size();
+    if (process_size != wxDefaultSize) {
+        field->SetSize(process_size);
+        field->SetMinSize(field->GetSize());
+        return;
+    }
     if (parent_is_custom_ctrl) {
         field->GetTextCtrl()->SetSize(wxSize(def_width_wider() * m_em_unit, lround(opt_height * m_em_unit)));
     } else {
@@ -1356,6 +1485,18 @@ using choice_ctrl = ::ComboBox; // BBS
 #else
 using choice_ctrl = ::ComboBox; // BBS
 #endif // __WXOSX__
+
+static bool has_param_enum_icon(const std::string& icon_name)
+{
+    static std::unordered_map<std::string, bool> cache;
+    auto [it, inserted] = cache.emplace(icon_name, false);
+    if (inserted) {
+        boost::filesystem::path image_path(Slic3r::resources_dir());
+        image_path /= "images";
+        it->second = boost::filesystem::exists(image_path / (icon_name + ".svg"));
+    }
+    return it->second;
+}
 
 static std::map<std::string, DynamicList*> dynamic_lists;
 
@@ -1387,7 +1528,8 @@ Choice::~Choice()
 
 void Choice::BUILD()
 {
-    wxSize size(def_width_wider() * m_em_unit, wxDefaultCoord);
+    const wxSize process_size = process_input_size();
+    wxSize size = process_size == wxDefaultSize ? wxSize(def_width_wider() * m_em_unit, wxDefaultCoord) : process_size;
     if (m_opt.height >= 0) size.SetHeight(m_opt.height*m_em_unit);
     if (m_opt.width >= 0) size.SetWidth(m_opt.width*m_em_unit);
 
@@ -1402,13 +1544,15 @@ void Choice::BUILD()
             && m_list == nullptr) {
         m_is_editable = true;
         static Builder<choice_ctrl> builder1;
+        static Builder<choice_ctrl> process_builder1;
+        auto& builder = process_size == wxDefaultSize ? builder1 : process_builder1;
         if ("filament_type" == m_opt_id)
         {
-            temp = builder1.build(m_parent, wxID_ANY, wxString(""), wxDefaultPosition, size, 0, nullptr, wxCB_READONLY);
+            temp = builder.build(m_parent, wxID_ANY, wxString(""), wxDefaultPosition, size, 0, nullptr, wxCB_READONLY);
         }
         else
         {
-            temp = builder1.build(m_parent, wxID_ANY, wxString(""), wxDefaultPosition, size, 0, nullptr, wxTE_PROCESS_ENTER);
+            temp = builder.build(m_parent, wxID_ANY, wxString(""), wxDefaultPosition, size, 0, nullptr, wxTE_PROCESS_ENTER);
         }
     }
     else {
@@ -1422,7 +1566,9 @@ void Choice::BUILD()
         temp->Create(m_parent, wxID_ANY, wxString(""), wxDefaultPosition, size, 0, nullptr);
 #else
         static Builder<choice_ctrl> builder2;
-        temp = builder2.build(m_parent, wxID_ANY, wxString(""), wxDefaultPosition, size, 0, nullptr, wxCB_READONLY);
+        static Builder<choice_ctrl> process_builder2;
+        auto& builder = process_size == wxDefaultSize ? builder2 : process_builder2;
+        temp = builder.build(m_parent, wxID_ANY, wxString(""), wxDefaultPosition, size, 0, nullptr, wxCB_READONLY);
 #endif //__WXOSX__
     }
     // temp->SetSize(size);
@@ -1434,14 +1580,24 @@ void Choice::BUILD()
     // BBS
     temp->SetTextLabel(_L(m_opt.sidetext));
     temp->SetFont(Label::Body_14);
-    temp->GetDropDown().SetFont(Label::Body_14);
     m_combine_side_text = true;
 
 #ifdef __WXGTK3__
     wxSize best_sz = temp->GetBestSize();
-    if (best_sz.x > size.x)
+    if (process_size == wxDefaultSize && best_sz.x > size.x)
         temp->SetSize(best_sz);
 #endif //__WXGTK3__
+
+    if (process_size != wxDefaultSize) {
+        size_process_text_input(*temp, process_size);
+    } else if (size != wxDefaultSize) {
+        if (m_opt.height < 0 && parent_is_custom_ctrl && opt_height > 0)
+            size.SetHeight(lround(opt_height * m_em_unit));
+        if (temp->GetSize() != size)
+            temp->SetSize(size);
+        if (temp->GetMinSize() != size)
+            temp->SetMinSize(size);
+    }
 
 	//temp->SetFont(Slic3r::GUI::wxGetApp().normal_font());
     if (!wxOSX) temp->SetBackgroundStyle(wxBG_STYLE_PAINT);
@@ -1457,12 +1613,10 @@ void Choice::BUILD()
 		} else {
 			// Append localized enum_labels
             int i = 0;
-            boost::filesystem::path image_path(Slic3r::resources_dir());
-            image_path /= "images";
             for (auto el : m_opt.enum_labels) {
                 auto icon_name = "param_" + m_opt.enum_values[i];
-                if (boost::filesystem::exists(image_path / (icon_name + ".svg"))) {
-                    ScalableBitmap bm(temp, icon_name, 24);
+                if (has_param_enum_icon(icon_name)) {
+                    ScalableBitmap bm(temp, icon_name, in_process_parameter_list(temp) ? process_choice_icon_size : 24);
 				    temp->Append(_(el), bm.bmp());
                 } else {
                     temp->Append(_(el));
@@ -1833,7 +1987,8 @@ void Choice::msw_rescale()
 {
     Field::msw_rescale();
 
-    auto* field = dynamic_cast<choice_ctrl*>(window)->GetTextCtrl();
+    auto* combo = static_cast<choice_ctrl*>(window);
+    auto* field = combo->GetTextCtrl();
 #ifdef UNDEFINED__WXOSX__ // BBS
     const wxString selection = field->GetValue();// field->GetString(index);
 
@@ -1870,19 +2025,24 @@ void Choice::msw_rescale()
         field->SetSelection(idx);
 #else
     if (!m_opt.enum_labels.empty()) {
-        boost::filesystem::path image_path(Slic3r::resources_dir());
-        image_path /= "images";
         int i = 0;
         auto temp = dynamic_cast<choice_ctrl *>(window);
         for (auto el : m_opt.enum_values) {
             auto icon_name = "param_" + m_opt.enum_values[i];
-            if (boost::filesystem::exists(image_path / (icon_name + ".svg"))) {
-                ScalableBitmap bm(window, icon_name, 24);
+            if (has_param_enum_icon(icon_name)) {
+                ScalableBitmap bm(window, icon_name, in_process_parameter_list(window) ? process_choice_icon_size : 24);
                 temp->SetItemBitmap(i, bm.bmp());
             }
             ++i;
         }
     }
+    const wxSize process_size = process_input_size();
+    if (process_size != wxDefaultSize) {
+        combo->Rescale();
+        size_process_text_input(*combo, process_size);
+        return;
+    }
+
     auto size = wxSize(def_width_wider() * m_em_unit, wxDefaultCoord);
     if (m_opt.height >= 0)
         size.SetHeight(m_opt.height * m_em_unit);
@@ -2109,8 +2269,13 @@ void PointCtrl::BUILD()
 
     x_textctrl->Bind(wxEVT_KILL_FOCUS, ([this](wxEvent& e) { e.Skip(); propagate_value(x_textctrl); }), x_textctrl->GetId());
     y_textctrl->Bind(wxEVT_KILL_FOCUS, ([this](wxEvent& e) { e.Skip(); propagate_value(y_textctrl); }), y_textctrl->GetId());
-    x_textctrl->Bind(wxEVT_TEXT, ([this](wxEvent& e) { e.Skip(); propagate_value(x_textctrl); }), x_textctrl->GetId());
-    y_textctrl->Bind(wxEVT_TEXT, ([this](wxEvent& e) { e.Skip(); propagate_value(y_textctrl); }), y_textctrl->GetId());
+    // Commit shared coordinates only on Enter or focus loss. A partial number must not overwrite all slots.
+    for (auto* input : {x_textctrl, y_textctrl})
+        input->Bind(wxEVT_TEXT, [this, input](wxCommandEvent& e) {
+            e.Skip();
+            if (m_value.type() != typeid(std::vector<Vec2d>))
+                propagate_value(input);
+        });
 
 	// 	// recast as a wxWindow to fit the calling convention
 	sizer = dynamic_cast<wxSizer*>(temp);
@@ -2176,6 +2341,29 @@ bool PointCtrl::value_was_changed(wxTextCtrl* win)
 
 void PointCtrl::propagate_value(wxTextCtrl* win)
 {
+    if (auto* offsets = boost::any_cast<std::vector<Vec2d>>(&m_value)) {
+        if (!win->IsModified() || m_disable_change_event)
+            return;
+        double value = 0.;
+        const bool valid = win->GetValue().ToDouble(&value) && std::isfinite(value);
+        if (!valid || value < m_opt.min || value > m_opt.max) {
+            const bool empty = win->GetValue().empty();
+            set_value(m_value, false);
+            if (!empty)
+                show_error(m_parent, valid ? _L("Value is out of range.") : _L("Invalid numeric."));
+            return;
+        }
+        const int axis = win == x_textctrl ? 0 : 1;
+        bool changed = false;
+        for (auto& offset : *offsets) {
+            changed |= offset[axis] != value;
+            offset[axis] = value;
+        }
+        set_value(m_value, false);
+        if (changed)
+            on_change_field();
+        return;
+    }
     if (win->GetValue().empty())
         on_kill_focus();
 	else if (value_was_changed(win))
@@ -2201,6 +2389,30 @@ void PointCtrl::set_value(const Vec2d& value, bool change_event)
 
 void PointCtrl::set_value(const boost::any& value, bool change_event)
 {
+    if (const auto* offsets = boost::any_cast<std::vector<Vec2d>>(&value)) {
+        wxString tip = _L("Changing X or Y applies that coordinate to all nozzles.");
+        bool mixed = false;
+        for (int axis : {0, 1}) {
+            auto* input = axis == 0 ? x_textctrl : y_textctrl;
+            const bool common = !offsets->empty() && std::all_of(offsets->begin(), offsets->end(),
+                [&](const Vec2d& pt) { return pt[axis] == offsets->front()[axis]; });
+            mixed |= !common;
+            input->ChangeValue(common ? double_to_string(offsets->front()[axis]) : wxString());
+            input->SetHint(common ? wxString() : _L("Multiple values"));
+        }
+        if (mixed) {
+            for (size_t slot = 0; slot < offsets->size(); ++slot) {
+                const auto& pt = (*offsets)[slot];
+                tip += "\n" + wxString::Format(_L("Nozzle %d"), int(slot + 1)) +
+                       "   X " + double_to_string(pt.x()) + "   Y " + double_to_string(pt.y()) + " mm";
+            }
+        }
+        x_textctrl->SetToolTip(tip);
+        y_textctrl->SetToolTip(tip);
+        if (&value != &m_value)
+            m_value = value;
+        return;
+    }
 	Vec2d pt(Vec2d::Zero());
     const Vec2d* ptf = boost::any_cast<Vec2d>(&value);
     if (!ptf) {
@@ -2215,11 +2427,24 @@ void PointCtrl::set_value(const boost::any& value, bool change_event)
     }
     else
         pt = *ptf;
+    if (m_value.type() == typeid(std::vector<Vec2d>)) {
+        // A reused page has switched back to a single physical slot.
+        m_value = pt;
+        for (int axis : {0, 1}) {
+            auto* input = axis == 0 ? x_textctrl : y_textctrl;
+            input->SetHint(wxEmptyString);
+            input->ChangeValue(double_to_string(pt[axis]));
+            input->SetToolTip(get_tooltip_text(double_to_string(pt.x()) + ", " + double_to_string(pt.y())));
+        }
+        return;
+    }
 	set_value(pt, change_event);
 }
 
 boost::any& PointCtrl::get_value()
 {
+    if (m_value.type() == typeid(std::vector<Vec2d>))
+        return m_value;
 	double x, y;
 	if (!x_textctrl->GetValue().ToDouble(&x) ||
 		!y_textctrl->GetValue().ToDouble(&y))
@@ -2382,19 +2607,27 @@ t_field MultiVariantField::create_field(int opt_index, wxWindow* parent)
 
     field->m_opt_idx = opt_index;
     field->m_on_change = [this, indexed_id, opt_index](const t_config_option_key&, const boost::any& value) {
-        if (get_field(opt_index) != nullptr && m_on_change && !m_disable_change_event)
+        if (is_index_available(opt_index) && m_on_change && !m_disable_change_event)
             m_on_change(indexed_id, value);
     };
     field->m_on_kill_focus = [this, indexed_id, opt_index](const std::string&) {
-        if (get_field(opt_index) != nullptr && m_on_kill_focus && !m_disable_change_event)
+        if (is_index_available(opt_index) && m_on_kill_focus && !m_disable_change_event)
             m_on_kill_focus(indexed_id);
     };
     field->m_back_to_initial_value = [this, indexed_id, opt_index](std::string) {
-        if (get_field(opt_index) != nullptr && m_back_to_initial_value)
+        ParameterSwitchTrace trace("PAReset.child_callback", this, trace_pa_reset(indexed_id) ? 4 : 6);
+        const bool available = is_index_available(opt_index);
+        trace.note("INITIAL_GATE", " key=", indexed_id, " index=", opt_index,
+                   " available=", available, " callback=", bool(m_back_to_initial_value));
+        if (available && m_back_to_initial_value)
             m_back_to_initial_value(indexed_id);
     };
     field->m_back_to_sys_value = [this, indexed_id, opt_index](std::string) {
-        if (get_field(opt_index) != nullptr && m_back_to_sys_value)
+        ParameterSwitchTrace trace("PAReset.child_callback", this, trace_pa_reset(indexed_id) ? 4 : 6);
+        const bool available = is_index_available(opt_index);
+        trace.note("SYSTEM_GATE", " key=", indexed_id, " index=", opt_index,
+                   " available=", available, " callback=", bool(m_back_to_sys_value));
+        if (available && m_back_to_sys_value)
             m_back_to_sys_value(indexed_id);
     };
     return field;
@@ -2402,23 +2635,39 @@ t_field MultiVariantField::create_field(int opt_index, wxWindow* parent)
 
 MultiVariantField::VariantControl MultiVariantField::create_control(int opt_index, const wxString& label_text)
 {
-    auto* row = new wxPanel(m_panel, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
+    auto* row = new wxPanel(m_panel, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxCLIP_CHILDREN);
     row->SetBackgroundColour(m_panel->GetBackgroundColour());
     auto* label = new wxStaticText(row, wxID_ANY, wxEmptyString);
-    label->SetFont(wxGetApp().normal_font());
     label->SetForegroundColour(StateColor::darkModeColorFor("#6B6B6B"));
-    t_field field = create_field(opt_index, row);
+    if (preset_parameter_surface(row)) {
+        bind_settings_panel_background(*row);
+        bind_settings_label_background(*label);
+    }
+    // Keep the label hoverable while the editor parent also locks overrides.
+    // The child Field combines compatibility with its business enable state.
+    auto* editor = new wxPanel(row, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
+    editor->SetBackgroundColour(row->GetBackgroundColour());
+    t_field field = create_field(opt_index, editor);
 
+    // OG_CustomCtrl paints process captions to the left of the reset column.
+    // Keep only the editor in the panel so it cannot cover the reset targets.
     auto* row_sizer = new wxBoxSizer(wxHORIZONTAL);
-    row_sizer->Add(label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, m_panel->FromDIP(4));
-    wxCheckBox* override_checkbox = nullptr;
+    if (in_process_parameter_list(row))
+        label->Hide();
+    else
+        row_sizer->Add(label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, m_panel->FromDIP(4));
+    auto* editor_sizer = new wxBoxSizer(wxHORIZONTAL);
+    ::CheckBox* override_checkbox = nullptr;
     if (m_opt.gui_flags == "filament_override" && m_opt.nullable) {
-        override_checkbox = new wxCheckBox(row, wxID_ANY, _(L("Override")));
+        override_checkbox = new ::CheckBox(editor);
         override_checkbox->SetFont(wxGetApp().normal_font());
-        wxGetApp().UpdateDarkUI(override_checkbox);
-        row_sizer->Add(override_checkbox, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, m_panel->FromDIP(4));
-        override_checkbox->Bind(wxEVT_CHECKBOX, [this, opt_index](wxCommandEvent& event) {
-            if (m_disable_change_event)
+        override_checkbox->SetLabel(_(L("Override")));
+        override_checkbox->SetParameterSwitch();
+        if (!wxOSX)
+            override_checkbox->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        editor_sizer->Add(override_checkbox, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, m_panel->FromDIP(8));
+        override_checkbox->Bind(wxEVT_TOGGLEBUTTON, [this, opt_index](wxCommandEvent& event) {
+            if (m_disable_change_event || !is_index_available(opt_index))
                 return;
             if (Field* child = get_field(opt_index)) {
                 child->toggle(event.IsChecked());
@@ -2432,17 +2681,22 @@ MultiVariantField::VariantControl MultiVariantField::create_control(int opt_inde
         });
     }
     if (wxWindow* window = field->getWindow())
-        row_sizer->Add(window, 0, wxALIGN_CENTER_VERTICAL);
+        editor_sizer->Add(window, 0, wxALIGN_CENTER_VERTICAL);
+    editor->SetSizer(editor_sizer);
+    row_sizer->Add(editor, 0, wxALIGN_CENTER_VERTICAL);
     row->SetSizer(row_sizer);
     VariantControl control(std::move(field), row, label, opt_index, label_text);
+    control.editor = editor;
     control.override_checkbox = override_checkbox;
     return control;
 }
 
 void MultiVariantField::BUILD()
 {
-    m_panel = new wxPanel(m_parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
+    m_panel = new wxPanel(m_parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxCLIP_CHILDREN);
     m_panel->SetBackgroundColour(m_parent->GetBackgroundColour());
+    if (preset_parameter_surface(m_panel))
+        bind_settings_panel_background(*m_panel);
     m_variant_sizer = new wxBoxSizer(wxVERTICAL);
     m_panel->SetSizer(m_variant_sizer);
     refresh_layout();
@@ -2465,6 +2719,7 @@ void MultiVariantField::clear_controls()
         if (control.row != nullptr && !control.row->IsBeingDeleted())
             control.row->Destroy();
         control.row = nullptr;
+        control.editor = nullptr;
         control.label = nullptr;
     }
     m_controls.clear();
@@ -2501,32 +2756,107 @@ void MultiVariantField::refresh_layout()
             }
         }
     }
-    if (unchanged)
+    if (unchanged) {
+        refresh_availability();
         return;
+    }
 
     m_disable_change_event = true;
     m_panel->Freeze();
     clear_controls();
 
     const bool show_labels = show_variant_labels(layout.size());
+    const int row_gap = m_panel->FromDIP(4);
+    const bool is_override = m_opt.gui_flags == "filament_override";
     for (const auto& entry : layout) {
         VariantControl control = create_control(entry.first, entry.second);
-        control.label->SetLabel(show_labels && !entry.second.empty() ? entry.second + ":" : wxString());
-        control.label->Show(show_labels && !entry.second.empty());
-        if (show_labels)
-            control.label->SetMinSize(wxSize(8 * m_em_unit, -1));
-        else
-            control.label->SetMinSize(wxDefaultSize);
         control.row->Show();
         control.row->Layout();
         control.row->SetMinSize(control.row->GetSizer()->CalcMin());
-        m_variant_sizer->Add(control.row, 0, wxEXPAND | wxBOTTOM, m_panel->FromDIP(4));
+        if (is_override && !m_controls.empty())
+            m_variant_sizer->AddSpacer(row_gap);
+        m_variant_sizer->Add(control.row, 0, is_override ? wxEXPAND : wxEXPAND | wxBOTTOM, is_override ? 0 : row_gap);
         m_controls.emplace_back(std::move(control));
     }
 
-    update_panel_size();
+    refresh_availability(true);
     m_panel->Thaw();
     m_disable_change_event = false;
+}
+
+void MultiVariantField::refresh_availability(bool force_layout)
+{
+    bool changed = force_layout;
+    const bool process = in_process_parameter_list(m_panel);
+    // Leave room for the parameter name even with long nozzle descriptions.
+    const int caption_limit = m_panel->FromDIP(116);
+    const bool show_labels = show_variant_labels(m_controls.size());
+    for (VariantControl& control : m_controls) {
+        // Measure and paint secondary captions with the same font after creation or rescaling.
+        if (force_layout)
+            control.label->SetFont(process ? Label::Body_13 : wxGetApp().normal_font());
+        const wxString reason = get_multi_variant_input_unavailable_reason(m_opt_id, control.opt_index);
+        const bool available = reason.empty();
+        const bool show_label = (show_labels || !available) && !control.label_text.empty();
+        wxString label;
+        if (show_label) {
+            label = available ? control.label_text : wxString::Format(_L("%s (Not supported)"), control.label_text);
+            if (!process)
+                label += ":";
+        }
+        if (process && show_label && control.label->GetTextExtent(label).x > caption_limit) {
+            wxClientDC dc(control.label);
+            dc.SetFont(control.label->GetFont());
+            // Prefer whole drive, nozzle and availability descriptions on separate lines.
+            wxString suffix;
+            if (!available && label.StartsWith(control.label_text, &suffix))
+                label = control.label_text + "\n" + suffix.Trim(false);
+            if (dc.GetTextExtent(control.label_text).x > caption_limit)
+                label.Replace(" / ", " /\n");
+            wxString wrapped;
+            Label::split_lines(dc, caption_limit, label, wrapped);
+            label = wrapped;
+        }
+        if (!force_layout && control.unavailable_reason == reason &&
+            control.label->GetLabel() == label && control.label->IsShown() == (!process && show_label))
+            continue;
+
+        changed = true;
+        // Publish the lock before disabling the focused editor can emit events.
+        control.unavailable_reason = reason;
+        control.editor->Enable(available);
+        // Use the widget Enable path so custom text/number controls repaint grey.
+        control.field->set_ui_available(available);
+        control.label->SetLabel(label);
+        control.label->Show(!process && show_label);
+        control.label->SetToolTip(reason);
+        control.row->SetToolTip(reason);
+    }
+    if (!changed)
+        return;
+
+    int label_width = 8 * m_em_unit;
+    if (!process) {
+        for (const VariantControl& control : m_controls)
+            if (control.label->IsShown())
+                label_width = std::max(label_width, control.label->GetTextExtent(control.label->GetLabel()).x);
+    }
+    for (VariantControl& control : m_controls) {
+        if (!process)
+            control.label->SetMinSize(control.label->IsShown() ? wxSize(label_width, -1) : wxDefaultSize);
+        else if (m_opt.gui_flags != "filament_override") {
+            // The enclosing parameter row supplies the gap after the final variant.
+            const int gap = &control == &m_controls.back() ? 0 : m_panel->FromDIP(settings_process_row_gap_dip);
+            m_variant_sizer->GetItem(control.row)->SetBorder(gap);
+        }
+        control.row->SetMinSize(wxDefaultSize);
+        wxSize row_size = control.row->GetSizer()->CalcMin();
+        if (process && !control.label->GetLabel().empty())
+            row_size.y = std::max(row_size.y, control.label->GetBestSize().y);
+        control.row->SetMinSize(row_size);
+        control.row->Layout();
+    }
+    update_panel_size();
 }
 
 void MultiVariantField::update_panel_size()
@@ -2547,6 +2877,14 @@ Field* MultiVariantField::get_field(int opt_index) const
         return control.opt_index == opt_index;
     });
     return iter == m_controls.end() ? nullptr : iter->field.get();
+}
+
+bool MultiVariantField::is_index_available(int opt_index) const
+{
+    const auto iter = std::find_if(m_controls.begin(), m_controls.end(), [opt_index](const VariantControl& control) {
+        return control.opt_index == opt_index;
+    });
+    return iter != m_controls.end() && iter->field != nullptr && iter->unavailable_reason.empty();
 }
 
 void MultiVariantField::set_index_value(int opt_index, const boost::any& value)
@@ -2585,7 +2923,8 @@ void MultiVariantField::set_value(const boost::any& value, bool change_event)
 void MultiVariantField::set_na_value(bool change_event)
 {
     for (VariantControl& control : m_controls)
-        control.field->set_na_value(change_event);
+        if (!change_event || is_index_available(control.opt_index))
+            control.field->set_na_value(change_event);
 }
 
 void MultiVariantField::enable()
@@ -2595,7 +2934,7 @@ void MultiVariantField::enable()
             control.override_checkbox->Enable(control.override_allowed);
             control.field->toggle(control.override_allowed && control.override_checkbox->GetValue());
         } else
-            control.field->enable();
+            control.field->toggle(true);
     }
 }
 
@@ -2604,7 +2943,7 @@ void MultiVariantField::disable()
     for (VariantControl& control : m_controls) {
         if (control.override_checkbox != nullptr)
             control.override_checkbox->Disable();
-        control.field->disable();
+        control.field->toggle(false);
     }
 }
 
@@ -2613,15 +2952,16 @@ void MultiVariantField::msw_rescale()
     Field::msw_rescale();
     for (VariantControl& control : m_controls) {
         control.field->msw_rescale();
-        control.label->SetFont(wxGetApp().normal_font());
         if (control.label->IsShown())
             control.label->SetMinSize(wxSize(8 * m_em_unit, -1));
-        if (control.override_checkbox != nullptr)
+        if (control.override_checkbox != nullptr) {
             control.override_checkbox->SetFont(wxGetApp().normal_font());
+            control.override_checkbox->Rescale();
+        }
         control.row->SetMinSize(control.row->GetSizer()->CalcMin());
         control.row->Layout();
     }
-    update_panel_size();
+    refresh_availability(true);
 }
 
 void MultiVariantField::sys_color_changed()
@@ -2631,11 +2971,12 @@ void MultiVariantField::sys_color_changed()
         m_panel->SetBackgroundColour(m_parent->GetBackgroundColour());
     for (VariantControl& control : m_controls) {
         control.row->SetBackgroundColour(m_panel->GetBackgroundColour());
+        control.editor->SetBackgroundColour(m_panel->GetBackgroundColour());
         control.label->SetForegroundColour(StateColor::darkModeColorFor("#6B6B6B"));
         control.label->Refresh();
         control.field->sys_color_changed();
         if (control.override_checkbox != nullptr)
-            wxGetApp().UpdateDarkUI(control.override_checkbox);
+            control.override_checkbox->Refresh(false);
     }
 }
 

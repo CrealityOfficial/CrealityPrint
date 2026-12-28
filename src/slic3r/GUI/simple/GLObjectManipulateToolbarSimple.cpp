@@ -796,6 +796,9 @@ bool GLCanvas3D::_init_object_manipulate_toolbar_simple()
             return false;
     }
 
+    // Texture Mapping is configured only from the Pro sidebar. Easy mode does
+    // not expose a second zone editor or projection shortcut.
+
     // Arrange all objects
     {
         item.name             = "arrange";
@@ -1088,6 +1091,7 @@ void GLCanvas3D::_render_object_manipulate_toolbar_simple()
 
 bool GLCanvas3D::_render_orient_menu_simple()
 {
+    const ImGuiWrapper::ToolPopupStyle popup_style(get_scale(), m_is_dark);
     ImGuiWrapper* imgui = wxGetApp().imgui();
 
     // Position logic previously used toolbar_bottom_y + anchor_gap_px, placing the popup below the toolbar.
@@ -1108,6 +1112,7 @@ bool GLCanvas3D::_render_orient_menu_simple()
     imgui->set_draggable_window_pos(panel_x_param, panel_y, ImGuiCond_Always, 0.0f, 0.0f, force_pos);
     s_simple_orient_menu_pos_initialized_by_canvas[this] = true;
 
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 12.0f) * get_scale());
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, (30.0f * get_scale() - ImGui::GetFontSize()) / 2.0)); // use for titlebar
     imgui->begin_with_drag(_L("Auto Orientation options"),
                            /*ImGuiWindowFlags_NoMove |*/ ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
@@ -1115,7 +1120,7 @@ bool GLCanvas3D::_render_orient_menu_simple()
         s_simple_orient_menu_open_by_canvas[this] = false;
         s_simple_orient_menu_pos_initialized_by_canvas[this] = false;
     }
-    ImGui::PopStyleVar(1);
+    ImGui::PopStyleVar(2);
 
     OrientSettings  settings     = get_orient_settings();
     OrientSettings& settings_out = get_orient_settings();
@@ -1139,8 +1144,8 @@ bool GLCanvas3D::_render_orient_menu_simple()
     angle_key += postfix;
     rot_key += postfix;
 
-    ImGuiWrapper::push_radio_style();
-    if (imgui->radio_button(_L("Default Orient"), settings.min_area)) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 8.0f * get_scale()));
+    if (ImGui::ToolPopupRadioButton(_u8L("Default Orient").c_str(), settings.min_area)) {
         settings.min_area     = true;
         settings_out.min_area = settings.min_area;
         settings_out.min_time = settings_out.min_volume = false;
@@ -1148,7 +1153,7 @@ bool GLCanvas3D::_render_orient_menu_simple()
         settings_changed = true;
     }
 
-    if (imgui->radio_button(_L("Minimize support volume"), settings.min_volume)) {
+    if (ImGui::ToolPopupRadioButton(_u8L("Minimize support volume").c_str(), settings.min_volume)) {
         settings.min_volume     = true;
         settings_out.min_volume = settings.min_volume;
         settings_out.min_time = settings_out.min_area = false;
@@ -1156,14 +1161,15 @@ bool GLCanvas3D::_render_orient_menu_simple()
         settings_changed = true;
     }
 
-    if (imgui->radio_button(_L("Minimize print time"), settings.min_time)) {
+    if (ImGui::ToolPopupRadioButton(_u8L("Minimize print time").c_str(), settings.min_time)) {
         settings.min_time       = true;
         settings_out.min_time   = settings.min_time;
         settings_out.min_volume = settings_out.min_area = false;
         appcfg->set("orient", key_min_time, settings_out.min_time ? "1" : "0");
         settings_changed = true;
     }
-    ImGuiWrapper::pop_radio_style();
+    ImGui::PopStyleVar();
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f * get_scale());
     ImGui::Separator();
 
     if (imgui->button(_L("Orient"))) {

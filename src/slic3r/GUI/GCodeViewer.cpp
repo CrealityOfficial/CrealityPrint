@@ -103,6 +103,12 @@ void GCodeViewer::reset()
     }
 }
 
+void GCodeViewer::reset_project_preview()
+{
+    if (m_p_renderer)
+        m_p_renderer->reset_project_preview();
+}
+
 void GCodeViewer::reset_shell()
 {
     const auto& p_renderer = get_renderer();

@@ -3,8 +3,14 @@
 # losing header dependencies. Apply the same encoding to every compilation,
 # including PCH generation, while retaining existing compiler launchers.
 set(SLIC3R_MSVC_UTF8_LAUNCHER "")
-if (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "Ninja")
-    execute_process(COMMAND "${CMAKE_MAKE_PROGRAM}" -t wincodepage
+if (WIN32 AND CMAKE_GENERATOR MATCHES "Ninja" AND
+    (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR CREALITY_WINDOWS_INCREMENTAL))
+    # During compiler detection CMAKE_MAKE_PROGRAM may not be set yet.
+    set(_slic3r_ninja "${CMAKE_MAKE_PROGRAM}")
+    if (NOT _slic3r_ninja)
+        set(_slic3r_ninja ninja)
+    endif ()
+    execute_process(COMMAND "${_slic3r_ninja}" -t wincodepage
         OUTPUT_VARIABLE _slic3r_ninja_codepage
         ERROR_QUIET)
     if (_slic3r_ninja_codepage MATCHES "UTF-8")
@@ -14,6 +20,9 @@ if (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES 
             RESULT_VARIABLE _slic3r_codepage_result)
         if (NOT _slic3r_codepage_result EQUAL 0)
             message(FATAL_ERROR "Cannot select UTF-8 for MSVC/Ninja dependency tracking")
+        endif ()
+        if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+            return()
         endif ()
         set(SLIC3R_MSVC_UTF8_LAUNCHER cmd /d /c)
         # /c strips the first pair of quotes when the command starts with a

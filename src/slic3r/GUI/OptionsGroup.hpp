@@ -25,6 +25,10 @@
 
 namespace Slic3r { namespace GUI {
 
+class ParameterSectionBody;
+enum class ParameterChevron { Right, Down, Up };
+void draw_parameter_chevron(wxDC& dc, const wxWindow& window, wxPoint center, ParameterChevron direction);
+
 // Thrown if the building of a parameter page is canceled.
 class UIBuildCanceled : public std::exception {};
 class OG_CustomCtrl;
@@ -56,6 +60,9 @@ class Line : public UndoValueUIManager
 public:
     wxString	label;
     wxString	label_tooltip;
+    // Per-view presentation only. Keep the original help and editable value intact.
+    wxString    context_tooltip;
+    wxString    automatic_value;
 	std::string label_tooltip_img;
     std::string label_hyperlink;
 	std::string	label_path;
@@ -64,6 +71,7 @@ public:
 
     size_t		full_width {0}; 
     bool        subline{false};
+    bool        nozzle_diameter_mirror{false}; // Read-only values derived for each supported nozzle diameter.
     widget_t	widget {nullptr};
     std::function<wxWindow*(wxWindow*)>	near_label_widget{ nullptr };
 	wxWindow*	near_label_widget_win {nullptr};
@@ -150,10 +158,11 @@ public:
     inline wxWindow* parent() const { return m_parent; }
 
     wxWindow*   ctrl_parent() const;
+    void        on_ctrl_size_changed();
 
 	void		append_line(const Line& line);
 	// create controls for the option group
-	void		activate_line(Line& line);
+	void		activate_line(Line& line, wxSizer& content);
 	//BBS: get line for opt_key
 	Line* get_line(const std::string& opt_key);
 
@@ -228,6 +237,8 @@ protected:
 
     std::vector<Line>                       m_lines;
     widget_t                                m_header_widget {nullptr};
+    ParameterSectionBody* m_section_body = nullptr;
+    bool m_section_collapsed = false;
 
     /// Field list, contains unique_ptrs of the derived type.
     /// using types that need to know what it is beyond the public interface 
@@ -281,6 +292,7 @@ public:
 
 	const wxString& config_category() const throw() { return m_config_category; }
 	int config_type() const throw() { return m_config_type; }
+    const DynamicPrintConfig* config() const { return m_config; }
 	const t_opt_map&   opt_map() const throw() { return m_opt_map; }
 
 	void 		set_config_category_and_type(const wxString &category, int type) { m_config_category = category; m_config_type = type; }
@@ -311,9 +323,13 @@ public:
 	void		on_change_OG(const t_config_option_key& opt_id, const boost::any& value) override;
     // Called before writing the field value; true means handled or rejected.
     std::function<bool(const t_config_option_key&, const boost::any&)> m_on_before_change;
+    // Preflight an entire vector reset before any field/configuration is changed.
+    // Index pairs map edited slots to reference slots; true rejects the whole reset.
+    std::function<bool(const std::string&, const DynamicPrintConfig&,
+                       const std::vector<std::pair<int, int>>&)> m_on_before_reset;
 	void		back_to_initial_value(const std::string& opt_key) override;
 	void		back_to_sys_value(const std::string& opt_key) override;
-	void		back_to_config_value(const DynamicPrintConfig& config, const std::string& opt_key);
+	void		back_to_config_value(const DynamicPrintConfig& config, const std::string& opt_key, bool reset_to_system = false);
     void		on_kill_focus(const std::string& opt_key) override;
 	void		reload_config();
     // Keep the UI field id stable while reading/writing another element of a
@@ -348,10 +364,11 @@ protected:
 	t_opt_map					m_opt_map;
     void refresh_overhang_layout();
     bool m_overhang_layout_initialized {false};
+    bool m_reset_prechecked {false};
     std::vector<Line> m_overhang_template;
     std::vector<std::pair<int, wxString>> m_overhang_layout;
     wxString                    m_config_category;
-    int                         m_config_type;
+    int                         m_config_type{-1};
 
     // Change an option on m_config, possibly call ModelConfig::touch().
 	void 	change_opt_value(const t_config_option_key& opt_key, const boost::any& value, int opt_index = 0);

@@ -27,10 +27,17 @@ const int LOAD_STEP_STAGE_UNIT_NUM           = 5;
 struct NamedSolid
 {
     NamedSolid(const TopoDS_Shape& s,
-               const std::string& n) : solid{ s }, name{ n } {
+               const std::string& n,
+               const std::string& object_n = std::string(),
+               const std::string& object_k = std::string(),
+               size_t tree_node = 0)
+        : solid{s}, name{n}, object_name{object_n}, object_key{object_k}, tree_node_id{tree_node} {
     }
-    const TopoDS_Shape solid;
-    const std::string  name;
+    const TopoDS_Shape  solid;
+    const std::string   name;
+    const std::string   object_name;
+    const std::string   object_key;
+    const size_t        tree_node_id{0};
     int tri_face_cout = 0;
 };
 

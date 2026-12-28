@@ -1,4 +1,5 @@
 ﻿#include "AICloudServiceDialog.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
 #include "OptionsGroup.hpp"
@@ -19,6 +20,8 @@
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/GCode/SmoothSpeedAndAcc.hpp"
 #include "MsgDialog.hpp"
+#include <wx/dcclient.h>
+#include <wx/display.h>
 #include "format.hpp"
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -401,219 +404,98 @@ std::string CommWithAICloudService::getApiUrl()
     return "http://ai-test.crealitycloud.cn";
 }
 
+namespace {
+void set_cloud_text(wxStaticText* label, const wxString& message, int width)
+{
+    wxClientDC dc(label);
+    dc.SetFont(label->GetFont());
+    wxString wrapped;
+    const wxSize size = ::Label::split_lines(dc, width - label->FromDIP(4), message, wrapped);
+    label->SetLabelText(wrapped);
+    label->SetMinSize(wxSize(width, std::max(size.y, label->GetCharHeight()) + label->FromDIP(2)));
+}
+
+Button* add_cloud_cancel(wxDialog* dialog, wxBoxSizer* layout)
+{
+    auto* footer = new wxPanel(dialog);
+    DialogStyle::StyleFooter(*footer);
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    row->AddStretchSpacer();
+    auto* cancel = new Button(footer, _L("Cancel"), wxEmptyString, 0, 0, wxID_CANCEL);
+    DialogStyle::StyleAction(*cancel);
+    row->Add(cancel, 0, wxALIGN_CENTER_VERTICAL);
+    DialogStyle::SetFooterActions(*footer, row, 12);
+    layout->Add(footer, 0, wxEXPAND);
+    return cancel;
+}
+} // namespace
+
 AICloudService_ResultListItem::AICloudService_ResultListItem(wxWindow* parent, wxSize itemSize)
     : wxPanel(parent, wxID_ANY)
 {
-    wxString bgColor  = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString bgColor2 = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
-    this->SetMinSize(wxSize(FromDIP(-1), itemSize.GetHeight()));
-    this->SetMaxSize(wxSize(FromDIP(-1), itemSize.GetHeight()));
-    this->SetBackgroundColour(bgColor);
-    m_mainSizer = new wxBoxSizer(wxHORIZONTAL);
-    this->SetSizer(m_mainSizer);
-    m_modelName = new wxStaticText(this, wxID_ANY, _L("Model name"));
-    m_modelName->SetMinSize(itemSize);
-    m_modelName->SetMaxSize(itemSize);
-    m_modelName->SetFont(Label::Body_16);
-    m_modelName->SetForegroundColour(fgColor);
-    m_mainSizer->Add(m_modelName, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    auto panel = new wxPanel(this);
-    panel->SetMinSize(wxSize(FromDIP(1), itemSize.GetHeight()));
-    panel->SetMaxSize(wxSize(FromDIP(1), itemSize.GetHeight()));
-    panel->SetBackgroundColour("#505052");
-    panel->SetWindowStyle(wxBORDER_NONE);
-    m_mainSizer->Add(panel);
-    m_beforeProcessing = new wxStaticText(this, wxID_ANY, _L("Before processing"));
-    m_beforeProcessing->SetMinSize(itemSize);
-    m_beforeProcessing->SetMaxSize(itemSize);
-    m_beforeProcessing->SetFont(Label::Body_16);
-    m_beforeProcessing->SetForegroundColour(fgColor);
-    m_mainSizer->Add(m_beforeProcessing, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    panel = new wxPanel(this);
-    panel->SetMinSize(wxSize(FromDIP(1), itemSize.GetHeight()));
-    panel->SetMaxSize(wxSize(FromDIP(1), itemSize.GetHeight()));
-    panel->SetBackgroundColour("#505052");
-    panel->SetWindowStyle(wxBORDER_NONE);
-    m_mainSizer->Add(panel);
-    m_afterProcessing = new wxStaticText(this, wxID_ANY, _L("After processing"));
-    m_afterProcessing->SetMinSize(itemSize);
-    m_afterProcessing->SetMaxSize(itemSize);
-    m_afterProcessing->SetFont(Label::Body_16);
-    m_afterProcessing->SetForegroundColour(fgColor);
-    m_mainSizer->Add(m_afterProcessing, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-
-    this->Layout();
-    this->Fit();
-}
-
-wxString AICloudService_ResultListItem::wrapText(const wxString& text, wxDC& dc, int maxWidth)
-{
-    if (text.IsEmpty()) {
+    SetBackgroundColour(DialogStyle::Surface());
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    const auto add_column = [this, row, itemSize](bool first) {
+        if (!first) {
+            auto* divider = new wxPanel(this);
+            divider->SetBackgroundColour(DialogStyle::Divider());
+            row->Add(divider, 0, wxEXPAND);
+            divider->SetMinSize(wxSize(FromDIP(1), 1));
+        }
+        auto* text = new wxStaticText(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxST_NO_AUTORESIZE);
+        text->SetForegroundColour(DialogStyle::Text());
+        text->SetFont(::Label::Body_16);
+        text->SetMinSize(wxSize(itemSize.x - FromDIP(20), -1));
+        row->Add(text, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(10));
         return text;
-    }
-    
-    wxString result;
-    wxString currentLine;
-    size_t len = text.Length();
-    
-    for (size_t i = 0; i < len; ++i) {
-        wxChar ch = text[i];
-        wxString chString;
-        chString += wxUniChar(ch);
-        
-        if (ch == '\n') {
-            if (!currentLine.IsEmpty()) {
-                result += currentLine;
-                currentLine.Clear();
-            }
-            result += '\n';
-            continue;
-        }
-        
-        wxString testLine = currentLine + chString;
-        wxSize textSize = dc.GetTextExtent(testLine);
-        
-        if (textSize.GetWidth() > maxWidth) {
-            if (!currentLine.IsEmpty()) {
-                bool isChineseChar = (ch >= 0x4E00 && ch <= 0x9FFF) || 
-                                     (ch >= 0x3400 && ch <= 0x4DBF) || 
-                                     (ch >= 0x20000 && ch <= 0x2A6DF);
-                
-                if (isChineseChar) {
-                    result += currentLine;
-                    result += '\n';
-                    currentLine = chString;
-                } else {
-                    bool foundSpace = false;
-                    for (int j = currentLine.Length() - 1; j >= 0; --j) {
-                        if (currentLine[j] == ' ') {
-                            result += currentLine.Left(j);
-                            result += '\n';
-                            currentLine = currentLine.Mid(j + 1) + chString;
-                            foundSpace = true;
-                            break;
-                        }
-                    }
-                    
-                    if (!foundSpace) {
-                        result += currentLine;
-                        result += '\n';
-                        currentLine = chString;
-                    }
-                }
-            } else {
-                result += chString;
-                result += '\n';
-            }
-        } else {
-            currentLine = testLine;
-        }
-    }
-    
-    if (!currentLine.IsEmpty()) {
-        result += currentLine;
-    }
-    
-    return result;
+    };
+    m_modelName = add_column(true);
+    m_beforeProcessing = add_column(false);
+    m_afterProcessing = add_column(false);
+    row->SetMinSize(0, itemSize.y);
+    SetSizer(row);
 }
 
 void AICloudService_ResultListItem::updateData(const wxString& modelName, const wxString& beforProcessing, const wxString& afterProcessing)
 {
-    wxClientDC dc(this);
-    dc.SetFont(Label::Body_16);
-    
-    int maxWidth = FromDIP(355);
-    
-    wxString wrappedModelName = wrapText(modelName, dc, maxWidth);
-
-    m_modelName->SetLabelText(wrappedModelName);
-    m_beforeProcessing->SetLabelText(beforProcessing);
-    m_afterProcessing->SetLabelText(afterProcessing);
-    
-    m_modelName->Wrap(m_columnWidth);
-    
-    this->Layout();
+    for (const auto& column : {std::make_pair(m_modelName, modelName),
+                               std::make_pair(m_beforeProcessing, beforProcessing),
+                               std::make_pair(m_afterProcessing, afterProcessing)})
+        set_cloud_text(column.first, column.second, column.first->GetMinWidth());
+    Fit();
 }
 
 AICloudService_ResultDialog::AICloudService_ResultDialog(wxWindow* parent)
-    : DPIDialog(parent, wxID_ANY, _L("AI cloud service"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+    : StyledDialog(parent, wxID_ANY, _L("AI cloud service"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
 {
     build_dialog();
 }
 
 void AICloudService_ResultDialog::build_dialog()
 {
-    this->SetMinSize(wxSize(FromDIP(1138), FromDIP(557)));
-    this->SetMaxSize(wxSize(FromDIP(1138), FromDIP(557)));
-    wxString bgColor  = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString bgColor2 = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    wxString fgColor  = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
-    SetFont(wxGetApp().normal_font());
-    wxGetApp().UpdateDlgDarkUI(this);
-    this->SetBackgroundColour(bgColor2);
-
-    // SetBackgroundColour(*wxWHITE);
-
-    auto main_sizer = new wxBoxSizer(wxVERTICAL);
-    SetSizer(main_sizer);
-    wxPanel* panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(470)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(470)));
-    panel->SetFont(Label::Body_13);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(17));
-    wxBoxSizer* panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    m_scrolled_window = new wxScrolledWindow(panel);
-    m_scrolled_window->SetMinSize(wxSize(FromDIP(1130), FromDIP(470)));
-    m_scrolled_window->SetMaxSize(wxSize(FromDIP(1130), FromDIP(470)));
-    m_scrolled_window->SetBackgroundColour(wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6");
-    m_scrolled_window->SetScrollbars(1, 20, 1, 2);
-    m_scrolled_window->SetWindowStyle(wxBORDER_NONE);
-    panelSizer->Add(m_scrolled_window);
-    panel->SetSizer(panelSizer);
-
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    m_scrolled_window = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                             wxBORDER_NONE | wxHSCROLL | wxVSCROLL);
+    const wxDisplay display(this);
+    const wxSize work = display.IsOk() ? display.GetClientArea().GetSize() : wxGetDisplaySize();
+    m_scrolled_window->SetMinSize(wxSize(std::min(FromDIP(1090), work.x - FromDIP(80)),
+                                        std::min(FromDIP(470), work.y - FromDIP(170))));
+    m_scrolled_window->SetBackgroundColour(DialogStyle::Surface());
+    m_scrolled_window->SetScrollRate(FromDIP(10), FromDIP(20));
     m_scrolled_window_sizer = new wxBoxSizer(wxVERTICAL);
-    auto item = new AICloudService_ResultListItem(m_scrolled_window, wxSize(FromDIP(355), FromDIP(49)));
-    item->updateData(_L("Model name"), _L("Before processing"), _L("After processing"));
-    m_scrolled_window_sizer->Add(item);
-    
+    auto* heading = new AICloudService_ResultListItem(m_scrolled_window, FromDIP(wxSize(355, 49)));
+    heading->updateData(_L("Model name"), _L("Before processing"), _L("After processing"));
+    m_scrolled_window_sizer->Add(heading);
     m_scrolled_window->SetSizer(m_scrolled_window_sizer);
+    layout->Add(DialogStyle::ScrollArea(*m_scrolled_window, true), 1, wxEXPAND | wxALL, FromDIP(16));
 
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(48)));
-    panel->SetFont(Label::Body_13);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxBOTTOM, FromDIP(1));
-    panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    Button* btnDiscard = new Button(panel, _L("Discard"));
-    btnDiscard->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
-    btnDiscard->SetMaxSize(wxSize(FromDIP(104), FromDIP(32)));
-    btnDiscard->SetBorderColorNormal(wxColour(wxGetApp().dark_mode() ? "#FFFFFF" : "#000000"));
-    btnDiscard->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                             std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                             std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    btnDiscard->Bind(wxEVT_LEFT_DOWN, &AICloudService_ResultDialog::on_discard_btn_clicked, this);
-    panelSizer->AddStretchSpacer();
-    panelSizer->Add(btnDiscard, 1, wxLEFT | wxALIGN_CENTER_VERTICAL);
-    Button* btnApply = new Button(panel, _L("Apply"));
-    btnApply->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
-    btnApply->SetMaxSize(wxSize(FromDIP(104), FromDIP(32)));
-    btnApply->SetBorderColorNormal(wxColour(wxGetApp().dark_mode() ? "#FFFFFF" : "#000000"));
-    btnApply->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Pressed),
-                                            std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Hovered),
-                                            std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Normal)));
-    btnApply->Bind(wxEVT_LEFT_DOWN, &AICloudService_ResultDialog::on_apply_btn_clicked, this);
-    panelSizer->Add(btnApply, 1, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(16));
-    panelSizer->AddStretchSpacer();
-
-    this->Layout();
-    this->Fit();
+    auto* apply = AddConfirmFooter(*layout, _L("Apply"));
+    FindWindow(wxID_CANCEL)->SetLabel(_L("Discard"));
+    apply->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
+    SetDialogContentSizer(layout, true, HeaderSize::Compact);
+    Fit();
 }
+
 void AICloudService_ResultDialog::updateData(const std::list<CommWithAICloudService::STRespData>& datas)
 {
     if (datas.size() > 0) {
@@ -682,7 +564,7 @@ void AICloudService_ResultDialog::updateData(const std::list<CommWithAICloudServ
                 auto panel = new wxPanel(m_scrolled_window);
                 panel->SetMinSize(panelsize);
                 panel->SetMaxSize(panelsize);
-                panel->SetBackgroundColour("#505052");
+                panel->SetBackgroundColour(DialogStyle::Divider());
                 panel->SetWindowStyle(wxBORDER_NONE);
                 m_scrolled_window_sizer->Add(panel);
                 auto item = new AICloudService_ResultListItem(m_scrolled_window, wxSize(FromDIP(355), FromDIP(96)));
@@ -691,6 +573,8 @@ void AICloudService_ResultDialog::updateData(const std::list<CommWithAICloudServ
             }
         }
     }
+    m_scrolled_window->FitInside();
+    m_scrolled_window->Layout();
 }
 void AICloudService_ResultDialog::updateDataToModel(const std::list<CommWithAICloudService::STRespData>& datas, std::function<void(int, int)> funProcessCb)
 {
@@ -772,8 +656,6 @@ int AICloudService_ResultDialog::getDataCount(const std::list<CommWithAICloudSer
     return m_dataCount;
 }
 
-void AICloudService_ResultDialog::on_discard_btn_clicked(wxEvent&) { EndModal(wxID_CANCEL); }
-void AICloudService_ResultDialog::on_apply_btn_clicked(wxEvent&) { EndModal(wxID_OK); }
 const ModelObject* AICloudService_ResultDialog::getModelObjectBy3mfPartId(int partId)
 {
     const ModelObject* modelObject = nullptr;
@@ -1027,137 +909,72 @@ bool AICloudService_ResultDialog::blockerModelFacets(const ModelObject* mo, cons
 }
 
 AICloudService_ProgressDialog::AICloudService_ProgressDialog(wxWindow* parent)
-    : DPIDialog(parent, wxID_ANY, _L("In cloud service processing"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+    : StyledDialog(parent, wxID_ANY, _L("In cloud service processing"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
 {
     build_dialog();
 }
 
 void AICloudService_ProgressDialog::build_dialog()
 {
-    this->SetMinSize(wxSize(FromDIP(600), FromDIP(358)));
-    this->SetMaxSize(wxSize(FromDIP(600), FromDIP(358)));
-    wxString bgColor  = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString bgColor2 = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    wxString fgColor  = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
-    SetFont(wxGetApp().normal_font());
-    wxGetApp().UpdateDlgDarkUI(this);
-    this->SetBackgroundColour(bgColor);
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    auto* body = new wxBoxSizer(wxVERTICAL);
+    const auto make_line = [this](const wxFont& font, long align = wxALIGN_LEFT) {
+        auto* label = new wxStaticText(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                                       wxST_NO_AUTORESIZE | align);
+        label->SetFont(font);
+        label->SetForegroundColour(DialogStyle::Text());
+        return label;
+    };
+    const int width = FromDIP(440);
+    m_headText = make_line(::Label::Head_16);
+    set_cloud_text(m_headText, _L("In the processing of cloud AI services"), width);
+    body->Add(m_headText, 0, wxEXPAND | wxBOTTOM, FromDIP(8));
+    m_info = make_line(::Label::Body_14);
+    set_cloud_text(m_info, wxEmptyString, width);
+    body->Add(m_info, 0, wxEXPAND);
+    m_queueText = make_line(::Label::Body_14);
+    body->Add(m_queueText, 0, wxEXPAND | wxTOP, FromDIP(8));
+    m_queueText->Hide();
 
-    // SetBackgroundColour(*wxWHITE);
-
-    // paraseLimitStr(data.serialize(), )
-
-    auto main_sizer = new wxBoxSizer(wxVERTICAL);
-    SetSizer(main_sizer);
-    wxPanel* panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetFont(Label::Body_13);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxTOP | wxALIGN_CENTER_VERTICAL, FromDIP(8));
-    wxBoxSizer* panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    panelSizer->AddStretchSpacer();
-    m_timeoutText = new wxStaticText(panel, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxALIGN_RIGHT);
-    m_timeoutText->SetMinSize(wxSize(FromDIP(100), FromDIP(-1)));
-    m_timeoutText->SetMaxSize(wxSize(FromDIP(100), FromDIP(-1)));
-    m_timeoutText->SetForegroundColour(wxGetApp().dark_mode() ? "#3C3C3C" : "#F2F2F2");
-    panelSizer->Add(m_timeoutText, 1, wxRIGHT | wxALIGN_RIGHT, FromDIP(40));
-
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(96)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(96)));
-    panel->SetFont(Label::Body_13);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxTOP | wxALIGN_CENTER_VERTICAL, FromDIP(32));
-    panelSizer = new wxBoxSizer(wxVERTICAL);
-    panel->SetSizer(panelSizer);
-    m_headText = new wxStaticText(panel, wxID_ANY, _L("In the processing of cloud AI services"));
-    panelSizer->Add(m_headText, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(40));
-
-    m_info = new wxStaticText(panel, wxID_ANY, "");
-    m_info->SetMinSize(wxSize(FromDIP(520), FromDIP(32)));
-    m_info->SetMaxSize(wxSize(FromDIP(520), FromDIP(32)));
-    panelSizer->Add(m_info, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(40));
-
-    m_queueText = new wxStaticText(panel, wxID_ANY, "");
-    m_queueText->SetMinSize(wxSize(FromDIP(520), FromDIP(64)));
-    m_queueText->SetMaxSize(wxSize(FromDIP(520), FromDIP(64)));
-    panelSizer->Add(m_queueText, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(40));
-
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(64)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(64)));
-    panel->SetFont(Label::Body_13);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    panelSizer = new wxBoxSizer(wxVERTICAL);
-    panel->SetSizer(panelSizer);
-    panelSizer->AddStretchSpacer();
-    m_progressBar = new ProgressBar(panel);
-    m_progressBar->SetMinSize(wxSize(FromDIP(-1), FromDIP(10)));
-    m_progressBar->SetMaxSize(wxSize(FromDIP(-1), FromDIP(10)));
-    m_progressBar->SetBackgroundColour(bgColor);
-    m_progressBar->SetProgressForedColour(wxGetApp().dark_mode() ? wxColour("#505052") : wxColour("#E1E4E9"));
+    m_progressBar = new ProgressBar(this);
+    m_progressBar->SetHeight(FromDIP(8));
+    m_progressBar->SetBackgroundColour(DialogStyle::Surface());
+    m_progressBar->SetProgressForedColour(DialogStyle::Divider());
     m_progressBar->SetProgressBackgroundColour(wxColour("#1FCA63"));
-    m_progressBar->SetRadius(5);
-    m_progressBar->SetValue(1);
-    panelSizer->Add(m_progressBar, 1, wxEXPAND | wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(40));
+    body->Add(m_progressBar, 0, wxEXPAND | wxTOP, FromDIP(14));
 
-    wxPanel* textPanel = new wxPanel(panel, wxID_ANY);
-    textPanel->SetMinSize(wxSize(FromDIP(-1), FromDIP(32)));
-    textPanel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(32)));
-    textPanel->SetFont(Label::Body_13);
-    textPanel->SetBackgroundColour(bgColor);
-    textPanel->SetForegroundColour(fgColor);
-    wxBoxSizer* textPanelSizer = new wxBoxSizer(wxHORIZONTAL);
-    textPanel->SetSizer(textPanelSizer);
-    panelSizer->Add(textPanel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    m_progressText = new wxStaticText(textPanel, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxALIGN_RIGHT);
-    m_progressText->SetMinSize(wxSize(FromDIP(100), FromDIP(-1)));
-    m_progressText->SetMaxSize(wxSize(FromDIP(100), FromDIP(-1)));
-    m_progressText->SetForegroundColour(fgColor);
-    textPanelSizer->AddStretchSpacer();
-    textPanelSizer->Add(m_progressText, 1, wxRIGHT | wxALIGN_RIGHT, FromDIP(40));
+    auto* status = new wxBoxSizer(wxHORIZONTAL);
+    m_timeoutText = make_line(::Label::Body_14);
+    m_progressText = make_line(::Label::Body_14, wxALIGN_RIGHT);
+    m_progressText->SetMinSize(m_progressText->GetTextExtent("100%"));
+    status->Add(m_timeoutText, 1, wxEXPAND);
+    status->Add(m_progressText, 0, wxEXPAND | wxLEFT, FromDIP(8));
+    body->Add(status, 0, wxEXPAND | wxTOP, FromDIP(6));
+    layout->Add(body, 1, wxEXPAND | wxALL, FromDIP(20));
 
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetFont(Label::Body_13);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->AddStretchSpacer();
-    main_sizer->Add(panel, 1, wxEXPAND | wxBOTTOM | wxALIGN_CENTER_VERTICAL, FromDIP(16));
-    panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    m_btnCancel = new Button(panel, _L("Cancel"));
-    m_btnCancel->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
-    m_btnCancel->SetMaxSize(wxSize(FromDIP(104), FromDIP(32)));
-    m_btnCancel->SetBorderColorNormal(wxColour(wxGetApp().dark_mode() ? "#FFFFFF" : "#000000"));
-    m_btnCancel->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                             std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                             std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_btnCancel->Bind(wxEVT_LEFT_DOWN, &AICloudService_ProgressDialog::on_cancel_btn_clicked, this);
-    panelSizer->AddStretchSpacer();
-    panelSizer->Add(m_btnCancel, 1, wxRIGHT | wxALIGN_CENTER_VERTICAL);
-    panelSizer->AddStretchSpacer();
-    this->Bind(wxEVT_CLOSE_WINDOW, ([this](wxCloseEvent& evt) {
+    m_btnCancel = add_cloud_cancel(this, layout);
+    m_btnCancel->Bind(wxEVT_BUTTON, &AICloudService_ProgressDialog::on_cancel_btn_clicked, this);
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
         if (m_bEnable)
             EndModal(wxID_CANCEL);
-    }));
-
-    this->Layout();
-    this->Fit();
+        else if (event.CanVeto())
+            event.Veto();
+        else
+            event.Skip();
+    });
+    SetDialogContentSizer(layout, true, HeaderSize::Compact);
+    Fit();
 }
 
 void AICloudService_ProgressDialog::updateProgress(const wxString& info, int step)
 {
-    wxGetApp().CallAfter([=] {     
+    CallAfter([this, info, step] {
         if (m_progressBar && m_info) {
-            m_info->SetLabelText(info);
+            if (m_info->GetLabelText() != info) {
+                set_cloud_text(m_info, info, FromDIP(440));
+                Fit();
+                Layout();
+            }
             if (step != m_progressBar->m_step) {
                 if (m_progressBar->m_max == 100) {
                     m_progressBar->SetValue(step);
@@ -1181,23 +998,21 @@ void AICloudService_ProgressDialog::updateProgress(const wxString& info, int ste
 }
 void AICloudService_ProgressDialog::updateQueue(const wxString& errorInfo, int waitingCountAhead, int waitingCountTotal)
 {
-    wxGetApp().CallAfter([=] {
-        if (errorInfo.empty()) {
-            if (waitingCountTotal == 0) {
-                m_queueText->SetLabel("");
-            } else {
-                m_queueText->SetLabel(GUI::format_wxstr(_L("Currently queued at position %1%, total %2%"), std::to_string(waitingCountAhead), std::to_string(waitingCountTotal)));
-            }
-        } else {
-            m_queueText->SetForegroundColour("#FF0000");
-            m_queueText->SetLabel(errorInfo);
-        }
+    CallAfter([=] {
+        wxString message = errorInfo;
+        if (message.empty() && waitingCountTotal > 0)
+            message = GUI::format_wxstr(_L("Currently queued at position %1%, total %2%"), waitingCountAhead, waitingCountTotal);
+        m_queueText->SetForegroundColour(errorInfo.empty() ? DialogStyle::Text() : wxColour("#E45252"));
+        set_cloud_text(m_queueText, message, FromDIP(440));
+        m_queueText->Show(!message.empty());
+        Fit();
+        Layout();
     });
 }
 
-void AICloudService_ProgressDialog::updateTimeout(int step, int timeout) 
+void AICloudService_ProgressDialog::updateTimeout(int step, int timeout)
 {
-    wxGetApp().CallAfter([=] { 
+    CallAfter([this, step] {
         m_timeoutText->SetLabel(_L("Timeout") + ": " + std::to_string(step) + "s");
     });
 
@@ -1205,19 +1020,21 @@ void AICloudService_ProgressDialog::updateTimeout(int step, int timeout)
 
 void AICloudService_ProgressDialog::reset()
 {
-    wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+    const wxColour fgColor = DialogStyle::Text();
     m_timeoutText->SetLabel("");
     m_headText->SetLabel("");
     m_info->SetLabel("");
     m_queueText->SetForegroundColour(fgColor);
     m_queueText->SetLabel("");
+    m_queueText->Hide();
     m_progressBar->SetValue(0);
     m_progressText->SetLabel("");
     m_nStep = 0;
 }
 
 void AICloudService_ProgressDialog::updateHeadText(const wxString& head) {
-    m_headText->SetLabel(head);
+    set_cloud_text(m_headText, head, FromDIP(440));
+    Fit();
 }
 
 void AICloudService_ProgressDialog::setProcessMax(int max) {
@@ -1225,120 +1042,57 @@ void AICloudService_ProgressDialog::setProcessMax(int max) {
 }
 void AICloudService_ProgressDialog::disable()
 {
-    m_btnCancel->Show(false);
     m_bEnable = false;
+    m_btnCancel->Disable();
+    SetEscapeId(wxID_NONE);
 }
 
-void AICloudService_ProgressDialog::on_cancel_btn_clicked(wxEvent&) { EndModal(wxID_CANCEL); }
+void AICloudService_ProgressDialog::on_cancel_btn_clicked(wxEvent&)
+{
+    if (m_bEnable)
+        EndModal(wxID_CANCEL);
+}
 
 AICloudService_QueueDialog::AICloudService_QueueDialog(wxWindow* parent)
-    : DPIDialog(parent, wxID_ANY, _L("Tips"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+    : StyledDialog(parent, wxID_ANY, _L("Tips"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
 {
     build_dialog();
 }
 
 void AICloudService_QueueDialog::build_dialog()
 {
-    this->SetMinSize(wxSize(FromDIP(600), FromDIP(358)));
-    this->SetMaxSize(wxSize(FromDIP(600), FromDIP(358)));
-    wxString bgColor  = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString bgColor2 = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    wxString fgColor  = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
-    SetFont(wxGetApp().normal_font());
-    wxGetApp().UpdateDlgDarkUI(this);
-    this->SetBackgroundColour(bgColor);
-
-    // SetBackgroundColour(*wxWHITE);
-
-    auto main_sizer = new wxBoxSizer(wxVERTICAL);
-    SetSizer(main_sizer);
-    wxPanel* panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetFont(Label::Body_16);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxTOP | wxALIGN_CENTER_VERTICAL, FromDIP(61));
-    wxBoxSizer* panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    wxStaticText* head = new wxStaticText(panel, wxID_ANY, _L("In the processing of cloud AI services, you need to queue up and wait"));
-    panelSizer->AddStretchSpacer();
-    panelSizer->Add(head, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
-    panelSizer->AddStretchSpacer();
-
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(58)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(58)));
-    panel->SetFont(Label::Body_13);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    auto waitBtn = new HoverBorderIcon(panel, "", wxGetApp().dark_mode() ? "loading" : "loading", wxDefaultPosition, wxSize(FromDIP(56),FromDIP(56)),
-                                     wxTE_PROCESS_ENTER);
-    waitBtn->SetMinSize(wxSize(FromDIP(56), FromDIP(56)));
-    waitBtn->SetMaxSize(wxSize(FromDIP(56), FromDIP(56)));
-    waitBtn->SetBorderColorNormal(wxColour(bgColor));
-    waitBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                              std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                              std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    waitBtn->Enable(false);
-    panelSizer->AddStretchSpacer();
-    panelSizer->Add(waitBtn);
-    panelSizer->AddStretchSpacer();
-
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetFont(Label::Body_16);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    m_queueText = new wxStaticText(panel, wxID_ANY, GUI::format_wxstr(_L("Currently queued at position %%1%%, total %%2%%"), 0, 0));
-    panelSizer->AddStretchSpacer();
-    panelSizer->Add(m_queueText, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
-    panelSizer->AddStretchSpacer();
-
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(32)));
-    panel->SetFont(Label::Body_13);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->AddStretchSpacer();
-    main_sizer->Add(panel, 1, wxEXPAND | wxBOTTOM | wxALIGN_CENTER_VERTICAL, FromDIP(16));
-    panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    Button* btnCancel = new Button(panel, _L("Cancel"));
-    btnCancel->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
-    btnCancel->SetMaxSize(wxSize(FromDIP(104), FromDIP(32)));
-    btnCancel->SetBorderColorNormal(wxColour(wxGetApp().dark_mode() ? "#FFFFFF" : "#000000"));
-    btnCancel->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                         std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                         std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    btnCancel->Bind(wxEVT_LEFT_DOWN, &AICloudService_QueueDialog::on_cancel_btn_clicked, this);
-    panelSizer->AddStretchSpacer();
-    panelSizer->Add(btnCancel, 1, wxRIGHT | wxALIGN_CENTER_VERTICAL);
-    panelSizer->AddStretchSpacer();
-
-    this->Layout();
-    this->Fit();
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    auto* body = new wxBoxSizer(wxVERTICAL);
+    auto* head = new wxStaticText(this, wxID_ANY, wxEmptyString);
+    head->SetFont(::Label::Head_16);
+    head->SetForegroundColour(DialogStyle::Text());
+    set_cloud_text(head, _L("In the processing of cloud AI services, you need to queue up and wait"), FromDIP(440));
+    body->Add(head, 0, wxEXPAND);
+    body->Add(new wxStaticBitmap(this, wxID_ANY, create_scaled_bitmap("loading", this, 48, false)),
+              0, wxALIGN_CENTER_HORIZONTAL | wxTOP | wxBOTTOM, FromDIP(16));
+    m_queueText = new wxStaticText(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                                   wxST_NO_AUTORESIZE | wxALIGN_CENTER_HORIZONTAL);
+    m_queueText->SetFont(::Label::Body_14);
+    m_queueText->SetForegroundColour(DialogStyle::Text());
+    set_cloud_text(m_queueText, GUI::format_wxstr(_L("Currently queued at position %1%, total %2%"), 0, 0), FromDIP(440));
+    body->Add(m_queueText, 0, wxEXPAND);
+    layout->Add(body, 1, wxEXPAND | wxALL, FromDIP(20));
+    add_cloud_cancel(this, layout)->Bind(wxEVT_BUTTON, &AICloudService_QueueDialog::on_cancel_btn_clicked, this);
+    SetDialogContentSizer(layout, true, HeaderSize::Compact);
+    Fit();
 }
 
 void AICloudService_QueueDialog::updateQueue(bool waiting, int waitingCountAhead, int waitingCountTotal)
 {
-    wxGetApp().CallAfter([=] {
+    CallAfter([=] {
         if (waiting) {
-            if (!this->IsVisible()) {
-                m_queueText->SetLabel(GUI::format_wxstr(_L("Currently queued at position %1%, total %2%"), waitingCountAhead, waitingCountTotal));
+            set_cloud_text(m_queueText, GUI::format_wxstr(_L("Currently queued at position %1%, total %2%"),
+                                                         waitingCountAhead, waitingCountTotal), FromDIP(440));
+            Fit();
+            Layout();
+            if (!IsShown())
                 m_showModelRet = ShowModal();
-            } else {
-                m_queueText->SetLabel(GUI::format_wxstr(_L("Currently queued at position %1%, total %2%"), waitingCountAhead, waitingCountTotal));
-            }
-        } else {
+        } else if (IsModal()) {
             EndModal(wxID_OK);
         }
     });
@@ -1352,157 +1106,68 @@ void AICloudService_QueueDialog::on_cancel_btn_clicked(wxEvent&) { EndModal(wxID
 
 
 AICloudService_TipDialog::AICloudService_TipDialog(wxWindow* parent)
-    : DPIDialog(parent, wxID_ANY, _L("Tips"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+    : StyledDialog(parent, wxID_ANY, _L("Tips"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
 {
     build_dialog();
 }
 
 void AICloudService_TipDialog::build_dialog()
 {
-    this->SetMinSize(wxSize(FromDIP(600), FromDIP(358)));
-    this->SetMaxSize(wxSize(FromDIP(600), FromDIP(358)));
-    wxString bgColor = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString bgColor2 = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
-    this->SetFont(Label::Head_20);
-    wxGetApp().UpdateDlgDarkUI(this);
-    this->SetBackgroundColour(bgColor);
-
-    //SetBackgroundColour(*wxWHITE);
-
-    auto main_sizer = new wxBoxSizer(wxVERTICAL);
-    SetSizer(main_sizer);
-
-    wxPanel* panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(40)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(40)));
-    panel->SetFont(Label::Body_16);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxLEFT | wxTOP | wxALIGN_CENTER_VERTICAL, FromDIP(40));
-    wxBoxSizer* panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    wxStaticText* head = new wxStaticText(panel, wxID_ANY, _L("We are about to utilize AI cloud services to process the current project"));
-    panelSizer->Add(head, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(138)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(138)));
-    if (wxGetApp().app_config->get("language").find("zh") == 0) {
-        panel->SetFont(Label::Body_16);
-    } else {
-        panel->SetFont(Label::Body_13);
-    }
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(40));
-    panelSizer = new wxBoxSizer(wxVERTICAL);
-    panel->SetSizer(panelSizer);
-    wxStaticText* textInfo = new wxStaticText(panel, wxID_ANY, 
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    auto* body = new wxBoxSizer(wxVERTICAL);
+    const int width = FromDIP(500);
+    const auto add_text = [this, body, width](const wxString& message, const wxFont& font) {
+        wxClientDC dc(this);
+        dc.SetFont(font);
+        wxString wrapped;
+        const wxSize extent = ::Label::split_lines(dc, width - FromDIP(4), message, wrapped);
+        auto* label = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        label->SetFont(font);
+        label->SetLabelText(wrapped);
+        label->SetMinSize(wxSize(width, extent.y + FromDIP(2)));
+        label->SetForegroundColour(DialogStyle::Text());
+        body->Add(label, 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+    };
+    add_text(_L("We are about to utilize AI cloud services to process the current project"), ::Label::Head_16);
+    add_text(
         _L("Prompt:\n1. We will collect necessary account, device, and usage information to provide core functions such as cloud algorithms and project synchronization. "
             "Your data will be securely protected and will not be disclosed or used for unrelated purposes. By continuing to use, you agree to our Privacy Policy\n"
-            "2. The efficiency of cloud services depends on the network environment and cloud computing capabilities, and processing may be slightly slower"));
-    int height = FromDIP(106);
-    if (wxGetApp().app_config->get("language").find("zh") == 0) {
-        height = FromDIP(106);
-    } else {
-        height = FromDIP(116);
-    }
-    textInfo->SetMinSize(wxSize(FromDIP(-1), height));
-    textInfo->SetMaxSize(wxSize(FromDIP(-1), height));
-    textInfo->SetBackgroundColour(bgColor);
-    textInfo->SetForegroundColour(fgColor);
-    panelSizer->Add(textInfo, 0, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    panelSizer->AddSpacer(FromDIP(5));
-    wxString url = "";
-    if (wxGetApp().app_config->get("language").find("zh") == 0) {
-        url = _L("https://wiki.creality.com/zh/software/6-0/privacy");
-    } else {
-        url = _L("https://wiki.creality.com/en/software/6-0/privacy");
-    }
-    wxHyperlinkCtrl* privacyLink = new wxHyperlinkCtrl(panel, wxID_ANY, 
-        _L("<<Privacy Policy>>"), url);
-    privacyLink->SetBackgroundColour(bgColor);
-    privacyLink->SetNormalColour(wxColour(0, 0, 255)); // 蓝色文本
-    privacyLink->SetVisitedColour(wxColour(128, 0, 128)); // 访问后紫色
-    privacyLink->SetFont(wxFontInfo().Bold()); // 粗体
-    panelSizer->Add(privacyLink, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    
+            "2. The efficiency of cloud services depends on the network environment and cloud computing capabilities, and processing may be slightly slower"), ::Label::Body_14);
+    const wxString url = wxGetApp().app_config->get("language").find("zh") == 0 ?
+        _L("https://wiki.creality.com/zh/software/6-0/privacy") :
+        _L("https://wiki.creality.com/en/software/6-0/privacy");
+    auto* privacy = new wxHyperlinkCtrl(this, wxID_ANY, _L("<<Privacy Policy>>"), url);
+    privacy->SetBackgroundColour(DialogStyle::Surface());
+    const wxColour link(wxGetApp().dark_mode() ? "#61DA91" : "#10833D");
+    privacy->SetNormalColour(link);
+    privacy->SetVisitedColour(link);
+    privacy->SetFont(::Label::Body_14);
+    body->Add(privacy, 0, wxBOTTOM, FromDIP(16));
 
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(26)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(26)));
-    if (wxGetApp().app_config->get("language").find("zh") == 0) {
-        panel->SetFont(Label::Body_16);
-    } else {
-        panel->SetFont(Label::Body_13);
-    }
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(40));
-    panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    m_ckAIRecommendationSupportGeneration = new ::CheckBox(panel);
-    m_ckAIRecommendationSupportGeneration->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_ckAIRecommendationSupportGeneration->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_ckAIRecommendationSupportGeneration->SetValue(true);
-    m_ckAIRecommendationSupportGeneration->setItemClickedCb([bgColor, this]() {
-        if (m_ckAIRecommendationSupportGeneration->GetValue()) {
-            m_okBtn->Enable(true);
-            m_okBtn->SetBackgroundColor(wxColour("#1FCA63"));
-        } else if (!m_ckAIRecommendationZseamPainting->GetValue()) {
-            m_okBtn->Enable(false);
-            m_okBtn->SetBackgroundColor(bgColor);
-        }
-    });
-    panelSizer->Add(m_ckAIRecommendationSupportGeneration);
-    wxStaticText* text = nullptr;
-    text = new wxStaticText(panel, wxID_ANY, _L("AI Recommendation Support generation"));
-    panelSizer->Add(text, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    m_ckAIRecommendationZseamPainting = new ::CheckBox(panel);
-    m_ckAIRecommendationZseamPainting->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_ckAIRecommendationZseamPainting->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_ckAIRecommendationZseamPainting->SetValue(false);
-    m_ckAIRecommendationZseamPainting->setItemClickedCb([bgColor, this]() {
-        if (m_ckAIRecommendationZseamPainting->GetValue()) {
-            m_okBtn->Enable(true);
-            m_okBtn->SetBackgroundColor(wxColour("#1FCA63"));
-        } else if (!m_ckAIRecommendationSupportGeneration->GetValue()) {
-            m_okBtn->Enable(false);
-            m_okBtn->SetBackgroundColor(bgColor);
-        }
-    });
-    m_ckAIRecommendationZseamPainting->Show(false);
-    panelSizer->Add(m_ckAIRecommendationZseamPainting);
-    text = new wxStaticText(panel, wxID_ANY, _L("AI Recommendation Z-seam painting"));
-    text->Show(false);
-    panelSizer->Add(text, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
+    const auto add_option = [this, body](const wxString& label, bool checked) {
+        auto* box = new ::CheckBox(this);
+        box->SetFont(::Label::Body_14);
+        box->SetLabel(label);
+        box->SetValue(checked);
+        box->SetParameterSwitch();
+        box->setItemClickedCb([this] {
+            m_okBtn->Enable(getCheckedSupportGeneration() || getCheckedZseamPainting());
+        });
+        body->Add(box, 0);
+        return box;
+    };
+    m_ckAIRecommendationSupportGeneration = add_option(_L("AI Recommendation Support generation"), true);
+    m_ckAIRecommendationZseamPainting = add_option(_L("AI Recommendation Z-seam painting"), false);
+    m_ckAIRecommendationZseamPainting->Hide();
 
-    panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(-1), FromDIP(64)));
-    panel->SetMaxSize(wxSize(FromDIP(-1), FromDIP(64)));
-    panel->SetFont(Label::Body_16);
-    panel->SetBackgroundColour(bgColor);
-    panel->SetForegroundColour(fgColor);
-    main_sizer->Add(panel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-    m_okBtn = new Button(panel, _L("Ok"));
-    m_okBtn->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
-    m_okBtn->SetMaxSize(wxSize(FromDIP(104), FromDIP(32)));
-    m_okBtn->SetFont(Label::Body_16);
-    m_okBtn->SetBorderColor(wxColour(wxGetApp().dark_mode() ? "#6C6E71" : "#A6ACB4"));
-    m_okBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Pressed),
-                                         std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Hovered),
-                                         std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Normal)));
-    m_okBtn->Bind(wxEVT_LEFT_DOWN, &AICloudService_TipDialog::on_ok_btn_clicked, this);
-    panelSizer->AddStretchSpacer();
-    panelSizer->Add(m_okBtn, 1, wxEXPAND | wxTOP | wxALIGN_CENTER_HORIZONTAL, FromDIP(32));
-    panelSizer->AddStretchSpacer();
-   
-    this->Layout();
-    this->Fit();
+    layout->Add(body, 1, wxALL | wxEXPAND, FromDIP(20));
+    m_okBtn = AddConfirmFooter(*layout, _L("OK"), true);
+    m_okBtn->Bind(wxEVT_BUTTON, &AICloudService_TipDialog::on_ok_btn_clicked, this);
+    SetDialogContentSizer(layout, true, HeaderSize::Compact);
+    Fit();
+    CenterOnParent();
 }
+
 bool AICloudService_TipDialog::getCheckedSupportGeneration()
 {
     if (m_ckAIRecommendationSupportGeneration != nullptr && m_ckAIRecommendationSupportGeneration->GetValue()) {
@@ -1663,9 +1328,10 @@ int AICloudService::startup()
 }
 void AICloudService::shutdown()
 {
-    BOOST_LOG_TRIVIAL(warning) << "AICloudService shutdown";
+    // Do not access Boost.Log again from an already stopped singleton.
     if (!m_bRunning.load())
         return;
+    BOOST_LOG_TRIVIAL(warning) << "AICloudService shutdown";
     m_bRunning.store(false);
     std::unique_lock<std::mutex> lock(m_mutexQuit);
     m_cvQuit.wait(lock, [this]() { return m_bStoped.load(); });

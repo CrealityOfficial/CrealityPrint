@@ -1,18 +1,38 @@
 #include "OptionsGroup.hpp"
+#include "libslic3r/NozzlePreset.hpp"
 #include "DeferredWindowDestroy.hpp"
 #include "ConfigExceptions.hpp"
 #include "Plater.hpp"
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
+#include "GUI.hpp"
+#include "SidebarLayout.hpp"
 #include "OG_CustomCtrl.hpp"
 #include "ParameterSwitchTrace.hpp"
 #include "MsgDialog.hpp"
 #include "format.hpp"
 #include "Widgets/StaticLine.hpp"
+#include "Widgets/TextInputCtrl.hpp"
+#include "Widgets/ButtonPaint.hpp"
 
 #include <utility>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <tuple>
+#include <wx/dcbuffer.h>
+#ifdef __WXMSW__
+#include <wx/msw/dc.h>
+#endif
+#include <wx/graphics.h>
+#include <wx/image.h>
+#include <wx/panel.h>
+#include <wx/timer.h>
 #include <wx/bookctrl.h>
 #include <wx/numformatter.h>
+#include <wx/scrolwin.h>
+#include <wx/weakref.h>
 #include <boost/algorithm/string/split.hpp>
 #include <boost/algorithm/string/classification.hpp>
 #include "libslic3r/Exception.hpp"
@@ -24,11 +44,289 @@
 
 namespace Slic3r { namespace GUI {
 
+void draw_parameter_chevron(wxDC& dc, const wxWindow& window, wxPoint center, ParameterChevron direction)
+{
+    const wxSize size = window.FromDIP(wxSize(14, 14));
+    if (size.x <= 0 || size.y <= 0)
+        return;
+    const int dpi_percent = window.FromDIP(100);
+#ifdef __WXMSW__
+    const double content_scale = 1.0;
+#else
+    const double content_scale = std::max(1.0, dc.GetContentScaleFactor());
+#endif
+    const bool dark = wxGetApp().dark_mode();
+    const auto key = std::make_tuple(
+        size.x, size.y, dpi_percent, int(std::lround(content_scale * 100.0)),
+        dark, direction);
+    static std::map<decltype(key), wxBitmap> chevron_cache;
+    auto found = chevron_cache.find(key);
+    if (found == chevron_cache.end()) {
+        const int pixel_w = std::max(1, int(std::lround(size.x * content_scale)));
+        const int pixel_h = std::max(1, int(std::lround(size.y * content_scale)));
+        wxImage image(pixel_w, pixel_h, true);
+        if (image.IsOk()) {
+            image.InitAlpha();
+            std::memset(image.GetAlpha(), 0, size_t(pixel_w) * pixel_h);
+            if (std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::Create(image)}) {
+                if (content_scale != 1.0)
+                    gc->Scale(content_scale, content_scale);
+                const int x = size.x / 2, y = size.y / 2;
+                const int rise = window.FromDIP(2), half_width = window.FromDIP(4);
+                const wxColour ink = dark ? wxColour("#F2F4F7") : wxColour("#435363");
+                const double stroke = 1.25 * dpi_percent / 100.0;
+                gc->SetPen(gc->CreatePen(wxGraphicsPenInfo(ink, stroke)));
+                wxGraphicsPath path = gc->CreatePath();
+                if (direction == ParameterChevron::Right) {
+                    path.MoveToPoint(x - rise, y - half_width);
+                    path.AddLineToPoint(x + rise, y);
+                    path.AddLineToPoint(x - rise, y + half_width);
+                } else {
+                    const int offset = direction == ParameterChevron::Down ? rise : -rise;
+                    path.MoveToPoint(x - half_width, y - offset);
+                    path.AddLineToPoint(x, y + offset);
+                    path.AddLineToPoint(x + half_width, y - offset);
+                }
+                gc->StrokePath(path);
+            }
+            if (chevron_cache.size() >= 32)
+                chevron_cache.clear();
+            found = chevron_cache.emplace(key, wxBitmap(image, 32, content_scale)).first;
+        }
+    }
+    if (found != chevron_cache.end() && found->second.IsOk())
+        dc.DrawBitmap(found->second, center.x - size.x / 2, center.y - size.y / 2, true);
+}
+
+// Native focus, enable and snapshot paints can bypass wxEVT_PAINT on MSW.
+// Keep the action name for accessibility, but render only the chevron.
+class ParameterSectionToggle final : public wxButton
+{
+public:
+    explicit ParameterSectionToggle(wxWindow* parent)
+        : wxButton(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, parent->FromDIP(wxSize(28, 24)),
+                   wxBU_EXACTFIT | wxBORDER_NONE)
+    {
+        SetMinSize(FromDIP(wxSize(28, 24)));
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetCursor(wxCURSOR_HAND);
+#ifdef __WXMSW__
+        MakeOwnerDrawn();
+#else
+        bind_button_paint(*this, [this](wxDC& dc) { paint(dc); });
+#endif
+        Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& event) {
+            SetMinSize(FromDIP(wxSize(28, 24)));
+            event.Skip();
+        });
+    }
+
+    void set_collapsed(bool collapsed, const wxString& title)
+    {
+        m_collapsed = collapsed;
+        const wxString name = (collapsed ? _L("Expand") : _L("Collapse")) + " " + title;
+        SetName(name);
+        SetToolTip(name);
+        Refresh(false);
+    }
+
+private:
+    void paint(wxDC& dc)
+    {
+        if (!paint_settings_panel_background(dc, *this)) {
+            dc.SetBackground(wxBrush(GetParent()->GetBackgroundColour()));
+            dc.Clear();
+        }
+        const wxSize size = GetClientSize();
+        draw_parameter_chevron(dc, *this, {size.x / 2 - FromDIP(7), size.y / 2},
+                               m_collapsed ? ParameterChevron::Down : ParameterChevron::Up);
+    }
+
+#ifdef __WXMSW__
+    bool MSWOnDraw(WXDRAWITEMSTRUCT* item) override
+    {
+        const wxSize size = GetClientSize();
+        if (size.x > 0 && size.y > 0) {
+            wxDCTemp target(reinterpret_cast<const DRAWITEMSTRUCT*>(item)->hDC, size);
+            wxBufferedDC dc(&target, size);
+            paint(dc);
+        }
+        return true;
+    }
+#endif
+    bool m_collapsed = false;
+};
+
+class ParameterSectionBody final : public wxPanel
+{
+public:
+    explicit ParameterSectionBody(wxWindow* parent)
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxCLIP_CHILDREN),
+          m_timer(this)
+    {
+        SetBackgroundColour(parent->GetBackgroundColour());
+        SetSizer(new wxBoxSizer(wxVERTICAL));
+        Bind(wxEVT_ERASE_BACKGROUND, [this](wxEraseEvent& event) {
+            if (!event.GetDC() || !paint_settings_panel_background(*event.GetDC(), *this))
+                event.Skip();
+        });
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_started).count();
+            const double t = std::min(elapsed / 0.19, 1.0);
+            const double ease = t * t * (3.0 - 2.0 * t);
+            m_progress = m_start + (m_target - m_start) * ease;
+            if (t == 1.0) {
+                m_timer.Stop();
+                SetMinSize(wxDefaultSize);
+                Show(m_target > 0.0);
+            } else {
+                apply_height();
+            }
+            layout_page();
+        }, m_timer.GetId());
+    }
+
+    bool Layout() override
+    {
+        // Lay out the original controls at their full height inside the clipping window.
+        if (auto* content = GetSizer()) {
+            content->SetDimension(0, 0, GetClientSize().x, content->GetMinSize().y);
+            return true;
+        }
+        return false;
+    }
+
+    void animate(bool expand)
+    {
+        m_start = m_timer.IsRunning() ? m_progress : (IsShown() ? 1.0 : 0.0);
+        m_target = expand ? 1.0 : 0.0;
+        m_progress = m_start;
+        apply_height();
+        Show();
+        m_started = std::chrono::steady_clock::now();
+        if (!m_timer.Start(16))
+            snap(expand);
+        layout_page();
+    }
+
+    bool is_animating() const { return m_timer.IsRunning(); }
+
+    void fit_editor(TextInputCtrl& input)
+    {
+        auto fit = [this, editor = wxWeakRef<TextInputCtrl>(&input)] {
+            // Fields may already have returned to the shared window pool.
+            if (!editor || editor->IsBeingDeleted())
+                return;
+            auto* group = dynamic_cast<OG_CustomCtrl*>(editor->GetParent());
+            if (editor->GetParent() != this && (!group || group->GetParent() != this))
+                return;
+            const int height = editor->GetContentHeight();
+            if (editor->GetMinSize().y == height)
+                return;
+            editor->SetMinSize(wxSize(-1, height));
+            if (group)
+                group->recalculate_and_refresh();
+            else
+                on_content_size_changed();
+        };
+        // A resize may fire during layout, before native wrapping has settled.
+        auto schedule = [this, fit] {
+            if (m_fit_pending)
+                return;
+            m_fit_pending = true;
+            CallAfter([this, fit] {
+                m_fit_pending = false;
+                fit();
+            });
+        };
+        auto* text = input.text_ctrl;
+        text->Bind(wxEVT_TEXT, [this, fit, schedule](wxCommandEvent& e) {
+            e.Skip();
+            // Update a visible preset editor before the next paint. Background
+            // preset loads and the process sidebar still coalesce layout work.
+            if (preset_parameter_surface(this) && !IsFrozen() && IsShownOnScreen())
+                fit();
+            else
+                schedule();
+        }, text->GetId());
+        text->Bind(wxEVT_SIZE, [schedule](wxSizeEvent& e) {
+            e.Skip();
+            schedule();
+        }, text->GetId());
+        schedule();
+    }
+
+    void on_content_size_changed()
+    {
+        // Layout() only sizes the children. The page owns the clipping window's height.
+        InvalidateBestSize();
+        if (is_animating())
+            apply_height();
+        if (IsShown())
+            layout_page();
+    }
+
+    void add_process_bottom_spacing()
+    {
+        if (!in_process_parameter_list(this))
+            return;
+
+        // Keep the spacing inside the animated body so it disappears on collapse.
+        auto* content = GetSizer();
+        auto* last = content->GetItem(content->GetItemCount() - 1);
+        auto* spacer = content->AddSpacer(0);
+        const auto rescale = [this, last, spacer] {
+            const int gap = FromDIP(settings_process_row_gap_dip);
+            const int row_bottom = dynamic_cast<OG_CustomCtrl*>(last->GetWindow()) ? gap - gap / 2 : 0;
+            // attach_page_group supplies a physical inset on both adjacent groups.
+            const int padding = 2 * settings_process_group_inset_px + row_bottom + last->GetBorder();
+            spacer->SetMinSize(0, std::max(0, FromDIP(settings_process_section_gap_dip) - padding));
+        };
+        rescale();
+        Bind(wxEVT_DPI_CHANGED, [rescale](wxDPIChangedEvent& event) {
+            rescale();
+            event.Skip();
+        });
+    }
+
+    void snap(bool expand)
+    {
+        m_timer.Stop();
+        SetMinSize(wxDefaultSize);
+        Show(expand);
+    }
+
+private:
+    void apply_height()
+    {
+        SetMinSize(wxSize(-1, int(std::lround(GetSizer()->GetMinSize().y * m_progress))));
+    }
+
+    void layout_page()
+    {
+        for (auto* parent = GetParent(); parent && !parent->IsTopLevel(); parent = parent->GetParent()) {
+            parent->InvalidateBestSize();
+            parent->Layout();
+            if (auto* scroll = dynamic_cast<wxScrolledWindow*>(parent)) {
+                scroll->FitInside();
+                break;
+            }
+        }
+    }
+
+    wxTimer m_timer;
+    bool m_fit_pending = false;
+    std::chrono::steady_clock::time_point m_started;
+    double m_start = 0.0;
+    double m_target = 0.0;
+    double m_progress = 0.0;
+};
+
 static bool is_process_variant_input(const std::string& opt_key)
 {
     return print_options_with_variant.count(opt_key) != 0 &&
            opt_key != "print_extruder_id" &&
-           opt_key != "print_extruder_variant" &&
+           opt_key != "print_extruder_variant" && opt_key != "print_nozzle_types" &&
            opt_key != "print_nozzle_variant";
 }
 
@@ -116,6 +414,11 @@ const t_field& OptionsGroup::build_field(const t_config_option_key& id, const Co
 				this->on_kill_focus(opt_id);
 	};
     field->m_parent = parent();
+    if (m_section_body && opt.multiline && opt.full_width &&
+        ((opt.height < 0 && in_process_parameter_list(ctrl_parent())) || preset_parameter_surface(ctrl_parent()))) {
+        if (auto* input = dynamic_cast<TextInputCtrl*>(field->getWindow()))
+            m_section_body->fit_editor(*input);
+    }
 
     if (edit_custom_gcode && opt.is_code) {
         field->m_fn_edit_value = [this](std::string opt_id) {
@@ -126,12 +429,22 @@ const t_field& OptionsGroup::build_field(const t_config_option_key& id, const Co
     }
 
 	field->m_back_to_initial_value = [this](std::string opt_id) {
+        ScopedPaResetTrace reset_scope(is_pa_reset_key(opt_id));
+        ParameterSwitchTrace reset_trace("PAReset.group_initial", this, trace_pa_reset(opt_id) ? 4 : 6);
+        reset_trace.note("GATE", " key=", opt_id, " disabled=", m_disabled);
 		if (!m_disabled)
 			this->back_to_initial_value(opt_id);
+        else
+            reset_trace.note("BLOCKED", " reason=group_disabled");
 	};
 	field->m_back_to_sys_value = [this](std::string opt_id) {
+        ScopedPaResetTrace reset_scope(is_pa_reset_key(opt_id));
+        ParameterSwitchTrace reset_trace("PAReset.group_system", this, trace_pa_reset(opt_id) ? 4 : 6);
+        reset_trace.note("GATE", " key=", opt_id, " disabled=", m_disabled);
 		if (!this->m_disabled)
 			this->back_to_sys_value(opt_id);
+        else
+            reset_trace.note("BLOCKED", " reason=group_disabled");
     };
 
 
@@ -157,8 +470,24 @@ OptionsGroup::OptionsGroup(wxWindow *_parent, const wxString &title, const wxStr
 
 wxWindow* OptionsGroup::ctrl_parent() const
 {
-	// BBS: new layout
-	return this->custom_ctrl && m_use_custom_ctrl_as_parent ? static_cast<wxWindow*>(this->custom_ctrl) : (staticbox ? static_cast<wxWindow*>(this->stb) : this->parent());
+    if (custom_ctrl && m_use_custom_ctrl_as_parent)
+        return custom_ctrl;
+    if (m_section_body)
+        return m_section_body;
+    return staticbox ? stb : m_parent;
+}
+
+void OptionsGroup::on_ctrl_size_changed()
+{
+    wxWindow* parent = custom_ctrl ? custom_ctrl->GetParent() : nullptr;
+    if (!parent)
+        return;
+    parent->Layout();
+    parent->Refresh();
+    if (m_section_body)
+        m_section_body->on_content_size_changed();
+    else if (auto* scroll = dynamic_cast<wxScrolledWindow*>(parent))
+        scroll->FitInside();
 }
 
 bool OptionsGroup::is_legend_line()
@@ -238,8 +567,8 @@ void OptionsGroup::append_line(const Line& line)
 		)
 		return;
 
-	auto option_set = line.get_options();
-	for (auto opt : option_set)
+	const auto& option_set = line.get_options();
+	for (const auto& opt : option_set)
 		m_options.emplace(opt.opt_id, opt);
 
 	// add mode value for current line to m_options_mode
@@ -266,7 +595,14 @@ void OptionsGroup::append_separator()
     m_lines.emplace_back(Line());
 }
 
-void OptionsGroup::activate_line(Line& line)
+static bool is_standalone_field(const Line& line, size_t label_width)
+{
+    const auto& options = line.get_options();
+    return label_width == 0 && options.size() == 1 && options.front().opt.full_width &&
+           options.front().opt.sidetext.empty() && !options.front().side_widget && line.get_extra_widgets().empty();
+}
+
+void OptionsGroup::activate_line(Line& line, wxSizer& content)
 {
     if (line.is_separator())
         return;
@@ -279,10 +615,10 @@ void OptionsGroup::activate_line(Line& line)
         ) {
         // BBS: new layout
         const auto h_sizer = new wxBoxSizer(wxHORIZONTAL);
-        sizer->Add(h_sizer, 1, wxEXPAND | wxALL, wxOSX ? 0 : 15);
+        content.Add(h_sizer, 1, wxEXPAND | wxALL, wxOSX ? 0 : 15);
         if (line.widget != nullptr) {
             // description lines
-            sizer->Add(line.widget(this->ctrl_parent()), 0, wxEXPAND | wxALL, wxOSX ? 0 : 15);
+            content.Add(line.widget(this->ctrl_parent()), 0, wxEXPAND | wxALL, wxOSX ? 0 : 15);
             return;
         }
         if (!line.get_extra_widgets().empty()) {
@@ -295,17 +631,20 @@ void OptionsGroup::activate_line(Line& line)
         }
     }
 
-	auto option_set = line.get_options();
+	const auto& option_set = line.get_options();
 	bool is_legend_line = option_set.front().opt.gui_type == ConfigOptionDef::GUIType::legend;
 
     if (!custom_ctrl && m_use_custom_ctrl) {
-        custom_ctrl = new OG_CustomCtrl(is_legend_line || !staticbox ? this->parent() : static_cast<wxWindow*>(this->stb), this);
+        wxWindow* control_parent = is_legend_line || !staticbox ? m_parent : stb;
+        if (m_section_body)
+            control_parent = m_section_body;
+        custom_ctrl = new OG_CustomCtrl(control_parent, this);
 		// BBS: new layout
 		custom_ctrl->SetLabel("");
-		if (is_legend_line)
-			sizer->Add(custom_ctrl, 0, wxEXPAND | wxLEFT, wxOSX ? 0 : 10);
+		if (is_legend_line && !m_section_body)
+			content.Add(custom_ctrl, 0, wxEXPAND | wxLEFT, wxOSX ? 0 : 10);
 		else
-            sizer->Add(custom_ctrl, 0, wxEXPAND | wxALL, wxOSX || !staticbox ? 0 : 5);
+            content.Add(custom_ctrl, 0, wxEXPAND | wxALL, wxOSX || !staticbox ? 0 : 5);
     }
 
 	// Set sidetext width for a better alignment of options in line
@@ -316,16 +655,14 @@ void OptionsGroup::activate_line(Line& line)
 	}
 
 	// if we have a single option with no label, no sidetext just add it directly to sizer
-    if (option_set.size() == 1 && label_width == 0 && option_set.front().opt.full_width &&
-		option_set.front().opt.sidetext.size() == 0 && option_set.front().side_widget == nullptr &&
-		line.get_extra_widgets().size() == 0) {
+    if (is_standalone_field(line, label_width)) {
 
 		const auto& option = option_set.front();
 		const auto& field = build_field(option);
 
 		// BBS: new layout
 		const auto h_sizer = new wxBoxSizer(wxHORIZONTAL);
-		sizer->Add(h_sizer, 1, wxEXPAND | wxALL, wxOSX ? 0 : 5);
+		content.Add(h_sizer, 1, wxEXPAND | wxALL, wxOSX ? 0 : 5);
 		if (is_window_field(field))
 			h_sizer->Add(field->getWindow(), 1, wxEXPAND | wxLEFT, option.opt.multiline ? 0 : titleWidth * wxGetApp().em_unit());
 		if (is_sizer_field(field))
@@ -413,8 +750,8 @@ void OptionsGroup::activate_line(Line& line)
 	}
 
     bool is_multioption_line = option_set.size() > 1;
-    for (auto opt : option_set) {
-		ConfigOptionDef option = opt.opt;
+    for (const auto& opt : option_set) {
+		const ConfigOptionDef& option = opt.opt;
         wxSizer* sizer_tmp = sizer;
 		// add label if any
 		if ((is_multioption_line || line.label.IsEmpty()) && !option.label.empty() && !custom_ctrl) {
@@ -430,8 +767,7 @@ void OptionsGroup::activate_line(Line& line)
 		}
 
 		// add field
-		const Option& opt_ref = opt;
-		auto& field = build_field(opt_ref);
+		auto& field = build_field(opt);
         if (!custom_ctrl) {
             if (option_set.size() == 1 && option_set.front().opt.full_width)
             {
@@ -513,11 +849,78 @@ bool OptionsGroup::activate(std::function<void()> throw_if_canceled/* = [](){}*/
             if (title.IsEmpty()) {
                 stl->Hide();
             } else {
-                sizer->Add(stl, 0, wxEXPAND);
-                sizer->AddSpacer(5);
-                if (m_header_widget) {
+                bool in_process_panel = false;
+                for (auto* ancestor = m_parent; ancestor && !ancestor->IsTopLevel(); ancestor = ancestor->GetParent()) {
+                    if (ancestor->GetName() == "right_settings_panel") {
+                        in_process_panel = true;
+                        break;
+                    }
+                }
+                const auto finish_header = [this](wxBoxSizer* header) {
+                    wxSizer* header_widget = m_header_widget ? m_header_widget(m_parent) : nullptr;
+                    if (header_widget) {
+                        header->Add(header_widget, 1, wxALIGN_CENTER_VERTICAL);
+                    } else {
+                        auto* divider = new wxWindow(m_parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+                        divider->DisableFocusFromKeyboard();
+                        divider->SetBackgroundStyle(wxBG_STYLE_PAINT);
+                        divider->SetMinSize(wxSize(0, divider->FromDIP(1)));
+                        divider->Bind(wxEVT_PAINT, [divider](wxPaintEvent&) {
+                            wxPaintDC dc(divider);
+                            paint_parameter_section_divider(dc, divider->GetClientRect(), preset_parameter_surface(divider) != nullptr);
+                        });
+                        divider->Bind(wxEVT_DPI_CHANGED, [divider](wxDPIChangedEvent& event) {
+                            divider->SetMinSize(wxSize(0, divider->FromDIP(1)));
+                            event.Skip();
+                        });
+                        header->Add(divider, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, m_parent->FromDIP(8));
+                    }
+                    sizer->Add(header, 0, wxEXPAND);
+                    m_section_body = new ParameterSectionBody(m_parent);
+                    sizer->Add(m_section_body, 0, wxEXPAND);
+                };
+                const bool editor = m_use_custom_ctrl && m_lines.size() == 1 &&
+                    is_standalone_field(m_lines.front(), label_width) && m_lines.front().get_options().front().opt.multiline;
+                if (in_process_panel && m_use_custom_ctrl) {
+                    stl->HideRule();
+                    auto* header = new wxBoxSizer(wxHORIZONTAL);
+                    header->Add(stl, 0, wxALIGN_CENTER_VERTICAL);
+                    auto* toggle = new ParameterSectionToggle(m_parent);
+                    toggle->set_collapsed(m_section_collapsed, _(title));
+                    header->Add(toggle, 0, wxALIGN_CENTER_VERTICAL);
+                    // Standalone editors have no label row. Keep their reset action
+                    // beside the chevron, including while the section is collapsed.
+                    if (editor && m_lines.front().get_options().front().opt.height < 0) {
+                        custom_ctrl = new OG_CustomCtrl(m_parent, this);
+                        custom_ctrl->use_header_layout();
+                        header->Add(custom_ctrl, 0, wxALIGN_CENTER_VERTICAL);
+                    }
+                    finish_header(header);
+                    toggle->Bind(wxEVT_BUTTON, [this, toggle](wxCommandEvent&) {
+                        if (!m_section_body)
+                            return;
+                        m_section_collapsed = !m_section_collapsed;
+                        toggle->set_collapsed(m_section_collapsed, _(title));
+                        m_section_body->animate(!m_section_collapsed);
+                    });
+                } else if (editor && preset_parameter_surface(m_parent)) {
+                    // Standalone preset editors have no label row. Keep their
+                    // actions and the rule in the section title, above the text.
+                    stl->HideRule();
+                    auto* header = new wxBoxSizer(wxHORIZONTAL);
+                    header->Add(stl, 0, wxALIGN_CENTER_VERTICAL);
+                    custom_ctrl = new OG_CustomCtrl(m_parent, this);
+                    custom_ctrl->use_header_layout();
+                    header->Add(custom_ctrl, 0, wxALIGN_CENTER_VERTICAL);
+                    finish_header(header);
+                } else {
+                    sizer->Add(stl, 0, wxEXPAND);
+                }
+                wxSizer* content = m_section_body ? m_section_body->GetSizer() : sizer;
+                content->AddSpacer(5);
+                if (!m_section_body && m_header_widget) {
                     if (wxSizer* header_widget = m_header_widget(m_parent))
-                        sizer->Add(header_widget, 0, wxEXPAND | wxBOTTOM, m_parent->FromDIP(4));
+                        content->Add(header_widget, 0, wxEXPAND | wxBOTTOM, m_parent->FromDIP(4));
                 }
             }
 			this->stb = stl;
@@ -540,15 +943,21 @@ bool OptionsGroup::activate(std::function<void()> throw_if_canceled/* = [](){}*/
 		static_cast<wxFlexGridSizer*>(m_grid_sizer)->SetFlexibleDirection(wxBOTH);
 		static_cast<wxFlexGridSizer*>(m_grid_sizer)->AddGrowableCol(grow_col);
 
-		sizer->Add(m_grid_sizer, 0, wxEXPAND | wxALL, wxOSX || !staticbox ? 0 : 5);
+		wxSizer* content = m_section_body ? m_section_body->GetSizer() : sizer;
+		content->Add(m_grid_sizer, 0, wxEXPAND | wxALL, wxOSX || !staticbox ? 0 : 5);
 
 		// activate lines
 		for (Line& line: m_lines) {
 			throw_if_canceled();
             trace.note("BUILD_LINE_BEGIN", " line=", &line);
-			activate_line(line);
+			activate_line(line, *content);
             trace.note("BUILD_LINE_END", " line=", &line, " ctrl=", custom_ctrl, " fields=", m_fields.size());
 		}
+
+        if (m_section_body) {
+            m_section_body->add_process_bottom_spacing();
+            m_section_body->snap(!m_section_collapsed);
+        }
 
         ctrl_horiz_alignment = horiz_alignment;
         if (custom_ctrl)
@@ -574,6 +983,12 @@ void OptionsGroup::clear(bool destroy_custom_ctrl)
 {
     ParameterSwitchTrace trace("Group.clear", this);
     trace.note("STATE", " ctrl=", custom_ctrl, " sizer=", sizer, " lines=", m_lines.size(), " fields=", m_fields.size());
+    // Hiding a focused editor can synchronously send a focus-loss event on
+    // macOS. Retiring fields must not update presets during teardown.
+    const bool was_disabled = m_disabled;
+    m_disabled = true;
+    ScopeGuard restore_callbacks([this, was_disabled] { m_disabled = was_disabled; });
+
     // Retire callbacks while their fields and Line references are still valid.
     if (custom_ctrl)
         custom_ctrl->on_destroyed();
@@ -582,6 +997,10 @@ void OptionsGroup::clear(bool destroy_custom_ctrl)
 		return;
 
 	m_grid_sizer = nullptr;
+    if (m_section_body) {
+        m_section_body->snap(false);
+        m_section_body = nullptr;
+    }
 	sizer = nullptr;
     stb = nullptr; // BBS: fix pointer
 
@@ -634,6 +1053,17 @@ Line OptionsGroup::create_single_option_line(const Option& option, const std::st
     retval.label_path = path;
     retval.subline    = subline;
     retval.append_option(option);
+    if (const auto* group = dynamic_cast<const ConfigOptionsGroup*>(this)) {
+        const int type = group->config_type();
+        if (type == Preset::TYPE_PRINT || type == Preset::TYPE_MODEL || type == Preset::TYPE_PLATE) {
+            const std::string key = option.opt_id.substr(0, option.opt_id.find('#'));
+            retval.nozzle_diameter_mirror = key == "layer_height" || key == "initial_layer_print_height" ||
+                key == "line_width" || key == "initial_layer_line_width" || key == "outer_wall_line_width" ||
+                key == "inner_wall_line_width" || key == "top_surface_line_width" ||
+                key == "sparse_infill_line_width" || key == "internal_solid_infill_line_width" ||
+                key == "support_line_width";
+        }
+    }
 
     if (data.is_valid())
     {
@@ -662,8 +1092,13 @@ void OptionsGroup::clear_fields_except_of(const std::vector<std::string> left_fi
 }
 
 void OptionsGroup::on_change_OG(const t_config_option_key& opt_id, const boost::any& value) {
+    // The callback may rebuild this group. Only refresh a surviving native control.
+    wxWeakRef<OG_CustomCtrl> mirror_ctrl(custom_ctrl);
+    const t_config_option_key changed_opt_id = opt_id;
 	if (m_on_change != nullptr)
 		m_on_change(opt_id, value);
+    if (mirror_ctrl)
+        mirror_ctrl->refresh_nozzle_mirror_values(changed_opt_id);
 }
 
 Option ConfigOptionsGroup::get_option(const std::string& opt_key, int opt_index /*= -1*/)
@@ -692,10 +1127,27 @@ Option ConfigOptionsGroup::get_option(const std::string& opt_key, int opt_index 
 	return option;
 }
 
+static bool is_extruder_position_field(const DynamicPrintConfig& config, const std::string& key)
+{
+    if (key != "nozzle_type" && key != "extruder_offset" && key != "min_layer_height" && key != "max_layer_height")
+        return false;
+    return nozzle_preset_capabilities(config).supports_multi_diameter();
+}
+
 void ConfigOptionsGroup::on_change_OG(const t_config_option_key& opt_id, const boost::any& value)
 {
-    if (m_on_before_change && m_on_before_change(opt_id, value))
+    if (is_nozzle_type_auto_field(opt_id))
         return;
+
+    ScopedPaResetTrace reset_scope(is_pa_reset_key(opt_id));
+    ParameterSwitchTrace reset_trace("PAReset.write", this, trace_pa_reset(opt_id) ? 4 : 6);
+    reset_trace.note("REQUEST", " key=", opt_id, " config=", m_config, " value_type=", value.type().name());
+    if (m_config)
+        trace_pa_config(reset_trace, "BEFORE_WRITE", *m_config, opt_id);
+    if (!m_reset_prechecked && m_on_before_change && m_on_before_change(opt_id, value)) {
+        reset_trace.note("BLOCKED", " reason=before_change_callback");
+        return;
+    }
 	if (!m_opt_map.empty())
 	{
 		auto it = m_opt_map.find(opt_id);
@@ -709,11 +1161,13 @@ void ConfigOptionsGroup::on_change_OG(const t_config_option_key& opt_id, const b
 					it = m_opt_map.find(base_key);
 					if (it != m_opt_map.end() && dynamic_cast<MultiVariantField*>(get_field(base_key)) != nullptr)
 						indexed_variant = std::stoi(opt_id.substr(separator + 1));
-				} catch (const std::exception&) {
+				} catch (const std::exception& error) {
+                    reset_trace.note("INDEX_PARSE_EXCEPTION", " error=", error.what());
 					indexed_variant = -1;
 				}
 			}
 			if (it == m_opt_map.end() || indexed_variant < 0) {
+                reset_trace.note("NO_CONFIG_WRITE", " reason=option_mapping_missing", " key=", opt_id);
 				OptionsGroup::on_change_OG(opt_id, value);
 				return;
 			}
@@ -733,30 +1187,96 @@ void ConfigOptionsGroup::on_change_OG(const t_config_option_key& opt_id, const b
 		const std::string  &opt_key   = itOption.first;
 		int 			    opt_index = indexed_variant >= 0 ? indexed_variant : itOption.second;
 
+        reset_trace.note("WRITE_INDEX", " key=", opt_key, " index=", opt_index == -1 ? 0 : opt_index);
+        const int type = this->config_type();
+        if (has_nozzle_type_parameters(*m_config) &&
+            (type == Preset::TYPE_PRINTER || type == Preset::TYPE_PRINT || type == Preset::TYPE_FILAMENT || type == Preset::TYPE_MODEL)) {
+            const NozzleParameterTable table = type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                (type == Preset::TYPE_PRINT || type == Preset::TYPE_MODEL) ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+            if (nozzle_parameter_option_stride(*m_config, table, opt_key) != 0 &&
+                !get_multi_variant_input_unavailable_reason(opt_key, opt_index < 0 ? 0 : opt_index).empty()) {
+                reload_config();
+                return;
+            }
+        }
+        if (opt_key == "silent_mode" && this->config_type() == Preset::TYPE_PRINTER &&
+            has_nozzle_type_parameters(*m_config)) {
+            // Change the table layout while the old mode flag still describes
+            // its values. The helper commits the new flag and vectors together.
+            try {
+                set_nozzle_parameter_silent_mode(const_cast<DynamicPrintConfig&>(*m_config), boost::any_cast<bool>(value));
+            } catch (const ConfigurationError& error) {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": cannot change silent mode: " << error.what();
+                reload_config();
+                return;
+            }
+        }
 		this->change_opt_value(opt_key, value, opt_index == -1 ? 0 : opt_index);
+        // The upstream callback may destroy this group; snapshot before dispatch.
+        if (m_config)
+            trace_pa_config(reset_trace, "AFTER_WRITE", *m_config, opt_id);
 	}
 
+    reset_trace.note("UPSTREAM_BEGIN");
 	OptionsGroup::on_change_OG(opt_id, value);
+    reset_trace.note("UPSTREAM_RETURN");
 }
 
 void ConfigOptionsGroup::back_to_initial_value(const std::string& opt_key)
 {
-	if (m_get_initial_config == nullptr)
+    ScopedPaResetTrace reset_scope(is_pa_reset_key(opt_key));
+    ParameterSwitchTrace reset_trace("PAReset.initial", this, trace_pa_reset(opt_key) ? 4 : 6);
+    reset_trace.note("REQUEST", " key=", opt_key, " has_reference_getter=", bool(m_get_initial_config));
+	if (m_get_initial_config == nullptr) {
+        reset_trace.note("BLOCKED", " reason=initial_config_getter_missing");
 		return;
+    }
 	back_to_config_value(m_get_initial_config(), opt_key);
 }
 
 void ConfigOptionsGroup::back_to_sys_value(const std::string& opt_key)
 {
-	if (m_get_sys_config == nullptr)
+    if (is_nozzle_type_auto_field(opt_key))
+        return;
+    ScopedPaResetTrace reset_scope(is_pa_reset_key(opt_key));
+    ParameterSwitchTrace reset_trace("PAReset.system", this, trace_pa_reset(opt_key) ? 4 : 6);
+    reset_trace.note("REQUEST", " key=", opt_key, " has_reference_getter=", bool(m_get_sys_config));
+	if (m_get_sys_config == nullptr) {
+        reset_trace.note("BLOCKED", " reason=system_config_getter_missing");
 		return;
-	if (!have_sys_config())
+    }
+	if (!have_sys_config()) {
+        reset_trace.note("BLOCKED", " reason=system_config_unavailable");
 		return;
-	back_to_config_value(m_get_sys_config(), opt_key);
+    }
+    const std::string base_key = opt_key.substr(0, opt_key.rfind('#'));
+    if (m_config != nullptr && this->config_type() == Preset::TYPE_MODEL &&
+        has_nozzle_type_parameters(*m_config) &&
+        is_process_variant_input(base_key)) {
+        // A local reset removes the override. It must not copy a system-preset
+        // row into the object, nor depend on that preset's row order.
+        OptionsGroup::on_change_OG(opt_key, boost::any());
+        return;
+    }
+	back_to_config_value(m_get_sys_config(), opt_key, true);
 }
 
-void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig& config, const std::string& opt_key)
+void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig& config, const std::string& opt_key, bool reset_to_system)
 {
+    if (is_nozzle_type_auto_field(opt_key))
+        return;
+
+    // A shared offset editor must restore the saved vector, including any per-slot differences.
+    if (const auto binding = m_opt_map.find(opt_key); binding != m_opt_map.end() &&
+        binding->second.first == "extruder_offset" && binding->second.second < 0) {
+        const auto* offsets = config.option<ConfigOptionPoints>("extruder_offset");
+        if (offsets && !offsets->empty()) {
+            set_value(opt_key, offsets->values);
+            on_change_OG(opt_key, offsets->values);
+        }
+        return;
+    }
+
     ParameterSwitchTrace reset_trace("PAReset.restore", this, trace_pa_reset(opt_key) ? 4 : 6);
     if (trace_pa_reset(opt_key)) {
         reset_trace.note("TARGET", " key=", opt_key, " edited=", m_config, " reference=", &config);
@@ -767,38 +1287,60 @@ void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig& config, 
 	auto reference_index_for = [this, &config, &reset_trace](const std::string& base_key, int edited_index) {
 		if (m_config == nullptr)
 			return edited_index;
+        const int type = this->config_type();
+        if (has_nozzle_type_parameters(*m_config) &&
+            (type == Preset::TYPE_PRINTER || type == Preset::TYPE_PRINT || type == Preset::TYPE_FILAMENT || type == Preset::TYPE_MODEL)) {
+            const NozzleParameterTable table = type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                (type == Preset::TYPE_PRINT || type == Preset::TYPE_MODEL) ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+            const size_t stride = nozzle_parameter_option_stride(*m_config, table, base_key);
+            if (stride != 0) {
+                const auto* bundle = wxGetApp().preset_bundle;
+                if (edited_index < 0 || (type != Preset::TYPE_PRINTER && bundle == nullptr) ||
+                    !has_nozzle_type_parameters(config))
+                    return -1;
+                const DynamicPrintConfig& reference_printer = type == Preset::TYPE_PRINTER ? config :
+                    bundle->printers.get_edited_preset().config;
+                const DynamicPrintConfig& edited_printer = type == Preset::TYPE_PRINTER ? *m_config :
+                    bundle->printers.get_edited_preset().config;
+                try {
+                    return nozzle_parameter_reference_index(config, reference_printer, *m_config, edited_printer,
+                        table, base_key, size_t(edited_index) / stride, size_t(edited_index) % stride);
+                } catch (const ConfigurationError& error) {
+                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": cannot match " << base_key << ": " << error.what();
+                    return -1;
+                }
+            }
+        }
+        if (has_nozzle_type_parameters(*m_config)) {
+            const auto* values = dynamic_cast<const ConfigOptionVectorBase*>(config.option(base_key));
+            if (type == Preset::TYPE_PRINTER && values && values->size() == 1 && is_extruder_position_field(*m_config, base_key))
+                return 0;
+            return values == nullptr || edited_index < 0 || size_t(edited_index) >= values->size() ? -1 : edited_index;
+        }
         if (filament_options_with_variant.count(base_key) != 0) {
-            const auto* reference = dynamic_cast<const ConfigOptionVectorBase*>(config.option(base_key));
-            if (reference == nullptr || reference->size() <= 1) {
-                if (trace_pa_reset(base_key)) reset_trace.note("MATCH_RULE", " rule=missing_or_broadcast", " index=0");
+            const auto* bundle = wxGetApp().preset_bundle;
+            if (bundle == nullptr || !bundle->has_structured_nozzle_variants()) {
+                // Preserve drive/flow-only preset resets outside the structured
+                // nozzle catalog. These profiles may have only one nozzle index.
+                const auto* reference = dynamic_cast<const ConfigOptionVectorBase*>(config.option(base_key));
+                if (reference == nullptr || reference->empty())
+                    return -1;
+                if (reference->size() == 1)
+                    return 0;
+                const auto* edited_variants = m_config->option<ConfigOptionStrings>("filament_extruder_variant");
+                const auto* reference_variants = config.option<ConfigOptionStrings>("filament_extruder_variant");
+                if (edited_index >= 0 && edited_variants != nullptr && size_t(edited_index) < edited_variants->size() &&
+                    reference_variants != nullptr) {
+                    for (size_t row = 0; row < std::min(reference->size(), reference_variants->size()); ++row)
+                        if (reference_variants->values[row] == edited_variants->values[size_t(edited_index)])
+                            return int(row);
+                }
                 return 0;
             }
-            const auto* edited_variants = m_config->option<ConfigOptionStrings>("filament_extruder_variant");
-            const auto* edited_nozzles = m_config->option<ConfigOptionInts>("filament_nozzle_variant");
-            const auto* reference_variants = config.option<ConfigOptionStrings>("filament_extruder_variant");
-            const auto* reference_nozzles = config.option<ConfigOptionInts>("filament_nozzle_variant");
-            if (edited_index >= 0 && edited_variants != nullptr && edited_nozzles != nullptr &&
-                size_t(edited_index) < edited_variants->size() && size_t(edited_index) < edited_nozzles->size() &&
-                reference_variants != nullptr) {
-                int fallback = -1;
-                for (size_t i = 0; i < std::min(reference->size(), reference_variants->size()); ++i) {
-                    if (reference_variants->values[i] != edited_variants->values[edited_index])
-                        continue;
-                    if (fallback < 0)
-                        fallback = int(i);
-                    if (reference_nozzles != nullptr && i < reference_nozzles->size() &&
-                        reference_nozzles->values[i] == edited_nozzles->values[edited_index]) {
-                        if (trace_pa_reset(base_key)) reset_trace.note("MATCH_RULE", " rule=exact_identity", " index=", i);
-                        return int(i);
-                    }
-                }
-                if (fallback >= 0) {
-                    if (trace_pa_reset(base_key)) reset_trace.note("MATCH_RULE", " rule=extruder_variant_fallback", " index=", fallback);
-                    return fallback;
-                }
-            }
-            if (trace_pa_reset(base_key)) reset_trace.note("MATCH_RULE", " rule=first_value_fallback", " index=0");
-            return 0;
+            const int reference_index = edited_index < 0 ? -1 :
+                filament_variant_reference_index(config, *m_config, base_key, size_t(edited_index));
+            reset_trace.note("MATCH_RULE", " rule=filament_identity", " index=", reference_index);
+            return reference_index;
         }
 		std::vector<PresetVariantOptionDiff> differences;
 		if (compare_process_variant_option_by_identity(config, *m_config, base_key, differences)) {
@@ -814,41 +1356,107 @@ void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig& config, 
 			const std::string base_key = opt_key.substr(0, separator);
 			const int opt_index = std::stoi(opt_key.substr(separator + 1));
 			if (auto* multi_variant = dynamic_cast<MultiVariantField*>(get_field(base_key))) {
+                if (!multi_variant->is_index_available(opt_index)) {
+                    reset_trace.note("BLOCKED", " reason=variant_unavailable", " index=", opt_index);
+                    return;
+                }
 				const int reference_index = reference_index_for(base_key, opt_index);
+                if (reference_index < 0) {
+                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": no matching nozzle parameter reference row for " << opt_key;
+                    return;
+                }
                 if (trace_pa_reset(base_key))
                     reset_trace.note("MATCH", " key=", base_key, " edited_index=", opt_index,
                                      " reference_index=", reference_index);
                 value = get_config_value(config, base_key, reference_index);
                 if (trace_pa_reset(base_key)) reset_trace.note("SET_FIELD_BEGIN");
 				multi_variant->set_index_value(opt_index, value);
-				if (Field* child = multi_variant->get_field(opt_index))
+				if (Field* child = multi_variant->get_field(opt_index)) {
+                    reset_trace.note("WRITE_DISPATCH", " child=", child, " index=", opt_index);
 					on_change_OG(opt_key, child->get_value());
-                if (trace_pa_reset(base_key) && m_config)
-                    trace_pa_config(reset_trace, "AFTER_WRITE", *m_config, base_key);
+                } else {
+                    reset_trace.note("BLOCKED", " reason=child_missing", " index=", opt_index);
+                }
+                // Do not access group/field members after the on-change callback.
+                reset_trace.note("WRITE_RETURN");
 				return;
 			}
-            if (is_process_variant_input(base_key)) {
+            if (is_process_variant_input(base_key) ||
+                (m_config != nullptr && has_nozzle_type_parameters(*m_config))) {
                 if (Field* field = get_field(opt_key)) {
-                    value = get_config_value(config, base_key, reference_index_for(base_key, opt_index));
+                    // Printer fields retain their physical control IDs while the
+                    // option map points to the actual shared parameter row.
+                    const auto mapped = m_opt_map.find(opt_key);
+                    const int source_index = mapped != m_opt_map.end() && mapped->second.second >= 0 ?
+                        mapped->second.second : opt_index;
+                    const int reference_index = reference_index_for(base_key, source_index);
+                    if (reference_index < 0) {
+                        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": no matching nozzle parameter reference row for " << opt_key;
+                        return;
+                    }
+                    value = get_config_value(config, base_key, reference_index);
                     field->set_value(value, false);
                     on_change_OG(opt_key, field->get_value());
                     return;
                 }
             }
-		} catch (const std::exception&) {
+		} catch (const std::exception& error) {
+            reset_trace.note("INDEXED_RESTORE_EXCEPTION", " error=", error.what());
+            if (m_config != nullptr && has_nozzle_type_parameters(*m_config)) {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": cannot restore " << opt_key << ": " << error.what();
+                return;
+            }
 			// Not an indexed process-variant option. Use the legacy restore path.
 		}
 	}
 
 	if (auto* multi_variant = dynamic_cast<MultiVariantField*>(get_field(opt_key))) {
-		for (const MultiVariantField::VariantControl& control : multi_variant->controls()) {
-			const boost::any variant_value = get_config_value(
-				config, opt_key, reference_index_for(opt_key, control.opt_index));
-			multi_variant->set_index_value(control.opt_index, variant_value);
-			if (Field* child = multi_variant->get_field(control.opt_index))
-				on_change_OG(opt_key + "#" + std::to_string(control.opt_index),
-				             child->get_value());
-		}
+        if (m_config != nullptr && has_nozzle_type_parameters(*m_config)) {
+            std::vector<std::pair<int, boost::any>> restored_values;
+            for (const MultiVariantField::VariantControl& control : multi_variant->controls()) {
+                if (!multi_variant->is_index_available(control.opt_index))
+                    continue;
+                const int reference_index = reference_index_for(opt_key, control.opt_index);
+                if (reference_index >= 0)
+                    restored_values.emplace_back(control.opt_index, get_config_value(config, opt_key, reference_index));
+            }
+            if (restored_values.empty())
+                return;
+            for (const auto& restored : restored_values)
+                if (m_on_before_change && m_on_before_change(opt_key + "#" + std::to_string(restored.first), restored.second))
+                    return;
+            DynamicPrintConfig restored_config(*m_config);
+            for (const auto& restored : restored_values)
+                Slic3r::GUI::change_opt_value(restored_config, opt_key, restored.second, restored.first);
+            const_cast<DynamicPrintConfig&>(*m_config).apply_only(restored_config, {opt_key});
+            if (m_modelconfig)
+                m_modelconfig->touch();
+            // Refresh once after all rows are written. The callback may destroy
+            // this group and its fields; do not continue iterating UI controls.
+            const auto& last = restored_values.back();
+            OptionsGroup::on_change_OG(opt_key + "#" + std::to_string(last.first), last.second);
+            return;
+        }
+        std::vector<std::pair<int, int>> reset_indices;
+        for (const MultiVariantField::VariantControl& control : multi_variant->controls())
+            if (multi_variant->get_field(control.opt_index) != nullptr)
+                reset_indices.emplace_back(control.opt_index, reference_index_for(opt_key, control.opt_index));
+        if (m_on_before_reset && m_on_before_reset(opt_key, config, reset_indices))
+            return;
+
+        const bool previous_prechecked = m_reset_prechecked;
+        m_reset_prechecked = bool(m_on_before_reset);
+        ScopeGuard reset_guard([this, previous_prechecked] { m_reset_prechecked = previous_prechecked; });
+        for (const auto& indices : reset_indices) {
+            // Object reset callbacks consume their inheritance flag per row.
+            // Re-establish it before every commit in this accepted batch.
+            if (reset_to_system && !have_sys_config())
+                return;
+            const boost::any variant_value = get_config_value(config, opt_key, indices.second);
+            multi_variant->set_index_value(indices.first, variant_value);
+            if (Field* child = multi_variant->get_field(indices.first))
+                on_change_OG(opt_key + "#" + std::to_string(indices.first), child->get_value());
+        }
 		return;
 	}
 	if (opt_key == "extruders_count") {
@@ -884,7 +1492,10 @@ void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig& config, 
         auto opt_id = m_opt_map.find(opt_key)->first;
         std::string opt_short_key = m_opt_map.at(opt_id).first;
         int opt_index = m_opt_map.at(opt_id).second;
-        value = get_config_value(config, opt_short_key, opt_index);
+        const int reference_index = reference_index_for(opt_short_key, opt_index);
+        if (opt_index >= 0 && reference_index < 0)
+            return;
+        value = get_config_value(config, opt_short_key, reference_index);
         }
 
     // "sparse_infill_density" >= 100: force initial value to 15
@@ -906,7 +1517,10 @@ void ConfigOptionsGroup::back_to_config_value(const DynamicPrintConfig& config, 
         auto opt_id = m_opt_map.find(opt_key)->first;
         std::string opt_short_key = m_opt_map.at(opt_id).first;
         int opt_index = m_opt_map.at(opt_id).second;
-        on_change_OG(opt_key, get_config_value2(config, opt_short_key, opt_index));
+        const int reference_index = reference_index_for(opt_short_key, opt_index);
+        if (opt_index >= 0 && reference_index < 0)
+            return;
+        on_change_OG(opt_key, get_config_value2(config, opt_short_key, reference_index));
     }
 }
 
@@ -1123,12 +1737,17 @@ void ConfigOptionsGroup::reload_config()
 				custom_ctrl->update_line_height_for_field(opt_id, false);
 				has_multi_variant_fields = true;
 			}
+        } else if (opt_key == "extruder_offset" && opt_index < 0) {
+            if (const auto* offsets = m_config->option<ConfigOptionPoints>(opt_key))
+                set_value(opt_id, offsets->values);
 		} else {
 			this->set_value(opt_id, config_value(opt_key, opt_index, option.gui_flags == "serialized"));
 		}
 	}
     if (has_multi_variant_fields)
         custom_ctrl->recalculate_and_refresh();
+    if (custom_ctrl)
+        custom_ctrl->refresh_nozzle_mirror_values();
 }
 
 bool ConfigOptionsGroup::set_config_option_index(const t_config_option_key& opt_id, int opt_index)
@@ -1148,6 +1767,10 @@ void ConfigOptionsGroup::Hide()
 void ConfigOptionsGroup::Show(const bool show)
 {
     sizer->ShowItems(show);
+    if (show && custom_ctrl)
+        custom_ctrl->update_header_action_visibility();
+    if (m_section_body && (!show || !m_section_body->is_animating()))
+        m_section_body->snap(show && !m_section_collapsed);
 #if 0//#ifdef __WXGTK__
     m_panel->Show(show);
     m_grid_sizer->Show(show);
@@ -1298,25 +1921,20 @@ void ConfigOptionsGroup::sys_color_changed()
 	for (const auto& field : m_fields)
 		field.second->sys_color_changed();
 
-    // update icon
-    StaticLine* stl = dynamic_cast<StaticLine*>(this->stb);
-    if (nullptr != stl && !icon.empty())
-    {
-        std::string img = "process\\";
-        img += wxGetApp().dark_mode() ? "dark\\" : "light\\";
-        img += icon.ToStdString();
-
-        boost::filesystem::path ph1(Slic3r::var(img + ".svg"));
-        if (boost::filesystem::exists(ph1)) {
-            stl->SetIcon(img);
-        }
+    // Most sections share one SVG. Reload it through the current theme's
+    // bitmap cache even when there is no separate light/dark resource.
+    if (auto* header = dynamic_cast<::StaticLine*>(stb); header && !icon.empty()) {
+        const std::string themed = (wxGetApp().dark_mode() ? "process/dark/" : "process/light/") + icon.ToStdString();
+        header->SetIcon(boost::filesystem::exists(Slic3r::var(themed + ".svg")) ? wxString::FromUTF8(themed) : icon);
     }
 }
 
 void ConfigOptionsGroup::refresh()
 {
-    if (custom_ctrl)
+    if (custom_ctrl) {
+        custom_ctrl->update_header_action_visibility();
         custom_ctrl->Refresh();
+    }
 }
 
 boost::any ConfigOptionsGroup::config_value(const std::string& opt_key, int opt_index, bool deserialize) {
@@ -1683,6 +2301,33 @@ boost::any ConfigOptionsGroup::get_config_value2(const DynamicPrintConfig& confi
 
 Field* ConfigOptionsGroup::get_fieldc(const t_config_option_key& opt_key, int opt_index)
 {
+    const int type = this->config_type();
+    if (m_config != nullptr && has_nozzle_type_parameters(*m_config) &&
+        (type == Preset::TYPE_PRINTER || type == Preset::TYPE_PRINT || type == Preset::TYPE_FILAMENT || type == Preset::TYPE_MODEL)) {
+        const size_t separator = opt_key.rfind('#');
+        const std::string base_key = opt_key.substr(0, separator);
+        int source_index = opt_index;
+        if (source_index < 0 && separator != std::string::npos) {
+            try {
+                source_index = std::stoi(opt_key.substr(separator + 1));
+            } catch (const std::exception&) {
+                return nullptr;
+            }
+        }
+        const NozzleParameterTable table = type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+            (type == Preset::TYPE_PRINT || type == Preset::TYPE_MODEL) ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+        if (source_index >= 0 && (nozzle_parameter_option_stride(*m_config, table, base_key) != 0 ||
+                                  (type == Preset::TYPE_PRINTER && is_extruder_position_field(*m_config, base_key)))) {
+            if (auto* multi_variant = dynamic_cast<MultiVariantField*>(get_field(base_key)))
+                return multi_variant->get_field(source_index);
+            for (const auto& item : m_opt_map)
+                if (item.second.first == base_key && item.second.second == source_index)
+                    return get_field(item.first);
+            // An undisplayed shared row is not the physical control with the
+            // same numeric suffix. Keep its dirty state off unrelated fields.
+            return nullptr;
+        }
+    }
 	// Dirty-option ids contain the source vector index (for example
 	// retraction_length#6), while a remapped UI field may retain a stable id
 	// such as retraction_length#1. Resolve the source mapping before accepting
@@ -1719,6 +2364,20 @@ Field* ConfigOptionsGroup::get_fieldc(const t_config_option_key& opt_key, int op
 			break;
 		}
 	}
+	if (opt_id.empty() && opt_index == -1) {
+		// Merged lines register their options under indexed ids (key#0, key#1, ...).
+		// A caller passing the bare key with the default index means "any row of
+		// this option": resolve to the first registered field, except multi-variant
+		// inputs where picking one nozzle's row silently would be wrong.
+		for (t_opt_map::iterator it = m_opt_map.begin(); it != m_opt_map.end(); ++it) {
+			if (opt_key != m_opt_map.at(it->first).first)
+				continue;
+			Field* candidate = get_field(it->first);
+			if (candidate == nullptr || dynamic_cast<MultiVariantField*>(candidate) != nullptr)
+				continue;
+			return candidate;
+		}
+	}
 	return opt_id.empty() ? nullptr : get_field(opt_id);
 }
 
@@ -1746,7 +2405,33 @@ void ConfigOptionsGroup::change_opt_value(const t_config_option_key& opt_key, co
     boost::any stored_value = value;
     if (opt_key == "time_flush_interval")
         stored_value = boost::any_cast<double>(value) * 60.;
-	Slic3r::GUI::change_opt_value(const_cast<DynamicPrintConfig&>(*m_config), opt_key, stored_value, opt_index);
+    auto& config = const_cast<DynamicPrintConfig&>(*m_config);
+    if (opt_key == "extruder_offset") {
+        // Whole-vector edits keep compact defaults compact and retain the untouched axis.
+        if (const auto* offsets = boost::any_cast<std::vector<Vec2d>>(&value)) {
+            config.option<ConfigOptionPoints>(opt_key)->values = *offsets;
+            return;
+        }
+    }
+    // A compact value is also the fallback for slots 2..N. Expand before writing
+    // even slot 1, and restore compact storage on undo if the saved value was compact.
+    ConfigOptionVectorBase* positions = nullptr;
+    if (config_type() == Preset::TYPE_PRINTER && is_extruder_position_field(config, opt_key)) {
+        const auto* diameters = config.option<ConfigOptionFloats>("nozzle_diameter");
+        positions = dynamic_cast<ConfigOptionVectorBase*>(config.option(opt_key));
+        if (positions && !positions->empty() && diameters && positions->size() < diameters->size())
+            positions->resize(diameters->size());
+    }
+    Slic3r::GUI::change_opt_value(config, opt_key, stored_value, opt_index);
+    if (positions && positions->size() > 1 && m_get_initial_config) {
+        auto reference = m_get_initial_config();
+        auto* saved = dynamic_cast<ConfigOptionVectorBase*>(reference.option(opt_key));
+        if (saved && saved->size() == 1) {
+            saved->resize(positions->size());
+            if (*positions == *saved)
+                positions->resize(1);
+        }
+    }
 	if (m_modelconfig)
 		m_modelconfig->touch();
 }

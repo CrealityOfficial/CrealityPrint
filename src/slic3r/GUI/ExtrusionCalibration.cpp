@@ -362,7 +362,7 @@ void ExtrusionCalibration::open_bitmap(wxMouseEvent& event) {
     auto size = m_calibration_tips_static_bmp->GetSize();
     if (pos.x > size.x - EXTRUSION_CALIBRATION_BMP_TIP_BAR.y && pos.y > 0 &&
         pos.x < size.x && pos.y < EXTRUSION_CALIBRATION_BMP_TIP_BAR.y) {
-        auto* popup = new wxDialog(this, wxID_ANY, "", wxDefaultPosition, wxDefaultSize);
+        auto* popup = new DialogWindow(this, wxID_ANY, "", wxDefaultPosition, wxDefaultSize);
         auto bmp_sizer = new wxBoxSizer(wxVERTICAL);
         wxStaticBitmap* zoomed_bitmap =  new wxStaticBitmap(popup, wxID_ANY, wxNullBitmap, wxDefaultPosition, wxDefaultSize, 0);
         zoomed_bitmap->SetBitmap(create_scaled_bitmap(m_is_zh ? "extrusion_calibration_tips_zh" : "extrusion_calibration_tips_en", nullptr, 720));

@@ -11,9 +11,7 @@
 #include <vector>
 #include <nlohmann/json_fwd.hpp>
 
-class wxBitmapButton;
 class wxStaticBitmap;
-class wxStaticText;
 
 namespace Slic3r { namespace GUI {
 
@@ -55,27 +53,26 @@ private:
         wxString name;
         std::vector<wxColour> colors;
         bool gradient {false};
+        wxBitmap swatch;
+        wxBitmap hover_swatch;
     };
 
     bool load_entries(const std::string& filament_id);
     void create_ui(const wxString& filament_name);
     void select_entry(size_t index);
     void select_custom_color(const wxColour& color);
-    void update_preview(const ColorEntry* entry, const wxColour& custom_color = wxNullColour);
-    void refresh_buttons();
-    wxBitmap make_swatch(const ColorEntry& entry, const wxSize& size, bool selected = false) const;
-    wxBitmap make_swatch(const wxColour& color, const wxSize& size, bool selected = false) const;
+    void paint_swatch(wxWindow& button, size_t index);
+    void fit_popup();
 
     std::vector<ColorEntry> m_entries;
-    std::vector<wxBitmapButton*> m_buttons;
+    std::vector<wxWindow*> m_buttons;
     wxColour m_selected_color;
     int m_selected_index {-1};
-    bool m_is_dark {false};
+    int m_hovered_index {-1};
     bool m_child_dialog_open {false};
     bool m_outside_click_armed {false};
     wxTimer m_outside_click_timer;
     wxStaticBitmap* m_preview {nullptr};
-    wxStaticText* m_color_label {nullptr};
 };
 
 }} // namespace Slic3r::GUI

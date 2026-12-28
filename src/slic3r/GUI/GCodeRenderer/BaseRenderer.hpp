@@ -9,6 +9,9 @@
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/HybridIndexBuffer.hpp"
 #include "slic3r/GUI/HybridVertexBuffer.hpp"
+#include "slic3r/GUI/GCodeRenderer/ColorBandLOD.hpp"
+#include "slic3r/GUI/GCodeRenderer/IroningPlanes.hpp"
+#include "slic3r/GUI/GCodeRenderer/PreviewRenderPolicy.hpp"
 
 #include <boost/iostreams/device/mapped_file.hpp>
 #include <cstdint>
@@ -25,13 +28,14 @@ class PresetBundle;
 
 namespace GUI {
 
+std::pair<ColorRGBA, ColorRGBA> pick_interest_region_highlight_colors(const ColorRGBA& base_color);
+
 class PartPlateList;
 class OpenGLManager;
 
 static const float GCODE_VIEWER_SLIDER_SCALE = 0.6f;
 static const float SLIDER_DEFAULT_RIGHT_MARGIN  = 10.0f;
 static const float SLIDER_DEFAULT_BOTTOM_MARGIN = 10.0f;
-static const float GCODE_REDUCE_HEIGHT = 150.0f;
 
 static float round_to_bin(const float value)
 {
@@ -57,38 +61,19 @@ static EMoveType buffer_type(unsigned char id)
     return static_cast<EMoveType>(static_cast<unsigned char>(EMoveType::Retract) + id);
 }
 
-static bool role_been_filtered_in_lite_mode(ExtrusionRole role)
-{
-    return (role == ExtrusionRole::erInternalInfill ||
-            role == ExtrusionRole::erSolidInfill ||
-            role == ExtrusionRole::erInternalBridgeInfill);
-}
-
 // Lite mode changes rendering only; the shared processor result must stay intact.
 static EMoveType preview_move_type(const GCodeProcessorResult::MoveVertex& move, bool lite_mode)
 {
-    return lite_mode && move.type == EMoveType::Extrude && role_been_filtered_in_lite_mode(move.extrusion_role)
+    // Keep receiver paths inspectable even when ordinary internal geometry is
+    // simplified by Lite Mode. The processor result and the real role stay intact.
+    return lite_mode && move.flush_receiver_kind == 0 && move.type == EMoveType::Extrude && role_been_filtered_in_lite_mode(move.extrusion_role)
         ? EMoveType::Extrude_Alter : move.type;
 }
 
-enum EViewType : unsigned char 
+inline ExtrusionRole color_band_planarity_group(ExtrusionRole role)
 {
-    FeatureType = 0,
-    Height,
-    Width,
-    Feedrate,
-    FanSpeed,
-    Temperature,
-    VolumetricRate,
-    Tool,
-    ColorPrint,
-    FilamentId,
-    LayerTime,
-    LayerTimeLog,
-    Acceleration,
-    Custom, // Creality:for appearance shortage
-    Count
-};
+    return is_support(role) || role == erWipeTower ? role : erNone;
+}
 
 enum EOptionsColors : unsigned char
 {
@@ -357,7 +342,7 @@ public:
         ~GCodeWindow() { stop_mapping_file(); }
         void load_gcode(const std::string& filename, const std::vector<size_t>& lines_ends);
         void reset();
-        void renderGcode(uint64_t curr_line_id, int canvas_width, int canvas_height, bool isReduceHeight = false);
+        void renderGcode(uint64_t curr_line_id);
         void on_change_color_mode(bool is_dark) { m_is_dark = is_dark; }
         void stop_mapping_file();
     };
@@ -365,6 +350,19 @@ public:
     bool m_showBed{true}, m_showMark{true}, m_showColor{true}, m_bLoaded{true};
 
 protected:	
+    PreviewLodMode m_preview_lod_mode{PreviewLodMode::None};
+    bool remove_moire_enabled() const { return m_preview_lod_mode == PreviewLodMode::RemoveMoire; }
+    bool use_original_preview_rendering() const;
+    // Keep the legend blend independent of the final brightness of all active toolpaths.
+    static constexpr float preview_dimming = 0.05f;
+    static constexpr float step_highlight_strength = 0.16f; // Peak reflection along the printed bead.
+    static constexpr float step_history_highlight_strength = 0.085f; // Subtle reflection for gray printed history.
+    static constexpr std::array<float, 2> preview_shading{0.78f, preview_dimming};
+    static constexpr std::array<float, 2> default_shading{};
+
+    static void set_color_band_camera_uniforms(GLShaderProgram& shader, const Matrix3d& normal_matrix,
+                                               const Transform3d& view_model_matrix, const Vec3d& camera_forward);
+
     //BBS
     ConflictResultOpt m_conflict_result;
     ToolpathOutsideResultOpt m_toolpath_outside_result;
@@ -375,6 +373,10 @@ protected:
     float m_scale = 1.0;
     //BBS: save m_gcode_result as well
     const GCodeProcessorResult* m_gcode_result{ nullptr };
+    std::vector<ColorBandLOD::ObjectBounds> m_color_band_object_bounds;
+    IroningPlanes m_ironing_planes;
+    std::vector<bool> m_mixed_model_paths; // Indexed by G-code move ID; shared by both renderers.
+    int color_band_object_id(size_t move_id) const;
     //BBS: add only gcode mode
     bool m_only_gcode_in_preview {false};
     std::vector<size_t> m_ssid_to_moveid_map;
@@ -398,6 +400,7 @@ protected:
     ImTextureID m_fold_icon_svg_texture{nullptr};
     unsigned    m_fold_icon_svg_size{0};
     float m_contentWidth {-1.0f};
+    float m_color_table_height {0.0f};
 
     std::array<unsigned int, 2> m_layers_z_range;
     std::vector<ExtrusionRole> m_roles;
@@ -414,6 +417,7 @@ protected:
     IMSlider* m_layers_slider{nullptr};
     bool   m_moves_slider_keep_min{false};
     bool   m_moves_slider_position_valid{false};
+    SequentialView::Endpoints m_moves_slider_values_range;
     Shells m_shells;
     /*BBS GUI refactor, store displayed items in color scheme combobox */
     std::vector<EViewType> view_type_items;
@@ -476,6 +480,7 @@ public:
     void set_shell_transparency(float alpha = 0.15f);
 
     virtual void reset();
+    void reset_project_preview();
 	void release_gcode_file_mapping();
     //BBS: always load shell at preview
     void reset_shell();
@@ -537,7 +542,7 @@ public:
     IMSlider *get_layers_slider();
     IMSlider *get_cliper_slider();
     void enable_moves_slider(bool enable) const;
-    virtual void update_moves_slider(bool set_to_max = false);
+    virtual void update_moves_slider(bool set_to_max = false) = 0;
     void update_layers_slider_mode();
     virtual void update_marker_curr_move();
 
@@ -585,6 +590,11 @@ public:
 
     void set_fold(bool fold);
 
+    const std::vector<std::string>& flush_receiver_diagnostics() const
+    {
+        static const std::vector<std::string> empty;
+        return m_gcode_result != nullptr ? m_gcode_result->flush_receiver_diagnostics : empty;
+    }
 	const ConflictResultOpt& get_conflict_result() const { return m_conflict_result; };
     const ToolpathOutsideResultOpt& get_toolpath_outside_result() const { return m_toolpath_outside_result;} ;
 
@@ -594,6 +604,7 @@ public:
     virtual void set_extrusion_role_visibility_flags(uint32_t flags) = 0;*/
 
 	static const std::vector<ColorRGBA> Extrusion_Role_Colors;
+    static const std::vector<ColorRGBA> Flush_Purpose_Colors;
     static const std::vector<ColorRGBA> Options_Colors;
     static const std::vector<ColorRGBA> Travel_Colors;
     static const std::vector<ColorRGBA> Range_Colors;
@@ -609,12 +620,17 @@ protected:
     //BBS: always load shell at preview
     //void load_shells(const Print& print);
 
-    virtual void on_visibility_changed();    
-
+    virtual void on_visibility_changed();
+    virtual void on_feedrate_travel_toggled();
+    // The caller must hold gcode_result.result_mutex while reading the moves.
+    void refresh_ranges_locked(const GCodeProcessorResult& gcode_result);
 
     // Creality:for appearance shortage
     void update_custom_interest_regions() const;
     virtual void render_toolpaths() = 0;
+
+    // Shared by both renderers, independently of lite mode and vertex compression.
+    bool show_gcode_surface() const;
 	void render_shells(int canvas_width, int canvas_height);
 
     //BBS: GUI refactor: add canvas size
@@ -627,6 +643,17 @@ protected:
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
     bool is_visible(ExtrusionRole role) const {
         return role < erCount && (m_extrusions.role_visibility_flags & (1 << role)) != 0;
+    }
+
+    uint32_t color_band_lod_roles() const {
+        if (!remove_moire_enabled())
+            return 0;
+        uint32_t visible = 0;
+        for (ExtrusionRole role : m_roles)
+            if (role < erCount && is_extrusion_role_visible(role) &&
+                !(m_is_lite_mode && role_been_filtered_in_lite_mode(role)))
+                visible |= uint32_t{1} << role;
+        return feature_type_wall_lod_mask(visible);
     }
     
     ColorRGBA option_color(EMoveType move_type) const;

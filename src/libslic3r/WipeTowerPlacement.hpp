@@ -6,6 +6,12 @@
 #include <functional>
 
 namespace Slic3r {
+struct WipeTowerPreviewInput;
+namespace MultiDiameter {
+// Optional extra clearance for a new default position. Never a bed constraint.
+Polygon mixed_tower_placement_hull(const WipeTowerPreviewInput &snapshot);
+}
+
 // All coordinates are scaled and relative to one plate. The local footprint
 // includes rotation, reinforcement and brim; obstacles are convex hulls.
 std::optional<Point> nearest_wipe_tower_position(const Polygon& footprint, const Polygon& bed,

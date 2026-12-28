@@ -434,6 +434,7 @@ void fill_config(PConf& pcfg, const ArrangeParams &params) {
     // The accuracy of optimization.
     // Goes from 0.0 to 1.0 and scales performance as well
     pcfg.accuracy = params.accuracy;
+    pcfg.allow_bed_edge_contacts = !params.is_seq_print;
 
     // Allow parallel execution.
     pcfg.parallel = params.parallel;
@@ -799,8 +800,12 @@ protected:
         for (int i = 0; i < m_items.size(); i++) {
             Item& p = m_items[i];
             if (p.is_virt_object) continue;
-            extruder_ids.insert(p.extrude_ids.begin(),p.extrude_ids.end());
+            for (const int physical_id_1based : p.extrude_ids)
+                if (physical_id_1based > 0)
+                    extruder_ids.insert(physical_id_1based);
             const auto& group_extruders = p.arrange_group_extrude_ids.empty() ? p.extrude_ids : p.arrange_group_extrude_ids;
+            // ID 0 is an explicit unknown-group sentinel. Keep it for material
+            // grouping, but never count it as a physical tool.
             arrange_group_extruder_ids.insert(group_extruders.begin(), group_extruders.end());
         }
 
@@ -810,7 +815,10 @@ protected:
             bool first_object = arrange_group_extruder_ids.empty();
             // the two objects (previously packed items and the current item) are considered having same color if either one's colors are a subset of the other
             const auto& item_group_extruders = item.arrange_group_extrude_ids.empty() ? item.extrude_ids : item.arrange_group_extrude_ids;
-            std::set<int> item_extruder_ids(item_group_extruders.begin(), item_group_extruders.end());
+            // Preserve the unresolved sentinel here as an unknown material
+            // group. This set is used only for identity/subset comparisons.
+            std::set<int> item_extruder_ids(item_group_extruders.begin(),
+                                            item_group_extruders.end());
             bool same_color_with_previous_items = std::includes(item_extruder_ids.begin(), item_extruder_ids.end(), arrange_group_extruder_ids.begin(), arrange_group_extruder_ids.end())
                 || std::includes(arrange_group_extruder_ids.begin(), arrange_group_extruder_ids.end(), item_extruder_ids.begin(), item_extruder_ids.end());
             if (!(first_object || same_color_with_previous_items)) score += LARGE_COST_TO_REJECT * 1.3;
@@ -818,7 +826,9 @@ protected:
         // for layered printing, we want extruder change as few as possible
         // this has very weak effect, CAN NOT use a large weight
         int last_extruder_cnt = extruder_ids.size();
-        extruder_ids.insert(item.extrude_ids.begin(), item.extrude_ids.end());
+        for (const int physical_id_1based : item.extrude_ids)
+            if (physical_id_1based > 0)
+                extruder_ids.insert(physical_id_1based);
         int new_extruder_cnt= extruder_ids.size();
         if (!params.is_seq_print) {
             score += 1 * (new_extruder_cnt-last_extruder_cnt);

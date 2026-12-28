@@ -5,7 +5,11 @@
 #include "GUI_App.hpp"
 #include "I18N.hpp"
 #include "Widgets/Button.hpp"
-#include "Widgets/StateColor.hpp"
+#include "Widgets/DialogRaster.hpp"
+#include "Widgets/Label.hpp"
+#include "Widgets/PopupListStyle.hpp"
+#include "Widgets/ScrolledWindow.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/ColorSpaceConvert.hpp"
@@ -13,25 +17,19 @@
 #include <boost/filesystem.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <nlohmann/json.hpp>
-#include <wx/bmpbuttn.h>
 #include <wx/colordlg.h>
-#include <wx/dcmemory.h>
+#include <wx/dcbuffer.h>
 #include <wx/display.h>
 #include <wx/image.h>
-#include <wx/scrolwin.h>
 #include <wx/panel.h>
-#include <wx/settings.h>
 #include <wx/sizer.h>
 #include <wx/statbmp.h>
-#include <wx/statline.h>
 #include <wx/stattext.h>
 #include <wx/utils.h>
 
 #include <algorithm>
-#include <climits>
 #include <cmath>
 #include <sstream>
-#include <unordered_map>
 
 namespace Slic3r { namespace GUI {
 
@@ -144,6 +142,9 @@ namespace {
 
 constexpr int GRID_COLUMNS = 10;
 constexpr int MAX_VISIBLE_ROWS = 4;
+constexpr int CELL_SIZE = 30;
+constexpr int SWATCH_SIZE = 24;
+constexpr int PREVIEW_SIZE = 54;
 
 struct HsvColor { double hue; double saturation; double value; };
 
@@ -180,6 +181,34 @@ wxColour interpolate(const wxColour& from, const wxColour& to, double position)
                     channel(from.Blue(), to.Blue()), channel(from.Alpha(), to.Alpha()));
 }
 
+// FromDIP returns window coordinates. Only the backing raster needs additional
+// pixels on Retina, where the control layout is already expressed in points.
+wxBitmap make_swatch(const wxWindow& window, const FilamentColorAppearance::Appearance& appearance, int size, int grow = 0)
+{
+    const double scale = window.GetContentScaleFactor();
+    const int side = wxRound((window.FromDIP(size) + 2 * grow) * scale);
+    const int tile = std::max(1, wxRound(window.FromDIP(5) * scale));
+    const double radius = window.FromDIP(size == PREVIEW_SIZE ? 6 : 4) * scale;
+    const double stroke = window.FromDIP(1) * scale;
+    const wxColour rim = wxGetApp().dark_mode() ? *wxWHITE : *wxBLACK;
+    wxImage image(side, side);
+    image.InitAlpha();
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            const double dx = std::min(x, side - 1 - x) + 0.5;
+            const double dy = std::min(y, side - 1 - y) + 0.5;
+            const double outer = rounded_rect_coverage(dx, dy, radius);
+            const double inner = rounded_rect_coverage(dx, dy, radius, stroke);
+            auto color = FilamentColorAppearance::pixel(appearance, x, y, side, tile);
+            // A fine rim keeps near-black and white swatches visible on both themes.
+            color = interpolate(color, rim, 0.16 * (1.0 - inner));
+            image.SetRGB(x, y, color.Red(), color.Green(), color.Blue());
+            image.SetAlpha(x, y, wxRound(255 * outer));
+        }
+    }
+    return wxBitmap(image, 32, scale);
+}
+
 } // namespace
 
 OfficialFilamentColorDialog::OfficialFilamentColorDialog(wxWindow* parent,
@@ -188,9 +217,8 @@ OfficialFilamentColorDialog::OfficialFilamentColorDialog(wxWindow* parent,
                                                          const wxString& filament_name,
                                                          const std::vector<wxColour>& current_colors,
                                                          bool current_is_gradient)
-    : DPIDialog(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxBORDER_SIMPLE),
+    : DPIDialog(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE | wxCLIP_CHILDREN),
       m_selected_color(current_color),
-      m_is_dark(wxGetApp().dark_mode()),
       m_outside_click_timer(this)
 {
     load_entries(filament_id);
@@ -234,8 +262,7 @@ OfficialFilamentColorDialog::OfficialFilamentColorDialog(wxWindow* parent,
         }
     }, m_outside_click_timer.GetId());
     m_outside_click_timer.Start(20);
-    Fit();
-    SetMinSize(GetSize());
+    fit_popup();
 
     // Keep the popup attached to the left edge of the clicked filament item.
     // FilamentItem lives in the process-parameter sidebar, so this also keeps
@@ -256,30 +283,64 @@ OfficialFilamentColorDialog::OfficialFilamentColorDialog(wxWindow* parent,
     }
 }
 
-void OfficialFilamentColorDialog::on_dpi_changed(const wxRect& suggested_rect)
+void OfficialFilamentColorDialog::fit_popup()
 {
-    const ColorEntry* selected = m_selected_index >= 0 &&
-        static_cast<size_t>(m_selected_index) < m_entries.size()
-        ? &m_entries[m_selected_index]
-        : nullptr;
-    update_preview(selected, selected == nullptr ? m_selected_color : wxNullColour);
-    refresh_buttons();
+    m_preview->SetMinSize(FromDIP(wxSize(PREVIEW_SIZE, PREVIEW_SIZE)));
+    auto colors = GetSelectedColours();
+    if (colors.empty())
+        colors.push_back(*wxBLACK);
+    m_preview->SetBitmap(make_swatch(*this, {std::move(colors), IsSelectedGradient()}, PREVIEW_SIZE));
+
     SetMinSize(wxDefaultSize);
-    Layout();
     Fit();
+    Layout();
     SetMinSize(GetSize());
+#ifndef __WXMSW__
+    PopupListStyle::Shape(*this, FromDIP(PopupListStyle::frame_radius));
+#endif
+}
+
+void OfficialFilamentColorDialog::on_dpi_changed(const wxRect&)
+{
+    if (!m_preview)
+        return;
+    for (auto* button : m_buttons) {
+        button->SetMinSize(FromDIP(wxSize(CELL_SIZE, CELL_SIZE)));
+        button->Refresh(false);
+    }
+    fit_popup();
 }
 
 bool OfficialFilamentColorDialog::load_entries(const std::string& filament_id)
 {
     try {
-        std::lock_guard<std::mutex> lock(OfficialMaterialColors::cache_mutex());
-        boost::nowide::ifstream stream(OfficialMaterialColors::cache_path().string());
-        if (!stream) return false;
         nlohmann::json cache;
-        stream >> cache;
-        OfficialMaterialColors::validate_cache(cache);
-        if (!cache.at("data").is_array()) return false;
+        {
+            std::lock_guard<std::mutex> lock(OfficialMaterialColors::cache_mutex());
+            boost::nowide::ifstream stream(OfficialMaterialColors::cache_path().string());
+            if (stream) {
+                stream >> cache;
+                OfficialMaterialColors::validate_cache(cache);
+            }
+        }
+        bool has_material = false;
+        if (cache.contains("data")) {
+            for (const auto& item : cache["data"])
+                has_material = has_material || OfficialMaterialColors::text(item, "id") == filament_id;
+        }
+        if (!has_material) {
+            // A same-version offline cache may predate this material series.
+            // Use bundled rows for the missing series without replacing online data.
+            const auto bundled = boost::filesystem::path(resources_dir()) / "profiles" /
+                "Creality" / "filament" / "filaments_color.json";
+            boost::nowide::ifstream stream(bundled.string());
+            if (!stream) return false;
+            stream >> cache;
+            OfficialMaterialColors::validate_cache(cache);
+        }
+        // Display and selection share these resolved colors, so clicking a swatch
+        // stores the revised product color while recipe search retains measured spectra.
+        cache = BaseColorSpectraCache::resolve_official_colors(cache);
         const std::string language = wxGetApp().app_config ? wxGetApp().app_config->get("language") : "en";
         for (const auto& item : cache["data"]) {
             if (OfficialMaterialColors::text(item, "id") != filament_id) continue;
@@ -300,101 +361,61 @@ bool OfficialFilamentColorDialog::load_entries(const std::string& filament_id)
     }
     return !m_entries.empty();
 }
-wxBitmap OfficialFilamentColorDialog::make_swatch(const wxColour& color, const wxSize& size, bool selected) const
-{
-    ColorEntry entry;
-    entry.colors.push_back(color);
-    return make_swatch(entry, size, selected);
-}
 
-wxBitmap OfficialFilamentColorDialog::make_swatch(const ColorEntry& entry, const wxSize& size, bool selected) const
+void OfficialFilamentColorDialog::paint_swatch(wxWindow& button, size_t index)
 {
-    wxBitmap bitmap(size);
-    wxMemoryDC dc(bitmap);
-    const wxColour dialog_background = m_is_dark ? wxColour("#303030") : *wxWHITE;
-    dc.SetBackground(wxBrush(dialog_background));
+    wxAutoBufferedPaintDC dc(&button);
+    dc.SetBackground(wxBrush(DialogStyle::Surface()));
     dc.Clear();
-    dc.SetPen(*wxTRANSPARENT_PEN);
-    const int inset = FromDIP(3);
-    const wxRect rect(inset, inset, size.GetWidth() - inset * 2, size.GetHeight() - inset * 2);
+    const wxRect cell = button.GetClientRect();
+    const bool selected = static_cast<int>(index) == m_selected_index;
+    const bool hovered = static_cast<int>(index) == m_hovered_index;
+    if (selected || (button.HasFocus() && !hovered)) {
+        DialogStyle::ActionFace ring;
+        const wxColour border = selected ? wxColour("#1FCA63") : DialogStyle::Text();
+        dc.DrawBitmap(ring.bitmap(cell.GetSize(), dc.GetContentScaleFactor(), FromDIP(6),
+                                  FromDIP(selected ? 2 : 1), DialogStyle::Surface(), border), 0, 0, true);
+    }
 
-    // wxMemoryDC does not consistently alpha-blend brushes on all platforms.
-    // Composite onto a checkerboard ourselves; stored RGBA values stay untouched.
-    const int checker_size = std::max(1, FromDIP(5));
-    for (int x = 0; x < rect.width; ++x) {
-        wxColour color = entry.colors.empty() ? *wxBLACK : entry.colors.front();
-        if (entry.colors.size() > 1) {
-            if (entry.gradient) {
-                const int segments = static_cast<int>(entry.colors.size()) - 1;
-                const double scaled = rect.width > 1 ? double(x) * segments / (rect.width - 1) : 0.0;
-                const int segment = std::min(static_cast<int>(scaled), segments - 1);
-                color = interpolate(entry.colors[segment], entry.colors[segment + 1], scaled - segment);
-            } else {
-                const size_t index = std::min(size_t(x) * entry.colors.size() / rect.width, entry.colors.size() - 1);
-                color = entry.colors[index];
-            }
-        }
-        for (int y = 0; y < rect.height; ++y) {
-            const bool alternate = ((x / checker_size + y / checker_size) % 2) != 0;
-            const int background = m_is_dark ? (alternate ? 100 : 65) : (alternate ? 220 : 255);
-            const int alpha = color.Alpha();
-            const auto blend = [alpha, background](int channel) {
-                return static_cast<unsigned char>((channel * alpha + background * (255 - alpha) + 127) / 255);
-            };
-            dc.SetPen(wxPen(wxColour(blend(color.Red()), blend(color.Green()), blend(color.Blue()))));
-            dc.DrawPoint(rect.x + x, rect.y + y);
-        }
-    }
-    // A subtle inner border makes white visible in both the preview and palette.
-    // The outer selection indicator is drawn separately below.
-    const bool has_light_color = std::any_of(entry.colors.begin(), entry.colors.end(), [](const wxColour& color) {
-        return color.Red() >= 224 && color.Green() >= 224 && color.Blue() >= 224;
-    });
-    if (!m_is_dark && has_light_color) {
-        dc.SetBrush(*wxTRANSPARENT_BRUSH);
-        dc.SetPen(wxPen(wxColour("#AEB4BA"), 1));
-        dc.DrawRectangle(rect);
-    }
-    if (selected) {
-        dc.SetBrush(*wxTRANSPARENT_BRUSH);
-        dc.SetPen(wxPen(wxColour("#1FCA63"), FromDIP(2)));
-        dc.DrawRectangle(1, 1, size.GetWidth() - 2, size.GetHeight() - 2);
-    }
-    dc.SelectObject(wxNullBitmap);
-    // The bitmap dimensions above are physical pixels returned by FromDIP().
-    // Preserve their logical DIP size so wxStaticBitmap does not scale the
-    // preview a second time on high-DPI displays.
-    bitmap.SetScaleFactor(GetDPIScaleFactor());
-    return bitmap;
+    // Keep the grid and the hit target fixed. Rasterize at the larger size
+    // instead of stretching the normal bitmap, including for gradients.
+    auto& entry = m_entries[index];
+    auto& swatch = hovered ? entry.hover_swatch : entry.swatch;
+    const int grow = hovered ? button.FromDIP(1) : 0;
+    if (!swatch.IsOk() || swatch.GetLogicalWidth() != button.FromDIP(SWATCH_SIZE) + 2 * grow ||
+        swatch.GetScaleFactor() != button.GetContentScaleFactor())
+        swatch = make_swatch(button, {entry.colors, entry.gradient}, SWATCH_SIZE, grow);
+    dc.DrawBitmap(swatch, wxRect(swatch.GetLogicalSize()).CentreIn(cell).GetPosition(), true);
 }
 
 void OfficialFilamentColorDialog::create_ui(const wxString& filament_name)
 {
-    const wxColour background = m_is_dark ? wxColour("#303030") : *wxWHITE;
-    const wxColour primary_text = m_is_dark ? wxColour("#F2F2F2") : wxColour("#232323");
-    const wxColour secondary_text = m_is_dark ? wxColour("#D0D0D0") : wxColour("#232323");
-    const wxColour section_text = m_is_dark ? wxColour("#B7C0C4") : wxColour("#647077");
-    SetBackgroundColour(background);
+    InitPopupFrame();
+    const wxColour background = DialogStyle::Surface();
+#ifndef __WXMSW__
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
+    Bind(wxEVT_PAINT, [this](wxPaintEvent&) {
+        wxAutoBufferedPaintDC dc(this);
+        PopupListStyle::PaintFrame(dc, *this, *this, FromDIP(PopupListStyle::frame_radius), GetBackgroundColour());
+    });
+#endif
     auto* main_sizer = new wxBoxSizer(wxVERTICAL);
 
     // Large preview and material information, matching the Creality material card.
     auto* preview_sizer = new wxBoxSizer(wxHORIZONTAL);
     const ColorEntry* selected = m_selected_index >= 0 ? &m_entries[m_selected_index] : nullptr;
-    m_preview = new wxStaticBitmap(this, wxID_ANY, selected
-        ? make_swatch(*selected, FromDIP(wxSize(60, 60)))
-        : make_swatch(m_selected_color.IsOk() ? m_selected_color : *wxBLACK, FromDIP(wxSize(60, 60))));
-    preview_sizer->Add(m_preview, 0, wxALIGN_CENTER_VERTICAL);
-    preview_sizer->AddSpacer(FromDIP(14));
+    m_preview = new wxStaticBitmap(this, wxID_ANY, wxNullBitmap);
+    preview_sizer->Add(m_preview, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP((CELL_SIZE - SWATCH_SIZE) / 2));
+    preview_sizer->AddSpacer(FromDIP(12));
 
     auto* labels = new wxBoxSizer(wxVERTICAL);
-    m_color_label = new wxStaticText(this, wxID_ANY, wxEmptyString);
-    wxFont bold = m_color_label->GetFont();
-    bold.SetWeight(wxFONTWEIGHT_BOLD);
-    bold.SetPointSize(std::max(bold.GetPointSize(), 13));
-    m_color_label->SetFont(bold);
-    m_color_label->SetForegroundColour(primary_text);
-    labels->Add(m_color_label, 0, wxEXPAND);
-    labels->AddSpacer(FromDIP(12));
+    const auto color_name = selected ? selected->name :
+        FilamentColorAppearance::format_hex(m_selected_color.IsOk() ? m_selected_color : *wxBLACK);
+    auto* color_label = new wxStaticText(this, wxID_ANY, color_name, wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+    color_label->SetFont(Label::Head_16);
+    color_label->SetForegroundColour(DialogStyle::Text());
+    labels->Add(color_label, 0, wxEXPAND);
+    labels->AddSpacer(FromDIP(6));
 
     wxString material_name = filament_name.BeforeFirst('@');
     material_name.Trim(true).Trim(false);
@@ -402,39 +423,56 @@ void OfficialFilamentColorDialog::create_ui(const wxString& filament_name)
         material_name = material_name.Mid(11);
     auto* filament_label = new wxStaticText(this, wxID_ANY, "Creality - " + material_name,
                                              wxDefaultPosition, FromDIP(wxSize(250, -1)), wxST_ELLIPSIZE_END);
-    wxFont material_font = filament_label->GetFont();
-    material_font.SetPointSize(std::max(material_font.GetPointSize(), 11));
-    filament_label->SetFont(material_font);
-    filament_label->SetForegroundColour(secondary_text);
+    filament_label->SetFont(Label::Body_13);
+    filament_label->SetForegroundColour(wxColour(wxGetApp().dark_mode() ? "#B2BAC6" : "#686D79"));
     labels->Add(filament_label, 0, wxEXPAND);
     preview_sizer->Add(labels, 1, wxALIGN_CENTER_VERTICAL);
     main_sizer->Add(preview_sizer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
-    main_sizer->AddSpacer(FromDIP(14));
+    main_sizer->AddSpacer(FromDIP(16));
 
+    auto* section = new wxBoxSizer(wxHORIZONTAL);
     auto* separator_text = new wxStaticText(this, wxID_ANY, _L("Official Filament"));
-    wxFont section_font = separator_text->GetFont();
-    section_font.SetPointSize(std::max(section_font.GetPointSize(), 11));
-    separator_text->SetFont(section_font);
-    separator_text->SetForegroundColour(section_text);
-    main_sizer->Add(separator_text, 0, wxLEFT | wxRIGHT, FromDIP(16));
-    main_sizer->AddSpacer(FromDIP(6));
+    separator_text->SetFont(Label::Head_13);
+    separator_text->SetForegroundColour(DialogStyle::Text());
+    section->Add(separator_text, 0, wxALIGN_CENTER_VERTICAL);
+    auto* line = new wxPanel(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(1, 1)));
+    line->SetBackgroundColour(DialogStyle::Divider());
+    section->Add(line, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(8));
+    main_sizer->Add(section, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(16));
+    main_sizer->AddSpacer(FromDIP(8));
 
+    int action_gap = FromDIP(16);
     if (!m_entries.empty()) {
         const int rows = static_cast<int>((m_entries.size() + GRID_COLUMNS - 1) / GRID_COLUMNS);
         const bool needs_scroll = rows > MAX_VISIBLE_ROWS;
-        wxScrolledWindow* scroll = needs_scroll
-            ? new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxNO_BORDER)
-            : nullptr;
+        auto* scroll = needs_scroll ? new SettingsScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                                                 wxVSCROLL | wxBORDER_NONE) : nullptr;
         wxWindow* palette = scroll ? static_cast<wxWindow*>(scroll)
                                    : static_cast<wxWindow*>(new wxPanel(this, wxID_ANY));
         palette->SetBackgroundColour(background);
         auto* grid = new wxGridSizer(rows, GRID_COLUMNS, FromDIP(5), FromDIP(5));
-        const wxSize button_size = FromDIP(wxSize(30, 30));
+        const wxSize button_size = FromDIP(wxSize(CELL_SIZE, CELL_SIZE));
         for (size_t index = 0; index < m_entries.size(); ++index) {
-            auto* button = new wxBitmapButton(palette, wxID_ANY,
-                make_swatch(m_entries[index], button_size, static_cast<int>(index) == m_selected_index),
-                wxDefaultPosition, button_size, wxBU_EXACTFIT | wxBORDER_NONE);
-            button->SetToolTip(m_entries[index].name);
+            auto* button = new Button(palette, wxEmptyString, wxEmptyString, wxBORDER_NONE);
+            button->SetMinSize(button_size);
+            button->SetBackgroundStyle(wxBG_STYLE_PAINT);
+            button->SetCursor(wxCursor(wxCURSOR_HAND));
+            const auto hover = [this, button, index](wxMouseEvent& event) {
+                if (event.Entering())
+                    m_hovered_index = static_cast<int>(index);
+                else if (m_hovered_index == static_cast<int>(index))
+                    m_hovered_index = -1;
+                button->Refresh(false);
+                event.Skip();
+            };
+            button->Bind(wxEVT_ENTER_WINDOW, hover);
+            button->Bind(wxEVT_LEAVE_WINDOW, hover);
+            button->SetName(m_entries[index].name);
+            button->Bind(wxEVT_PAINT, [this, button, index](wxPaintEvent&) { paint_swatch(*button, index); });
+            wxString tooltip = m_entries[index].name;
+            for (const auto& color : m_entries[index].colors)
+                tooltip += "\n" + FilamentColorAppearance::format_hex(color);
+            button->SetToolTip(tooltip);
             button->Bind(wxEVT_BUTTON, [this, index](wxCommandEvent&) { select_entry(index); });
             grid->Add(button, 0, wxALIGN_CENTER);
             m_buttons.push_back(button);
@@ -442,33 +480,33 @@ void OfficialFilamentColorDialog::create_ui(const wxString& filament_name)
         palette->SetSizer(grid);
         // Use actual control sizes: scaling a pre-summed DIP size causes rounding errors.
         const wxSize content_size = grid->CalcMin();
+        auto* palette_row = new wxBoxSizer(wxHORIZONTAL);
+        palette_row->Add(palette, 1, wxEXPAND);
         if (scroll) {
             const int gap = grid->GetVGap();
-            const int row_height = (content_size.y - (rows - 1) * gap) / rows;
-            const int scrollbar_width = std::max(FromDIP(18),
-                wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, scroll));
-            scroll->SetMinSize(wxSize(content_size.x + scrollbar_width + FromDIP(4),
-                MAX_VISIBLE_ROWS * row_height + (MAX_VISIBLE_ROWS - 1) * gap));
-            scroll->SetScrollRate(0, row_height + gap);
+            const int row_step = (content_size.y + gap) / rows;
+            // wxScrolledWindow counts only whole scroll units per page.
+            // Include the final gap or the wheel can overscroll by one row.
+            scroll->SetMinSize(wxSize(content_size.x, MAX_VISIBLE_ROWS * row_step));
+            scroll->SetScrollRate(0, row_step);
             scroll->SetVirtualSize(content_size);
+            action_gap -= gap;
+
+            auto* bar = new wxWindow(this, wxID_ANY);
+            bar->SetBackgroundColour(background);
+            bar->SetMinSize(wxSize(FromDIP(PopupListStyle::scrollbar_gap + PopupListStyle::scrollbar_width), -1));
+            palette_row->Add(bar, 0, wxEXPAND);
+            scroll->AttachScrollbar(bar, 1, true, SettingsScrolledWindow::ScrollBackground::Solid);
         } else {
             palette->SetMinSize(content_size);
         }
-        main_sizer->Add(palette, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(16));
+        main_sizer->Add(palette_row, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(16));
     }
 
-    main_sizer->AddSpacer(FromDIP(16));
+    main_sizer->AddSpacer(action_gap);
     auto* more = new Button(this, "+ " + _L("More Colors"));
-    more->SetMinSize(FromDIP(wxSize(120, 34)));
-    more->SetCornerRadius(FromDIP(5));
-    const wxColour button_normal = m_is_dark ? background : *wxWHITE;
-    const wxColour button_hover = m_is_dark ? wxColour("#3B3B3B") : wxColour("#F4F6F7");
-    const wxColour button_border = m_is_dark ? wxColour("#8B9297") : wxColour("#AEB8BE");
-    const wxColour button_text = m_is_dark ? wxColour("#D8D8D8") : wxColour("#464F54");
-    more->SetBackgroundColor(StateColor(std::pair<wxColour, int>(button_hover, StateColor::Hovered),
-                                        std::pair<wxColour, int>(button_normal, StateColor::Normal)));
-    more->SetBorderColor(StateColor(std::pair<wxColour, int>(button_border, StateColor::Normal)));
-    more->SetTextColor(StateColor(std::pair<wxColour, int>(button_text, StateColor::Normal)));
+    more->SetMinSize(FromDIP(wxSize(120, 30)));
+    DialogStyle::StyleAction(*more, true);
     more->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
         m_child_dialog_open = true;
         wxColourData data;
@@ -494,7 +532,6 @@ void OfficialFilamentColorDialog::create_ui(const wxString& filament_name)
     main_sizer->Add(more, 0, wxALIGN_CENTER_HORIZONTAL | wxBOTTOM, FromDIP(16));
 
     SetSizer(main_sizer);
-    update_preview(selected, m_selected_index < 0 ? m_selected_color : wxNullColour);
 }
 
 void OfficialFilamentColorDialog::select_entry(size_t index)
@@ -502,8 +539,6 @@ void OfficialFilamentColorDialog::select_entry(size_t index)
     if (index >= m_entries.size()) return;
     m_selected_index = static_cast<int>(index);
     m_selected_color = m_entries[index].colors.front();
-    update_preview(&m_entries[index]);
-    refresh_buttons();
     m_outside_click_timer.Stop();
     EndModal(wxID_OK);
 }
@@ -513,8 +548,6 @@ void OfficialFilamentColorDialog::select_custom_color(const wxColour& color)
     if (!color.IsOk()) return;
     m_selected_index = -1;
     m_selected_color = color;
-    update_preview(nullptr, color);
-    refresh_buttons();
     m_outside_click_timer.Stop();
     EndModal(wxID_OK);
 }
@@ -531,28 +564,4 @@ bool OfficialFilamentColorDialog::IsSelectedGradient() const
     return m_selected_index >= 0 && static_cast<size_t>(m_selected_index) < m_entries.size() &&
            m_entries[m_selected_index].gradient;
 }
-void OfficialFilamentColorDialog::update_preview(const ColorEntry* entry, const wxColour& custom_color)
-{
-    if (m_preview == nullptr) return;
-    if (entry != nullptr) {
-        m_preview->SetBitmap(make_swatch(*entry, FromDIP(wxSize(60, 60))));
-        m_color_label->SetLabel(entry->name);
-    } else {
-        const wxColour color = custom_color.IsOk() ? custom_color : *wxBLACK;
-        m_preview->SetBitmap(make_swatch(color, FromDIP(wxSize(60, 60))));
-        m_color_label->SetLabel(FilamentColorAppearance::format_hex(color));
-    }
-    Layout();
-}
-
-void OfficialFilamentColorDialog::refresh_buttons()
-{
-    const wxSize size = FromDIP(wxSize(30, 30));
-    for (size_t index = 0; index < m_buttons.size(); ++index) {
-        m_buttons[index]->SetMinSize(size);
-        m_buttons[index]->SetSize(size);
-        m_buttons[index]->SetBitmap(make_swatch(m_entries[index], size, static_cast<int>(index) == m_selected_index));
-    }
-}
-
 }} // namespace Slic3r::GUI

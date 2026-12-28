@@ -8,11 +8,11 @@
 #include "objparser.hpp"
 
 #include <string>
-#include <fstream>
 #include <map>
 
 #include <boost/log/trivial.hpp>
 #include <boost/filesystem.hpp>
+#include <boost/nowide/fstream.hpp>
 
 #ifdef _WIN32
 #define DIR_SEPARATOR '\\'
@@ -26,7 +26,7 @@
 
 namespace Slic3r {
 
-bool load_obj(const char *path, TriangleMesh *meshptr, ObjInfo& obj_info, std::string &message, ObjParser::MtlData *out_mtl)
+bool load_obj(const char *path, TriangleMesh *meshptr, ObjInfo& obj_info, std::string &message, ObjParser::MtlData *out_mtl, ObjSiblingGrantFn grant_fn)
 {
     if (meshptr == nullptr)
         return false;
@@ -90,10 +90,33 @@ bool load_obj(const char *path, TriangleMesh *meshptr, ObjInfo& obj_info, std::s
                 << ", _mtl_path=" << _mtl_path;
             if (boost::filesystem::exists(mtl_name_is_path ? mtl_abs_path : mtl_path)) {
                 BOOST_LOG_TRIVIAL(debug) << "load_obj: mtl file exists, attempting to parse: " << _mtl_path;
-                if (!ObjParser::mtlparse(_mtl_path, mtl_data)) {
-                    BOOST_LOG_TRIVIAL(error) << "load_obj:load_mtl: failed to parse " << _mtl_path;
-                    message = _L("load mtl in obj: failed to parse");
-                    return false;
+                // Sandboxed builds (Mac App Store) can read only the user-selected
+                // .obj; a sibling .mtl may exist yet be unreadable. Import the
+                // geometry without materials instead of failing the whole file.
+                // The OBJ/MTL paths are UTF-8. std::ifstream cannot open such
+                // narrow paths on Windows when a directory contains non-ASCII
+                // characters, which incorrectly makes a valid MTL look unreadable.
+                boost::nowide::ifstream mtl_probe(_mtl_path);
+                if (!mtl_probe.good() && grant_fn) {
+                    // Let the GUI ask the user to grant the folder that holds the
+                    // sibling .mtl (macOS sandbox powerbox), then retry the read once.
+                    const std::string sibling_dir = (mtl_name_is_path ? mtl_abs_path : mtl_path).parent_path().string();
+                    if (grant_fn(sibling_dir)) {
+                        mtl_probe.clear();
+                        mtl_probe.open(_mtl_path);
+                        if (mtl_probe.good())
+                            BOOST_LOG_TRIVIAL(info) << "load_obj: folder access granted by user, retrying mtl: " << _mtl_path;
+                    }
+                }
+                if (!mtl_probe.good()) {
+                    BOOST_LOG_TRIVIAL(warning) << "load_obj: mtl file is not readable (sandboxed access?), importing without materials: " << _mtl_path;
+                } else {
+                    mtl_probe.close();
+                    if (!ObjParser::mtlparse(_mtl_path, mtl_data)) {
+                        BOOST_LOG_TRIVIAL(error) << "load_obj:load_mtl: failed to parse " << _mtl_path;
+                        message = _L("load mtl in obj: failed to parse");
+                        return false;
+                    }
                 }
             }
             else {
@@ -234,11 +257,11 @@ bool load_obj(const char *path, TriangleMesh *meshptr, ObjInfo& obj_info, std::s
     return true;
 }
 
-bool load_obj(const char *path, Model *model, ObjInfo& obj_info, std::string &message, const char *object_name_in, ObjParser::MtlData *out_mtl)
+bool load_obj(const char *path, Model *model, ObjInfo& obj_info, std::string &message, const char *object_name_in, ObjParser::MtlData *out_mtl, ObjSiblingGrantFn grant_fn)
 {
     TriangleMesh mesh;
 
-    bool ret = load_obj(path, &mesh, obj_info, message, out_mtl);
+    bool ret = load_obj(path, &mesh, obj_info, message, out_mtl, grant_fn);
 
     if (ret) {
         std::string  object_name;

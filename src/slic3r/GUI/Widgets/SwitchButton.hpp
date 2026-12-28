@@ -8,6 +8,7 @@
 #include "Label.hpp"
 #include "Button.hpp"
 
+#include <functional>
 #include <vector>
 
 wxDECLARE_EVENT(wxCUSTOMEVT_SWITCH_POS, wxCommandEvent);
@@ -29,9 +30,18 @@ public:
 
 	void SetThumbColor(StateColor const &color);
 
+    bool SetBackgroundColour(const wxColour& colour) override;
+
 	void SetValue(bool value) override;
 
-	void Rescale();
+    void SetCustomPainter(std::function<void(wxDC&)> painter);
+	virtual void Rescale();
+
+protected:
+    wxSize DoGetBestSize() const override;
+#ifdef __WXMSW__
+    bool MSWOnDraw(WXDRAWITEMSTRUCT* item) override;
+#endif
 
 private:
 	void update();
@@ -39,6 +49,7 @@ private:
 private:
 	ScalableBitmap m_on;
 	ScalableBitmap m_off;
+    std::function<void(wxDC&)> m_custom_painter;
 
 	wxString labels[2];
     StateColor   text_color;

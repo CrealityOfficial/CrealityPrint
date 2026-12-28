@@ -1,4 +1,8 @@
+#include "GLCompatState.hpp"
+#include "Widgets/DialogRaster.hpp"
+#include "imgui/control_feedback.h"
 #include "ImGuiWrapper.hpp"
+#include "ImGuiFontSources.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -186,7 +190,7 @@ const ImVec4 ImGuiWrapper::COL_WINDOW_BG         = { 1.000f, 1.000f, 1.000f, 1.0
 const ImVec4 ImGuiWrapper::COL_WINDOW_BG_DARK    = { 75 / 255.f, 75 / 255.f, 77 / 255.f, 1.f };
 //const ImVec4 ImGuiWrapper::COL_WINDOW_BG_DARK    = {0.294f, 0.294f, 0.302f, 1.f};
 const ImVec4 ImGuiWrapper::COL_ORCA              = to_ImVec4(ColorRGBA::ORCA());
-const ImVec4 ImGuiWrapper::COL_CREALITY          = ImVec4{0.090f, 0.80f, 0.373, 1.0f};
+const ImVec4 ImGuiWrapper::COL_CREALITY          = ImVec4{31.f / 255.f, 202.f / 255.f, 99.f / 255.f, 1.f};
 
 int ImGuiWrapper::TOOLBAR_WINDOW_FLAGS = ImGuiWindowFlags_AlwaysAutoResize
                                  | ImGuiWindowFlags_NoMove
@@ -456,16 +460,27 @@ void ImGuiWrapper::set_display_size(float w, float h)
     io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
 }
 
-void ImGuiWrapper::set_scaling(float font_size, float scale_style, float scale_both)
+void ImGuiWrapper::set_scaling(float font_size, float scale_style, float scale_both, float tool_popup_scale)
 {
     font_size *= scale_both;
     scale_style *= scale_both;
 
-    if (m_font_size == font_size && m_style_scaling == scale_style) {
+    const float tool_popup_font_size = ImGui::ToolPopupFontPixelSize(tool_popup_scale);
+    if (m_font_size == font_size && m_style_scaling == scale_style &&
+        m_tool_popup_font_size == tool_popup_font_size) {
         return;
     }
 
+    // Mouse or keyboard input can start a frame before the canvas redraws.
+    // Finish that frame before rescaling the style and rebuilding the font atlas.
+    if (m_new_frame_open) {
+        ImGui::EndFrame();
+        m_new_frame_open = false;
+        m_glass_windows.clear();
+    }
+
     m_font_size = font_size;
+    m_tool_popup_font_size = tool_popup_font_size;
 
     ImGui::GetStyle().ScaleAllSizes(scale_style / m_style_scaling);
     m_style_scaling = scale_style;
@@ -485,9 +500,14 @@ bool ImGuiWrapper::update_mouse_data(wxMouseEvent& evt)
     io.MouseDown[0] = evt.LeftIsDown();
     io.MouseDown[1] = evt.RightIsDown();
     io.MouseDown[2] = evt.MiddleIsDown();
-    float wheel_delta = static_cast<float>(evt.GetWheelDelta());
-    if (wheel_delta != 0.0f) {
-        io.MouseWheel = evt.GetWheelRotation() > 0 ? 1.f : -1.f;
+    const int wheel_rotation = evt.GetWheelRotation();
+    const int wheel_delta = evt.GetWheelDelta();
+    if (wheel_rotation != 0 && wheel_delta != 0) {
+        const float wheel = static_cast<float>(wheel_rotation) / wheel_delta;
+        if (evt.GetWheelAxis() == wxMOUSE_WHEEL_HORIZONTAL)
+            io.MouseWheelH -= wheel;
+        else
+            io.MouseWheel += wheel;
     }
     unsigned buttons = (evt.LeftIsDown() ? 1 : 0) | (evt.RightIsDown() ? 2 : 0) | (evt.MiddleIsDown() ? 4 : 0);
     m_mouse_buttons = buttons;
@@ -570,8 +590,28 @@ void ImGuiWrapper::new_frame()
     m_new_frame_open = true;
 }
 
+bool ImGuiWrapper::prepare_glass_window(const char* name)
+{
+    if (!wxGetApp().get_shader("prepare_glass")) return false;
+    ImGui::SetNextWindowBgAlpha(0.0f);
+    m_glass_windows.push_back({ImHashStr(name), ImVec4()});
+    return true;
+}
+
+bool ImGuiWrapper::begin_glass_child(const char* name, const ImVec2& size, bool border, ImGuiWindowFlags flags, const ImVec4& tint)
+{
+    const bool glass = wxGetApp().get_shader("prepare_glass") != nullptr;
+    if (glass)
+        ImGui::SetNextWindowBgAlpha(0.0f);
+    const bool visible = ImGui::BeginChild(name, size, border, flags);
+    if (glass && visible)
+        m_glass_windows.push_back({ImGui::GetCurrentWindow()->ID, tint});
+    return visible;
+}
+
 void ImGuiWrapper::render()
 {
+    m_glass_windows.clear();
     ImGui::Render();
     render_draw_data(ImGui::GetDrawData());
     m_new_frame_open = false;
@@ -656,7 +696,7 @@ void ImGuiWrapper::set_next_window_size(float x, float y, ImGuiCond cond)
 }
 
 /* BBL style widgets */
-bool ImGuiWrapper::bbl_combo_with_filter(const char* label, const std::string& preview_value, const std::vector<std::string>& all_items, std::vector<int>* filtered_items_idx, bool* is_filtered, float item_height)
+bool ImGuiWrapper::bbl_combo_with_filter(const char* label, const std::string& preview_value, const std::vector<std::string>& all_items, std::vector<int>* filtered_items_idx, bool* is_filtered, float item_height, float popup_width)
 {
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
@@ -683,7 +723,9 @@ bool ImGuiWrapper::bbl_combo_with_filter(const char* label, const std::string& p
     g.Style.ButtonTextAlign.x = 0;
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { sz, style.FramePadding.y});
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered));
-    if (button(preview_value + label, ImGui::CalcItemWidth(), 0))
+    // The preview text is already UTF-8, as required by ImGui.
+    const std::string button_label = preview_value + label;
+    if (ImGui::Button(button_label.c_str(), ImVec2(ImGui::CalcItemWidth(), 0.0f)))
     {
         ImGui::OpenPopup(label);
         is_new_open = true;
@@ -696,20 +738,36 @@ bool ImGuiWrapper::bbl_combo_with_filter(const char* label, const std::string& p
     if (is_new_open)
         memset(pattern_buffer, 0, IM_ARRAYSIZE(pattern_buffer));
 
+    const float combo_scale = ImGui::GetComboListScale(style);
+    const bool tool_combo = combo_scale > 0.0f;
+    const float gap = tool_combo ? 8.0f * combo_scale : 4.0f * m_style_scaling;
     float item_rect_width = ImGui::GetItemRectSize().x;
     float item_rect_height = item_height ? item_height : ImGui::GetItemRectSize().y;
-    ImGui::SetNextWindowPos({ CursorPos.x, ImGui::GetItemRectMax().y + 4 * m_style_scaling });
+    ImVec2 popup_pos(CursorPos.x, ImGui::GetItemRectMax().y + gap);
+    if (popup_width > item_rect_width)
+    {
+        const ImRect extent = ImGui::GetWindowAllowedExtentRect(window);
+        item_rect_width = ImClamp(popup_width, 1.0f, ImMax(1.0f, extent.GetWidth()));
+        popup_pos.x = ImClamp(popup_pos.x, extent.Min.x, ImMax(extent.Min.x, extent.Max.x - item_rect_width));
+    }
+    ImGui::SetNextWindowPos(popup_pos);
     ImGui::SetNextWindowSize({ item_rect_width, 0 });
-    if (ImGui::BeginPopup(label))
+    if (begin_combo_list_popup(label))
     {
         ImGuiWindow* popup_window = ImGui::GetCurrentWindow();
+        if (tool_combo)
+        {
+            item_rect_width = ImGui::GetContentRegionAvail().x;
+            item_rect_height = ImMax(item_rect_height, 32.0f * combo_scale);
+        }
 
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
 
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * m_style_scaling, item_rect_height - g.FontSize) * 0.5f);
         wchar_t ICON_SEARCH = *pattern_buffer != '\0' ? ImGui::TextSearchCloseIcon : ImGui::TextSearchIcon;
         const ImVec2 label_size = ImGui::CalcTextSize(into_u8(ICON_SEARCH).c_str(), nullptr, true);
-        const ImVec2 search_icon_pos(ImGui::GetItemRectMax().x - label_size.x, popup_window->DC.CursorPos.y + style.FramePadding.y);
+        const ImVec2 search_icon_pos(tool_combo ? popup_window->DC.CursorPos.x + item_rect_width - label_size.x - gap * 0.5f
+            : ImGui::GetItemRectMax().x - label_size.x, popup_window->DC.CursorPos.y + style.FramePadding.y);
         ImGui::RenderText(search_icon_pos, into_u8(ICON_SEARCH).c_str());
 
         auto temp = popup_window->DC.CursorPos;
@@ -758,7 +816,18 @@ bool ImGuiWrapper::bbl_combo_with_filter(const char* label, const std::string& p
 
         popup_window->DC.CursorPos.y -= 1 * m_style_scaling;
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(1.0f, 1.0f) * m_style_scaling);
-        if (ImGui::BeginListBox("##bbl_combo_with_filter_listBox", { item_rect_width, item_rect_height * 7.75f})) {
+        if (tool_combo)
+        {
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 12.0f * combo_scale);
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+        }
+        const bool list_open = ImGui::BeginListBox("##bbl_combo_with_filter_listBox", { item_rect_width, item_rect_height * 7.75f});
+        if (tool_combo)
+        {
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar();
+        }
+        if (list_open) {
             ImGui::PopStyleVar(2);
             return true;
         }
@@ -913,7 +982,20 @@ void ImGuiWrapper::set_draggable_window_pos(float x, float y, int flag, float pi
     m_pivot_y = pivot_y;
 }
 
-bool ImGuiWrapper::begin_with_drag(const std::string& name, int flags)
+void ImGuiWrapper::clamp_draggable_window_on_release(float min_x, float min_y)
+{
+    // Keep dragging unconstrained. Resolve an overlap only after the left
+    // mouse button is released so the user may freely cross protected areas.
+    if (!m_is_drag_initialized || ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        return;
+
+    if (m_window_pos.x < min_x)
+        m_window_pos.x = min_x;
+    if (m_window_pos.y < min_y)
+        m_window_pos.y = min_y;
+}
+
+bool ImGuiWrapper::begin_with_drag(const std::string& name, int flags, float drag_region_height)
 {
     set_next_window_pos(m_window_pos.x, m_window_pos.y, m_flag, m_pivot_x, m_pivot_y);
     bool result = ImGui::Begin(name.c_str(), nullptr, (ImGuiWindowFlags)flags);;
@@ -926,11 +1008,20 @@ bool ImGuiWrapper::begin_with_drag(const std::string& name, int flags)
             m_window_pos.y += (new_pos.y - m_last_drag_pos.y);
             m_last_drag_pos = new_pos;
         }
-        if (ImGui::IsWindowHovered()) 
+        // Windows without a native title bar draw their own header. Hovering
+        // that header reports the child window, so allow child windows to
+        // start the drag and use the custom header height.
+        const ImGuiHoveredFlags hover_flags = drag_region_height > 0.f ?
+            ImGuiHoveredFlags_ChildWindows : ImGuiHoveredFlags_None;
+        if (ImGui::IsWindowHovered(hover_flags))
         {
-            if (!m_is_dragging) {
+            // Crossing this header during a scene drag must not pick up the window.
+            if (!m_is_dragging && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 m_last_drag_pos = ImGui::GetMousePos();
-                if (m_last_drag_pos.y - m_window_pos.y < 30)
+                const float window_top = ImGui::GetWindowPos().y;
+                const float drag_limit = drag_region_height > 0.f ?
+                    drag_region_height : 30.f;
+                if (m_last_drag_pos.y - window_top < drag_limit)
                     m_is_dragging   = true;
             }
         }
@@ -942,9 +1033,9 @@ bool ImGuiWrapper::begin_with_drag(const std::string& name, int flags)
     return result;
 }
 
-bool ImGuiWrapper::begin_with_drag(const wxString& name, int flags) 
+bool ImGuiWrapper::begin_with_drag(const wxString& name, int flags, float drag_region_height)
 { 
-    return begin_with_drag(into_u8(name), flags); 
+    return begin_with_drag(into_u8(name), flags, drag_region_height);
 }
 
 bool ImGuiWrapper::begin(const std::string &name, int flags)
@@ -1053,40 +1144,25 @@ bool ImGuiWrapper::input_vec3(const std::string &label, const Vec3d &value, floa
 
 bool ImGuiWrapper::checkbox(const wxString &label, bool &value)
 {
-    auto label_utf8 = into_u8(label);
-    return ImGui::Checkbox(label_utf8.c_str(), &value);
+    ImGui::PushStyleVar(ImGuiStyleVar_ToolPopupDark, wxGetApp().dark_mode() ? 1.f : 0.f);
+    const bool result = ImGui::Checkbox(into_u8(label).c_str(), &value);
+    ImGui::PopStyleVar();
+    return result;
 }
 
 bool ImGuiWrapper::bbl_checkbox(const wxString& label, bool& value, bool enabled, bool b_dark_mode)
 {
-    bool result;
-    bool b_value = value;
-    if (b_value) {
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, COL_CREALITY);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, COL_CREALITY);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, COL_CREALITY);
-        ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1.00f, 1.00f, 1.00f, 1.00f));  
-    }
+    ImGui::PushStyleVar(ImGuiStyleVar_ToolPopupDark, b_dark_mode || wxGetApp().dark_mode() ? 1.f : 0.f);
     if (!enabled) {
-        float factor = b_value ? 0.8f : 1.0f;
-        if (b_dark_mode) {
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(factor * 39.0f / 255.0f, factor * 39.0f / 255.0f, factor * 39.0f / 255.0f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(factor * 108.0f / 255.0f, factor * 108.0f / 255.0f, factor * 108.0f / 255.0f, 1.0f));
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_FrameBg,
-                                  ImVec4(factor * 230.0f / 255.0f, factor * 230.0f / 255.0f, factor * 230.0f / 255.0f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(factor * 163.0f / 255.0f, factor * 163.0f / 255.0f, factor * 163.0f / 255.0f, 1.0f));
-        }
+        ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     }
-
-    auto label_utf8 = into_u8(label);
-    result          = ImGui::BBLCheckbox(label_utf8.c_str(), &value);
-
+    const bool result = ImGui::BBLCheckbox(into_u8(label).c_str(), &value);
     if (!enabled) {
-        ImGui::PopStyleColor(2);
+        ImGui::PopStyleColor();
+        ImGui::PopItemFlag();
     }
-
-    if (b_value) { ImGui::PopStyleColor(4);}
+    ImGui::PopStyleVar();
     return result;
 }
 
@@ -1413,6 +1489,7 @@ bool ImGuiWrapper::combo(const std::string& label, const std::vector<std::string
         ImGui::EndCombo();
     }
 
+    ImGui::PopItemWidth();
     selection = selection_out;
     return res;
 }
@@ -2041,6 +2118,29 @@ void ImGuiWrapper::bold_text(const std::string& str)
         text(str);
     }
 }
+void ImGuiWrapper::draw_preview_heading(const std::string& text, ImVec2 left_center, float width, ImU32 color, bool centered)
+{
+    if (width <= 0.0f)
+        return;
+
+    const float previous_scale = ImGui::GetCurrentWindow()->FontWindowScale;
+    const bool pushed = push_bold_font();
+    ImGui::SetWindowFontScale(preview_heading_scale);
+    const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+    const float x = left_center.x + (centered ? std::max(0.0f, (width - size.x) * 0.5f) : 0.0f);
+    const ImVec2 min_pos(x, left_center.y - size.y * 0.5f);
+    const ImVec2 max_pos(left_center.x + width, min_pos.y + size.y);
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), min_pos, max_pos, max_pos.x, max_pos.x,
+                              text.c_str(), text.c_str() + text.size(), &size);
+    ImGui::PopStyleColor();
+    ImGui::SetWindowFontScale(previous_scale);
+    if (pushed)
+        pop_bold_font();
+    if (size.x > width && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(min_pos, max_pos))
+        ImGui::SetTooltip("%s", text.c_str());
+}
+
 bool ImGuiWrapper::push_bold_font() {
     if (bold_font) {
         ImGui::PushFont(bold_font);
@@ -2135,8 +2235,10 @@ void ImGuiWrapper::disabled_begin(bool disabled)
     wxCHECK_RET(!m_disabled, "ImGUI: Unbalanced disabled_begin() call");
 
     if (disabled) {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float opacity = style.ToolPopupDark > 0.0f ? 0.40f : 0.50f;
         ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, style.Alpha * opacity);
         m_disabled = true;
     }
 }
@@ -2620,6 +2722,277 @@ void ImGuiWrapper::on_change_color_mode(bool is_dark)
     m_is_dark_mode = is_dark;
 }
 
+void ImGuiWrapper::draw_panel_button_feedback(float scale, bool dark)
+{
+    if (!ImGui::IsItemHovered())
+        return;
+    const wxColour tint = toolbar_button_feedback_colour(dark, ImGui::IsItemActive());
+    ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+        IM_COL32(tint.Red(), tint.Green(), tint.Blue(), tint.Alpha()), 4.0f * scale);
+}
+
+// Match the process fields painted by StaticBox::renderInput in the settings panel.
+void ImGuiWrapper::draw_panel_input(ImDrawList* draw, ImVec2 lo, ImVec2 hi, float scale, bool is_dark,
+                               bool focused, bool pressed, bool disabled)
+{
+    const auto gradient = [&](ImVec2 a, ImVec2 b, float r, ImU32 top, ImU32 bottom) {
+        const int first = draw->VtxBuffer.Size;
+        draw->AddRectFilled(a, b, top, r);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(draw, first, draw->VtxBuffer.Size,
+            a, ImVec2(a.x, b.y), top, bottom);
+    };
+    const float radius = 4.0f * scale;
+    const ImVec2 inset(scale, scale);
+    if (disabled) {
+        // Paint the rim separately so it does not double the opacity of the fill.
+        if (is_dark)
+            gradient(lo + inset, hi - inset, radius - scale, IM_COL32(28,33,40,102), IM_COL32(35,42,50,102));
+        else
+            draw->AddRectFilled(lo + inset, hi - inset, IM_COL32(212,217,226,102), radius - scale);
+        draw->AddRect(lo + inset * 0.5f, hi - inset * 0.5f,
+            is_dark ? IM_COL32(66,76,89,102) : IM_COL32(197,209,220,102), radius - 0.5f * scale, 0, scale);
+        return;
+    }
+    const float border_strength = ControlFeedback::field_border_alpha(is_dark, pressed, focused) / 255.f;
+    const auto tint_border = [border_strength](ImU32 color) {
+        return ImGui::ColorConvertFloat4ToU32(ImLerp(ImGui::ColorConvertU32ToFloat4(color),
+            ImGui::ColorConvertU32ToFloat4(IM_COL32(31,202,99,255)), border_strength));
+    };
+    gradient(lo, hi, radius,
+        tint_border(is_dark ? IM_COL32(21,27,34,255) : IM_COL32(197,209,220,255)),
+        tint_border(is_dark ? IM_COL32(75,85,99,255) : IM_COL32(228,235,242,255)));
+    const ImVec2 a = lo + inset, b = hi - inset;
+    gradient(a, b, radius - scale,
+        is_dark ? IM_COL32(28,33,40,255) : IM_COL32(248,250,252,255),
+        is_dark ? IM_COL32(35,42,50,255) : IM_COL32_WHITE);
+    if (is_dark) {
+        const float depth = std::min(4.f * scale, b.y - a.y);
+        const ImU32 shadow = ImGui::GetColorU32(IM_COL32(0, 0, 0, 38));
+        if (b.x - a.x > 2.f * (radius - scale))
+            draw->AddRectFilledMultiColor(ImVec2(a.x + radius - scale, a.y), ImVec2(b.x - radius + scale, a.y + depth),
+                                          shadow, shadow, 0, 0);
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            draw->PushClipRect(a + ImVec2(0, i * scale), ImVec2(b.x, a.y + (i + 1) * scale), true);
+            const ImU32 shadow = IM_COL32(82,107,133,31 >> i);
+            draw->AddRectFilled(a, b, shadow, radius - scale);
+            draw->PopClipRect();
+        }
+    }
+    draw->PushClipRect(ImVec2(a.x, b.y - scale), b, true);
+    const ImU32 highlight = is_dark ? IM_COL32(255,255,255,13) : IM_COL32(82,107,133,3);
+    draw->AddRectFilled(a, b, highlight, radius - scale);
+    draw->PopClipRect();
+}
+
+void ImGuiWrapper::draw_panel_selector(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi, float scale,
+                                  bool is_dark, const char* preview, const PanelSelectorState& state)
+{
+    const bool pressed = !state.disabled && state.pressed;
+    const bool popup_open = !state.disabled && state.popup_open;
+    draw_panel_input(draw, lo, hi, scale, is_dark, popup_open, pressed, state.disabled);
+    if (!state.disabled && state.hovered && !pressed && !popup_open) {
+        const ImVec2 inset(scale, scale);
+        const auto tint = ControlFeedback::hover(is_dark);
+        draw->AddRectFilled(lo + inset, hi - inset, IM_COL32(tint.color.r, tint.color.g, tint.color.b, tint.alpha), 3.0f * scale);
+    }
+
+    const ImVec2 text_pos(lo.x + 5.0f * scale, lo.y + (hi.y - lo.y - ImGui::GetTextLineHeight()) * 0.5f);
+    const float text_end = hi.x - 19.0f * scale;
+    if (state.disabled)
+        ImGui::PushStyleColor(ImGuiCol_Text, is_dark ? IM_COL32(124, 135, 148, 255) : IM_COL32(145, 153, 166, 255));
+    ImGui::RenderTextEllipsis(draw, text_pos, ImVec2(text_end, hi.y), text_end, text_end, preview, nullptr, nullptr);
+    if (state.disabled)
+        ImGui::PopStyleColor();
+
+    const ImU32 ink = state.disabled
+        ? (is_dark ? IM_COL32(66, 76, 89, 255) : IM_COL32(197, 209, 220, 255))
+        : ImGui::GetColorU32(ImGuiCol_Text);
+    const ImVec2 arrow(hi.x - 11.0f * scale, (lo.y + hi.y) * 0.5f);
+    const ImVec2 chevron[] = {arrow + ImVec2(-4, -2) * scale, arrow + ImVec2(0, 2) * scale,
+                             arrow + ImVec2(4, -2) * scale};
+    draw->AddPolyline(chevron, 3, ink, 0, scale);
+}
+
+bool ImGuiWrapper::begin_panel_combo(const char* id, const char* preview, float width, float scale,
+                                     bool is_dark, bool enabled, ImGuiComboFlags height_flags)
+{
+    const ImVec4 transparent(0, 0, 0, 0);
+    const float combo_height = std::max(26.0f * scale, ImGui::GetTextLineHeight() + 2.0f * scale);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 lo = ImGui::GetCursorScreenPos();
+    const ImVec2 hi = lo + ImVec2(width, combo_height);
+    ImGui::SetNextItemWidth(width);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, (combo_height - ImGui::GetTextLineHeight()) * 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, transparent);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, transparent);
+    ImGui::PushItemFlag(ImGuiItemFlags_Disabled, !enabled);
+    const bool open = ImGui::BeginCombo(id, nullptr, height_flags | ImGuiComboFlags_NoArrowButton);
+    const bool hovered = enabled && !open && ImGui::IsItemHovered();
+    const bool pressed = hovered && ImGui::IsItemActive();
+    ImGui::PopItemFlag();
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(2);
+
+    if (open && !enabled) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndCombo();
+    }
+    draw_panel_selector(draw, lo, hi, scale, is_dark, preview, {hovered, pressed, open, !enabled});
+    if (hovered && ImGui::CalcTextSize(preview).x > width - 24.0f * scale)
+        ImGui::SetTooltip("%s", preview);
+    return open && enabled;
+}
+
+bool ImGuiWrapper::begin_combo_list_popup(const char* id)
+{
+    if (ImGui::GetComboListScale(ImGui::GetStyle()) <= 0.0f)
+        return ImGui::BeginPopup(id, ImGuiWindowFlags_ToolComboList);
+
+    ImGui::PushToolComboListStyle();
+    const bool open = ImGui::BeginPopup(id, ImGuiWindowFlags_ToolComboList);
+    ImGui::PopToolComboListStyle();
+    return open;
+}
+
+ImGuiWrapper::ComboListStyle::ComboListStyle(float scale, bool dark)
+{
+    ImGui::PushStyleVar(ImGuiStyleVar_ComboListScale, scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_ToolPopupDark, dark ? 1.0f : 0.0f);
+}
+
+ImGuiWrapper::ComboListStyle::~ComboListStyle()
+{
+    ImGui::PopStyleVar(2);
+}
+
+ImFont* ImGuiWrapper::tool_popup_body_font(float scale) const
+{
+    return ImGui::ToolPopupFontPixelSize(scale) == m_tool_popup_font_size ? m_tool_popup_font : nullptr;
+}
+
+void ImGuiWrapper::draw_scope_switch_capsule(ImDrawList& draw, const ImVec2& lo, const ImVec2& hi, ImU32 color)
+{
+    const ImVec2 size = hi - lo;
+    if (size.x <= 0.0f || size.y <= 0.0f || (color & IM_COL32_A_MASK) == 0)
+        return;
+
+    const ImDrawListFlags flags = draw.Flags;
+    const float fringe = draw._FringeScale;
+    draw.Flags |= ImDrawListFlags_AntiAliasedFill;
+    draw._FringeScale = std::max(fringe, 1.5f);
+
+    // Use full semicircular ends and enough segments to keep the high-contrast rim smooth.
+    const float radius = std::min(size.x, size.y) * 0.5f;
+    const ImVec2 center = (lo + hi) * 0.5f;
+    constexpr int segments_per_end = 24;
+    if (std::abs(size.x - size.y) < 0.01f) {
+        draw.AddCircleFilled(center, radius, color, 2 * segments_per_end);
+    } else {
+        const bool horizontal = size.x > size.y;
+        const ImVec2 offset = horizontal ? ImVec2(size.x * 0.5f - radius, 0.0f)
+                                         : ImVec2(0.0f, size.y * 0.5f - radius);
+        const float angle = horizontal ? -0.5f * IM_PI : 0.0f;
+        draw.PathArcTo(center + offset, radius, angle, angle + IM_PI, segments_per_end);
+        draw.PathArcTo(center - offset, radius, angle + IM_PI, angle + 2.0f * IM_PI, segments_per_end);
+        draw.PathFillConvex(color);
+    }
+
+    draw._FringeScale = fringe;
+    draw.Flags = flags;
+}
+
+void ImGuiWrapper::draw_scope_switch_gradient(ImDrawList& draw, const ImVec2& lo, const ImVec2& hi,
+                                              ScopeSwitchThumbLayer layer) const
+{
+    const int id = layer == ScopeSwitchThumbLayer::Rim ? m_scope_thumb_rim_rect : m_scope_thumb_fill_rect;
+    const auto* atlas = ImGui::GetIO().Fonts;
+    if (!atlas->TexID || id < 0 || id >= atlas->CustomRects.Size) {
+        draw_scope_switch_capsule(draw, lo, hi, IM_COL32(31, 202, 99, 255));
+        return;
+    }
+
+    const auto& rect = atlas->CustomRects[id];
+    const ImVec2 uv_min((rect.X + 0.5f) / atlas->TexWidth, (rect.Y + 0.5f) / atlas->TexHeight);
+    const ImVec2 uv_max((rect.X + rect.Width - 0.5f) / atlas->TexWidth, (rect.Y + rect.Height - 0.5f) / atlas->TexHeight);
+    const bool push_texture = draw._CmdHeader.TextureId != atlas->TexID;
+    if (push_texture)
+        draw.PushTextureID(atlas->TexID);
+    const int first = draw.VtxBuffer.Size;
+    draw_scope_switch_capsule(draw, lo, hi, IM_COL32_WHITE);
+    ImGui::ShadeVertsLinearUV(&draw, first, draw.VtxBuffer.Size, lo, hi, uv_min, uv_max, true);
+    if (push_texture)
+        draw.PopTextureID();
+}
+
+ImGuiWrapper::ToolPopupStyle::ToolPopupStyle(float scale, bool dark)
+    : m_previous_title_font(ImGui::GetCurrentContext()->ToolPopupTitleFont),
+      m_previous_body_font(ImGui::GetCurrentContext()->ToolPopupBodyFont)
+{
+    ImGui::PushStyleVar(ImGuiStyleVar_ToolPopupScale, scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_ToolPopupDark, dark ? 1.0f : 0.0f);
+    const auto* imgui = wxGetApp().imgui();
+    ImGuiContext* context = ImGui::GetCurrentContext();
+    const bool matching_atlas = imgui && ImGui::ToolPopupFontPixelSize(scale) == imgui->m_tool_popup_font_size;
+    context->ToolPopupTitleFont = matching_atlas && imgui->m_tool_popup_bold_font ? imgui->m_tool_popup_bold_font :
+        (imgui ? imgui->bold_font : nullptr);
+    context->ToolPopupBodyFont = imgui ? imgui->tool_popup_body_font(scale) : nullptr;
+    if (context->ToolPopupBodyFont)
+    {
+        ImGui::PushFont(context->ToolPopupBodyFont);
+        m_font_pushed = true;
+    }
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, dark ? ImGui::TOOL_POPUP_DARK_DISABLED_TEXT : IM_COL32(145, 153, 166, 255));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, IM_COL32_WHITE);
+}
+
+ImGuiWrapper::ToolPopupStyle::~ToolPopupStyle()
+{
+    if (m_font_pushed)
+        ImGui::PopFont();
+    ImGui::GetCurrentContext()->ToolPopupTitleFont = m_previous_title_font;
+    ImGui::GetCurrentContext()->ToolPopupBodyFont = m_previous_body_font;
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(2);
+}
+
+float ImGuiWrapper::tool_popup_button_gap(float fallback)
+{
+    const float scale = ImGui::GetStyle().ToolPopupScale;
+    return scale > 0.0f ? 8.0f * scale : fallback;
+}
+
+float ImGuiWrapper::clipping_slider_offset(const wxString& label, const wxString& reset) const
+{
+    // SameLine measures from the window edge. Reserve the button before clipping starts.
+    const float reset_width = ImGui::GetStyle().ToolPopupScale > 0.f
+        ? ImGui::CalcToolPopupButtonSize(into_u8(reset).c_str()).x
+        : calc_button_size(reset).x;
+    return ImGui::GetCursorPosX() + std::max(calc_text_size(label).x, reset_width) +
+           tool_popup_button_gap(8.f * get_style_scaling());
+}
+
+bool ImGuiWrapper::paint_tool_button(const char* icon, const ImVec2& size, bool selected)
+{
+    const bool enabled = !(GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled);
+    const bool filled = selected && enabled;
+    if (filled) {
+        const ImU32 green = IM_COL32(31, 202, 99, 255);
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32_WHITE);
+        ImGui::PushStyleColor(ImGuiCol_Button, green);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, green);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, green);
+    }
+    const bool clicked = ImGui::ButtonEx(icon, size, filled ? ImGuiButtonFlags_None : ImGuiButtonFlags_ToolPopupInputFrame);
+    if (filled)
+        ImGui::PopStyleColor(4);
+    // Input frames already draw their own hover overlay.
+    if (enabled && (filled || ImGui::IsItemActive()))
+        draw_panel_button_feedback(ImGui::GetStyle().ToolPopupScale, ImGui::GetStyle().ToolPopupDark > 0.f);
+    return clicked;
+}
+
 void ImGuiWrapper::push_toolbar_style(const float scale)
 {
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f * scale);
@@ -2627,16 +3000,18 @@ void ImGuiWrapper::push_toolbar_style(const float scale)
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 3.0f * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 2.0f * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10.0f, 10.0f) * scale);
+    const float popup_scale = ImGui::GetStyle().ToolPopupScale;
+    const float row_gap = popup_scale > 0.0f ? 13.0f * popup_scale : 10.0f * scale;
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(tool_popup_button_gap(10.0f * scale), row_gap));
 
     if (m_is_dark_mode) {
 
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));                                        // 1
+        ImGui::PushStyleColor(ImGuiCol_Text, popup_scale > 0.0f ? ImGui::TOOL_POPUP_DARK_TEXT : IM_COL32_WHITE);          // 1
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGuiWrapper::COL_WINDOW_BG_DARK);                                   // 2
         ImGui::PushStyleColor(ImGuiCol_TitleBg, ImGuiWrapper::COL_TITLE_BG_DARK);                                     // 3
         ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImGuiWrapper::COL_TITLE_BG_DARK);                               // 4
         ImGui::PushStyleColor(ImGuiCol_Separator, ImGuiWrapper::COL_SEPARATOR_DARK);                                  // 5
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(62 / 255.0f, 62 / 255.0f, 69 / 255.0f, 1.00f));                 // 6
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::TOOL_POPUP_LEGACY_DARK_BUTTON);                                    // 6
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(73 / 255.0f, 73 / 255.0f, 78 / 255.0f, 1.00f));          // 7
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(73 / 255.0f, 73 / 255.0f, 78 / 255.0f, 1.00f));           // 8
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(84 / 255.0f, 84 / 255.0f, 90 / 255.0f, 1.00f));         // 9
@@ -2713,7 +3088,9 @@ void ImGuiWrapper::push_common_window_style(const float scale) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowTitleAlign, ImVec2(0.05f, 0.50f) * scale);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 3.0f * scale);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 0.88f));                                   // 1
+        const bool tool_popup = ImGui::GetStyle().ToolPopupDark > 0.0f;
+        ImGui::PushStyleColor(ImGuiCol_Text, tool_popup ? ImGui::ColorConvertU32ToFloat4(ImGui::TOOL_POPUP_DARK_TEXT) :
+            ImVec4(1.0f, 1.0f, 1.0f, 0.88f));                                                                  // 1
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGuiWrapper::COL_WINDOW_BG_DARK);                              // 2
         ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(54 / 255.0f, 54 / 255.0f, 60 / 255.0f, 1.00f));           // 3
         ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(54 / 255.0f, 54 / 255.0f, 60 / 255.0f, 1.00f));     // 4
@@ -2757,26 +3134,21 @@ void ImGuiWrapper::pop_common_window_style() {
 }
 
 void ImGuiWrapper::push_confirm_button_style() {
-    if (m_is_dark_mode) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(23.f / 255.f, 204.f / 255.f, 95.f / 255.f, 1.f));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(23.f / 255.f, 204.f / 255.f, 95.f / 255.f, 1.f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, to_ImVec4(decode_color_to_float_array("#267E73")));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(27.f / 255.f, 136.f / 255.f, 68.f / 255.f, 1.f));
-        ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1.f, 1.f, 1.f, 0.88f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 1.f, 1.f, 0.88f));
-    }
-    else {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(23.f / 255.f, 204.f / 255.f, 95.f / 255.f, 1.f));
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(23.f / 255.f, 204.f / 255.f, 95.f / 255.f, 1.f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, to_ImVec4(decode_color_to_float_array("#56DF3D")));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(27.f / 255.f, 136.f / 255.f, 68.f / 255.f, 1.f));
-        ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1.f, 1.f, 1.f, 1.f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 1.f, 1.f, 1.f));
-    }
+    const auto fill = [](DialogStyle::ActionFeedback state) {
+        const wxColour c = DialogStyle::action_fill(wxColour(31, 202, 99), state, m_is_dark_mode);
+        return IM_COL32(c.Red(), c.Green(), c.Blue(), 255);
+    };
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.f);
+    ImGui::PushStyleColor(ImGuiCol_Button, fill(DialogStyle::ActionFeedback::Normal));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, fill(DialogStyle::ActionFeedback::Hovered));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, fill(DialogStyle::ActionFeedback::Pressed));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, IM_COL32_WHITE);
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32_WHITE);
 }
 
 void ImGuiWrapper::pop_confirm_button_style() {
-    ImGui::PopStyleColor(6);
+    ImGui::PopStyleColor(5);
+    ImGui::PopStyleVar();
 }
 
 void ImGuiWrapper::push_cancel_button_style() {
@@ -2907,7 +3279,7 @@ bool HasUnsupportedCharacters(const std::string& str, ImFont* font) {
     return false;
 }
 
-void ImGuiWrapper::init_font(bool compress)
+void ImGuiWrapper::init_font(bool compress, bool use_tool_popup_fonts)
 {
     destroy_font();
 
@@ -2922,10 +3294,9 @@ void ImGuiWrapper::init_font(bool compress)
 
     // Create ranges of characters from m_glyph_ranges, possibly adding some OS specific special characters.
     ImVector<ImWchar> ranges;
-    ImVector<ImWchar> basic_ranges;
+    const ImGuiFontSources fonts(*io.Fonts, m_glyph_ranges, Slic3r::resources_dir() + "/fonts/");
     ImFontAtlas::GlyphRangesBuilder builder;
-    builder.AddRanges(m_glyph_ranges);
-    builder.AddRanges(ImGui::GetIO().Fonts->GetGlyphRangesDefault());
+    fonts.add_ranges(builder);
 #ifdef __APPLE__
     if (m_font_cjk)
         // Apple keyboard shortcuts are only contained in the CJK fonts.
@@ -2936,22 +3307,10 @@ void ImGuiWrapper::init_font(bool compress)
     io.Fonts->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
     ImFontConfig cfg = ImFontConfig();
     cfg.OversampleH = cfg.OversampleV = 1;
-    //FIXME replace with io.Fonts->AddFontFromMemoryTTF(buf_decompressed_data, (int)buf_decompressed_size, m_font_size, nullptr, ranges.Data);
-    //https://github.com/ocornut/imgui/issues/220
 
-    // Orca: temp fix for Korean font
-    auto font_name_regular = "HarmonyOS_Sans_SC_Regular.ttf";
-    auto font_name_bold = "HarmonyOS_Sans_SC_Bold.ttf";
-    if(m_glyph_ranges == ImGui::GetIO().Fonts->GetGlyphRangesKorean()) {
-        font_name_regular = "NanumGothic-Regular.ttf";
-        font_name_bold = "NanumGothic-Bold.ttf";
-    } else if (m_glyph_ranges == ImGui::GetIO().Fonts->GetGlyphRangesThai()) {
-        font_name_regular = "NotoSansThai-Regular.ttf";
-        font_name_bold = "NotoSansThai-Bold.ttf";
-    }
-    default_font = io.Fonts->AddFontFromFileTTF((Slic3r::resources_dir() + "/fonts/" + font_name_regular).c_str(), m_font_size, &cfg, ranges.Data);
+    default_font = fonts.add(m_font_size, cfg, ranges.Data, false);
     if (default_font == nullptr) {
-        BOOST_LOG_TRIVIAL(warning) << "ImGui: failed to load font file: " << font_name_regular << ", fallback AddFontDefault()";
+        BOOST_LOG_TRIVIAL(warning) << "ImGui: failed to load font file: " << fonts.regular << ", fallback AddFontDefault()";
         boost::log::core::get()->flush();
         default_font = io.Fonts->AddFontDefault();
         if (default_font == nullptr) {
@@ -2961,9 +3320,9 @@ void ImGuiWrapper::init_font(bool compress)
         }
     }
 
-    bold_font        = io.Fonts->AddFontFromFileTTF((Slic3r::resources_dir() + "/fonts/" + font_name_bold).c_str(), m_font_size, &cfg, ranges.Data);
+    bold_font = fonts.add(m_font_size, cfg, ranges.Data, true);
     if (bold_font == nullptr) {
-        BOOST_LOG_TRIVIAL(warning) << "ImGui: failed to load font file: " << font_name_bold << ", fallback AddFontDefault()";
+        BOOST_LOG_TRIVIAL(warning) << "ImGui: failed to load font file: " << fonts.bold << ", fallback AddFontDefault()";
         boost::log::core::get()->flush();
         bold_font = io.Fonts->AddFontDefault();
         if (bold_font == nullptr) {
@@ -2982,7 +3341,7 @@ void ImGuiWrapper::init_font(bool compress)
         0x003F, 0x003F, // fallback ?
         0,
     };
-    bold_font_24 = io.Fonts->AddFontFromFileTTF((Slic3r::resources_dir() + "/fonts/" + font_name_bold).c_str(), 24.0f, &cfg_24, bold_24_ranges);
+    bold_font_24 = io.Fonts->AddFontFromFileTTF(fonts.bold.c_str(), 24.0f, &cfg_24, bold_24_ranges);
     if (bold_font_24 == nullptr)
         bold_font_24 = bold_font;
 
@@ -3007,6 +3366,22 @@ void ImGuiWrapper::init_font(bool compress)
     }
 #endif
 
+    ImFontConfig popup_cfg = cfg;
+    popup_cfg.PixelSnapH = true;
+
+    // Rasterize the popup text at its display size instead of resampling the default atlas glyphs.
+    // Keep the existing scaled atlas fallback at very large DPI, where a second full CJK set is costly.
+    if (use_tool_popup_fonts && m_tool_popup_font_size <= 32.0f && m_tool_popup_font_size != m_font_size)
+    {
+        m_tool_popup_font = fonts.add(m_tool_popup_font_size, popup_cfg, ranges.Data, false);
+        m_tool_popup_bold_font = fonts.add(m_tool_popup_font_size, popup_cfg, ranges.Data, true);
+        // Explicit font-scale overrides and title layout continue to use the original base size.
+        if (m_tool_popup_font)
+            m_tool_popup_font->Scale = m_font_size * default_font->Scale / m_tool_popup_font_size;
+        if (m_tool_popup_bold_font)
+            m_tool_popup_bold_font->Scale = m_font_size * bold_font->Scale / m_tool_popup_font_size;
+    }
+
     float font_scale = m_font_size/15;
     int icon_sz = lround(16 * font_scale); // default size of icon is 16 px
 
@@ -3029,6 +3404,13 @@ void ImGuiWrapper::init_font(bool compress)
         io.Fonts->AddCustomRectFontGlyph(default_font, icon.first, icon_sz * 4, icon_sz * 4, 3.0 * font_scale + icon_sz * 4);
     }
 
+    // Keep the small colour ramps in the DPI-matched UI atlas.
+    const float scope_scale = m_tool_popup_font_size / 16.0f;
+    m_scope_thumb_rim_rect = io.Fonts->AddCustomRectRegular(
+        std::max(1, int(std::lround(50.0f * scope_scale))), std::max(1, int(std::lround(24.0f * scope_scale))));
+    m_scope_thumb_fill_rect = io.Fonts->AddCustomRectRegular(
+        std::max(1, int(std::lround(48.0f * scope_scale))), std::max(1, int(std::lround(22.0f * scope_scale))));
+
     // Build texture atlas
     unsigned char* alpha_pixels = nullptr;
     int            alpha_w = 0, alpha_h = 0, alpha_bpp = 0;
@@ -3044,9 +3426,12 @@ void ImGuiWrapper::init_font(bool compress)
                                << ", total_est_bytes=" << (alpha_bytes + rgba_bytes);
     boost::log::core::get()->flush();
 
-    unsigned char* pixels;
-    int width, height;
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);   // Load as RGBA 32-bits (75% of the memory is wasted, but default font is so small) because it is more likely to be compatible with user's existing shaders. If your ImTextureId represent a higher-level concept than just a GL texture id, consider calling GetTexDataAsAlpha8() instead to save on GPU memory.
+    GLint max_texture_size = 0;
+    glsafe(::glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size));
+    unsigned char* pixels = nullptr;
+    int width = alpha_w, height = alpha_h;
+    if (alpha_pixels && (max_texture_size <= 0 || std::max(width, height) <= max_texture_size))
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
     BOOST_LOG_TRIVIAL(trace) << "Build default font texture done. width: " << width << ", height: " << height;
     if (pixels == nullptr || width <= 0 || height <= 0) {
         BOOST_LOG_TRIVIAL(error) << "ImGuiWrapper::init_font: Failed to get font texture data. "
@@ -3054,9 +3439,31 @@ void ImGuiWrapper::init_font(bool compress)
                                 << ", width=" << width
                                 << ", height=" << height;
         
+        if (m_tool_popup_font || m_tool_popup_bold_font) {
+            init_font(compress, false);
+            return;
+        }
         destroy_font();
         return;
     }
+
+    // Reuse the existing icon texels for the tool panels and searchable lists.
+    const auto copy_toolbar_icons = [&](ImFont* font) {
+        const float ratio = font->FontSize / default_font->FontSize;
+        for (const ImFontAtlasCustomRect& rect : io.Fonts->CustomRects)
+        {
+            if (rect.Font != default_font || rect.GlyphID == 0)
+                continue;
+            const ImWchar codepoint = static_cast<ImWchar>(rect.GlyphID);
+            if (const ImFontGlyph* glyph = default_font->FindGlyphNoFallback(codepoint))
+                font->AddGlyph(nullptr, codepoint, glyph->X0 * ratio, glyph->Y0 * ratio, glyph->X1 * ratio,
+                               glyph->Y1 * ratio, glyph->U0, glyph->V0, glyph->U1, glyph->V1, glyph->AdvanceX * ratio);
+        }
+        font->BuildLookupTable();
+    };
+    if (m_tool_popup_font)
+        copy_toolbar_icons(m_tool_popup_font);
+
 
     auto load_icon_from_svg = [this, &io, pixels, width, &rect_id](const std::pair<const wchar_t, std::string> icon, int icon_sz) {
         if (const ImFontAtlas::CustomRect* rect = io.Fonts->GetCustomRectByIndex(rect_id)) {
@@ -3094,6 +3501,35 @@ void ImGuiWrapper::init_font(bool compress)
     for (auto icon : font_icons_extra_large) {
         load_icon_from_svg(icon, icon_sz);
     }
+
+    const auto write_scope_gradient = [&](int& id, ScopeSwitchThumbLayer layer) {
+        if (id < 0)
+            return;
+        const auto& rect = io.Fonts->CustomRects[id];
+        if (!rect.IsPacked() || rect.X + rect.Width > width || rect.Y + rect.Height > height) {
+            id = -1;
+            return;
+        }
+
+        const wxImage ramp = make_scope_switch_thumb_gradient(wxSize(rect.Width, rect.Height), layer);
+        if (!ramp.IsOk()) {
+            id = -1;
+            return;
+        }
+
+        const auto* source = ramp.GetData();
+        for (int y = 0; y < rect.Height; ++y) {
+            auto* dest = pixels + 4 * ((rect.Y + y) * width + rect.X);
+            for (int x = 0; x < rect.Width; ++x) {
+                *dest++ = *source++;
+                *dest++ = *source++;
+                *dest++ = *source++;
+                *dest++ = 255;
+            }
+        }
+    };
+    write_scope_gradient(m_scope_thumb_rim_rect, ScopeSwitchThumbLayer::Rim);
+    write_scope_gradient(m_scope_thumb_fill_rect, ScopeSwitchThumbLayer::Fill);
 
     // Upload texture to graphics system
     GLint last_texture;
@@ -3525,8 +3961,8 @@ void ImGuiWrapper::render_draw_data(ImDrawData *draw_data)
 #if ENABLE_RENDERDOC_CAPTURE
 #else
     GLint last_scissor_box[4];   glsafe(::glGetIntegerv(GL_SCISSOR_BOX, last_scissor_box));
-    GLint last_texture_env_mode; glsafe(::glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &last_texture_env_mode));
-    glsafe(::glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_TRANSFORM_BIT));
+    GLint last_texture_env_mode = GL_MODULATE; if (!gl_uses_core_profile()) glsafe(::glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &last_texture_env_mode));
+    glsafe(gl_compat_push_attrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_TRANSFORM_BIT));
 #endif  //ENABLE_RENDERDOC_CAPTURE
 
     glsafe(::glEnable(GL_BLEND));
@@ -3534,11 +3970,11 @@ void ImGuiWrapper::render_draw_data(ImDrawData *draw_data)
     glsafe(::glDisable(GL_CULL_FACE));
     glsafe(::glDisable(GL_DEPTH_TEST));
     glsafe(::glEnable(GL_SCISSOR_TEST));
-    glsafe(::glEnable(GL_TEXTURE_2D));
+    if (!gl_uses_core_profile()) glsafe(::glEnable(GL_TEXTURE_2D));
     glsafe(::glPolygonMode(GL_FRONT_AND_BACK, GL_FILL));
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-    glsafe(::glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE));
+    if (!gl_uses_core_profile()) glsafe(::glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE));
 #endif  //ENABLE_RENDERDOC_CAPTURE
 
     // Setup viewport, orthographic projection matrix
@@ -3636,13 +4072,17 @@ void ImGuiWrapper::render_draw_data(ImDrawData *draw_data)
     
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-    glsafe(::glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, last_texture_env_mode));
-    glsafe(::glPopAttrib());
+    if (!gl_uses_core_profile()) glsafe(::glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, last_texture_env_mode));
+    glsafe(gl_compat_pop_attrib());
  #endif  //ENABLE_RENDERDOC_CAPTURE
 
     glsafe(::glBindTexture(GL_TEXTURE_2D, (GLuint)last_texture));
-    glsafe(::glPolygonMode(GL_FRONT, (GLenum)last_polygon_mode[0]);
-    glsafe(::glPolygonMode(GL_BACK,  (GLenum)last_polygon_mode[1])));
+    if (gl_uses_core_profile()) {
+        glsafe(::glPolygonMode(GL_FRONT_AND_BACK, GLenum(last_polygon_mode[0])));
+    } else {
+        glsafe(::glPolygonMode(GL_FRONT, GLenum(last_polygon_mode[0])));
+        glsafe(::glPolygonMode(GL_BACK, GLenum(last_polygon_mode[1])));
+    }
     glsafe(::glViewport(last_viewport[0], last_viewport[1], (GLsizei)last_viewport[2], (GLsizei)last_viewport[3]));
     
 #if ENABLE_RENDERDOC_CAPTURE
@@ -3665,6 +4105,10 @@ bool ImGuiWrapper::display_initialized() const
 
 void ImGuiWrapper::destroy_font()
 {
+    m_tool_popup_font = nullptr;
+    m_tool_popup_bold_font = nullptr;
+    m_scope_thumb_rim_rect = -1;
+    m_scope_thumb_fill_rect = -1;
     if (m_font_texture != 0) {
         ImGuiIO& io = ImGui::GetIO();
         io.Fonts->TexID = 0;

@@ -6,6 +6,7 @@
 #include "../wxExtensions.hpp"
 #include "StateHandler.hpp"
 #include "PopupWindow.hpp"
+#include "PopupListStyle.hpp"
 
 #define DD_NO_CHECK_ICON    0x0001
 #define DD_NO_TEXT          0x0002
@@ -32,8 +33,13 @@ private:
     int                         selection = -1;
     int                         hover_item = -1;
 
-    double radius = 0;
-    bool   use_content_width = false;
+    double radius = -1;
+    wxColour popup_fill;
+    bool custom_border = false;
+    bool custom_text = false;
+    bool custom_row_border = false;
+    bool custom_row_fill = false;
+    bool   use_content_width = true;
     bool   limit_max_content_width = false;
     bool   align_icon        = false;
     bool   text_off          = false;
@@ -53,7 +59,7 @@ private:
     boost::posix_time::ptime dismissTime;
     wxPoint                  offset; // x not used
     wxPoint                  dragStart;
-    int                      m_drapDownGap = 6;
+    int                      m_drapDownGap = -1;
     size_t                   m_max_visible_items = 15;
     PopupDirection           m_popup_direction = PopupDirection::Auto;
 
@@ -66,6 +72,9 @@ private:
     // Optional per-item bold flags, owned by the ComboBox. Used to emphasize
     // group headers (e.g. brand names).
     const std::vector<char> * bolds = nullptr;
+    const std::vector<wxString>* suffixes = nullptr;
+    const std::vector<char>* item_enabled = nullptr;
+    bool item_is_enabled(int index) const;
 
     // Optional explicit anchor (screen coords) and width, used when the list must
     // not be positioned/sized from the owning combobox. Empty rect = disabled.
@@ -119,6 +128,7 @@ public:
 
 public:
     void SetCornerRadius(double radius);
+    void SetPopupFillColour(const wxColour& colour);
 
     void SetBorderColor(StateColor const & color);
 
@@ -157,6 +167,9 @@ public:
     bool HasDismissLongTime();
 
     void Popup(wxWindow *focus = nullptr) override;
+#ifdef __WXMSW__
+    void Refresh(bool erase_background = true, const wxRect* rect = nullptr) override;
+#endif
     
 protected:
     void OnDismiss() override;
@@ -165,7 +178,16 @@ private:
     void paintEvent(wxPaintEvent& evt);
     void paintNow();
 
-    void render(wxDC& dc);
+    void render(wxDC& dc, bool composite_corners = false);
+    double corner_radius() const;
+
+#ifdef __WXMSW__
+    void present_layered();
+    bool draw_layered();
+    bool layered = false;
+    bool repaint_pending = false;
+    Slic3r::GUI::PopupListStyle::LightPopupShadow m_light_shadow;
+#endif
 
     friend class ComboBox;
     void messureSize();
@@ -191,6 +213,10 @@ private:
     int  indentFor(size_t i) const;
     bool isBold(size_t i) const;
     int  dip(int value) const;
+    const wxWindow& dpi_window() const;
+    wxRect viewport() const;
+    int itemAt(const wxPoint& point) const;
+    void revealSelection();
 
 
     DECLARE_EVENT_TABLE()

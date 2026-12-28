@@ -1,6 +1,10 @@
 #include "SwitchButton.hpp"
+#include "ControlAppearance.hpp"
+#include "ButtonPaint.hpp"
+#include "DialogWindow.hpp"
 #include "Label.hpp"
 #include "StaticBox.hpp"
+#include "../GUI_App.hpp"
 
 #include "../wxExtensions.hpp"
 #include "../Utils/MacDarkMode.hpp"
@@ -17,6 +21,11 @@
 #include <wx/dcgraph.h>
 #include <wx/dcmemory.h>
 #include <wx/dcbuffer.h>
+#include <utility>
+#ifdef __WXMSW__
+#include <wx/msw/dc.h>
+#include <wx/msw/wrapwin.h>
+#endif
 
 wxDEFINE_EVENT(wxCUSTOMEVT_SWITCH_POS, wxCommandEvent);
 wxDEFINE_EVENT(wxCUSTOMEVT_MULTISWITCH_SELECTION, wxCommandEvent);
@@ -67,6 +76,17 @@ void SwitchButton::SetThumbColor(StateColor const& color)
 	thumb_color = color;
 }
 
+bool SwitchButton::SetBackgroundColour(const wxColour& colour)
+{
+    const bool changed = colour != GetBackgroundColour();
+    const bool result = wxBitmapToggleButton::SetBackgroundColour(colour);
+    // The labelled scope switch stores its whole surface in two bitmaps.
+    // Rebuild both when its native backdrop changes at startup or on theme changes.
+    if (changed && GetName() == "right_settings_scope_switch" && !labels[0].IsEmpty())
+        Rescale();
+    return result;
+}
+
 void SwitchButton::SetValue(bool value)
 {
 	if (value != GetValue())
@@ -76,12 +96,16 @@ void SwitchButton::SetValue(bool value)
 
 void SwitchButton::Rescale()
 {
+    if (m_custom_painter) {
+        Refresh(false);
+        return;
+    }
 	if (labels[0].IsEmpty()) {
 		m_on.msw_rescale();
 		m_off.msw_rescale();
 	}
 	else {
-        SetBackgroundColour(StaticBox::GetParentBackgroundColor(GetParent()));
+        wxBitmapToggleButton::SetBackgroundColour(StaticBox::GetParentBackgroundColor(GetParent()));
 #ifdef __WXOSX__
         auto scale = Slic3r::GUI::mac_max_scaling_factor();
         int BS = (int) scale;
@@ -151,8 +175,16 @@ void SwitchButton::Rescale()
 #else
                 wxDC &dc2(memdc);
 #endif
-				dc2.SetBrush(wxBrush(track_color.colorForStates(state)));
-				dc2.SetPen(wxPen(track_color.colorForStates(state)));
+                wxColour track = track_color.colorForStates(state);
+                if (GetName() == "right_settings_scope_switch" && Slic3r::GUI::wxGetApp().dark_mode()) {
+                    // Composite #2B2B2B at 50% opacity over the native title background.
+                    const wxColour backdrop = GetBackgroundColour();
+                    track = wxColour((0x2B + backdrop.Red() + 1) / 2,
+                                     (0x2B + backdrop.Green() + 1) / 2,
+                                     (0x2B + backdrop.Blue() + 1) / 2);
+                }
+                dc2.SetBrush(wxBrush(track));
+                dc2.SetPen(wxPen(track));
                 dc2.DrawRoundedRectangle(wxRect({0, 0}, trackSize), trackSize.y / 2);
 				dc2.SetBrush(wxBrush(thumb_color.colorForStates(StateColor::Checked | StateColor::Enabled)));
 				dc2.SetPen(wxPen(thumb_color.colorForStates(StateColor::Checked | StateColor::Enabled)));
@@ -187,9 +219,61 @@ void SwitchButton::Rescale()
 	update();
 }
 
+void SwitchButton::SetCustomPainter(std::function<void(wxDC&)> painter)
+{
+    m_custom_painter = std::move(painter);
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
+    SetBitmap(wxNullBitmap);
+    InvalidateBestSize();
+#ifdef __WXMSW__
+    // Native focus and snapshot paints also send WM_DRAWITEM.
+    const bool checked = GetValue();
+    MakeOwnerDrawn();
+    wxBitmapToggleButton::SetValue(checked);
+#else
+    Slic3r::GUI::bind_button_paint(*this, [this](wxDC& dc) { m_custom_painter(dc); });
+#endif
+    Refresh(false);
+}
+
+wxSize SwitchButton::DoGetBestSize() const
+{
+    if (m_custom_painter) {
+        const wxSize min_size = GetMinSize();
+        if (min_size.IsFullySpecified())
+            return min_size;
+    }
+    return wxBitmapToggleButton::DoGetBestSize();
+}
+
+#ifdef __WXMSW__
+bool SwitchButton::MSWOnDraw(WXDRAWITEMSTRUCT* item)
+{
+    if (!m_custom_painter)
+        return wxBitmapToggleButton::MSWOnDraw(item);
+
+    const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(item);
+    wxSize size(draw->rcItem.right - draw->rcItem.left, draw->rcItem.bottom - draw->rcItem.top);
+    if (size.x <= 0 || size.y <= 0)
+        size = GetClientSize();
+    if (size.x > 0 && size.y > 0) {
+        wxDCTemp target(draw->hDC, size);
+        wxBufferedDC dc(&target, size);
+        // Match the window DPI used to measure the System/User labels.
+        if (Slic3r::GUI::DialogStyle::IsStyled(this))
+            dc.GetImpl()->SetWindow(this);
+        m_custom_painter(dc);
+    }
+    return true;
+}
+#endif
+
 void SwitchButton::update()
 {
-	SetBitmap((GetValue() ? m_on : m_off).bmp());
+    if (m_custom_painter)
+        Refresh(false);
+    else
+        SetBitmap((GetValue() ? m_on : m_off).bmp());
 }
 
 SwitchBoard::SwitchBoard(wxWindow *parent, wxString leftL, wxString right, wxSize size)
@@ -441,8 +525,8 @@ void MultiSwitchBoard::paintEvent(wxPaintEvent&)
     if (m_style == Style::Underline) {
         const wxColour background = GetBackgroundColour();
         const int brightness = (background.Red() * 299 + background.Green() * 587 + background.Blue() * 114) / 1000;
-        const wxColour selected = IsEnabled() ? wxColour(0x1F, 0xCA, 0x63) : wxColour(0xA8, 0xD8, 0xB9);
-        const wxColour normal = IsEnabled()
+        const wxColour selected = Slic3r::GUI::enabled_for_paint(*this) ? wxColour(0x1F, 0xCA, 0x63) : wxColour(0xA8, 0xD8, 0xB9);
+        const wxColour normal = Slic3r::GUI::enabled_for_paint(*this)
             ? (brightness < 128 ? wxColour(0xD7, 0xD9, 0xDC) : wxColour(0x4E, 0x59, 0x69))
             : wxColour(0x9A, 0xA0, 0xA8);
         const int underline_y = size.y - FromDIP(2);
@@ -471,8 +555,8 @@ void MultiSwitchBoard::paintEvent(wxPaintEvent&)
     }
 
     const int radius = FromDIP(8);
-    const wxColour track = IsEnabled() ? wxColour(0x5B, 0x5B, 0x60) : wxColour(0xCE, 0xCE, 0xCE);
-    const wxColour selected = IsEnabled() ? wxColour(0x00, 0xAE, 0x42) : wxColour(0xA8, 0xD8, 0xB9);
+    const wxColour track = Slic3r::GUI::enabled_for_paint(*this) ? wxColour(0x5B, 0x5B, 0x60) : wxColour(0xCE, 0xCE, 0xCE);
+    const wxColour selected = Slic3r::GUI::enabled_for_paint(*this) ? wxColour(0x00, 0xAE, 0x42) : wxColour(0xA8, 0xD8, 0xB9);
 
     gdc.SetPen(*wxTRANSPARENT_PEN);
     gdc.SetBrush(wxBrush(track));

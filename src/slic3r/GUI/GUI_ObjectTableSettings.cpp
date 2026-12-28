@@ -26,6 +26,103 @@ namespace GUI
 wxDEFINE_EVENT(EVT_LOCK_DISABLE, wxCommandEvent);
 wxDEFINE_EVENT(EVT_LOCK_ENABLE, wxCommandEvent);
 
+static bool apply_object_table_local_config(DynamicPrintConfig& effective, const DynamicPrintConfig& local)
+{
+    try {
+        if (!has_nozzle_type_parameters(effective)) {
+            effective.apply(local, true);
+            return true;
+        }
+        DynamicPrintConfig result = effective;
+        t_config_option_keys scalar_keys;
+        for (const auto& key : local.keys())
+            if (!is_process_variant_selector(key) &&
+                nozzle_parameter_option_stride(effective, NozzleParameterTable::Process, key) == 0 &&
+                (print_options_with_variant.count(key) == 0 || local.option(key)->is_scalar()))
+                scalar_keys.push_back(key);
+        result.apply_only(local, scalar_keys, true);
+        apply_local_process_parameter_overrides(result, local);
+        effective.apply(result);
+        return true;
+    } catch (const ConfigurationError& error) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": " << error.what();
+        show_error(nullptr, wxString::FromUTF8(error.what()));
+        return false;
+    }
+}
+
+// Store only explicit local values, keeping identities absent from the current
+// preset. Unchanged existing overrides remain explicit until the user resets them.
+static bool store_object_table_local_config(ModelConfig& local, const DynamicPrintConfig& effective,
+                                            const DynamicPrintConfig& inherited)
+{
+    try {
+        DynamicPrintConfig updated = local.get();
+        prepare_local_process_parameter_table(updated, effective);
+        const size_t local_rows = updated.option<ConfigOptionStrings>("print_nozzle_types")->size();
+        const size_t reference_rows = effective.option<ConfigOptionStrings>("print_nozzle_types")->size();
+        for (const auto& key : effective.keys()) {
+            if (is_nozzle_type_auto_field(key))
+                continue; // Preserve dormant local originals while displaying Auto.
+            if (is_process_variant_selector(key))
+                continue;
+            const auto* value = effective.option(key);
+            const auto* parent = inherited.option(key);
+            if (nozzle_parameter_option_stride(effective, NozzleParameterTable::Process, key) == 0) {
+                if (value != nullptr && (parent == nullptr || *value != *parent))
+                    updated.set_key_value(key, value->clone());
+                else
+                    updated.erase(key);
+                continue;
+            }
+            const auto* values = dynamic_cast<const ConfigOptionVectorBase*>(value);
+            const auto* parent_values = dynamic_cast<const ConfigOptionVectorBase*>(parent);
+            if (values == nullptr)
+                continue;
+            if (!updated.has(key))
+                updated.set_key_value(key, make_nil_local_process_parameter(values->type(), local_rows).release());
+            auto* destination = dynamic_cast<ConfigOptionVectorBase*>(updated.option(key));
+            auto nil = make_nil_local_process_parameter(values->type(), 1);
+            auto current_entry = make_nil_local_process_parameter(values->type(), 1);
+            auto parent_entry = make_nil_local_process_parameter(values->type(), 1);
+            for (size_t row = 0; row < reference_rows; ++row) {
+                const int source_index = nozzle_parameter_value_index(effective, NozzleParameterTable::Process, key, row);
+                const int target_row = local_process_parameter_row(updated, effective, row);
+                if (source_index < 0 || target_row < 0)
+                    throw ConfigurationError("Missing object table process specification");
+                bool keep = false;
+                if (!values->is_nil(size_t(source_index))) {
+                    keep = local_process_parameter_value_index(local.get(), effective, key, row) >= 0;
+                    const int parent_index = local_process_parameter_value_index(inherited, effective, key, row);
+                    if (!keep && (parent_values == nullptr || parent_index < 0))
+                        keep = true;
+                    if (!keep) {
+                        static_cast<ConfigOptionVectorBase*>(current_entry.get())->set_at(values, 0, size_t(source_index));
+                        static_cast<ConfigOptionVectorBase*>(parent_entry.get())->set_at(parent_values, 0, size_t(parent_index));
+                        keep = *current_entry != *parent_entry;
+                    }
+                }
+                destination->set_at(keep ? values : static_cast<const ConfigOptionVectorBase*>(nil.get()),
+                                    size_t(target_row), keep ? size_t(source_index) : 0);
+            }
+            if (destination->is_nil())
+                updated.erase(key);
+        }
+        bool has_shared_values = false;
+        for (const auto& key : updated.keys())
+            has_shared_values |= nozzle_parameter_option_stride(effective, NozzleParameterTable::Process, key) != 0;
+        if (!has_shared_values) {
+            updated.erase("print_nozzle_types");
+            updated.erase("print_nozzle_variant");
+        }
+        local.assign_config(std::move(updated));
+        return true;
+    } catch (const ConfigurationError& error) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": " << error.what();
+        show_error(nullptr, wxString::FromUTF8(error.what()));
+        return false;
+    }
+}
 
 OTG_Settings::OTG_Settings(wxWindow* parent, const bool staticbox) :
     m_parent(parent)
@@ -77,13 +174,26 @@ ObjectTableSettings::ObjectTableSettings(wxWindow* parent, ObjectGridTable* tabl
     m_bmp_reset_disable = ScalableBitmap(parent, "dot");
 }
 
+ObjectTableSettings::~ObjectTableSettings()
+{
+    clear_settings_list();
+}
+
+void ObjectTableSettings::clear_settings_list()
+{
+    // Fields release their controls while the windows and their sizers are still alive.
+    for (const auto& group : m_og_settings)
+        group->clear();
+    m_settings_list_sizer->Clear(true);
+    m_og_settings.clear();
+}
+
 bool ObjectTableSettings::update_settings_list(bool is_object, bool is_multiple_selection, ModelObject* object, ModelConfig* config, const std::string& category)
 {
     std::string group_category;
     int different_count = 0;
 
-    m_settings_list_sizer->Clear(true);
-    m_og_settings.resize(0);
+    clear_settings_list();
     Show(true);
 
     if (!config || is_multiple_selection || !object)
@@ -96,15 +206,18 @@ bool ObjectTableSettings::update_settings_list(bool is_object, bool is_multiple_
                                         wxGetApp().preset_bundle->prints.get_edited_preset().config :
                                         wxGetApp().preset_bundle->sla_prints.get_edited_preset().config;
 
-    //ConfigManipulation config_manipulation(load_config, toggle_field, nullptr, config);
+    // Expand common defaults before recording the comparison baseline, so merely
+    // opening the table cannot turn a legal singleton into an apparent edit.
+    if (has_nozzle_type_parameters(m_current_config) &&
+        !apply_object_table_local_config(m_current_config, DynamicPrintConfig{}))
+        return false;
 
-    if (!is_object)
-    {
-        m_current_config.apply(object->config.get(), true);
-    }
+    if (!is_object && !apply_object_table_local_config(m_current_config, object->config.get()))
+        return false;
 
     m_origin_config = m_current_config;
-    m_current_config.apply(config->get(), true);
+    if (!apply_object_table_local_config(m_current_config, config->get()))
+        return false;
 
     //SettingsFactory::Bundle cat_options = SettingsFactory::get_bundle(&config->get(), is_object);
     std::map<std::string, std::vector<SimpleSettingData>> cat_options;
@@ -161,8 +274,13 @@ bool ObjectTableSettings::update_settings_list(bool is_object, bool is_multiple_
         categories.push_back(cat.first);
         group_category = cat.first;
 
-        auto extra_column = [this, is_object, object, config, group_category](wxWindow* parent, const Line& line)
+        auto extra_column = [this, is_object, object, config, group_category](wxWindow* parent, const Line& line) -> wxWindow*
         {
+            if (is_nozzle_type_auto_field(line.get_options().front().opt_id)) {
+                auto* placeholder = new wxStaticText(parent, wxID_ANY, wxEmptyString);
+                const_cast<Line&>(line).extra_widget_win = placeholder;
+                return placeholder;
+            }
             auto opt_key = (line.get_options())[0].opt_id;  //we assume that we have one option per line
 
             auto btn = new ScalableButton(parent, wxID_ANY, m_bmp_reset);
@@ -200,8 +318,8 @@ bool ObjectTableSettings::update_settings_list(bool is_object, bool is_multiple_
                  * Like, we couldn't delete fill pattern, if fill density is set to 100%
                  */
                 m_current_config = m_origin_config;
-                m_current_config.apply(config->get(), true);
-                update_config_values(is_object, object, config, group_category);
+                if (apply_object_table_local_config(m_current_config, config->get()))
+                    update_config_values(is_object, object, config, group_category);
                 this->m_parent->Thaw();
 
                 #ifdef __WXOSX_MAC__
@@ -246,6 +364,19 @@ bool ObjectTableSettings::update_settings_list(bool is_object, bool is_multiple_
         const bool is_extruders_cat = cat.first == "Extruders";
         for (auto& opt : cat.second)
         {
+            if (is_nozzle_type_auto_field(opt.name)) {
+                Option option = optgroup->get_option(opt.name);
+                Line line = optgroup->create_single_option_line(option);
+                line.widget = [](wxWindow* parent) {
+                    auto* label = new wxStaticText(parent, wxID_ANY, _L("Auto"));
+                    label->Enable(false);
+                    auto* sizer = new wxBoxSizer(wxHORIZONTAL);
+                    sizer->Add(label, 0, wxALIGN_CENTER_VERTICAL);
+                    return sizer;
+                };
+                optgroup->append_line(line);
+                continue;
+            }
             Option option = optgroup->get_option(opt.name);
             option.opt.width = 18;
             if (is_extruders_cat)
@@ -259,12 +390,16 @@ bool ObjectTableSettings::update_settings_list(bool is_object, bool is_multiple_
             }
         }
         optgroup->activate();
-        for (auto& opt : cat.second)
-            optgroup->get_field(opt.name)->m_on_change = [weak_optgroup](const std::string& opt_id, const boost::any& value) {
-                // first of all take a snapshot and then change value in configuration
-                wxGetApp().plater()->take_snapshot((boost::format("Change Option %s") % opt_id).str());
-                weak_optgroup.lock()->on_change_OG(opt_id, value);
-            };
+        for (auto& opt : cat.second) {
+            // Auto rows are static widgets and have no editable Field.
+            if (Field* field = optgroup->get_field(opt.name)) {
+                field->m_on_change = [weak_optgroup](const std::string& opt_id, const boost::any& value) {
+                    // first of all take a snapshot and then change value in configuration
+                    wxGetApp().plater()->take_snapshot((boost::format("Change Option %s") % opt_id).str());
+                    weak_optgroup.lock()->on_change_OG(opt_id, value);
+                };
+            }
+        }
 
         optgroup->reload_config();
         different_count = update_extra_column_visible_status(optgroup.get(), cat.second, config);
@@ -426,9 +561,14 @@ void ObjectTableSettings::update_config_values(bool is_object, ModelObject* obje
             diff_keys.emplace_back(opt_key);
     }
 
-    // load checked values from main_config to config
-    config->reset();
-    config->apply_only(main_config, diff_keys, true);
+    // Shared rows are local patches, not whole effective arrays.
+    if (has_nozzle_type_parameters(main_config)) {
+        if (!store_object_table_local_config(*config, main_config, m_origin_config))
+            return;
+    } else {
+        config->reset();
+        config->apply_only(main_config, diff_keys, true);
+    }
     // Initialize UI components with the config values.
     std::vector<SimpleSettingData> category_settings = SettingsFactory::get_visible_options(category, !is_object);
     std::string current_category;
@@ -481,16 +621,22 @@ void ObjectTableSettings::ValueChanged(int row, bool is_object,  ModelObject* ob
         || ((category != m_current_category) && (m_current_category != ObjectGridTable::category_all)))
         return;
 
-    ConfigOption *my_opt = m_current_config.option(key, true);
-    if (config->has(key)) {
-        my_opt->set(config->option(key));
-    }
-    else {
-        ConfigOption* config_option = m_origin_config.option(key);
-        if (config_option)
-            my_opt->set(config_option);
-        else
-            m_current_config.erase(key);
+    if (has_nozzle_type_parameters(m_origin_config)) {
+        m_current_config = m_origin_config;
+        if (!apply_object_table_local_config(m_current_config, config->get()))
+            return;
+    } else {
+        ConfigOption *my_opt = m_current_config.option(key, true);
+        if (config->has(key)) {
+            my_opt->set(config->option(key));
+        }
+        else {
+            ConfigOption* config_option = m_origin_config.option(key);
+            if (config_option)
+                my_opt->set(config_option);
+            else
+                m_current_config.erase(key);
+        }
     }
     update_config_values(is_object, object, config, category);
 }
@@ -514,7 +660,8 @@ void  ObjectTableSettings::resetAllValues(int row, bool is_object, ModelObject* 
 
             while ( it2 != settings.end() )
             {
-                config->erase(it2->name);
+                if (!is_nozzle_type_auto_field(it2->name))
+                    config->erase(it2->name);
                 it2++;
             }
             it1++;
@@ -525,12 +672,13 @@ void  ObjectTableSettings::resetAllValues(int row, bool is_object, ModelObject* 
         std::vector<SimpleSettingData> category_settings = SettingsFactory::get_visible_options(category, !is_object);
         for (auto& opt : category_settings)
         {
-            config->erase(opt.name);
+            if (!is_nozzle_type_auto_field(opt.name))
+                config->erase(opt.name);
         }
     }
     m_current_config = m_origin_config;
-    m_current_config.apply(config->get(), true);
-    update_config_values(is_object, object, config, category);
+    if (apply_object_table_local_config(m_current_config, config->get()))
+        update_config_values(is_object, object, config, category);
 }
 
 void ObjectTableSettings::msw_rescale()

@@ -5,7 +5,12 @@
 #include "Fill/FillLightning.hpp"
 #include "Fill/Tower/FillLayerFilamentWipePacking.hpp"
 #include "PrintBase.hpp"
+#include "Exception.hpp"
+#include "FDM/FlushReceiver/Plan.hpp"
+#include "FilamentCompatibility.hpp"
 #include "ZAA.hpp"
+#include "IndependentIslandAnalysis.hpp"
+#include "SupportRiskAnalysis.hpp"
 
 #include "Geometry.hpp"
 #include "BoundingBox.hpp"
@@ -17,10 +22,13 @@
 #include "GCode/ToolOrdering.hpp"
 #include "GCode/WipeTower.hpp"
 #include "GCode/WipeTower2.hpp"
+#include "FDM/WipeTowerPolicy.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "GCode/GCodeProcessor.hpp"
+#include "GCode/PrintExecutionConflict.hpp"
 #include "MultiMaterialSegmentation.hpp"
 #include "MixedFilament.hpp"
+#include "TextureMapping.hpp"
 #include "libslic3r.h"
 
 #include <Eigen/Geometry>
@@ -45,7 +53,16 @@ namespace creality {
 struct TempParamater;
 namespace Slic3r {
 
+namespace MultiDiameter {
+struct PreparedExecutionInput;
+class ExecutionModelWorkspace;
+struct ModelGeometryCache;
+class SupportPlanningWorkspace;
+namespace ModelPlanning { class SurfaceWorkspace; }
+}
 class GCode;
+class GCodeExportWriteTask;
+struct GCodeExportPieces;
 class ScopeGuard;
 class Layer;
 class LayerRegion;
@@ -169,12 +186,28 @@ public:
     PrintRegion(const PrintRegionConfig &config, const size_t config_hash, int print_object_region_id = -1) : m_config(config), m_config_hash(config_hash), m_print_object_region_id(print_object_region_id) {}
     PrintRegion(PrintRegionConfig &&config);
     PrintRegion(PrintRegionConfig &&config, const size_t config_hash, int print_object_region_id = -1) : m_config(std::move(config)), m_config_hash(config_hash), m_print_object_region_id(print_object_region_id) {}
+    PrintRegion(const PrintRegionConfig &config, const size_t config_hash, int print_object_region_id,
+                unsigned int texture_mapping_base_override)
+        : m_config(config), m_config_hash(config_hash), m_print_object_region_id(print_object_region_id),
+          m_texture_mapping_base_override(texture_mapping_base_override) {}
+    PrintRegion(PrintRegionConfig &&config, const size_t config_hash, int print_object_region_id,
+                unsigned int texture_mapping_base_override)
+        : m_config(std::move(config)), m_config_hash(config_hash), m_print_object_region_id(print_object_region_id),
+          m_texture_mapping_base_override(texture_mapping_base_override) {}
     ~PrintRegion() = default;
 
 // Methods NOT modifying the PrintRegion's state:
 public:
     const PrintRegionConfig&    config() const throw() { return m_config; }
     size_t                      config_hash() const throw() { return m_config_hash; }
+    // A color input for object-bound Texture Mapping, never an executable tool.
+    // Zero retains the source model-part's base color.
+    unsigned int                texture_mapping_base_override() const noexcept { return m_texture_mapping_base_override; }
+    static size_t               identity_hash(size_t config_hash, unsigned int base_override) noexcept {
+        return base_override == 0 ? config_hash : config_hash ^
+            (size_t(base_override) + size_t(0x9e3779b9u) + (config_hash << 6) + (config_hash >> 2));
+    }
+    size_t                      identity_hash() const noexcept { return identity_hash(m_config_hash, m_texture_mapping_base_override); }
     // Identifier of this PrintRegion in the list of Print::m_print_regions.
     int                         print_region_id() const throw() { return m_print_region_id; }
     int                         print_object_region_id() const throw() { return m_print_object_region_id; }
@@ -207,9 +240,13 @@ private:
     int                m_print_region_id { -1 };
     int                m_print_object_region_id { -1 };
     int                m_ref_cnt { 0 };
+    unsigned int       m_texture_mapping_base_override { 0 };
 };
 
-inline bool operator==(const PrintRegion &lhs, const PrintRegion &rhs) { return lhs.config_hash() == rhs.config_hash() && lhs.config() == rhs.config(); }
+inline bool operator==(const PrintRegion &lhs, const PrintRegion &rhs) {
+    return lhs.config_hash() == rhs.config_hash() &&
+        lhs.texture_mapping_base_override() == rhs.texture_mapping_base_override() && lhs.config() == rhs.config();
+}
 inline bool operator!=(const PrintRegion &lhs, const PrintRegion &rhs) { return ! (lhs == rhs); }
 
 template<typename T>
@@ -381,6 +418,13 @@ public:
     const Vec3crd&               size() const			{ return m_size; }
     const PrintObjectConfig&     config() const         { return m_config; }
     void                         configBrimWidth(double m)      {m_config.brim_width.value = m; }
+    void                         report_step_warning(
+        PrintObjectStep step, PrintStateBase::WarningLevel warning_level, const std::string &message,
+        PrintStateBase::SlicingNotificationType message_id = PrintStateBase::SlicingDefaultNotification,
+        const std::string &opt_key = {})
+    {
+        this->step_add_warning(step, warning_level, message, message_id, opt_key);
+    }
     ConstLayerPtrsAdaptor        layers() const         { return ConstLayerPtrsAdaptor(&m_layers); }
     ConstSupportLayerPtrsAdaptor support_layers() const { return ConstSupportLayerPtrsAdaptor(&m_support_layers); }
     const Transform3d&           trafo() const          { return m_trafo; }
@@ -437,6 +481,11 @@ public:
     size_t 			total_layer_count() const { return this->layer_count() + this->support_layer_count(); }
     size_t 			layer_count() const { return m_layers.size(); }
     void 			clear_layers();
+    void analyze_independent_islands();
+    void analyze_support_risk();
+    const std::shared_ptr<const SupportRisk::Analysis>& support_risk_analysis() const { return m_support_risk_analysis; }
+    const std::shared_ptr<const IndependentIslands::Analysis>& independent_island_analysis() const
+        { return m_independent_island_analysis; }
     const Layer* 	get_layer(int idx) const { return m_layers[idx]; }
     Layer* 			get_layer(int idx) 		 { return m_layers[idx]; }
     // Get a layer exactly at print_z.
@@ -454,7 +503,7 @@ public:
     const Layer*	get_first_layer_bellow_printz(coordf_t print_z, coordf_t epsilon) const;
 
     // print_z: top of the layer; slice_z: center of the layer.
-    Layer*          add_layer(int id, coordf_t height, coordf_t print_z, coordf_t slice_z);
+    Layer*          add_layer(int id, coordf_t height, coordf_t print_z, coordf_t slice_z, float outer_perimeter_width = 0.f);
 
     // BBS
     SupportLayer* add_tree_support_layer(int id, coordf_t height, coordf_t print_z, coordf_t slice_z);
@@ -485,6 +534,7 @@ public:
 
     // Initialize the layer_height_profile from the model_object's layer_height_profile, from model_object's layer height table, or from slicing parameters.
     // Returns true, if the layer_height_profile was changed.
+    std::vector<coordf_t> slicing_layer_height_profile() const;
     static bool     update_layer_height_profile(const ModelObject &model_object, const SlicingParameters &slicing_parameters, std::vector<coordf_t> &layer_height_profile);
 
     // Collect the slicing parameters, to be used by variable layer thickness algorithm,
@@ -500,6 +550,8 @@ public:
     //FIXME returing all possible regions before slicing, thus some of the regions may not be slicing at the end.
     std::vector<std::reference_wrapper<const PrintRegion>> all_regions() const;
     const PrintObjectRegions*   shared_regions() const throw() { return m_shared_regions; }
+    // Internal scratch geometry never inherits device purge-fill planning.
+    bool                        is_detached_model_geometry() const { return m_detached_model_geometry; }
 
     bool                        has_support()           const { return m_config.enable_support || m_config.enforce_support_layers > 0; }
     bool                        has_raft()              const { return m_config.raft_layers > 0; }
@@ -522,7 +574,7 @@ public:
     const ZaaLayerGeometry* zaa_layer_geometry(const Layer& layer) const;
     bool zaa_layer_uses_offset_plane(const Layer& layer) const;
     size_t zaa_active_layer_count() const;
-    void publish_zaa_incompatibility_warning();
+    void publish_slice_warnings();
     void reset_zaa_slice_state();
 
     // Called by make_perimeters()
@@ -541,6 +593,10 @@ public:
     void         get_certain_layers(float start, float end, std::vector<LayerPtrs> &out, std::vector<BoundingBox> &boundingbox_objects);
     std::vector<Point> get_instances_shift_without_plate_offset();
     PrintObject* get_shared_object() const { return m_shared_object; }
+    // Native support may share geometry while model regions remain independent.
+    PrintObject* get_shared_support_object() const { return m_shared_support_object ? m_shared_support_object : m_shared_object; }
+    void set_shared_support_object(PrintObject* object);
+    void copy_support_layers_from_shared_object();
     void         set_shared_object(PrintObject *object);
     void         clear_shared_object();
     void         copy_layers_from_shared_object();
@@ -553,6 +609,11 @@ public:
     // BBS: returns 1-based indices of extruders used to print the first layer wall of objects
     std::vector<int>            object_first_layer_wall_extruders;
     bool             has_variable_layer_heights = false;
+    bool             has_variable_section() const
+    {
+        return is_step_done(posPrepareInfill) &&
+            (m_shared_object ? m_shared_object->has_variable_section() : m_has_variable_section);
+    }
 
     // SoftFever
     size_t get_id() const { return m_id; }
@@ -561,6 +622,14 @@ public:
   private:
     // to be called from Print only.
     friend class Print;
+    // Caller holds the print state mutex; no other worker may mutate these layers.
+    void clear_shared_object_unguarded();
+    friend class MultiDiameter::ModelPlanning::SurfaceWorkspace;
+    friend class MultiDiameter::ExecutionModelWorkspace;
+    friend class MultiDiameter::SupportPlanningWorkspace;
+    struct DetachedSurfaceTag {};
+    // Internal geometry-only scratch object; never calls set_instances or changes live print state.
+    PrintObject(const PrintObject &source, DetachedSurfaceTag, const std::vector<size_t> &source_regions);
     bool                                    is_belt      = false;
 	PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances);
 	~PrintObject();
@@ -580,10 +649,14 @@ public:
         const ConfigOptionResolver &old_config, const ConfigOptionResolver &new_config, const std::vector<t_config_option_key> &opt_keys);
     // If ! m_slicing_params.valid, recalculate.
     void                    update_slicing_parameters();
+    std::vector<coordf_t>   nominal_layer_boundaries();
+    PreparedLayerSchedule   schedule_from_layer_boundaries(const std::vector<coordf_t> &layers) const;
+    SlicingParameters       compute_slicing_parameters(double single_diameter_layering_nozzle) const;
 
     static PrintObjectConfig object_config_from_model_object(
         const PrintObjectConfig &default_object_config, const ModelObject &object,
-        size_t num_extruders, const std::vector<int> &process_variant_source_indices = {});
+        size_t num_extruders, const std::vector<int> &process_variant_source_indices = {},
+        const DynamicPrintConfig *process_variant_context = nullptr);
 
 private:
     void make_perimeters();
@@ -591,13 +664,18 @@ private:
     void infill();
     void ironing();
     void rebuild_lockedzag_infill_after_skin_replan();
+    void rebuild_lockedzag_layers(const LayerPtrs& layers);
     void generate_support_material();
+    // Support temporarily uses original Texture Mapping V2 layer geometry.
+    // This stage must not run concurrently with other consumers of the layers.
+    bool uses_unmodulated_support_geometry() const;
     void estimate_curled_extrusions();
     void simplify_extrusion_path();
     size_t zaa_path_plan_sample_count() const;
     void build_zaa_path_plans_flattened(const ZaaPathPlanningProgress *progress);
 
     void slice_volumes();
+    void trim_empty_top_layers();
     LayerPtrs create_layers_from_prepared_schedule();
     //BBS
     ExPolygons _shrink_contour_holes(double contour_delta, double hole_delta, const ExPolygons& polys) const;
@@ -612,6 +690,7 @@ private:
     void process_external_surfaces();
     void discover_vertical_shells();
     void bridge_over_infill();
+    void detect_variable_section();
     void clip_fill_surfaces();
     void discover_horizontal_shells();
     void combine_infill();
@@ -640,13 +719,19 @@ private:
     PrintObjectRegions                     *m_shared_regions { nullptr };
 
     SlicingParameters                       m_slicing_params;
+    bool                                    m_detached_model_geometry = false;
     std::optional<PreparedLayerSchedule>    m_prepared_layer_schedule;
     std::optional<ZaaObjectSliceDecision>   m_zaa_slice_decision;
     // Maps final Layer objects to immutable prepared-plan indices. This stays
     // valid if empty bottom layers are removed and Layer::id() is renumbered.
     mutable std::map<const Layer*, size_t>   m_zaa_layer_geometry_index_by_layer;
     bool                                    m_zaa_incompatibility_warning_published{false};
+    bool                                    m_has_variable_section{false};
+    // Valid only for the current owned support generation. Empty evidence can be a valid result.
+    bool                                    m_support_receiver_metadata_collected{false};
     LayerPtrs                               m_layers;
+    std::shared_ptr<const IndependentIslands::Analysis> m_independent_island_analysis;
+    std::shared_ptr<const SupportRisk::Analysis> m_support_risk_analysis;
     SupportLayerPtrs                        m_support_layers;
     // BBS
     std::shared_ptr<TreeSupportData>        m_tree_support_preview_cache;
@@ -675,6 +760,7 @@ private:
     ExtrusionEntityCollection               m_skirt;
 
     PrintObject*                            m_shared_object{ nullptr };
+    PrintObject*                            m_shared_support_object{ nullptr };
 
     SupportNecessaryType    m_cache_support_necessary = SupportNecessaryType::NoNeedSupp;
     // SoftFever
@@ -743,6 +829,20 @@ struct FakeWipeTower
     std::vector<ExtrusionPaths> getFakeExtrusionPathsFromWipeTower2() const;
 };
 
+// Orthogonal to Print's other warnings. Only Outside prevents a slice.
+struct WipeTowerBedCheck
+{
+    enum class State { NoTower, Pending, Fits, Risk, Outside };
+    enum class Basis { None, Minimum, Estimate, Expansion, Actual };
+    enum class Boundary { Left, Right, Front, Back, Outline, Exclusion };
+    State state = State::NoTower;
+    Basis basis = Basis::None;
+    Boundary boundary = Boundary::Outline;
+    double distance_mm = 0.; // Largest overrun in plate coordinates.
+    Vec2d overlap_mm = Vec2d::Zero(); // Extents for cutouts and exclusions.
+    std::string message() const;
+};
+
 // Pre-slice envelope in tower-local coordinates. Keep the anchor unchanged when
 // ribs or a cone extend outside the nominal rectangular body.
 struct WipeTowerPreview
@@ -750,10 +850,49 @@ struct WipeTowerPreview
     Vec3d size = Vec3d::Zero();
     Vec2d offset = Vec2d::Zero();
     double brim_width = 0.;
+    Polygon deposited_footprint; // Tower-local hull of all finalized mixed-diameter paths.
     TriangleMesh tower_mesh;
     TriangleMesh brim_mesh;
-
+    // Body width excludes ribs. The mesh bounds include them.
+    double body_width = 0.;
+    bool common_shell = false;
+    enum class Source { Empty, Pending, NativeEstimate, MixedEstimate, Actual };
+    Source source = Source::Empty;
+    // Cache both local hulls so dragging the tower only transforms their coordinates.
+    Polygon estimated_hull;
+    Polygon potential_hull;
+    // Local projections preserve holes and recesses for bed cutouts/exclusions.
+    ExPolygons projected_area; // Deposited paths for Actual, sampled sections for MixedEstimate.
+    ExPolygons potential_area;
+    Polygon minimum_hull; // Guaranteed extent only. Never use its interior to reject a cutout.
+    WipeTowerBedCheck check_bed(const PrintConfig& config, int plate_index) const;
+    Polygon potential_footprint(double rotation_degrees = 0., const Vec2d& position = Vec2d::Zero()) const;
     Polygon footprint(double rotation_degrees = 0., const Vec2d& position = Vec2d::Zero()) const;
+};
+
+// A recommendation belongs to one failed execution. Never attach it to the
+// reusable local mesh, which survives manual moves, rotation and undo.
+struct WipeTowerRelocation
+{
+    std::weak_ptr<const WipeTowerPreview> preview;
+    int plate_index;
+    Vec3d plate_origin;
+    double rotation;
+    Vec2d from, to;
+
+    // Query placed source extrusions in the candidate's plate-local window.
+    using Obstacles = std::function<bool(const BoundingBox&, ExPolygons&)>;
+    static std::shared_ptr<const WipeTowerRelocation> find(const PrintConfig& config, int plate,
+        const Vec3d& origin, const std::shared_ptr<const WipeTowerPreview>& actual, const Obstacles& obstacles);
+    bool matches(const Print& print) const;
+};
+
+struct WipeTowerPlacementError : SlicingError
+{
+    WipeTowerPlacementError(const std::string& message, int version, std::shared_ptr<const WipeTowerRelocation> move)
+        : SlicingError(message), input_version(version), suggestion(std::move(move)) {}
+    int input_version;
+    std::shared_ptr<const WipeTowerRelocation> suggestion;
 };
 
 // Value snapshot for estimating local geometry without reading a live Print or Model.
@@ -765,6 +904,34 @@ struct WipeTowerPreviewInput
     double height;
     std::vector<unsigned int> physical_filament_ids;
 
+    // Only the snapshot builder reads live objects. Stack entries are (bottom Z, 1-based tool).
+    // Empty means that overlapping roles, supports or painting leave the order unknown.
+    WipeTowerPolicy::Route route = WipeTowerPolicy::Route::Inactive;
+    double print_flow_ratio = 1.;
+    std::vector<std::pair<double, unsigned>> stack;
+    bool confirmed_stack_change = false; // No hard bound from order or bounding boxes alone.
+    // Instances that can finish sparse infill together at the top shell.
+    struct FillTransition {
+        size_t copies = 0;
+        unsigned wall = 0, sparse = 0, solid = 0; // 1-based
+        int top_layers = 0;
+        bool has_modifiers = false;
+        bool staggered_tops = false;
+        bool grouped_shell = false;
+        bool operator==(const FillTransition &rhs) const {
+            return copies == rhs.copies && wall == rhs.wall && sparse == rhs.sparse &&
+                   solid == rhs.solid && top_layers == rhs.top_layers &&
+                   has_modifiers == rhs.has_modifiers && staggered_tops == rhs.staggered_tops &&
+                   grouped_shell == rhs.grouped_shell;
+        }
+    } fill_transition;
+    ToolOrdering::PreviewMixedGroups mixed_sublayer_groups;
+    void set_mixed_sublayer_groups(const DynamicPrintConfig& profile, const MixedFilamentManager& mixed,
+                                   const std::vector<unsigned>& logical_ids);
+    void prepare_for_plate(const DynamicPrintConfig& profile, const std::map<unsigned, double>& physical_max_z,
+                           double max_layer_height, bool custom_toolchanges,
+                           const std::vector<const ModelInstance*>& stack_candidates, const Print* applied = nullptr);
+    WipeTowerPolicy::Route planning_route() const;
     bool empty() const;
     WipeTowerPreview estimate() const;
 };
@@ -799,7 +966,10 @@ struct WipeTowerData
     Polygon                                               stable_cone;
     std::optional<WipeTowerMeshData>                      wipe_tower_mesh_data;
 
+    bool single_color_time_flush = false;
+
     void clear() {
+        single_color_time_flush = false;
         priming.reset(nullptr);
         tool_changes.clear();
         final_purge.reset(nullptr);
@@ -828,6 +998,8 @@ struct PrintStatistics
     double                          total_used_filament;
     double                          total_extruded_volume;
     double                          total_cost;
+    // Machine cost: print time * printer hourly rate (config "time_cost"), 0 when unset. See #630.
+    double                          machine_cost;
     int                             total_toolchanges;
     // External purge visits selected by the native no-tower algorithm.
     size_t                          no_tower_external_flush_count;
@@ -849,6 +1021,7 @@ struct PrintStatistics
         total_used_filament    = 0.;
         total_extruded_volume  = 0.;
         total_cost             = 0.;
+        machine_cost           = 0.;
         total_toolchanges      = 0;
         no_tower_external_flush_count = 0;
         total_weight           = 0.;
@@ -925,9 +1098,20 @@ public:
 
     bool PreSliceForDetermineSupport(long long* time_cost_with_cache, bool use_cache);
 
-    // Exports G-code into a file name based on the path_template, returns the file path of the generated G-code file.
+    // Build G-code and start asynchronous publication; return the destination path.
     // If preview_data is not null, the preview_data is filled in for the G-code visualization (not used by the command line Slic3r).
-    std::string         export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb = nullptr);
+    std::string         export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb = nullptr, const MultiDiameter::PreparedExecutionInput* execution_input = nullptr,
+                                     MultiDiameter::ObjectPathConflictPolicy conflict_policy = MultiDiameter::ObjectPathConflictPolicy::Reject);
+    // Explicit engineering entry: consumes already prepared tasks, never selected by a preset.
+    std::string export_gcode_with_execution_plan(const std::string& path, const MultiDiameter::PreparedExecutionInput& input, GCodeProcessorResult* result = nullptr)
+        { return export_gcode(path, result, nullptr, nullptr, &input); }
+    // export_gcode returns with completed preview data and a possibly pending file.
+    // File consumers must wait; only successful publication marks psGCodeExport done.
+    void start_gcode_write(std::shared_ptr<const std::string> text, const std::string &path);
+    void start_gcode_write(std::shared_ptr<const GCodeExportPieces> pieces, const std::string &path);
+    void wait_for_gcode_write(bool complete_export = true);
+    void cancel_gcode_write() noexcept;
+
     //return 0 means successful
     int                 export_cached_data(const std::string& dir_path, bool with_space=false);
     int                 load_cached_data(const std::string& directory);
@@ -953,20 +1137,62 @@ public:
     StringObjectException validate(StringObjectException *warning, Polygons* collison_polygons,
                                    std::vector<std::pair<Polygon, float>>* height_polygons,
                                    bool before_filament_mapping) const;
+    double              single_diameter_layering_nozzle() const { return m_single_diameter_layering_nozzle; }
+    // One route for geometry, support, adhesion, tower, export and cache ownership.
+    bool                uses_multi_diameter_execution() const;
+    // A vase stays on one physical filament for the entire object, even on a mixed-diameter plate.
+    bool                uses_per_object_vase_layering() const
+        { return m_config.spiral_mode.value && is_multi_diameter_execution_candidate(m_config); }
+    bool                uses_per_object_sequential_layering() const
+        { return m_config.print_sequence.value == PrintSequence::ByObject && !m_config.spiral_mode.value &&
+                 is_multi_diameter_execution_candidate(m_config); }
+    bool                uses_per_object_layering() const
+        { return uses_per_object_vase_layering() || uses_per_object_sequential_layering(); }
+    unsigned int        sequential_filament(const PrintObject &object) const;
+    WipeTowerPolicy::Plate wipe_tower_policy(bool mapping_pending) const;
     // No result until the requested preview is ready. The default synchronous
     // validator supplies its own estimate and always completes the checks.
     std::optional<StringObjectException> try_validate(StringObjectException* warning, Polygons* collison_polygons,
                                    std::vector<std::pair<Polygon, float>>* height_polygons,
-                                   bool before_filament_mapping, const WipeTowerPreviewLookup& lookup) const;
+                                   bool before_filament_mapping, const WipeTowerPreviewLookup& lookup,
+                                   WipeTowerBedCheck* tower_check = nullptr) const;
     double              skirt_first_layer_height() const;
-    Flow                brim_flow() const;
-    Flow                skirt_flow() const;
+    Flow                brim_flow(const PrintObject *object = nullptr) const;
+    Flow                skirt_flow(const PrintObject *object = nullptr) const;
 
     std::vector<unsigned int> object_used_extruders() const;
+    bool                uses_gradient_mixed_filament() const;
+    // Logical runtime IDs referenced by object regions/volumes/layer ranges,
+    // excluding support and structured custom G-code.
+    void collect_object_runtime_extruders(const PrintObject& object, std::vector<unsigned int>& extruders) const;
+    std::vector<unsigned int> object_runtime_extruders() const;
+    // Expand 0-based runtime IDs into a conservative, validated set of
+    // 0-based physical machine tools before indexing any physical array.
+    std::vector<unsigned int> physical_extruders_for_runtime(
+        const std::vector<unsigned int> &runtime_extruders_0based) const;
+    // Support roles accept Physical / FullSpectrum IDs, while Texture IDs are
+    // path-local and rejected. ID 0 expands only to the supplied object tools.
+    std::vector<unsigned int> physical_support_extruders_for_runtime(
+        unsigned int runtime_id_1based,
+        const std::vector<unsigned int> &automatic_physical_candidates_0based) const;
+    // Scalar material properties are valid only when every resolved physical
+    // component agrees; ambiguous virtual definitions fail fast.
+    bool   filament_is_soluble_for_runtime(unsigned int runtime_id_1based) const;
+    double support_nozzle_diameter_for_runtime(
+        unsigned int runtime_id_1based,
+        const std::vector<unsigned int> &automatic_physical_candidates_0based) const;
+    // Physical 0-based object tools: conservative before posPerimeters;
+    // afterwards Texture uses generated path overrides while the established
+    // Physical and FullSpectrum behavior is unchanged.
     std::vector<unsigned int> object_extruders() const;
     std::vector<unsigned int> support_material_extruders() const;
     std::vector<unsigned int> extruders(bool conside_custom_gcode = false) const;
     std::vector<unsigned int> multi_filament_check_extruders() const;
+    // Configured 1-based physical tools, safe while extrusion paths are being
+    // generated: active FullSpectrum components and each Texture zone's palette.
+    std::set<unsigned int> configured_physical_extruders() const;
+    // Shared mode-query API: the same configured physical tools, without
+    // traversing extrusion paths that parallel workers may be rebuilding.
     std::set<unsigned int> used_physical_extruders() const;
     size_t              used_physical_extruders_count() const;
     bool                prime_volume_uses_solid_skeleton(unsigned int new_extruder) const;
@@ -981,7 +1207,10 @@ public:
     const PrintRegionConfig& default_region_config() const { return m_default_region_config; }
     const MixedFilamentManager& mixed_filament_manager() const { return m_mixed_filament_mgr; }
     MixedFilamentManager&       mixed_filament_manager()       { return m_mixed_filament_mgr; }
+    const TextureMappingManager& texture_mapping_manager() const { return m_texture_mapping_mgr; }
+    TextureMappingManager&       texture_mapping_manager()       { return m_texture_mapping_mgr; }
     ConstPrintObjectPtrsAdaptor objects() const { return ConstPrintObjectPtrsAdaptor(&m_objects); }
+    bool                       has_variable_section() const;
     PrintObject*                get_object(size_t idx) { return const_cast<PrintObject*>(m_objects[idx]); }
     const PrintObject*          get_object(size_t idx) const { return m_objects[idx]; }
     // PrintObject by its ObjectID, to be used to uniquely bind slicing warnings to their source PrintObjects
@@ -1032,6 +1261,10 @@ public:
     static WipeTowerPreview      estimate_wipe_tower_preview(const PrintConfig& config, size_t filaments_cnt,
                                                             double layer_height, double height,
                                                             const std::vector<unsigned int>& physical_filament_ids = {});
+    std::shared_ptr<const WipeTowerPreview> sliced_execution_tower_preview() const;
+    std::shared_ptr<const WipeTowerPreview> outside_bed_tower_preview() const;
+    // Bed validation may reuse a failed or moved tower without making its G-code current.
+    std::shared_ptr<const WipeTowerPreview> measured_tower_preview() const;
     const WipeTowerData&        wipe_tower_data(size_t filaments_cnt = 0) const;
     const ToolOrdering& 		tool_ordering() const { return m_tool_ordering; }
 
@@ -1051,8 +1284,11 @@ public:
     const float*                lockedzag_skin_infill_depth(const LayerRegion& layer_region) const;
     const float*                lockedzag_skin_infill_depth(const LayerRegion& layer_region, const Surface& surface) const;
     const float*                layer_filament_wipe_packing_sparse_infill_density(const LayerRegion& layer_region, const Surface& surface) const;
+    const std::vector<FlushReceiver::EventDensityTarget>& flush_receiver_density_targets() const
+    { return m_flush_receiver_density_targets; }
     bool                        layer_filament_wipe_packing_force_plain_infill(const LayerRegion& layer_region, const Surface& surface) const;
     size_t                      no_tower_purge_extruder_count() const;
+    bool                        should_collect_support_receiver_metadata() const;
     float                       no_tower_thermal_purge_volume(coordf_t print_z, unsigned int old_extruder, unsigned int new_extruder) const;
     bool                        layer_filament_wipe_packing_uses_infill(coordf_t print_z, unsigned int old_extruder, unsigned int new_extruder) const;
     const FillTower::LayerFilamentWipePackingTransitionRegionVolumes* layer_filament_wipe_packing_transition_region_volumes(coordf_t print_z, unsigned int old_extruder, unsigned int new_extruder) const;
@@ -1134,6 +1370,9 @@ public:
      bool has_same_shrinkage_compensations() const;
     // Returns scaling for each axis representing shrinkage compensations in each axis.
      Vec3d shrinkage_compensation() const;
+    // Explicit, validated 0-based physical filament IDs; does not inspect
+    // PrintObjects or region caches during an incoming namespace transition.
+    Vec3d shrinkage_compensation(const std::vector<unsigned int> &physical_filament_ids_0based) const;
 
     std::tuple<float, float> object_skirt_offset(double margin_height = 0) const;
 
@@ -1155,8 +1394,15 @@ private:
     //BBS
     StringObjectException validate_impl(StringObjectException* warning, Polygons* collison_polygons,
         std::vector<std::pair<Polygon, float>>* height_polygons, bool before_filament_mapping,
-        const WipeTowerPreviewLookup& lookup, bool& tower_pending) const;
+        const WipeTowerPreviewLookup& lookup, bool& tower_pending, WipeTowerBedCheck& tower_check) const;
     static StringObjectException check_multi_filament_valid(const Print &print);
+
+    // Model, support and optional custom tools; never queries wipe tower state.
+    std::vector<unsigned int> extruders_without_wipe_tower(bool conside_custom_gcode) const;
+
+    // Actual Texture path overrides plus active non-Texture tools. Only call
+    // from stable planning phases, with no worker modifying extrusion paths.
+    std::set<unsigned int> actual_path_physical_extruders() const;
 
     bool                invalidate_state_by_config_options(const ConfigOptionResolver &new_config, const std::vector<t_config_option_key> &opt_keys);
     struct FilamentMappingState {
@@ -1168,19 +1414,62 @@ private:
         std::vector<int> full_volume_map;
         FilamentMapMode  full_map_mode;
         DynamicPrintConfig retraction_config;
+        bool layering_changed {false};
     };
-    FilamentMappingState resolve_filament_mapping();
+    // Per Print/task snapshot. Keys use the real map, never its runtime mixed proxies.
+    struct FilamentCompatibilityCache {
+        bool valid {false};
+        int modified_count {-1};
+        int plate_index {-1};
+        size_t model_id {0};
+        DynamicPrintConfig inputs;
+        std::vector<int> physical_map;
+        // Effective real components and invalid references for each virtual slot.
+        std::vector<std::pair<std::vector<unsigned int>, std::vector<unsigned int>>> mixed_usage;
+        std::vector<std::optional<ParsedFilamentRule>> rules;
+        std::vector<std::optional<FilamentCompatibilityResult>> checked;
+        bool final_usage_checked {false};
+        bool notification_sent {false};
+        std::string published_warning;
+    };
+    FilamentCompatibilityCache m_filament_compatibility_cache;
+    std::vector<unsigned int> collect_filament_compatibility_usage(bool final_paths) const;
+    void ensure_filament_nozzle_compatibility(const std::vector<int> &physical_map, bool final_paths);
+    void ensure_final_filament_nozzle_compatibility();
+    void publish_filament_compatibility_warnings();
+
+    FilamentMappingState resolve_filament_mapping(bool before_slicing = false);
+    // Object -> 1-based physical filament and nozzle. Zero marks an invalid assignment.
+    using SequentialTools = std::map<ObjectID, std::pair<unsigned int, unsigned int>>;
+    SequentialTools resolve_sequential_tools() const;
+    double resolve_single_diameter_layering_nozzle(std::string *reason = nullptr) const;
+    bool   resolved_prime_tower_enabled(bool native_route_only = false) const;
+    bool   resolved_independent_support_layer_height() const;
     void                 restore_filament_mapping(FilamentMappingState state);
     DynamicPrintConfig  materialize_filament_retraction_config(
         const DynamicPrintConfig &full_config, const std::vector<int> &effective_filament_map,
         size_t logical_filament_count) const;
 
+    using ContactSchedules = std::vector<std::pair<PrintObject *, PreparedLayerSchedule>>;
+    bool                prepare_model_contact_schedules(const MultiDiameter::ObjectPathConflict *conflict,
+                                                        std::function<bool()> *retry_at_lower_cap = nullptr,
+                                                        ContactSchedules *deferred = nullptr);
+    bool                install_model_contact_schedules(ContactSchedules replacements);
     void                _make_skirt();
-    void                _make_wipe_tower();
-    void                process_impl(long long* time_cost_with_cache, bool use_cache);
+    void                _make_wipe_tower(bool single_color_flush = false);
     ScopeGuard          cache_no_tower_purge_mode();
     using NoTowerPurgePlan = std::map<FillTower::LayerFilamentWipePackingTransition, float>;
+    // True only if this correction preserved the prepared perimeter geometry.
+    bool process_with_layer_schedules(long long* time_cost_with_cache, bool use_cache, bool contact_retry,
+                                      FillTower::IdlePurgeDensityCache* density_cache = nullptr, const NoTowerPurgePlan* previous = nullptr);
+    void process_geometry(long long* time_cost_with_cache, bool use_cache, bool requested_cached_input,
+                          bool planned_execution, bool contact_retry, FillTower::IdlePurgeDensityCache* density_cache);
+    bool replan_idle_purge_layers(const NoTowerPurgePlan& previous, FillTower::IdlePurgeDensityCache& density_cache);
+    std::map<PrintObject*, LayerPtrs> retire_unused_receiver_skins(const std::set<double>* heights = nullptr);
     std::optional<NoTowerPurgePlan> revised_no_tower_idle_purge_plan(const GCode& gcode) const;
+    bool needs_no_tower_idle_timing() const;
+    bool can_refresh_external_purge_budgets() const;
+    void refresh_external_purge_budgets(NoTowerPurgePlan revised);
     void                clear_lockedzag_skin_infill_depths();
     bool                update_lockedzag_skin_infill_depths_from_actual(const ToolOrdering& tool_ordering, bool perform_density_search = true);
     void                rebuild_lockedzag_infill_after_skin_replan();
@@ -1189,13 +1478,18 @@ private:
     // Islands of objects and their supports extruded at the 1st layer.
     Polygons            first_layer_islands() const;
 
+    // Runtime plate route: zero keeps the fine grid, positive slices directly at this diameter.
+    double                                  m_single_diameter_layering_nozzle {0.};
+    SequentialTools                         m_sequential_tools;
     PrintConfig                             m_config;
     PrintObjectConfig                       m_default_object_config;
     PrintRegionConfig                       m_default_region_config;
-    // Physical-extruder index -> Process preset source-row index. Object-level
-    // variant vectors are stored against the latter and materialized on apply.
+    // Version-0 local vectors still use global source-row indices. Shared local
+    // overrides instead match the selected identities in the runtime context.
     std::vector<int>                        m_process_variant_source_indices;
+    DynamicPrintConfig                     m_process_variant_context;
     MixedFilamentManager                    m_mixed_filament_mgr;
+    TextureMappingManager                   m_texture_mapping_mgr;
     PrintObjectPtrs                         m_objects;
     PrintRegionPtrs                         m_print_regions;
     
@@ -1228,13 +1522,26 @@ private:
     // Following section will be consumed by the GCodeGenerator.
     ToolOrdering 							m_tool_ordering;
     WipeTowerData                           m_wipe_tower_data {m_tool_ordering};
-    std::function<void(const std::vector<float>&)> m_regenerate_idle_purge_tower;
+    std::shared_ptr<MultiDiameter::ModelGeometryCache> m_model_geometry_cache;
+    // Published with a completed mixed-diameter export, guarded by state_mutex().
+    std::shared_ptr<const WipeTowerPreview>  m_execution_tower_preview;
+    // Retain only a completed export across pose-only edits, never a running job's preview.
+    std::shared_ptr<const WipeTowerPreview>  m_moved_tower_preview;
+    mutable std::shared_ptr<const WipeTowerPreview> m_outside_bed_tower_preview;
+    void set_outside_bed_tower_preview(std::shared_ptr<const WipeTowerPreview> preview) const;
+    StringObjectException validate_tower_on_plate(const Polygon& footprint) const;
+    void update_execution_tower_preview(const MultiDiameter::PreparedExecutionInput* input);
+    std::function<void(const std::vector<float>&, std::function<void()>*)> m_regenerate_idle_purge_tower;
     std::vector<float> m_normal_tower_purge_volumes; // In the same order as the idle purge events.
     NoTowerPurgePlan m_no_tower_thermal_purge_volumes;
     std::atomic<int> m_cached_no_tower_extruder_count{-1};
+    std::atomic<int> m_cached_support_receiver_collection{-1};
     std::map<const LayerRegion*, float>     m_lockedzag_skin_infill_depths;
     std::map<const Surface*, float>         m_lockedzag_surface_skin_infill_depths;
     std::map<const Surface*, float>         m_layer_filament_wipe_packing_sparse_infill_densities;
+    // Value identities survive model-only fill rebuilding. Never store trial
+    // source pointers here; final path reservations live only in ToolOrdering.
+    std::vector<FlushReceiver::EventDensityTarget> m_flush_receiver_density_targets;
     std::set<const Surface*>                m_layer_filament_wipe_packing_plain_infill_surfaces;
     std::set<FillTower::LayerFilamentWipePackingTransition> m_layer_filament_wipe_packing_blocked_transitions;
     std::set<FillTower::LayerFilamentWipePackingTransition> m_layer_filament_wipe_packing_infill_transitions;
@@ -1242,6 +1549,9 @@ private:
 
     // Estimated print time, filament consumed.
     PrintStatistics                         m_print_statistics;
+    // Runtime artifact identity: direct ordinary export must not reuse a file
+    // generated by a prepared plan. GUI Save may copy either completed artifact.
+    bool                                    m_gcode_export_uses_execution_plan {false};
     bool                                    m_support_used {false};
 
     //BBS: plate's origin
@@ -1259,6 +1569,8 @@ private:
     Calib_Params m_calib_params;
 
     std::string m_print_uuid;
+    // Accessed by the export owner under the existing Print worker lifecycle.
+    std::shared_ptr<GCodeExportWriteTask> m_gcode_write_task;
 
     std::string m_creality_task_id;
 

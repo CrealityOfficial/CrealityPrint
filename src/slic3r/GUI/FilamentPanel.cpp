@@ -5,6 +5,7 @@
 #include <cctype>
 #include <mutex>
 #include <algorithm>
+#include <set>
 #include <functional>
 #include <string>
 #include <utility>
@@ -13,23 +14,37 @@
 #include <wx/dcgraph.h>
 #include <wx/dcmemory.h>
 #include <wx/dcbuffer.h>
+#include <wx/display.h>
+#include <wx/timer.h>
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
 #include "Widgets/LocalDragHandler.hpp"
 #include "Widgets/LocalDragPreview.hpp"
+#include "Widgets/ScrolledWindow.hpp"
 #include <memory>
+#include <optional>
 #include "ImGuiWrapper.hpp"
 #include "wx/menu.h"
 #include "wx/colour.h"
 #include "wx/wx.h"
 #include <wx/colordlg.h>
 #include "GUI_App.hpp"
+#include "GUI.hpp"
+#include "SidebarLayout.hpp"
 #include "OfficialFilamentColorDialog.hpp"
 #include "ColorSpaceConvert.hpp"
 #include "Plater.hpp"
+#include "GUI_ObjectList.hpp"
 #include "libslic3r/Preset.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 #include "Tab.hpp"
 #include "MainFrame.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/FilamentCompatibility.hpp"
+#include "libslic3r/CustomGCode.hpp"
+#include <boost/format.hpp>
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
@@ -45,19 +60,28 @@
 #include "ColorDecomposeDialog.hpp"
 #include "ColorDecomposeSupport.hpp"
 #include "MixedFilamentDialog.hpp"
+#include "DoubleWallConfig.hpp"
 #include "libslic3r/MixedFilament.hpp"
+#include "libslic3r/TextureMapping.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/FlushVolCalc.hpp"
+#include "libslic3r/AppConfig.hpp"
 #include "libslic3r/Config.hpp"
 #include "GUI_Utils.hpp"
 #include "MsgDialog.hpp"
+#include "NotificationManager.hpp"
 #include "Widgets/Button.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "libslic3r/FDM/MachineVender.hpp"
 #include <map>
+#include <set>
 #include <numeric>
 #include <tuple>
 #include <unordered_set>
 #include <wx/scrolwin.h>
+#include <wx/tooltip.h>
+#include <wx/weakref.h>
 #ifdef __WXMSW__
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
@@ -225,13 +249,16 @@ namespace {
 
 // Width of the filament preset drop-down list. Capped so the list does not grow
 // together with the sidebar.
-constexpr int FILAMENT_LIST_WIDTH_DIP = 360;
+constexpr int FILAMENT_LIST_WIDTH_DIP = 344;
 // Height of the (hidden) combobox hosting the preset list. It is never drawn,
 // but still needs a sane size for layout.
 constexpr int FILAMENT_LIST_ANCHOR_HEIGHT_DIP = 35;
 // Extra gap between the block and the list, so the list does not clip the lower
 // half. Fed to DropDown::setDrapDownGap().
 constexpr int FILAMENT_LIST_GAP_DIP = 5;
+constexpr int FILAMENT_CARD_MARGIN_DIP = 4;
+constexpr int FILAMENT_GRID_INSET_DIP = 6;
+constexpr int FILAMENT_COMPACT_COLUMNS = 3;
 
 bool is_f030_device(const DM::Device& device)
 {
@@ -272,28 +299,816 @@ void layout_filament_popup(FilamentItem* item, FilamentPopPanel* popup, bool /*f
         anchor, wxWindow::FromDIP(FILAMENT_LIST_WIDTH_DIP, item), item);
 }
 
+using CompatibilityMatrix = Slic3r::FilamentCompatibilityMatrix;
+using CompatibilityStatus = Slic3r::FilamentCompatibilityStatus;
+
+wxString grouping_flow_type(int flow)
+{
+    switch (flow) {
+    case Slic3r::nvtStandard: return _L("Standard");
+    case Slic3r::nvtHighFlow: return _L("High Flow");
+    case Slic3r::nvtHybrid: return _L("Hybrid");
+    case Slic3r::nvtTPUHighFlow: return _L("TPU High Flow");
+    default: return _L("Unknown");
+    }
+}
+
+bool supports_filament_nozzle_compatibility_warning(const Slic3r::PresetBundle *bundle)
+{
+    if (bundle == nullptr)
+        return false;
+    const auto &printer = bundle->printers.get_edited_preset().config;
+    return Slic3r::has_nozzle_type_parameters(printer) && Slic3r::supports_filament_nozzle_constraints(printer);
+}
+
+bool supports_independent_feed(const Slic3r::PresetBundle *bundle)
+{
+    return bundle && Slic3r::has_independent_nozzle_mapping(bundle->printers.get_edited_preset().config);
+}
+
+bool filament_multi_diameter_mode_enabled(const Slic3r::PresetBundle *bundle)
+{
+    return bundle && Slic3r::is_multi_diameter_execution_candidate(
+        bundle->printers.get_edited_preset().config, bundle->project_config);
+}
+
+wxString filament_nozzle_specification_label(const Slic3r::NozzleVariantInfo &variant)
+{
+    return variant.nozzle_diameter > 0.0
+        ? wxString::Format("%g %s", variant.nozzle_diameter, grouping_flow_type(int(variant.nozzle_volume_type)))
+        : _L("Select nozzle specification");
+}
+
+wxString filament_nozzle_availability_reason(const Slic3r::FilamentNozzleVariantChoice& choice)
+{
+    if (!choice.diagnostic.empty())
+        return from_u8(choice.diagnostic);
+    using Availability = Slic3r::FilamentNozzleAvailability;
+    switch (choice.availability) {
+    case Availability::NozzleNotInstalled: return _L("To select this nozzle, change the nozzle settings first.");
+    case Availability::FilamentNotSupported: return _L("This filament does not support this nozzle specification.");
+    case Availability::InvalidConfiguration: return _L("Invalid nozzle parameter configuration.");
+    default: return {};
+    }
+}
+
+struct FilamentNozzleStatus {
+    std::optional<Slic3r::NozzleVariantInfo> binding;
+    wxString warning;
+};
+
+FilamentNozzleStatus filament_nozzle_status(const Slic3r::PresetBundle& bundle, size_t slot, bool multi)
+{
+    using Availability = Slic3r::FilamentNozzleAvailability;
+    FilamentNozzleStatus status;
+    try {
+        if (multi) {
+            const auto selected = bundle.get_selected_filament_nozzle_variant(slot);
+            if (selected.nozzle_diameter > 0.0)
+                status.binding = selected;
+        }
+
+        const auto choices = bundle.get_filament_nozzle_variant_choices(slot);
+        if (status.binding) {
+            const auto current = std::find_if(choices.begin(), choices.end(), [&](const auto& choice) {
+                return std::abs(choice.variant.nozzle_diameter - status.binding->nozzle_diameter) < 1e-6 &&
+                    choice.variant.nozzle_volume_type == status.binding->nozzle_volume_type;
+            });
+            if (current == choices.end())
+                status.warning = _L("Invalid nozzle parameter configuration.");
+            else if (current->availability == Availability::NozzleNotInstalled)
+                status.warning = _L("No matching nozzle is installed. Check the nozzle settings or select another specification in the filament list.");
+            else if (current->availability == Availability::FilamentNotSupported && supports_independent_feed(&bundle))
+                status.warning = _L("This filament cannot use the selected nozzle. Choose a compatible nozzle specification or change the filament.");
+            else if (current->availability != Availability::Available)
+                status.warning = filament_nozzle_availability_reason(*current);
+        } else {
+            // In single-diameter mode any available flow type at the active diameter can be used.
+            const auto best = std::min_element(choices.begin(), choices.end(), [](const auto& a, const auto& b) {
+                return a.availability < b.availability;
+            });
+            const bool available = best != choices.end() && best->availability == Availability::Available;
+            if (multi) {
+                status.warning = available ? _L("Select nozzle specification")
+                                           : _L("No available specification. Change the installed nozzle or filament.");
+            } else if (best == choices.end()) {
+                status.warning = _L("Invalid nozzle parameter configuration.");
+            } else if (supports_independent_feed(&bundle) && (best->availability == Availability::NozzleNotInstalled ||
+                                                    best->availability == Availability::FilamentNotSupported)) {
+                status.warning = _L("No compatible nozzle is available at this diameter. Change the nozzle settings or the filament.");
+            } else if (best->availability == Availability::NozzleNotInstalled) {
+                status.warning = _L("The current nozzle settings do not match this filament.");
+            } else if (!available) {
+                status.warning = filament_nozzle_availability_reason(*best);
+            }
+        }
+    } catch (const Slic3r::ConfigurationError& error) {
+        status.warning = _L("Invalid nozzle parameter configuration.");
+        if (*error.what() != '\0')
+            status.warning += "\n" + from_u8(error.what());
+    }
+    return status;
+}
+
+// One transient window owns both menu levels. Grey diameter rows remain navigable;
+// only an available flow row can commit a selection.
+class FilamentNozzleSpecPopup final : public PopupWindow
+{
+    using Choice = Slic3r::FilamentNozzleVariantChoice;
+    using Availability = Slic3r::FilamentNozzleAvailability;
+    struct Group { double diameter; std::vector<Choice> flows; };
+    struct Hit { int column = -1; int row = -1; };
+
+public:
+    FilamentNozzleSpecPopup(wxWindow* parent, const std::vector<Choice>& choices,
+        const Slic3r::NozzleVariantInfo& current, std::function<void(Slic3r::NozzleVariantInfo)> pick)
+        : PopupWindow(parent, wxBORDER_NONE | wxFRAME_SHAPED | wxPU_CONTAINS_CONTROLS | wxWANTS_CHARS),
+          m_current(current), m_pick(std::move(pick)), m_reason_timer(this)
+    {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        for (const Choice& choice : choices) {
+            auto group = std::find_if(m_groups.begin(), m_groups.end(), [&](const Group& item) {
+                return std::abs(item.diameter - choice.variant.nozzle_diameter) < 1e-6;
+            });
+            if (group == m_groups.end()) {
+                m_groups.push_back({choice.variant.nozzle_diameter, {}});
+                group = std::prev(m_groups.end());
+            }
+            group->flows.push_back(choice);
+        }
+        std::sort(m_groups.begin(), m_groups.end(), [](const Group& a, const Group& b) { return a.diameter < b.diameter; });
+        for (size_t i = 0; i < m_groups.size(); ++i) {
+            if (std::abs(m_groups[i].diameter - current.nozzle_diameter) < 1e-6)
+                m_diameter = int(i);
+            std::sort(m_groups[i].flows.begin(), m_groups[i].flows.end(), [](const Choice& a, const Choice& b) {
+                return a.variant.nozzle_volume_type < b.variant.nozzle_volume_type;
+            });
+        }
+        Bind(wxEVT_PAINT, &FilamentNozzleSpecPopup::on_paint, this);
+        Bind(wxEVT_MOTION, &FilamentNozzleSpecPopup::on_motion, this);
+        Bind(wxEVT_ENTER_WINDOW, &FilamentNozzleSpecPopup::on_motion, this);
+        Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& event) {
+            if (m_closing || !IsShown())
+                return;
+            focus_at(event.GetPosition());
+            m_pressed = hit_test(event.GetPosition());
+            m_pressed_diameter = m_diameter;
+        });
+        Bind(wxEVT_LEFT_UP, [this](wxMouseEvent& event) {
+            const Hit hit = hit_test(event.GetPosition());
+            const Hit pressed = m_pressed;
+            m_pressed = {};
+            if (hit.column < 0 || hit.column != pressed.column || hit.row != pressed.row || m_pressed_diameter != m_diameter)
+                return;
+            if (hit.column == 1)
+                choose(hit.row);
+            else
+                show_reason();
+        });
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { show_reason(); }, m_reason_timer.GetId());
+        Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent&) {
+            const wxPoint point = ScreenToClient(wxGetMousePosition());
+            if (!m_types.Contains(point) && !m_type_bridge.Contains(point))
+                leave_menu();
+        });
+        Bind(wxEVT_CHAR_HOOK, &FilamentNozzleSpecPopup::on_key, this);
+#ifdef __WXOSX__
+        // Match the existing DropDown: keep capture stable while this popup is open.
+        Bind(wxEVT_IDLE, [](wxIdleEvent&) {});
+#endif
+    }
+
+    void show_at(const wxRect& anchor)
+    {
+        // Establish the trigger's monitor before measuring DIP sizes.
+        SetPosition(anchor.GetTopLeft());
+        int display_id = wxDisplay::GetFromPoint(anchor.GetTopLeft());
+        if (display_id == wxNOT_FOUND)
+            display_id = wxDisplay::GetFromWindow(GetParent());
+        const wxRect screen = display_id == wxNOT_FOUND ? wxGetClientDisplayRect() : wxDisplay(unsigned(display_id)).GetClientArea();
+        std::vector<int> type_counts;
+        type_counts.reserve(m_groups.size());
+        int diameter_width = 0, type_width = 0;
+        for (const auto &group : m_groups) {
+            type_counts.push_back(int(group.flows.size()));
+            diameter_width = std::max(diameter_width, GetTextExtent(wxString::Format("%g mm", group.diameter)).x);
+            for (const auto &flow : group.flows)
+                type_width = std::max(type_width, GetTextExtent(grouping_flow_type(int(flow.variant.nozzle_volume_type))).x);
+        }
+        m_layout.position(*this, anchor, screen, type_counts, false, Slic3r::GUI::NozzleMenuAnchor::BelowTrigger,
+                          diameter_width, type_width);
+        SetSize(m_layout.bounds);
+        m_layout.shape(*this, m_types, m_type_bridge);
+        Popup(this);
+        SetSize(m_layout.bounds);
+        Refresh(false);
+    }
+
+    void Dismiss() override
+    {
+        if (m_closing)
+            return;
+        m_closing = true;
+        m_pressed = {};
+        m_pick = {};
+        set_reason({});
+        PopupWindow::Dismiss();
+        Destroy(); // queued after native popup handlers have released their capture
+    }
+
+    void OnDismiss() override { Dismiss(); }
+
+private:
+    bool available(const Choice& choice) const { return choice.availability == Availability::Available; }
+    bool checked(const Choice& choice) const
+    {
+        return std::abs(choice.variant.nozzle_diameter - m_current.nozzle_diameter) < 1e-6 &&
+            choice.variant.nozzle_volume_type == m_current.nozzle_volume_type;
+    }
+    bool group_available(const Group& group) const
+    {
+        return std::any_of(group.flows.begin(), group.flows.end(), [this](const Choice& flow) { return available(flow); });
+    }
+    wxString reason(const Choice& choice) const
+    {
+        return filament_nozzle_availability_reason(choice);
+    }
+    int flow_count() const
+    {
+        return m_groups.empty() ? 0 : int(m_groups[size_t(m_diameter)].flows.size());
+    }
+    void update_type_panel(bool show)
+    {
+        const wxRect types = show ? m_layout.type_panel(m_diameter, flow_count()) : wxRect();
+        const wxRect bridge = m_layout.type_bridge(m_diameter, types);
+        if (m_types == types && m_type_bridge == bridge) return;
+        m_types = types;
+        m_type_bridge = bridge;
+        m_layout.shape(*this, m_types, m_type_bridge);
+        Refresh(false);
+    }
+    Hit hit_test(const wxPoint& point) const
+    {
+        const int diameter = m_layout.hit(m_layout.diameters, int(m_groups.size()), point);
+        if (diameter >= 0)
+            return {0, diameter};
+        const int flow = m_layout.hit(m_types, flow_count(), point);
+        return flow >= 0 ? Hit{1, flow} : Hit{};
+    }
+    void focus_at(const wxPoint& point)
+    {
+        if (m_closing || !IsShown())
+            return;
+        const Hit hit = hit_test(point);
+        if (hit.column < 0) {
+            if (m_types.Contains(point) || m_type_bridge.Contains(point))
+                clear_highlight();
+            else
+                leave_menu();
+            return;
+        }
+        const int focused_row = m_column == 0 ? m_diameter : m_flow;
+        const bool changed = !m_highlight_row || hit.column != m_column || hit.row != focused_row;
+        if (changed)
+            set_reason({});
+        m_highlight_row = true;
+        m_column = hit.column;
+        if (hit.column == 0 && hit.row != m_diameter) {
+            m_diameter = hit.row;
+            m_flow = 0;
+            m_pressed = {};
+        } else if (hit.column == 1)
+            m_flow = hit.row;
+        update_type_panel(true);
+        update_reason();
+        if (changed)
+            Refresh(false);
+    }
+    void on_motion(wxMouseEvent& event) { focus_at(event.GetPosition()); }
+    void clear_highlight()
+    {
+        set_reason({});
+        if (!m_highlight_row)
+            return;
+        m_highlight_row = false;
+        Refresh(false);
+    }
+    void leave_menu()
+    {
+        m_pressed = {};
+        m_column = 0;
+        update_type_panel(false);
+        clear_highlight();
+    }
+    void set_reason(const wxString &message)
+    {
+        if (m_reason == message) return;
+        m_reason_timer.Stop();
+        if (m_reason_popup != nullptr)
+            m_reason_popup->Hide();
+        m_reason = message;
+        if (!m_reason.empty())
+            m_reason_timer.StartOnce(400);
+    }
+    void show_reason()
+    {
+        m_reason_timer.Stop();
+        if (m_reason.empty() || m_closing || !IsShown())
+            return;
+        if (m_reason_popup == nullptr) {
+            // A passive popup keeps the reason visible when a disabled item is clicked.
+            m_reason_popup = new wxPopupWindow(this);
+            m_reason_popup->SetBackgroundColour(wxColour("#141414"));
+            m_reason_label = new wxStaticText(m_reason_popup, wxID_ANY, wxEmptyString);
+            m_reason_label->SetFont(Label::Body_12);
+            m_reason_label->SetForegroundColour(*wxWHITE);
+            auto* sizer = new wxBoxSizer(wxVERTICAL);
+            sizer->Add(m_reason_label, 0, wxALL, FromDIP(6));
+            m_reason_popup->SetSizer(sizer);
+#ifdef __WXMSW__
+            // Make the tooltip mouse-transparent so moving down across it does not
+            // steal hover or dismiss the underlying nozzle menu rows.
+            if (HWND hwnd = reinterpret_cast<HWND>(m_reason_popup->GetHWND())) {
+                const LONG_PTR ex_style = ::GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+                ::SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+                ::SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
+#endif
+        } else if (m_reason_popup->IsShown()) {
+            return;
+        }
+
+        m_reason_label->SetLabel(m_reason);
+        m_reason_label->Wrap(FromDIP(320));
+        m_reason_popup->GetSizer()->Fit(m_reason_popup);
+        const wxRect row = m_column == 0 ? m_layout.item_rect(m_layout.diameters, m_diameter)
+                                         : m_layout.item_rect(m_types, m_flow);
+        const wxRect row_screen(ClientToScreen(row.GetTopLeft()), row.GetSize());
+        const wxPoint mouse = wxGetMousePosition();
+        const bool under_mouse = row_screen.Contains(mouse);
+        const wxPoint anchor = under_mouse ? mouse : wxPoint(row_screen.GetLeft(), row_screen.GetBottom());
+        int display_id = wxDisplay::GetFromPoint(anchor);
+        if (display_id == wxNOT_FOUND)
+            display_id = wxDisplay::GetFromWindow(this);
+        const wxRect screen = display_id == wxNOT_FOUND
+            ? wxGetClientDisplayRect()
+            : wxDisplay(unsigned(display_id)).GetClientArea();
+        const wxSize popup_size = m_reason_popup->GetSize();
+        const int margin = FromDIP(4);
+        const int cursor_offset_y = FromDIP(20);
+        int x = under_mouse ? mouse.x : row_screen.GetLeft();
+        int y = under_mouse ? mouse.y + cursor_offset_y : row_screen.GetBottom() + margin;
+        if (x + popup_size.x > screen.GetRight() - margin)
+            x = screen.GetRight() - popup_size.x - margin;
+        if (x < screen.GetLeft() + margin)
+            x = screen.GetLeft() + margin;
+        if (y + popup_size.y > screen.GetBottom() - margin) {
+            y = (under_mouse ? mouse.y : row_screen.GetTop()) - popup_size.y - margin;
+            if (y < screen.GetTop() + margin)
+                y = screen.GetTop() + margin;
+        }
+        m_reason_popup->SetPosition(wxPoint(x, y));
+        m_reason_popup->Show();
+    }
+    void update_reason()
+    {
+        wxString message;
+        if (!m_groups.empty()) {
+            const Group& group = m_groups[size_t(m_diameter)];
+            if (m_column == 1 && m_flow < int(group.flows.size()))
+                message = reason(group.flows[size_t(m_flow)]);
+            else if (!group_available(group) && !group.flows.empty()) {
+                // A compatible-but-uninstalled flow is more actionable than a
+                // different flow this material cannot use at all.
+                const auto best = std::min_element(group.flows.begin(), group.flows.end(), [](const Choice& a, const Choice& b) {
+                    return int(a.availability) < int(b.availability);
+                });
+                message = reason(*best);
+            }
+        }
+        set_reason(message);
+    }
+    void choose(int row)
+    {
+        if (m_closing || !IsShown() || m_groups.empty() || row < 0 || row >= int(m_groups[size_t(m_diameter)].flows.size()))
+            return;
+        const Choice& choice = m_groups[size_t(m_diameter)].flows[size_t(row)];
+        if (!available(choice)) {
+            set_reason(reason(choice));
+            show_reason();
+            return;
+        }
+        const auto selected = choice.variant;
+        auto pick = std::move(m_pick);
+        Dismiss();
+        if (pick)
+            pick(selected);
+    }
+    void on_key(wxKeyEvent& event)
+    {
+        if (m_closing || !IsShown())
+            return;
+        if (event.GetKeyCode() == WXK_ESCAPE) {
+            Dismiss();
+            return;
+        }
+        if (m_groups.empty())
+            return;
+        switch (event.GetKeyCode()) {
+        case WXK_LEFT: m_column = 0; break;
+        case WXK_RIGHT: m_column = 1; break;
+        case WXK_UP:
+        case WXK_DOWN: {
+            const int step = event.GetKeyCode() == WXK_UP ? -1 : 1;
+            if (m_column == 0) {
+                m_diameter = (m_diameter + step + int(m_groups.size())) % int(m_groups.size());
+                m_flow = 0;
+            } else {
+                const int count = int(m_groups[size_t(m_diameter)].flows.size());
+                m_flow = (m_flow + step + count) % count;
+            }
+            break;
+        }
+        case WXK_RETURN:
+        case WXK_NUMPAD_ENTER:
+        case WXK_SPACE:
+            if (m_column == 0)
+                m_column = 1;
+            else {
+                choose(m_flow);
+                return;
+            }
+            break;
+        default: event.Skip(); return;
+        }
+        m_pressed = {};
+        m_highlight_row = true;
+        update_type_panel(true);
+        set_reason({});
+        update_reason();
+        Refresh(false);
+    }
+    void on_paint(wxPaintEvent&)
+    {
+        using Slic3r::GUI::NozzleMenuRow;
+        wxAutoBufferedPaintDC paint(this);
+        const bool dark = Slic3r::GUI::wxGetApp().dark_mode();
+        paint.SetBackground(wxBrush(Slic3r::GUI::nozzle_menu_background(dark)));
+        paint.Clear();
+        paint.SetFont(GetFont());
+        wxGCDC dc(paint);
+        Slic3r::GUI::NozzleMenuPainter painter(dc, m_layout, dark);
+
+        painter.panel(m_layout.diameters);
+        for (size_t i = 0; i < m_groups.size(); ++i) {
+            const Group& group = m_groups[i];
+            const bool selected = std::any_of(group.flows.begin(), group.flows.end(), [this](const Choice& flow) { return checked(flow); });
+            painter.row(m_layout.item_rect(m_layout.diameters, int(i)), wxString::Format("%g mm", group.diameter),
+                        NozzleMenuRow::Diameter, selected, m_highlight_row && m_column == 0 && int(i) == m_diameter, group_available(group));
+        }
+        if (!m_types.IsEmpty()) {
+            painter.panel(m_types);
+            const auto &choices = m_groups[size_t(m_diameter)].flows;
+            for (size_t i = 0; i < choices.size(); ++i) {
+                const Choice &flow = choices[i];
+                painter.row(m_layout.item_rect(m_types, int(i)), grouping_flow_type(int(flow.variant.nozzle_volume_type)),
+                            NozzleMenuRow::Type, checked(flow), m_highlight_row && m_column == 1 && int(i) == m_flow, available(flow));
+            }
+        }
+        painter.draw_labels(paint);
+    }
+
+    std::vector<Group> m_groups;
+    Slic3r::NozzleVariantInfo m_current;
+    std::function<void(Slic3r::NozzleVariantInfo)> m_pick;
+    wxString m_reason;
+    wxTimer m_reason_timer;
+    wxPopupWindow* m_reason_popup = nullptr;
+    wxStaticText* m_reason_label = nullptr;
+    Hit m_pressed;
+    int m_pressed_diameter = -1;
+    int m_diameter = 0;
+    int m_flow = 0;
+    int m_column = 0;
+    Slic3r::GUI::NozzleMenuLayout m_layout;
+    wxRect m_types, m_type_bridge;
+    bool m_highlight_row = false;
+    bool m_closing = false;
+};
+
+bool pending_single_diameter_confirmation(const Slic3r::PresetBundle &bundle)
+{
+    return bundle.m_project_filament_mapping_pending && bundle.m_pending_filament_mapping_mode == Slic3r::fmmManual &&
+           Slic3r::has_nozzle_type_parameters(bundle.printers.get_edited_preset().config) &&
+           !Slic3r::multi_nozzle_diameter_mode_enabled(bundle.project_config);
+}
+
+struct ProjectReplacement {
+    double requested = 0.;
+    double selected = 0.;
+};
+
+std::optional<ProjectReplacement> pending_nozzle_replacement(const Slic3r::PresetBundle &bundle, size_t slot)
+{
+    if (!bundle.m_project_filament_mapping_pending || bundle.m_pending_filament_mapping_mode != Slic3r::fmmManual ||
+        !supports_independent_feed(&bundle) || slot >= bundle.filament_presets.size())
+        return std::nullopt;
+
+    const auto *targets = bundle.project_config.option<Slic3r::ConfigOptionStrings>("filament_diameter_map");
+    ProjectReplacement change;
+    if (targets && slot < targets->size())
+        from_u8(targets->values[slot]).ToCDouble(&change.requested);
+    change.selected = change.requested;
+    if (!filament_multi_diameter_mode_enabled(&bundle)) {
+        const auto *variant = bundle.printers.get_edited_preset().config.option<Slic3r::ConfigOptionString>("printer_variant");
+        if (variant && from_u8(variant->value).ToCDouble(&change.selected) && change.requested > 0. &&
+            std::abs(change.selected - change.requested) >= EPSILON)
+            return change;
+    }
+
+    // Only the importer knows whether a material was substituted (e.g. TPU).
+    // A missing physical ID alone says nothing about a replacement.
+    const auto *pending = bundle.project_config.option<Slic3r::ConfigOptionBools>("filament_replacement_pending");
+    if (pending && slot < pending->size() && pending->values[slot])
+        return change;
+    return std::nullopt;
+}
+
+// Only commit choices from the current slice. Keep the original targets and
+// unassigned positions of other plates in the editable project.
+struct SliceReplacements {
+    std::map<size_t, std::string> deferred;
+
+    bool confirm(wxWindow *parent, const Slic3r::PresetBundle &bundle, const Slic3r::FilamentMapAutoInput &input,
+                 std::map<size_t, wxString> &declined)
+    {
+        using namespace Slic3r::GUI;
+        if (!bundle.m_project_filament_mapping_pending)
+            return true;
+
+        const auto *targets = bundle.project_config.option<Slic3r::ConfigOptionStrings>("filament_diameter_map");
+        const auto *mapping = bundle.project_config.option<Slic3r::ConfigOptionInts>("filament_map");
+        wxString details;
+        std::map<size_t, wxString> proposals;
+        bool larger = false;
+        for (size_t slot = 0; slot < input.filament_count; ++slot) {
+            const auto change = pending_nozzle_replacement(bundle, slot);
+            if (std::find(input.used_filaments.begin(), input.used_filaments.end(), slot) == input.used_filaments.end()) {
+                // Never commit the runtime placeholder for a different plate.
+                const bool unassigned = mapping && slot < mapping->size() && mapping->values[slot] == 0;
+                if ((change || unassigned) && targets && slot < targets->size())
+                    deferred.emplace(slot, targets->values[slot]);
+                continue;
+            }
+            if (!change)
+                continue;
+            const auto *preset = bundle.filaments.find_preset(bundle.filament_presets[slot], false);
+            const wxString name = from_u8(preset ? preset_display_name_for_filament(*preset) : bundle.filament_presets[slot]);
+            auto &line = proposals[slot];
+            line = wxString::Format(_L("Filament %d"), int(slot + 1)) + " (" + name + ")  ";
+            if (change->requested > 0. && std::abs(change->requested - change->selected) >= EPSILON) {
+                line += wxString::Format(L"%g mm \u2192 %g mm", change->requested, change->selected);
+                larger |= change->selected > change->requested;
+            } else {
+                line += wxString::Format(_L("Use the suggested filament with a %g mm nozzle."), change->selected);
+            }
+            details += "\n" + line;
+        }
+        if (details.empty())
+            return true;
+
+        wxString message = _L("Review these replacements for the imported project before slicing.") + "\n" + details;
+        if (larger)
+            message += "\n\n" + _L("A larger nozzle may reduce fine detail.");
+        MessageDialog dialog(parent, message, _L("Confirm project replacements"), wxOK | wxCANCEL | wxICON_WARNING);
+        dialog.SetButtonLabel(wxID_OK, _L("Confirm replacement"));
+        dialog.SetButtonLabel(wxID_CANCEL, _L("Cancel"), true);
+        if (dialog.ShowModal() == wxID_OK)
+            return true;
+
+        declined = std::move(proposals);
+        return false;
+    }
+
+    void apply_confirmed(Slic3r::DynamicPrintConfig &project, const Slic3r::DynamicPrintConfig &printer) const
+    {
+        if (auto *pending = project.option<Slic3r::ConfigOptionBools>("filament_replacement_pending")) {
+            const auto *base = printer.option<Slic3r::ConfigOptionString>("printer_variant");
+            for (size_t slot = 0; slot < pending->size(); ++slot) {
+                if (!pending->values[slot] || deferred.count(slot))
+                    continue;
+                if (base && !Slic3r::multi_nozzle_diameter_mode_enabled(project))
+                    project.option<Slic3r::ConfigOptionStrings>("filament_diameter_map")->values.at(slot) = base->value;
+                pending->values[slot] = false;
+            }
+        }
+        if (deferred.empty())
+            return;
+        auto &targets = project.option<Slic3r::ConfigOptionStrings>("filament_diameter_map", true)->values;
+        auto &mapping = project.option<Slic3r::ConfigOptionInts>("filament_map", true)->values;
+        for (const auto &[slot, target] : deferred) {
+            targets.at(slot) = target;
+            mapping.at(slot) = 0;
+        }
+        project.option<Slic3r::ConfigOptionInts>("filament_map_2", true)->values = Slic3r::build_filament_map_2(mapping);
+    }
+};
+
+std::vector<int> grouping_volume_map(const Slic3r::PresetBundle &bundle, size_t count)
+{
+    std::vector<int> result(count, 0);
+    // In type-based projects this is the user's selected flow type, including
+    // the multi-diameter selection retained while visiting single-diameter mode.
+    if (Slic3r::has_nozzle_type_parameters(bundle.printers.get_edited_preset().config)) {
+        if (const auto *saved = bundle.project_config.option<Slic3r::ConfigOptionInts>("filament_volume_map"))
+            std::copy_n(saved->values.begin(), std::min(saved->size(), count), result.begin());
+    }
+    return result;
+}
+
+CompatibilityStatus grouping_status(const CompatibilityMatrix &matrix, size_t filament, size_t nozzle)
+{
+    if (matrix.empty())
+        return CompatibilityStatus::Allowed;
+    const auto *result = matrix.result(filament, nozzle);
+    return result != nullptr ? result->status : CompatibilityStatus::InvalidConfiguration;
+}
+
+bool grouping_can_use(const CompatibilityMatrix &matrix, size_t filament, size_t nozzle)
+{
+    const auto status = grouping_status(matrix, filament, nozzle);
+    return status == CompatibilityStatus::Allowed || status == CompatibilityStatus::Warning ||
+           status == CompatibilityStatus::SevereWarning;
+}
+
+wxString grouping_compatibility_reason(const CompatibilityMatrix &matrix, size_t filament, size_t nozzle)
+{
+    if (filament < matrix.filament_errors.size() && !matrix.filament_errors[filament].empty())
+        return _L("Invalid filament compatibility configuration.") + "\n" + from_u8(matrix.filament_errors[filament]);
+    const auto *result = matrix.result(filament, nozzle);
+    if (result == nullptr)
+        return _L("Invalid filament compatibility configuration.");
+    wxString message;
+    for (const auto &diagnostic : result->diagnostics) {
+        using Reason = Slic3r::FilamentCompatibilityReason;
+        wxString reason;
+        switch (diagnostic.reason) {
+        case Reason::PositionForbidden:
+            reason = _L("This filament is forbidden at this nozzle position.");
+            break;
+        case Reason::PositionWarning:
+            reason = _L("This filament has a compatibility risk at this nozzle position. Printing may continue.");
+            break;
+        case Reason::PositionSevereWarning:
+            reason = _L("This filament has a severe compatibility risk at this nozzle position. Printing may continue.");
+            break;
+        case Reason::NozzleVariantNotAllowed:
+            reason = _L("This nozzle does not support the current filament.");
+            break;
+        case Reason::SelectedNozzleMismatch: {
+            if (!diagnostic.selection) {
+                reason = _L("The assigned nozzle does not match the selected diameter and flow type.");
+                break;
+            }
+            const auto &selected = *diagnostic.selection;
+            const auto &installed = result->nozzle;
+            if (std::abs(selected.diameter - installed.diameter) < EPSILON)
+                reason = wxString::Format(_L("Selected flow type %s does not match nozzle %d (%s)."),
+                    grouping_flow_type(int(selected.volume_type)), int(nozzle + 1), grouping_flow_type(installed.volume_type));
+            else
+                reason = wxString::Format(_L("Selected %s does not match nozzle %d (%s)."),
+                    wxString::Format("%g mm %s", selected.diameter, grouping_flow_type(int(selected.volume_type))),
+                    int(nozzle + 1), wxString::Format("%g mm %s", installed.diameter, grouping_flow_type(installed.volume_type)));
+            break;
+        }
+        case Reason::MissingNozzleParameters:
+            reason = _L("The filament preset has no parameters for this nozzle type.");
+            break;
+        case Reason::NegativeCompatibilityEncoding:
+        case Reason::CompatibilityEncodingOutOfRange:
+        case Reason::ReservedCompatibilityLevel:
+            reason = _L("Invalid filament_extruder_compatibility. Use levels 0 to 3 only for existing nozzle positions.");
+            break;
+        case Reason::EmptyNozzleVariantEntry:
+        case Reason::MalformedNozzleVariantEntry:
+        case Reason::InvalidAllowedNozzleDiameter:
+        case Reason::UnknownAllowedNozzleVolumeType:
+            reason = _L("Invalid filament_allowed_nozzle_variants: expected positive diameter:flow entries, such as 0.4:Standard.");
+            break;
+        case Reason::InvalidPhysicalNozzleCount:
+            reason = from_u8(Slic3r::filament_compatibility_nozzle_count_error());
+            break;
+        case Reason::InvalidPhysicalNozzleIndex:
+            reason = _L("The mapped nozzle position is outside the configured nozzle range.");
+            break;
+        case Reason::InvalidPhysicalNozzleDiameter:
+            reason = _L("The selected physical nozzle diameter is invalid.");
+            break;
+        case Reason::InvalidPhysicalNozzleVolumeType:
+            reason = _L("The selected physical nozzle flow type is invalid.");
+            break;
+        default:
+            reason = _L("Invalid filament compatibility configuration.");
+            break;
+        }
+        if (result->status == CompatibilityStatus::InvalidConfiguration && diagnostic.reason != Reason::NozzleVariantNotAllowed) {
+            if (diagnostic.encoded_nozzle)
+                reason += " " + from_u8((boost::format(_utf8(_L("Nozzle position: %1%."))) % (diagnostic.encoded_nozzle->value + 1)).str());
+            if (diagnostic.whitelist_entry)
+                reason += " " + from_u8((boost::format(_utf8(_L("Specification entry: %1%."))) % (*diagnostic.whitelist_entry + 1)).str());
+            if (!diagnostic.value.empty())
+                reason += " [" + from_u8(diagnostic.value) + "]";
+        }
+        if (!message.empty())
+            message += "\n";
+        message += reason;
+    }
+    return message;
+}
+
+wxString grouping_compatibility_message(const CompatibilityMatrix &matrix, size_t filament, size_t nozzle,
+                                       const std::vector<std::string> &names, bool multi_diameter = false)
+{
+    if (matrix.empty())
+        return {};
+    const auto *result = matrix.result(filament, nozzle);
+    const wxString reason = grouping_compatibility_reason(matrix, filament, nozzle);
+    if (result && result->diagnostics.size() == 1 &&
+        result->diagnostics.front().reason == Slic3r::FilamentCompatibilityReason::NozzleVariantNotAllowed)
+        return reason;
+    if (multi_diameter)
+        return wxString::Format(_L("Filament %s: %s"), wxString::Format("%02d", int(filament + 1)), reason);
+    const wxString name = filament < names.size() ? from_u8(names[filament]) : wxString();
+    wxString message = wxString::Format(_L("Filament %d (%s), nozzle %d:"), int(filament + 1), name, int(nozzle + 1));
+    if (result)
+        message += wxString::Format(" %g mm - %s", result->nozzle.diameter, grouping_flow_type(result->nozzle.volume_type));
+    return message + "\n" + reason;
+}
+
+wxString grouping_no_candidate_error(const CompatibilityMatrix &matrix, const Slic3r::FilamentMapAutoInput &input,
+                                     const std::vector<size_t> &required_filaments)
+{
+    if (matrix.empty())
+        return {};
+    if (!input.nozzle_compatibility.empty() &&
+        std::none_of(input.nozzle_compatibility.begin(), input.nozzle_compatibility.end(), [](bool available) { return available; }))
+        return _L("The current process layer heights are not compatible with any configured nozzle.");
+    for (size_t filament : required_filaments) {
+        bool has_candidate = false;
+        for (size_t nozzle = 0; nozzle < input.nozzle_count; ++nozzle)
+            if ((input.nozzle_compatibility.empty() ||
+                 (nozzle < input.nozzle_compatibility.size() && input.nozzle_compatibility[nozzle])) &&
+                grouping_can_use(matrix, filament, nozzle)) {
+                has_candidate = true;
+                break;
+            }
+        if (!has_candidate) {
+            const wxString name = filament < input.filament_presets.size() ? from_u8(input.filament_presets[filament]) : wxString();
+            wxString error = wxString::Format(
+                _L("Cannot slice: filament %d (%s) has no usable nozzle. Change the nozzle specification or filament."),
+                int(filament + 1), name);
+            if (filament < matrix.filament_errors.size() && !matrix.filament_errors[filament].empty())
+                error += "\n" + _L("Invalid filament compatibility configuration.") + "\n" + from_u8(matrix.filament_errors[filament]);
+            else
+                for (size_t nozzle = 0; nozzle < input.nozzle_count; ++nozzle)
+                    if (grouping_status(matrix, filament, nozzle) == CompatibilityStatus::InvalidConfiguration) {
+                        error += "\n" + grouping_compatibility_message(matrix, filament, nozzle, input.filament_presets);
+                        break;
+                    }
+            return error;
+        }
+    }
+    return {};
+}
+
 class FilamentGroupingCard final : public wxPanel
 {
 public:
     FilamentGroupingCard(wxWindow* parent, const wxColour& background, const wxColour& fill,
-                         const wxColour& border, const wxColour& hovered_border)
-        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE)
+                         const wxColour& border)
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE | wxCLIP_CHILDREN)
         , m_background(background)
         , m_fill(fill)
         , m_border(border)
-        , m_hovered_border(hovered_border)
     {
         SetBackgroundStyle(wxBG_STYLE_PAINT);
         SetBackgroundColour(m_background);
         Bind(wxEVT_PAINT, &FilamentGroupingCard::on_paint, this);
     }
 
-    void set_drop_hovered(bool hovered)
+    void set_drop_feedback(bool hovered, const wxColour &border = wxNullColour)
     {
-        if (m_drop_hovered == hovered)
+        if (m_drop_hovered == hovered && m_drop_border == border)
             return;
         m_drop_hovered = hovered;
-        Refresh(false);
+        m_drop_border = border;
+        // Refresh() on wxMSW also invalidates child labels. Only the frame changes.
+        const wxSize size = GetClientSize();
+        const int edge = FromDIP(2);
+        RefreshRect(wxRect(0, 0, size.x, edge), false);
+        RefreshRect(wxRect(0, size.y - edge, size.x, edge), false);
+        RefreshRect(wxRect(0, 0, edge, size.y), false);
+        RefreshRect(wxRect(size.x - edge, 0, edge, size.y), false);
     }
 
 private:
@@ -310,7 +1125,7 @@ private:
         gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
 
         const double border_width = m_drop_hovered ? 1.3 : 1.2;
-        wxGraphicsPenInfo pen_info(m_drop_hovered ? m_hovered_border : m_border,
+        wxGraphicsPenInfo pen_info(m_drop_border.IsOk() ? m_drop_border : m_border,
                                    border_width,
                                    m_drop_hovered ? wxPENSTYLE_USER_DASH : wxPENSTYLE_SOLID);
         wxDash dashes[] = {static_cast<wxDash>(FromDIP(3)), static_cast<wxDash>(FromDIP(3))};
@@ -331,7 +1146,7 @@ private:
     wxColour m_background;
     wxColour m_fill;
     wxColour m_border;
-    wxColour m_hovered_border;
+    wxColour m_drop_border;
     bool     m_drop_hovered {false};
 };
 
@@ -339,7 +1154,7 @@ class FilamentGroupingCardSection final : public wxPanel
 {
 public:
     FilamentGroupingCardSection(wxWindow* parent, const wxColour& colour, bool round_top, bool round_bottom)
-        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE)
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE | wxCLIP_CHILDREN)
         , m_colour(colour)
         , m_round_top(round_top)
         , m_round_bottom(round_bottom)
@@ -390,80 +1205,60 @@ private:
     bool     m_round_bottom;
 };
 
-class FilamentGroupingCloseButton final : public wxPanel
+class FilamentGroupingDialog final : public Slic3r::GUI::StyledDialog
 {
 public:
-    FilamentGroupingCloseButton(wxWindow* parent, const wxColour& icon_colour,
-                                const wxColour& hover_background)
-        : wxPanel(parent, wxID_CANCEL, wxDefaultPosition,
-                  wxWindow::FromDIP(wxSize(28, 28), parent), wxBORDER_NONE)
-        , m_icon_colour(icon_colour)
-        , m_hover_background(hover_background)
+    explicit FilamentGroupingDialog(wxWindow* parent)
+        : StyledDialog(parent, wxID_ANY, _L("Nozzle filament settings"), wxDefaultPosition, wxDefaultSize,
+                       wxDEFAULT_DIALOG_STYLE | wxTAB_TRAVERSAL)
+    {}
+
+    Button* finish_layout(wxSizer* layout)
     {
-        const wxSize size = wxWindow::FromDIP(wxSize(28, 28), parent);
-        SetMinSize(size);
-        SetMaxSize(size);
-        SetBackgroundStyle(wxBG_STYLE_PAINT);
-        SetCursor(wxCursor(wxCURSOR_HAND));
-        Bind(wxEVT_PAINT, &FilamentGroupingCloseButton::on_paint, this);
-        Bind(wxEVT_ENTER_WINDOW, [this](wxMouseEvent&) { m_hovered = true; Refresh(false); });
-        Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent&) { m_hovered = false; Refresh(false); });
-        Bind(wxEVT_LEFT_UP, [this](wxMouseEvent&) {
-            wxCommandEvent event(wxEVT_BUTTON, GetId());
-            event.SetEventObject(this);
-            GetEventHandler()->ProcessEvent(event);
-        });
+        auto* confirm = AddConfirmFooter(*layout, _L("Confirm"));
+        SetDialogContentSizer(layout, true);
+        return confirm;
     }
 
 private:
-    void on_paint(wxPaintEvent&)
-    {
-        wxAutoBufferedPaintDC dc(this);
-        const wxSize size = GetClientSize();
-        dc.SetBackground(wxBrush(GetParent()->GetBackgroundColour()));
-        dc.Clear();
+    void on_dpi_changed(const wxRect&) override { RefreshDialogChrome(); }
+};
 
-        wxGraphicsContext* gc = wxGraphicsContext::Create(dc);
-        if (gc == nullptr)
-            return;
-        gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
-        if (m_hovered) {
-            gc->SetPen(*wxTRANSPARENT_PEN);
-            gc->SetBrush(wxBrush(m_hover_background));
-            gc->DrawRoundedRectangle(0.0, 0.0, size.GetWidth(), size.GetHeight(), FromDIP(4));
-        }
-        gc->SetPen(gc->CreatePen(wxGraphicsPenInfo(m_icon_colour, 1.6)));
-        const double inset = FromDIP(7.5);
-        gc->StrokeLine(inset, inset, size.GetWidth() - inset, size.GetHeight() - inset);
-        gc->StrokeLine(size.GetWidth() - inset, inset, inset, size.GetHeight() - inset);
-        delete gc;
-    }
+struct FilamentGroupingMetrics
+{
+    const wxWindow& dialog;
+    double scale = 1.0;
 
-private:
-    wxColour m_icon_colour;
-    wxColour m_hover_background;
-    bool     m_hovered {false};
+    int dip(int value) const { return std::max(1, int(std::lround(dialog.FromDIP(value) * scale))); }
+    wxFont font(const wxFont& base) const { return scale < 1.0 ? base.Scaled(float(scale)) : base; }
 };
 
 class FilamentGroupingNozzleSelector final : public wxPanel
 {
 public:
-    FilamentGroupingNozzleSelector(wxWindow* parent, const wxString& value,
+    FilamentGroupingNozzleSelector(wxWindow* parent, const FilamentGroupingMetrics& metrics, const wxString& value,
                                    const wxColour& background, const wxColour& border,
                                    const wxColour& text_colour)
-        : wxPanel(parent, wxID_ANY, wxDefaultPosition,
-                  wxWindow::FromDIP(wxSize(86, 28), parent), wxBORDER_NONE)
+        : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE)
         , m_value(value)
         , m_background(background)
         , m_border(border)
         , m_text_colour(text_colour)
     {
-        const wxSize size = wxWindow::FromDIP(wxSize(86, 28), parent);
+        SetFont(metrics.font(Label::Body_13));
+        const wxSize size(std::max(metrics.dip(86), GetTextExtent(m_value).GetWidth() + metrics.dip(20)), metrics.dip(28));
         SetMinSize(size);
         SetMaxSize(size);
-        SetFont(Label::Body_13);
         SetBackgroundStyle(wxBG_STYLE_PAINT);
         Bind(wxEVT_PAINT, &FilamentGroupingNozzleSelector::on_paint, this);
+    }
+
+    void set_dimmed(bool dimmed)
+    {
+        if (m_dimmed == dimmed)
+            return;
+        m_dimmed = dimmed;
+        Refresh(false);
     }
 
 private:
@@ -477,19 +1272,20 @@ private:
         wxGraphicsContext* gc = wxGraphicsContext::Create(dc);
         if (gc != nullptr) {
             gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
-            const double border_width = 1.0;
-            gc->SetPen(gc->CreatePen(wxGraphicsPenInfo(m_border, border_width)));
+            // Filled contours avoid half-pixel pen offsets at the client edges.
+            const int radius = FromDIP(4);
+            constexpr int inset = 1;
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            gc->SetBrush(wxBrush(m_border));
+            gc->DrawRoundedRectangle(0, 0, size.x, size.y, radius);
             gc->SetBrush(wxBrush(m_background));
-            const double inset = border_width * 0.5;
-            gc->DrawRoundedRectangle(inset, inset,
-                                     std::max(0.0, static_cast<double>(size.GetWidth()) - border_width),
-                                     std::max(0.0, static_cast<double>(size.GetHeight()) - border_width),
-                                     FromDIP(4));
+            gc->DrawRoundedRectangle(inset, inset, std::max(0, size.x - 2 * inset),
+                                     std::max(0, size.y - 2 * inset), std::max(0, radius - inset));
             delete gc;
         }
 
         dc.SetFont(GetFont());
-        dc.SetTextForeground(m_text_colour);
+        dc.SetTextForeground(m_dimmed ? wxSystemSettings::GetColour(wxSYS_COLOUR_GRAYTEXT) : m_text_colour);
         dc.DrawLabel(m_value, wxRect(0, 0, size.GetWidth(), size.GetHeight()), wxALIGN_CENTER);
     }
 
@@ -498,25 +1294,27 @@ private:
     wxColour m_background;
     wxColour m_border;
     wxColour m_text_colour;
+    bool     m_dimmed {false};
 };
 
 class FilamentGroupingChip final : public wxPanel
 {
 public:
-    FilamentGroupingChip(wxWindow* parent, size_t filament_id, const wxColour& colour, const wxString& material,
+    FilamentGroupingChip(wxWindow* parent, const FilamentGroupingMetrics& metrics,
+                         size_t filament_id, const wxColour& colour, const wxString& material,
                          std::function<bool(FilamentGroupingChip*)> begin,
                          Slic3r::GUI::LocalDragHandler::Move move,
                          std::function<void(size_t, const wxPoint&, bool)> end)
         : wxPanel(parent, wxID_ANY, wxDefaultPosition,
-                  wxWindow::FromDIP(wxSize(90, 49), parent), wxBORDER_NONE)
+                  wxSize(metrics.dip(90), metrics.dip(49)), wxBORDER_NONE)
         , m_filament_id(filament_id)
         , m_colour(colour)
         , m_material(material)
     {
-        const wxSize chip_size = wxWindow::FromDIP(wxSize(90, 49), parent);
+        const wxSize chip_size = GetSize();
         SetMinSize(chip_size);
         SetMaxSize(chip_size);
-        SetFont(Label::Body_12);
+        SetFont(metrics.font(Label::Body_12));
         SetCursor(wxCursor(wxCURSOR_HAND));
         SetBackgroundStyle(wxBG_STYLE_PAINT);
         //SetToolTip(wxString::Format("%d: %s", static_cast<int>(m_filament_id + 1), m_material));
@@ -537,6 +1335,7 @@ public:
     }
 
     void CancelDrag() { m_drag->Cancel(); }
+    size_t filament_id() const { return m_filament_id; }
 
 private:
     void on_paint(wxPaintEvent&)
@@ -549,13 +1348,15 @@ private:
     {
         if (!m_drag_preview) {
             wxBitmap bitmap;
-            if (!bitmap.CreateWithDIPSize(ToDIP(GetClientSize()), GetDPIScaleFactor()))
+            // draw_chip and the preview window both use client coordinates.
+            const wxSize size = GetClientSize();
+            if (!bitmap.CreateWithLogicalSize(size, GetContentScaleFactor()))
                 return;
             wxMemoryDC dc(bitmap);
             draw_chip(dc);
             dc.SelectObject(wxNullBitmap);
             m_drag_preview = new Slic3r::GUI::LocalDragPreview(
-                wxGetTopLevelParent(this), bitmap, GetClientSize());
+                wxGetTopLevelParent(this), bitmap, size);
         }
         m_drag_preview->Follow(position);
     }
@@ -605,7 +1406,7 @@ private:
         const wxColour separator = light_background ? wxColour(32, 36, 42, 85)
                                                     : wxColour(255, 255, 255, 90);
         dc.SetTextForeground(foreground);
-        const int number_height = std::min(size.GetHeight(), FromDIP(20));
+        const int number_height = size.GetHeight() * 20 / 49;
         dc.DrawLabel(wxString::Format("%d", static_cast<int>(m_filament_id + 1)),
                      wxRect(0, 0, size.GetWidth(), number_height), wxALIGN_CENTER);
         dc.SetPen(wxPen(separator, 1));
@@ -664,7 +1465,7 @@ void FilamentButtonStateHandler::changed(wxEvent& event)
 	}
 
 	event.Skip();
-	owner_->Refresh();
+	owner_->Refresh(false);
 }
 
 /*
@@ -682,11 +1483,91 @@ EVT_LEAVE_WINDOW(FilamentButton::OnMouseLeave)
 END_EVENT_TABLE()
 
 namespace {
+constexpr int    FILAMENT_CARD_CONTENT_INSET_DIP = 2;
+constexpr int    FILAMENT_CARD_ROW_GAP = 1;
 // Geometry of the owner-drawn children inside the colour block, in DIP.
 constexpr int    FILAMENT_BLOCK_PAD_DIP = 1;
 constexpr double FILAMENT_INNER_PLATE_HEIGHT_RATIO = 0.90;
 constexpr double FILAMENT_SYNC_PLATE_WIDTH_RATIO   = 0.47;
-constexpr double FILAMENT_TOP_ROW_HEIGHT_RATIO     = 0.54;
+constexpr double FILAMENT_TOP_ROW_HEIGHT_RATIO     = 0.48;
+
+std::pair<wxRect, wxRect> filament_card_rows(const wxWindow& card, const wxSize& size, int radius, int border_width)
+{
+    const int inset = std::max(1, static_cast<int>(std::ceil((radius + border_width) * 0.5)));
+    const int row_gap = card.FromDIP(1);
+    const int bottom_inset = card.FromDIP(2);
+    const int usable_height = std::max(2, size.GetHeight() - inset - row_gap - bottom_inset);
+    // The lower row needs extra space for the preset font's descenders.
+    const int color_height = std::max(1, static_cast<int>(std::lround(usable_height * FILAMENT_TOP_ROW_HEIGHT_RATIO)));
+    const int width = std::max(1, size.GetWidth() - 2 * inset);
+
+    return {wxRect(inset, inset, width, color_height),
+            wxRect(inset, inset + color_height + row_gap, width, usable_height - color_height)};
+}
+
+// Only the off-screen card bitmap needs manual scaling. A popup window
+// adjusts its logical font to the destination monitor itself.
+wxFont filament_bitmap_font(const wxWindow& window, const wxFont& font)
+{
+#ifdef __WXMSW__
+    return font.Scaled(window.GetDPIScaleFactor());
+#else
+    wxUnusedVar(window);
+    return font;
+#endif
+}
+
+wxString fit_filament_row_text(const wxDC& dc, const wxString& text, int width)
+{
+    if (width <= 0)
+        return {};
+    const wxString label = wxControl::Ellipsize(text, dc, wxELLIPSIZE_END, width, wxELLIPSIZE_FLAGS_NONE);
+    return dc.GetTextExtent(label).GetWidth() <= width ? label : wxString{};
+}
+
+const wxColour   FILAMENT_NOZZLE_WARNING_COLOR("#D01B1B");
+
+void draw_filament_nozzle_warning(wxDC& dc, const wxRect& label_rect, int diameter)
+{
+    const double x = label_rect.x + (label_rect.width - diameter) / 2.0;
+    const double y = label_rect.y + (label_rect.height - diameter) / 2.0;
+    const double mark_width = diameter / 8.0;
+    const double mark_x = x + (diameter - mark_width) / 2.0;
+
+    auto* gc = dc.GetGraphicsContext();
+    std::unique_ptr<wxGraphicsContext> native_context;
+    if (gc == nullptr) {
+        native_context.reset(wxGraphicsContext::CreateFromUnknownDC(dc));
+        gc = native_context.get();
+    }
+    if (gc != nullptr) {
+        gc->PushState();
+        const bool offset_enabled = gc->OffsetEnabled();
+        gc->DisableOffset();
+        gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
+        gc->SetPen(*wxTRANSPARENT_PEN);
+        gc->SetBrush(wxBrush(FILAMENT_NOZZLE_WARNING_COLOR));
+        gc->DrawEllipse(x, y, diameter, diameter);
+
+        gc->SetBrush(*wxWHITE_BRUSH);
+        gc->DrawRoundedRectangle(mark_x, y + diameter * 0.22, mark_width, diameter * 0.36, mark_width / 2.0);
+        gc->DrawEllipse(mark_x, y + diameter * 0.67, mark_width, mark_width);
+        gc->PopState();
+        gc->EnableOffset(offset_enabled);
+        return;
+    }
+
+    const int icon_x = static_cast<int>(std::lround(x));
+    const int icon_y = static_cast<int>(std::lround(y));
+    const int width = std::max(1, diameter / 8);
+    const int center_x = icon_x + (diameter - width) / 2;
+    dc.SetPen(*wxTRANSPARENT_PEN);
+    dc.SetBrush(wxBrush(FILAMENT_NOZZLE_WARNING_COLOR));
+    dc.DrawEllipse(icon_x, icon_y, diameter, diameter);
+    dc.SetBrush(*wxWHITE_BRUSH);
+    dc.DrawRoundedRectangle(center_x, icon_y + diameter / 5, width, diameter / 3, width / 2.0);
+    dc.DrawEllipse(center_x, icon_y + 2 * diameter / 3, width, width);
+}
 } // namespace
 
 FilamentButton::FilamentButton(wxWindow* parent,
@@ -707,6 +1588,16 @@ FilamentButton::FilamentButton(wxWindow* parent,
 
     // Use wxPanel instead of wxButton for reliable owner-draw on GTK/Linux
     m_child_button = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+#ifdef __WXMSW__
+    // Both owner-drawn surfaces cover their client area. Erasing them first
+    // exposes the default white background while adjacent cards are painting.
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
+    m_child_button->SetBackgroundStyle(wxBG_STYLE_PAINT);
+#endif
+    Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent& event) {
+        Refresh(false);
+        event.Skip();
+    });
     m_child_button->Bind(wxEVT_PAINT, &FilamentButton::OnChildButtonPaint, this);
     m_child_button->Bind(wxEVT_LEFT_DOWN, &FilamentButton::OnChildButtonClick, this);
     m_child_button->Bind(wxEVT_ENTER_WINDOW, [this](wxMouseEvent& event) {
@@ -765,8 +1656,8 @@ wxRect FilamentButton::menu_plate_rect() const
     if (plate.IsEmpty())
         return wxRect();
 
-    // Draw a square chip with the same height as the centred sync chip. The
-    // whole right-hand quarter remains clickable for easier targeting.
+    // Center the dots at the same height as the sync chip. The whole
+    // right-hand quarter remains clickable for easier targeting.
     const int side = std::min(inner_plate_height(), plate.GetWidth());
     plate = wxRect(plate.GetLeft() + (plate.GetWidth() - side) / 2,
                    plate.GetTop() + (plate.GetHeight() - side) / 2,
@@ -787,9 +1678,9 @@ void FilamentButton::set_top_hover_region(int region)
         return;
 
     m_top_hover_region = region;
-    Refresh();
+    Refresh(false);
     if (m_child_button)
-        m_child_button->Refresh();
+        m_child_button->Refresh(false);
 }
 
 wxRect FilamentButton::label_area_rect() const
@@ -807,7 +1698,7 @@ void FilamentButton::OnMouseMove(wxMouseEvent& event)
         const wxPoint point = event.GetPosition();
         if (menu_area_rect().Contains(point))
             set_top_hover_region(3);
-        else if (!m_sync_box_filament || label_area_rect().Contains(point))
+        else if ((!m_nozzle_spec_action && !m_sync_box_filament) || label_area_rect().Contains(point))
             set_top_hover_region(1);
         else
             set_top_hover_region(0);
@@ -866,8 +1757,8 @@ void FilamentButton::show_menu()
     menu.ExecuteSelection(selected);
 }
 
-// Sample in upper-card coordinates so both chips preserve the colour beneath
-// them, including multi-colour boundaries and transparency checkerboards.
+// Sample the colour under the sync chip, including multi-colour boundaries
+// and transparency checkerboards.
 static wxBitmap frosted_filament_chip(FilamentButton* button, const wxColour& base, const wxRect& region)
 {
     using namespace Slic3r::GUI::FilamentColorAppearance;
@@ -877,6 +1768,7 @@ static wxBitmap frosted_filament_chip(FilamentButton* button, const wxColour& ba
     if (auto* item = dynamic_cast<FilamentItem*>(button->GetParent()))
         appearance = resolve(item->index(), base);
     const wxImage background = bitmap(appearance, size.x, size.y).ConvertToImage();
+    if (!background.IsOk()) return wxNullBitmap;
     const wxImage blurred = background.Blur(std::max(1, button->FromDIP(2)));
     wxImage result(region.width, region.height);
     const double radius = std::max(1, button->FromDIP(2));
@@ -917,64 +1809,52 @@ void FilamentButton::draw_menu_area(wxDC& dc)
     if (plate.IsEmpty())
         return;
 
-    const wxBitmap background = frosted_filament_chip(this, m_back_color, plate);
-    if (!background.IsOk()) return;
-    const wxColour fg = filament_card_foreground(this, m_back_color);
-
-    const int diameter = std::max(2, FromDIP(3));
-    const int spacing  = std::max(diameter + 1, FromDIP(5));
-
-    // Render into a bitmap through a wxGCDC: doRender() is handed a plain wxDC on
-    // some platforms, and there a tiny DrawEllipse() degenerates into a cross and
-    // rounded corners come out jagged.
-    wxBitmap bmp(plate.GetWidth(), plate.GetHeight());
-    {
-        wxMemoryDC mem(bmp);
-        if (!mem.IsOk())
-            return;
-
-        mem.DrawBitmap(background, 0, 0);
-
-        wxGCDC gdc(mem);
-        // Light rim + slightly darker fill, matching the CFS block.
-        wxRect inner(0, 0, plate.GetWidth(), plate.GetHeight());
-        inner.Deflate(1, 1);
-        // Hover and normal outlines share exactly the same geometry; hovering
-        // changes only the colour, so the border no longer jumps outwards.
-        const wxColour border = m_top_hover_region == 3 ? fg : wxColour(fg.Red(), fg.Green(), fg.Blue(), 85);
-        gdc.SetPen(wxPen(border, 1));
-        gdc.SetBrush(*wxTRANSPARENT_BRUSH);
-        gdc.DrawRoundedRectangle(inner, FromDIP(2));
-
-        // Three dots, centred on the plate.
-        gdc.SetPen(*wxTRANSPARENT_PEN);
-        gdc.SetBrush(wxBrush(fg));
-        const int cx = plate.GetWidth() / 2;
-        const int cy = plate.GetHeight() / 2;
-        for (int i = -1; i <= 1; ++i)
-            gdc.DrawEllipse(cx + i * spacing - diameter / 2, cy - diameter / 2, diameter, diameter);
-
-        mem.SelectObject(wxNullBitmap);
+    std::unique_ptr<wxGraphicsContext> context;
+    auto* gc = dc.GetGraphicsContext();
+    if (!gc) {
+        context.reset(wxGraphicsContext::CreateFromUnknownDC(dc));
+        gc = context.get();
     }
+    if (!gc)
+        return;
 
-    dc.DrawBitmap(bmp, plate.GetLeft(), plate.GetTop());
+    const bool hovered = IsEnabled() && m_top_hover_region == 3;
+    const wxColour foreground = filament_card_foreground(this, m_back_color);
+    const wxColour dots(foreground.Red(), foreground.Green(), foreground.Blue(), hovered ? 255 : 205);
+    const int diameter = std::max(2, FromDIP(3));
+    const int spacing = std::max(diameter + 1, FromDIP(5));
+    const double size = diameter + (hovered ? 0.75 * FromDIP(1) : 0.0);
+    const double left = plate.GetLeft() + (plate.GetWidth() - size) * 0.5;
+    const double top = (GetClientSize().y - size) * 0.5;
+
+    gc->PushState();
+    gc->SetPen(*wxTRANSPARENT_PEN);
+    gc->SetBrush(wxBrush(dots));
+    for (int i = -1; i <= 1; ++i)
+        gc->DrawEllipse(left + i * spacing, top, size, size);
+    gc->PopState();
 }
-void FilamentButton::draw_top_hover_area(wxDC& dc)
+
+void FilamentButton::draw_row_feedback(wxDC& dc)
 {
-    if (!m_menu_area_enabled || m_top_hover_region != 1)
+    const bool hovered = IsEnabled() && (m_menu_area_enabled ? m_top_hover_region == 1 :
+        m_state_handler.states() == FilamentButtonStateHandler::Hover);
+    const auto* item = m_menu_area_enabled ? nullptr : dynamic_cast<const FilamentItem*>(GetParent());
+    const bool preset_list_open = item && item->is_preset_list_open();
+    if (!hovered && !preset_list_open)
         return;
 
-    // Without CFS, highlight the upper half only outside the menu hover region.
-    // Keep the number's layout and the separate CFS hover regions unchanged.
-    wxRect rect = m_sync_box_filament ? label_area_rect() : GetClientRect();
-    if (rect.IsEmpty())
+    const int stroke = preset_list_open ? FromDIP(1) : 1;
+    wxRect border = m_menu_area_enabled && (m_sync_box_filament || m_nozzle_spec_action) ? label_area_rect() : GetClientRect();
+    border.Deflate(stroke);
+    if (border.IsEmpty())
         return;
 
-    rect.Deflate(1, 1);
-    const wxColour border = filament_card_foreground(this, m_back_color);
-    dc.SetPen(wxPen(border, 1));
+    const wxColour colour = preset_list_open ? wxColour("#1FCA63") : filament_card_foreground(this, m_back_color);
+    const int radius = m_menu_area_enabled ? FromDIP(2) : m_radius - m_border_width;
+    dc.SetPen(wxPen(colour, stroke));
     dc.SetBrush(*wxTRANSPARENT_BRUSH);
-    dc.DrawRoundedRectangle(rect, FromDIP(2));
+    dc.DrawRoundedRectangle(border, preset_list_open ? FromDIP(4) : radius);
 }
 
 const wxColour& FilamentButton::child_background_colour() const
@@ -1038,6 +1918,7 @@ void FilamentButton::SetIcon(wxString dark_icon, wxString light_icon) {
 void FilamentButton::SetLabel(wxString lb)
 {
     m_label = lb;
+    Refresh(false);
 }
 
 wxString FilamentButton::getLabel() 
@@ -1065,6 +1946,7 @@ void FilamentButton::mouseDown(wxMouseEvent& event)
 	event.Skip();
 	if (!HasCapture())
 		CaptureMouse();
+    Refresh(false);
 }
 
 void FilamentButton::mouseReleased(wxMouseEvent& event)
@@ -1072,6 +1954,7 @@ void FilamentButton::mouseReleased(wxMouseEvent& event)
 	event.Skip();
 	if (HasCapture())
 		ReleaseMouse();
+    Refresh(false);
 
 	if (menu_area_rect().Contains(event.GetPosition()))
 		return;
@@ -1098,12 +1981,18 @@ void FilamentButton::update_child_button_size()
 {
     layout_child_windows();
 
-    m_bitmap = create_scaled_bitmap("switch_cfs_tip", this, 16);
+    m_bitmap = m_nozzle_spec_action ? wxNullBitmap : create_scaled_bitmap("switch_cfs_tip", this, 16);
     Refresh();      // 强制重绘
 }
 
 void FilamentButton::OnChildButtonClick(wxMouseEvent& event)
 {
+    if (m_nozzle_spec_action) {
+        auto action = m_nozzle_spec_action;
+        action();
+        event.StopPropagation();
+        return;
+    }
     // Trigger the BoxColorPopPanel popup
     wxRect  buttonRect = this->GetScreenRect();
     wxPoint popupPosition(buttonRect.GetLeft(), buttonRect.GetBottom());
@@ -1126,10 +2015,27 @@ void FilamentButton::OnChildButtonClick(wxMouseEvent& event)
     event.StopPropagation();
 }
 
+void FilamentButton::set_nozzle_specification(const wxString& label, const wxString& tooltip, std::function<void()> action)
+{
+    m_nozzle_spec_label = label;
+    m_nozzle_spec_action = std::move(action);
+    m_bitmap = wxNullBitmap;
+    m_bitmap = m_nozzle_spec_action ? wxNullBitmap : create_scaled_bitmap("switch_cfs_tip", this, 16);
+    m_child_button->Show(m_sync_box_filament || bool(m_nozzle_spec_action));
+    layout_child_windows();
+    m_child_button->Refresh();
+    Refresh();
+}
+
+wxRect FilamentButton::nozzle_specification_rect() const
+{
+    return m_child_button->GetScreenRect();
+}
+
 void FilamentButton::OnChildButtonPaint(wxPaintEvent& event)
 {
     wxPaintDC dc(m_child_button);
-    wxSize size = m_child_button->GetSize();
+    const wxSize size = m_child_button->GetClientSize();
 
     const wxRect rect(wxPoint(0, 0), size);
     if (rect.IsEmpty()) return;
@@ -1152,53 +2058,33 @@ void FilamentButton::OnChildButtonPaint(wxPaintEvent& event)
         mem.DrawBitmap(background, 0, 0);
 
         wxGCDC gdc(mem);
-        // Light rim + slightly darker fill, per the design. Inset by half the pen
-        // width so the 1px stroke stays fully inside the window.
-        wxRect plate = rect;
-        plate.Deflate(1, 1);
-        // Use the same inset rectangle for normal and hover states. Only the
-        // border colour changes, keeping the outline perfectly aligned.
-        const wxColour border = m_top_hover_region == 2 ? fg : wxColour(fg.Red(), fg.Green(), fg.Blue(), 85);
-        gdc.SetPen(wxPen(border, 1));
-        gdc.SetBrush(*wxTRANSPARENT_BRUSH);
-        gdc.DrawRoundedRectangle(plate, FromDIP(2));
-
-        // Keep text and icon centred inside their respective halves of the
-        // visible inner border, not against the child window's outer pixels.
-        wxRect content_rect = plate;
-        content_rect.Deflate(1, 1);
-        const int left_width = content_rect.GetWidth() / 2;
-        const wxRect leftRect(content_rect.GetLeft(), content_rect.GetTop(),
-                              left_width, content_rect.GetHeight());
-        if (!m_sync_filament_label.IsEmpty()) {
-            wxFont label_font = GetFont();
-            label_font.SetPointSize(Label::Body_12.GetPointSize());
-#ifdef __WXMSW__
-            // Match the number/material owner-draw path: wxFont point sizes are
-            // not automatically rescaled here when moving between monitors.
-            label_font = label_font.Scaled(GetDPIScaleFactor());
-#endif
-            label_font.SetStyle(wxFONTSTYLE_NORMAL);
-            label_font.SetWeight(wxFONTWEIGHT_NORMAL);
-            label_font.SetUnderlined(false);
-            gdc.SetFont(label_font);
-            gdc.SetTextForeground(fg);
-            gdc.DrawLabel(m_sync_filament_label, leftRect, wxALIGN_CENTER);
+        if (m_top_hover_region == 2 && m_child_button->IsEnabled()) {
+            wxRect border = rect;
+            border.Deflate(1);
+            if (!border.IsEmpty()) {
+                gdc.SetPen(wxPen(fg, 1));
+                gdc.SetBrush(*wxTRANSPARENT_BRUSH);
+                gdc.DrawRoundedRectangle(border, FromDIP(2));
+            }
         }
 
+        gdc.SetFont(filament_bitmap_font(*this, label_font()));
+        gdc.SetTextForeground(fg);
+        const wxSize icon_size = m_bitmap.IsOk() ? m_bitmap.GetLogicalSize() : wxSize(0, 0);
+        const int gap = m_bitmap.IsOk() ? FromDIP(3) : 0;
+        const wxString label = fit_filament_row_text(gdc, m_nozzle_spec_action ? m_nozzle_spec_label : m_sync_filament_label,
+            rect.GetWidth() - 2 * FromDIP(2) - icon_size.x - gap);
+        const wxSize text_size = gdc.GetTextExtent(label);
+        const int label_width = label.IsEmpty() ? 0 : text_size.x + gap;
+        const int x = (rect.GetWidth() - label_width - icon_size.x) / 2;
+        const int row_height = GetClientSize().y;
+        const int chip_top = m_child_button->GetPosition().y;
+        if (!label.IsEmpty())
+            gdc.DrawText(label, x, (row_height - text_size.y) / 2 - chip_top);
         if (m_bitmap.IsOk()) {
-            const wxRect rightRect(content_rect.GetLeft() + left_width,
-                                   content_rect.GetTop(),
-                                   content_rect.GetWidth() - left_width,
-                                   content_rect.GetHeight());
-            // Pure black has a heavier apparent stroke than white at this size.
-            // Reduce only the dark variant's opacity to balance both states.
-            const double icon_alpha = fg == *wxBLACK ? 0.70 : 1.0;
-            const wxBitmap icon = TintBitmap(m_bitmap, fg, icon_alpha);
-            gdc.DrawBitmap(icon,
-                           rightRect.GetLeft() + (rightRect.GetWidth() - icon.GetScaledWidth()) / 2,
-                           rightRect.GetTop() + (rightRect.GetHeight() - icon.GetScaledHeight()) / 2,
-                           true);
+            // Match the apparent weight of the black and white icons.
+            const wxBitmap icon = TintBitmap(m_bitmap, fg, fg == *wxBLACK ? 0.70 : 1.0);
+            gdc.DrawBitmap(icon, x + label_width, (row_height - icon_size.y) / 2 - chip_top, true);
         }
 
         // Destroy the graphics context before the memory DC releases its bitmap.
@@ -1213,17 +2099,45 @@ void FilamentButton::paintEvent(wxPaintEvent& evt)
 	render(dc);
 }
 
+wxFont FilamentButton::label_font() const
+{
+    wxFont font = GetFont();
+    font.SetPointSize((m_label_top_left ? Label::Body_12 : Label::Body_13).GetPointSize());
+    font.SetStyle(wxFONTSTYLE_NORMAL);
+    font.SetWeight(wxFONTWEIGHT_NORMAL);
+    font.SetUnderlined(false);
+    return font;
+}
+
+#ifdef __WXMSW__
+void FilamentButton::set_sidebar_resizing(bool resizing)
+{
+    if (resizing)
+        m_resize_bitmap.emplace();
+    else
+        m_resize_bitmap.reset();
+}
+
+void FilamentButton::Refresh(bool erase_background, const wxRect* rect)
+{
+    // A colour, label or hover change must be rendered even during a drag.
+    if (m_resize_bitmap)
+        *m_resize_bitmap = wxNullBitmap;
+    wxWindow::Refresh(erase_background, rect);
+}
+#endif
+
 void FilamentButton::render(wxDC& dc)
 {
 #ifdef __WXMSW__
-	if (m_radius == 0) {
-		doRender(dc);
-		return;
-	}
-
 	wxSize size = GetSize();
 	if (size.x <= 0 || size.y <= 0)
 		return;
+    // Wrapping moves cards without changing the graphics on either button.
+    if (m_resize_bitmap && m_resize_bitmap->IsOk() && m_resize_bitmap->GetSize() == size) {
+        dc.DrawBitmap(*m_resize_bitmap, 0, 0);
+        return;
+    }
 	wxMemoryDC memdc(&dc);
 	if (!memdc.IsOk()) {
 		doRender(dc);
@@ -1240,6 +2154,8 @@ void FilamentButton::render(wxDC& dc)
 	}
 
 	memdc.SelectObject(wxNullBitmap);
+    if (m_resize_bitmap)
+        *m_resize_bitmap = bmp;
 	dc.DrawBitmap(bmp, 0, 0);
 #elif defined(__APPLE__)
     wxSize size = GetSize();
@@ -1265,6 +2181,12 @@ void FilamentButton::render(wxDC& dc)
     memdc.SelectObject(wxNullBitmap);
     dc.DrawBitmap(bmp, 0, 0);
 #else
+#ifdef __WXGTK__
+    // Each row is an inset child window. Fill the pixels outside its rounded
+    // face with the card colour instead of exposing the native GTK background.
+    dc.SetBackground(wxBrush(m_back_color.IsOk() && m_back_color.Alpha() != 0 ? m_back_color : *wxWHITE));
+    dc.Clear();
+#endif
 	doRender(dc);
 #endif
 }
@@ -1283,7 +2205,7 @@ void FilamentButton::update_sync_box_state(bool sync, const wxString& box_filame
 		m_child_button->SetBackgroundColour(*wxWHITE);
 	}
 
-    m_child_button->Show(m_sync_box_filament);
+    m_child_button->Show(m_sync_box_filament || bool(m_nozzle_spec_action));
     Refresh();
 }
 
@@ -1302,24 +2224,9 @@ void FilamentButton::resetCFS(bool bCFS)
 void FilamentButton::doRender(wxDC& dc)
 {
 	wxSize size = GetSize();
-	int states = m_state_handler.states();
 	wxRect rc(0, 0, size.x, size.y);
-
-	if (!m_menu_area_enabled &&
-        (FilamentButtonStateHandler::State) states == FilamentButtonStateHandler::State::Hover)
-	{
-        if(m_back_color .IsOk() && m_back_color.Alpha() == 0)
-            dc.SetPen(wxPen(wxColour("#000000"), m_border_width));
-        else
-            dc.SetPen(wxPen(filament_card_foreground(this, m_back_color), m_border_width));
-	}
-	else
-	{
-        if(m_back_color .IsOk() && m_back_color.Alpha() == 0)
-            dc.SetPen(wxPen(wxColour("#FFFFFF"), m_border_width));
-        else
-		    dc.SetPen(wxPen(m_back_color, m_border_width));
-	}
+    const bool transparent = m_back_color.IsOk() && m_back_color.Alpha() == 0;
+    dc.SetPen(wxPen(transparent ? *wxWHITE : m_back_color, m_border_width));
 
 	// Background brush: if m_back_color is fully transparent, fill with checkerboard (~10 DIP squares).
 	if (m_back_color.IsOk() && m_back_color.Alpha() == 0)
@@ -1335,11 +2242,11 @@ void FilamentButton::doRender(wxDC& dc)
 	}
 
 	// Both halves use the same horizontal colour stops.
-    if (auto* item = dynamic_cast<FilamentItem*>(GetParent())) {
+    auto* item = dynamic_cast<FilamentItem*>(GetParent());
+    if (item != nullptr) {
         const auto appearance = Slic3r::GUI::FilamentColorAppearance::resolve(item->index(), m_back_color);
         if (appearance.special() && size.x > 0 && size.y > 0) {
             dc.DrawBitmap(Slic3r::GUI::FilamentColorAppearance::bitmap(appearance, size.x, size.y), 0, 0);
-            // The bitmap covers the original outline, so restore it on top.
             dc.SetBrush(*wxTRANSPARENT_BRUSH);
             if (m_radius == 0 || m_back_color.Alpha() == 0)
                 dc.DrawRectangle(rc);
@@ -1348,72 +2255,34 @@ void FilamentButton::doRender(wxDC& dc)
         }
     }
 
-    if (!m_label.IsEmpty()) {
-	        int width, height;
-	        wxFont basic_font = dc.GetFont();
-	        basic_font.SetPointSize(Label::Body_13.GetPointSize());
-#ifdef __WXMSW__
-            basic_font = basic_font.Scaled(GetDPIScaleFactor());
-#endif
-	        basic_font.SetWeight(wxFONTWEIGHT_NORMAL);
-	        dc.SetFont(basic_font);
+    draw_row_feedback(dc);
 
-        dc.GetTextExtent(m_label, &width, &height);
+    const wxColour foreground = transparent ? *wxBLACK : filament_card_foreground(this, m_back_color);
+    dc.SetTextForeground(foreground);
+    dc.SetFont(filament_bitmap_font(*this, label_font()));
 
-        int panelWidth, panelHeight;
-        GetSize(&panelWidth, &panelHeight);
-
-    	int leftHalfWidth = panelWidth / 2;
-
-        int x = (leftHalfWidth - width) / 2;
-        int y = (panelHeight - height) / 2;
-
-		if (m_dark_img.bmp().IsOk() && m_light_img.bmp().IsOk()) {
-            x = (panelWidth - 6 - width) / 2;
-		}
-
-		if (m_label_top_left) {
-            // Centre the number inside the left-quarter interaction outline.
-            wxRect label_rect = label_area_rect();
-            label_rect.Deflate(1, 1);
-            x = label_rect.GetLeft() + (label_rect.GetWidth() - width) / 2;
-            y = label_rect.GetTop() + (label_rect.GetHeight() - height) / 2 - FromDIP(1);
-		}
-
-        if (m_back_color.IsOk() && m_back_color.Alpha() == 0)
-            dc.SetTextForeground(*wxBLACK);
-        else
-            dc.SetTextForeground(filament_card_foreground(this, m_back_color));
-        dc.DrawText(m_label, wxPoint(x, y));
+    wxRect label_rect = m_label_top_left ? label_area_rect() : rc;
+    if (m_dark_img.bmp().IsOk() && m_light_img.bmp().IsOk()) {
+        const wxBitmap& icon = foreground == *wxBLACK ? m_dark_img.bmp() : m_light_img.bmp();
+        const wxSize icon_size = icon.GetLogicalSize();
+        const int inset = FromDIP(5);
+        const int icon_x = rc.GetWidth() - inset - icon_size.x;
+        label_rect.Deflate(inset, 0);
+        label_rect.SetWidth(std::max(0, icon_x - FromDIP(3) - label_rect.GetLeft()));
+        dc.DrawBitmap(icon, icon_x, (rc.GetHeight() - icon_size.y) / 2, true);
     }
-
-	if (m_dark_img.bmp().IsOk() && m_light_img.bmp().IsOk()) {
-        const bool is_transparent_bg = (m_back_color.IsOk() && m_back_color.Alpha() == 0);
-        const wxBitmap& icon_bmp = is_transparent_bg ? m_dark_img.bmp()
-                                  : (filament_card_foreground(this, m_back_color) == *wxBLACK ? m_dark_img.bmp() : m_light_img.bmp());
-
-        // Vertically centred, and horizontally just right of the label.
-        int x = size.GetWidth() - icon_bmp.GetWidth() - FromDIP(4);
-        int y = (size.GetHeight() - icon_bmp.GetHeight()) / 2;
-
-		if (!m_label.IsEmpty())
-		{
-            int width, height;
-            dc.GetTextExtent(m_label, &width, &height);
-
-			int panelWidth, panelHeight;
-            GetSize(&panelWidth, &panelHeight);
-
-			x = std::min(x, (panelWidth + width) / 2 + FromDIP(2));
-		}
-
-        dc.DrawBitmap(icon_bmp, wxPoint(x, y));
+    const wxString label = fit_filament_row_text(dc, m_label, label_rect.GetWidth());
+    if (m_label_top_left && item != nullptr && item->has_nozzle_compatibility_warning()) {
+        const wxRect label_rect = label_area_rect();
+        const int diameter = std::min({FromDIP(16), label_rect.width - FromDIP(2), label_rect.height - FromDIP(2)});
+        if (diameter > 0)
+            draw_filament_nozzle_warning(dc, label_rect, diameter);
+    } else if (!label.IsEmpty()) {
+        dc.DrawLabel(label, label_rect, wxALIGN_CENTER);
     }
-
     draw_menu_area(dc);
-    draw_top_hover_area(dc);
 
-    m_child_button->Show(m_sync_box_filament);
+    m_child_button->Show(m_sync_box_filament || bool(m_nozzle_spec_action));
 }
 
 /*
@@ -1518,6 +2387,7 @@ void FilamentPopPanel::PopupPresetList()
     // filament block as the DPI authority on every open.
     wxWindow* reference = m_pFilamentItem ? static_cast<wxWindow*>(m_pFilamentItem)
                                           : static_cast<wxWindow*>(this);
+    // msw_rescale() refreshes the bound-device entries once through the combo.
     msw_rescale(reference);
 
     // Give the (never shown) panel a sane size so the hosted combobox gets laid
@@ -1526,6 +2396,17 @@ void FilamentPopPanel::PopupPresetList()
                    wxWindow::FromDIP(FILAMENT_LIST_ANCHOR_HEIGHT_DIP, reference)));
     Layout();
     m_filamentCombox->ForceDropdownOpen();
+    auto* bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+    auto* plater = Slic3r::GUI::wxGetApp().plater();
+    if (bundle && plater && Slic3r::multi_nozzle_diameter_mode_enabled(bundle->project_config)) {
+        if (auto* objects = plater->sidebar().obj_list()) {
+            const wxWeakRef<Slic3r::GUI::PlaterPresetComboBox> combo(m_filamentCombox);
+            objects->request_bound_device_nozzles_for_filament_menu([combo] {
+                if (combo && combo->is_drop_down())
+                    combo->update();
+            });
+        }
+    }
 }
 
 /*
@@ -1572,23 +2453,15 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
     std::string filament_color = m_preset_bundle->project_config.opt_string("filament_colour", (unsigned int) m_data.index);
     m_bk_color                 = Slic3r::GUI::FilamentColorAppearance::parse(filament_color);
 
-    m_checked_border_color = wxColour("#1FCA63");
-
 	m_small_state = data.small_state;
 	wxSize sz(size);
 	if (m_small_state)
 		sz.SetWidth(sz.GetWidth() / 2);
 
 	wxPanel::Create(parent, wxID_ANY, wxDefaultPosition, sz, 0);
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
 
-	wxSize btn_size;
-    // Reserve the border on both sides and the gap between the two rows.
-    const int inset = std::max(1, static_cast<int>(std::ceil((m_radius + m_border_width) * 0.5)));
-    const int row_gap = std::max(0, m_radius / 2);
-    const int usable_height = std::max(2, sz.GetHeight() - 2 * inset - row_gap);
-    btn_size.SetHeight(std::max(1, static_cast<int>(std::lround(usable_height * FILAMENT_TOP_ROW_HEIGHT_RATIO))));
-	btn_size.SetWidth(std::max(1, sz.GetWidth() - 2 * inset));
-    wxSize param_btn_size(btn_size.GetWidth(), std::max(1, usable_height - btn_size.GetHeight()));
+    const auto [color_row, preset_row] = filament_card_rows(*this, sz, m_radius, m_border_width);
 
 	m_sizer = new wxBoxSizer(wxVERTICAL);
 
@@ -1596,7 +2469,7 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
 
 	{//color btn
 		// Two-digit index per the design: 1 -> "01".
-		m_btn_color = new FilamentButton(this, wxString::Format("%02d", data.index + 1), wxPoint(inset, inset), btn_size);
+		m_btn_color = new FilamentButton(this, wxString::Format("%02d", data.index + 1), color_row.GetPosition(), color_row.GetSize());
 		m_btn_color->SetCornerRadius(this->m_radius);
 		m_btn_color->SetColor(m_bk_color);
 		// Number goes to the top-left corner; the CFS block is centred and the
@@ -1611,13 +2484,6 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
 
 
 		m_btn_color->Bind(wxEVT_BUTTON, [this](wxEvent&) {
-			wxCommandEvent event(wxEVT_BUTTON, GetId());
-			event.SetEventObject(this);
-			GetEventHandler()->ProcessEvent(event);
-
-			m_checked_state = true;
-			Refresh();
-
             auto apply_color = [this](const std::vector<wxColour>& selected_colors, bool is_gradient) {
                 if (selected_colors.empty() || !selected_colors.front().IsOk()) return;
                 const wxColour& selected_color = selected_colors.front();
@@ -1705,7 +2571,8 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
 	}
 
 	{//param btn
-        m_btn_param_list = new FilamentButton(this, wxString(filament_type), wxPoint(inset, inset + row_gap + btn_size.GetHeight()), param_btn_size);
+        m_btn_param_list = new FilamentButton(this, wxString(filament_type), preset_row.GetPosition(), preset_row.GetSize());
+        m_btn_param_list->SetToolTip(wxString(filament_type));
 		m_btn_param_list->SetCornerRadius(this->m_radius);
 		m_btn_param_list->SetColor(m_bk_color);
         m_btn_param_list->SetIcon("downBtn_black", "downBtn_white");
@@ -1731,8 +2598,7 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
 
 			// Clicking the lower half opens the preset list directly.
 			m_btn_param_list->Bind(wxEVT_BUTTON, [this, suppress_popup_release](wxEvent& e) {
-                const bool list_shown = m_popPanel && m_popPanel->m_filamentCombox &&
-                                        m_popPanel->m_filamentCombox->is_drop_down();
+                const bool list_shown = is_preset_list_open();
                 // A press on the anchor already dismissed the dropdown.
                 // Consume its release regardless of how long the mouse was held.
                 if (*suppress_popup_release) {
@@ -1742,22 +2608,15 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
 
                 if (list_shown) {
                     ComboBox::DismissActiveDropDown();
-                } else if (m_popPanel) {
+                } else if (m_popPanel && m_popPanel->m_filamentCombox) {
                     layout_filament_popup(this, m_popPanel, false);
+                    m_popPanel->m_filamentCombox->SetFont(m_btn_param_list->label_font());
                     m_popPanel->PopupPresetList();
-
-			    m_btn_param_list->SetIcon("upBtn_black", "upBtn_white");
-                    m_btn_param_list->Refresh();
                 }
 
-				wxCommandEvent event(wxEVT_BUTTON, GetId());
-				event.SetEventObject(this);
-				GetEventHandler()->ProcessEvent(event);
-
-			m_checked_state = true;
-			this->Refresh();
 			});
 	}
+
 
 	this->SetSizer(m_sizer);
 	m_sizer->Layout();
@@ -1765,8 +2624,11 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
 
 	m_popPanel = new FilamentPopPanel(this, data.index);
     m_popPanel->setFilamentItem(this);
-    // The preset list closing is what flips the arrow back down now.
     if (m_popPanel->m_filamentCombox) {
+        m_popPanel->m_filamentCombox->Bind(wxEVT_COMBOBOX_DROPDOWN, [this](wxCommandEvent& e) {
+            m_btn_param_list->SetIcon("upBtn_black", "upBtn_white");
+            e.Skip();
+        });
         m_popPanel->m_filamentCombox->Bind(wxEVT_COMBOBOX_CLOSEUP, [this, suppress_popup_release](wxCommandEvent& e) {
             e.Skip();
             *suppress_popup_release = wxGetMouseState().LeftIsDown() &&
@@ -1776,15 +2638,23 @@ FilamentItem::FilamentItem(wxWindow* parent, const Data& data, const wxSize& siz
         });
     }
 
+    Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+        update_button_size();
+        event.Skip();
+    });
+
 	//update filament type.
 	m_popPanel->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent& e) { 
 		Slic3r::GUI::wxGetApp().sidebar().GetEventHandler()->ProcessEvent(e);
 		});
-        
+
+    update_nozzle_specification();
 }
 
 FilamentItem::~FilamentItem()
 {
+    if (m_nozzle_spec_popup)
+        m_nozzle_spec_popup->Dismiss();
     if (m_popPanel) {
         m_popPanel->Dismiss();
         m_popPanel->Destroy();
@@ -1792,24 +2662,30 @@ FilamentItem::~FilamentItem()
     }
 }
 
-void FilamentItem::set_checked(bool checked /*= true*/)
+FilamentSyncLabels FilamentSyncLabels::selected(const DM::Device& device, const wxString& slot)
 {
-	m_checked_state = checked;
-	this->Refresh(false);
+    // RACK030 has four visible positions but the print dialog expects EXT.
+    return {slot, !slot.empty() && is_f030_rack_mode(device) ? wxString("EXT") : slot};
 }
 
-bool FilamentItem::is_checked()
+FilamentSyncLabels FilamentSyncLabels::automatic(const DM::Device& device, int box_id, int material_id, bool cfs_mini)
 {
-	return m_checked_state;
+    if (cfs_mini && box_id == 5)
+        return {"CFS", "CFS"};
+    return selected(device, wxString::Format("%d%c", box_id, 'A' + material_id % 4));
 }
 
 void FilamentItem::update_box_sync_state(bool sync, const wxString& box_filament_name)
 {
-	if(m_btn_color)
-	{
-		m_btn_color->update_sync_box_state(sync, box_filament_name);
-        m_data.box_filament_name = box_filament_name.ToStdString();
-	}
+    apply_box_sync_labels(sync, {box_filament_name, box_filament_name});
+}
+
+void FilamentItem::apply_box_sync_labels(bool sync, const FilamentSyncLabels& labels)
+{
+    if (m_btn_color) {
+        m_btn_color->update_sync_box_state(sync, labels.display);
+        m_data.box_filament_name = labels.mapping.ToStdString();
+    }
 }
 
 
@@ -1843,35 +2719,129 @@ void FilamentItem::edit_preset()
 
 bool FilamentItem::to_small(bool bSmall /*= true*/)
 {
-	if (m_small_state == bSmall)
-		return false;
+    if (m_small_state == bSmall)
+        return false;
+    m_small_state = bSmall;
+    update_nozzle_specification();
+    Refresh();
+    return true;
+}
 
-	m_small_state = bSmall;
+void FilamentItem::set_checked(bool checked /*= true*/)
+{
+	m_checked_state = checked;
+	this->Refresh(false);
+}
 
-	{
-		wxSize sz = m_btn_color->GetSize();
-		sz.SetWidth(bSmall ? sz.GetWidth() / 2 - 1: sz.GetWidth() * 2 + FromDIP(1));
-		m_btn_color->SetSize(sz);		
-	}
+bool FilamentItem::is_checked()
+{
+	return m_checked_state;
+}
 
+void FilamentItem::set_nozzle_compatibility_warning(const wxString& warning)
+{
+    if (warning == m_nozzle_compatibility_warning)
+        return;
 
-	{
-		wxSize sz = m_btn_param_list->GetSize();
-		sz.SetWidth(bSmall ? sz.GetWidth() / 2 - 1 : sz.GetWidth() * 2 + FromDIP(1));
-		m_btn_param_list->SetSize(sz);
-	}
-	
-	//
-	{
-		wxSize sz = this->GetMinSize();
-		sz.SetWidth(bSmall ? sz.GetWidth() / 2 : sz.GetWidth() * 2);
-		this->SetMinSize(sz);
-	}
+    m_nozzle_compatibility_warning = warning;
+    SetToolTip(warning);
+    m_btn_color->SetToolTip(warning);
+    m_btn_param_list->SetToolTip(warning.empty() ? m_filament_tooltip : warning);
+    Refresh(false);
+}
 
- 	m_btn_color->Refresh();
- 	m_btn_param_list->Refresh();
-	this->Refresh();
-	return true;
+void FilamentItem::set_filament_tooltip(const wxString& text)
+{
+    m_filament_tooltip = text;
+    m_btn_param_list->SetToolTip(has_nozzle_compatibility_warning() ? m_nozzle_compatibility_warning : text);
+}
+
+void FilamentItem::update_nozzle_specification()
+{
+    if (m_nozzle_spec_popup)
+        m_nozzle_spec_popup->Dismiss();
+
+    const bool show_spec = filament_multi_diameter_mode_enabled(m_preset_bundle);
+    const auto status = supports_filament_nozzle_compatibility_warning(m_preset_bundle)
+        ? filament_nozzle_status(*m_preset_bundle, size_t(m_data.index), show_spec)
+        : FilamentNozzleStatus{};
+    set_nozzle_compatibility_warning(status.warning);
+    if (show_spec) {
+        wxString label = "--";
+        wxString tooltip = _L("Choose a nozzle specification installed on this printer and supported by this filament.");
+        if (status.binding) {
+            const auto& selected = *status.binding;
+            const char* suffix = " Std";
+            switch (selected.nozzle_volume_type) {
+            case Slic3r::nvtHighFlow: suffix = " HF"; break;
+            case Slic3r::nvtHybrid: suffix = " Hybrid"; break;
+            case Slic3r::nvtTPUHighFlow: suffix = "-HF"; break;
+            default: break;
+            }
+            label = wxString::Format("%g", selected.nozzle_diameter) + wxString::FromUTF8(suffix);
+            tooltip = filament_nozzle_specification_label(selected) + "\n" + tooltip;
+        }
+        if (!status.warning.empty())
+            tooltip = status.warning + "\n" + tooltip;
+        m_btn_color->set_nozzle_specification(label, tooltip, [this] { show_nozzle_specification_menu(); });
+    } else {
+        m_btn_color->set_nozzle_specification(wxEmptyString, wxEmptyString, {});
+    }
+    update_button_size();
+}
+
+void FilamentItem::show_nozzle_specification_menu()
+{
+    auto *plater = Slic3r::GUI::wxGetApp().plater();
+    if (!filament_multi_diameter_mode_enabled(m_preset_bundle) || plater == nullptr ||
+        plater->only_gcode_mode() || plater->using_exported_file() || m_data.index < 0 ||
+        size_t(m_data.index) >= m_preset_bundle->filament_presets.size())
+        return;
+    try {
+        const size_t slot = size_t(m_data.index);
+        const std::string material = m_preset_bundle->filament_presets[slot];
+        const std::string printer = m_preset_bundle->printers.get_selected_preset_name();
+        const auto before = m_preset_bundle->get_selected_filament_nozzle_variant(slot);
+        const auto choices = m_preset_bundle->get_filament_nozzle_variant_choices(slot);
+        if (m_popPanel != nullptr)
+            m_popPanel->Dismiss();
+        if (m_nozzle_spec_popup)
+            m_nozzle_spec_popup->Dismiss();
+        if (choices.empty()) {
+            wxMenu menu;
+            menu.Append(wxID_ANY, _L("No available specification. Change the installed nozzle or filament."))->Enable(false);
+            m_btn_color->GetPopupMenuSelectionFromUser(menu, wxPoint(0, m_btn_color->GetSize().y));
+            return;
+        }
+        auto pick = [slot, material, printer, before](Slic3r::NozzleVariantInfo selected) {
+            // A successful change may recreate these cards. Apply after the popup
+            // closes, without retaining this window in the queued callback.
+            Slic3r::GUI::wxGetApp().CallAfter([slot, material, printer, before, selected] {
+                auto *bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+                auto *plater = Slic3r::GUI::wxGetApp().plater();
+                if (!filament_multi_diameter_mode_enabled(bundle) || plater == nullptr ||
+                    plater->only_gcode_mode() || plater->using_exported_file() ||
+                    slot >= bundle->filament_presets.size() || bundle->filament_presets[slot] != material ||
+                    bundle->printers.get_selected_preset_name() != printer)
+                    return;
+                try {
+                    const auto current = bundle->get_selected_filament_nozzle_variant(slot);
+                    if (std::abs(current.nozzle_diameter - before.nozzle_diameter) >= 1e-6 ||
+                        current.nozzle_volume_type != before.nozzle_volume_type)
+                        return;
+                    plater->set_filament_nozzle_variant(slot, selected);
+                } catch (const Slic3r::ConfigurationError &error) {
+                    Slic3r::GUI::MessageDialog(plater, from_u8(error.what()), _L("Error"), wxOK | wxICON_ERROR).ShowModal();
+                }
+            });
+        };
+        auto *popup = new FilamentNozzleSpecPopup(this, choices, before, std::move(pick));
+        m_nozzle_spec_popup = popup;
+        popup->SetFont(m_btn_color->label_font());
+        popup->show_at(m_btn_color->nozzle_specification_rect());
+    } catch (const Slic3r::ConfigurationError &error) {
+        Slic3r::GUI::MessageDialog(plater, from_u8(error.what()), _L("Error"), wxOK | wxICON_ERROR).ShowModal();
+    }
 }
 
 void FilamentItem::update_bk_color(const std::string& bk_color)
@@ -1914,6 +2884,13 @@ std::string FilamentItem::set_filament_selection(const wxString& filament_name, 
     const std::string clean_name = Slic3r::Preset::remove_suffix_modified(raw_name);
     auto* combo = m_popPanel->m_filamentCombox;
     const Slic3r::Preset* preset = m_preset_bundle->filaments.find_preset(clean_name, false);
+    if (preset == nullptr && combo->GetSelection() != wxNOT_FOUND &&
+        Slic3r::Preset::remove_suffix_modified(into_u8(combo->GetStringSelection())) == clean_name) {
+        // Refresh callers may pass the display label. Preserve its existing item
+        // identity instead of resolving a same-name recipe for another diameter.
+        preset = m_preset_bundle->filaments.find_preset(
+            combo->preset_name_for_item(combo->GetSelection()), false);
+    }
     if (preset == nullptr) {
         const std::string preset_name = m_preset_bundle->get_preset_name_by_alias(
             Slic3r::Preset::TYPE_FILAMENT, clean_name);
@@ -1925,7 +2902,8 @@ std::string FilamentItem::set_filament_selection(const wxString& filament_name, 
         // Display aliases are independent of Preset::alias and need not be unique.
         // Select the item bound to the resolved preset, never its display text.
         for (unsigned int i = 0; i < combo->GetCount(); ++i) {
-            if (combo->preset_name_for_item(static_cast<int>(i)) == preset->name) {
+            if (combo->device_filament_for_item(static_cast<int>(i)) == nullptr &&
+                combo->preset_name_for_item(static_cast<int>(i)) == preset->name) {
                 combo->SetSelection(static_cast<int>(i));
                 selected = true;
                 break;
@@ -1979,6 +2957,7 @@ std::string FilamentItem::set_filament_selection(const wxString& filament_name, 
 
 void FilamentItem::update(bool persist_changes)
 {
+    update_nozzle_specification();
     if(m_preset_bundle->filament_presets.size() <= m_data.index) {
         BOOST_LOG_TRIVIAL(warning) << __FUNCTION__
             << ": index " << m_data.index
@@ -2014,10 +2993,22 @@ void FilamentItem::update(bool persist_changes)
     // Rebuilding the combobox may replace a hidden Default Filament entry with
     // the first compatible preset. Resolve that actual selection before
     // refreshing the collapsed button and filament_presets.
-    const std::string selected_preset_name =
-        set_filament_selection(m_popPanel->m_filamentCombox->GetStringSelection(), false);
+    const bool type_parameters = Slic3r::has_nozzle_type_parameters(
+        m_preset_bundle->printers.get_edited_preset().config);
+    // The type-based backend already resolved the exact material recipe. A
+    // legacy combobox fallback must not substitute a different recipe/material.
+    const std::string selected_preset_name = type_parameters
+        ? m_preset_bundle->filament_presets[m_data.index]
+        : set_filament_selection(m_popPanel->m_filamentCombox->GetStringSelection(), false);
     Slic3r::Preset* preset = selected_preset_name.empty() ? nullptr :
-        m_preset_bundle->filaments.find_preset(selected_preset_name);
+        m_preset_bundle->filaments.find_preset(selected_preset_name, !type_parameters);
+    if (preset == nullptr && type_parameters) {
+        m_preset_name = from_u8(m_preset_bundle->filament_presets[m_data.index]);
+        m_btn_param_list->SetLabel(m_preset_name);
+        set_filament_tooltip(_L("Filament preset not found:") + " " + m_preset_name);
+        m_btn_param_list->Refresh();
+        return;
+    }
     if (preset == nullptr)
         preset = m_preset_bundle->filaments.find_preset(m_preset_bundle->filament_presets[m_data.index]);
     if (preset)
@@ -2035,63 +3026,35 @@ void FilamentItem::update(bool persist_changes)
 
     wxString current_selection = from_u8(preset_display_name_for_filament(*preset));
     m_preset_name              = preset->name;
-
-	// Get the button width
-    int btn_width = m_btn_param_list->GetSize().GetWidth();
-    wxClientDC dc(m_btn_param_list);
-    wxFont basic_font = m_btn_param_list->GetFont();
-    basic_font.SetPointSize(Label::Body_13.GetPointSize());
-    basic_font.SetWeight(wxFONTWEIGHT_NORMAL);
-    dc.SetFont(basic_font);
-
-	// Calculate the width of the dropdown icon
-    int icon_width = FromDIP(16);// Assume the icon width is 16 pixels
-    int max_label_width = btn_width - icon_width - FromDIP(10); // Reserve some padding
-
-	// Check the label width and truncate if necessary
-    wxString truncated_label = current_selection;
-    int label_width;
-    dc.GetTextExtent(truncated_label, &label_width, nullptr);
-    if (label_width > max_label_width) {
-        while (label_width > max_label_width && truncated_label.length() > 0) {
-            truncated_label.RemoveLast();
-            dc.GetTextExtent(truncated_label + "...", &label_width, nullptr);
-        }
-        truncated_label += "...";
-    }
-
-	m_btn_param_list->SetLabel(truncated_label);
-    m_btn_param_list->SetToolTip(current_selection);
-    m_btn_param_list->Refresh();
+    set_filament_tooltip(current_selection);
+    m_btn_param_list->SetLabel(current_selection);
 }
 
 void FilamentItem::sys_color_changed()
 { 
 	m_popPanel->sys_color_changed();
+    update_nozzle_specification();
+}
+
+bool FilamentItem::is_preset_list_open() const
+{
+    return m_popPanel && m_popPanel->m_filamentCombox && m_popPanel->m_filamentCombox->is_drop_down();
 }
 
 void FilamentItem::update_button_size()
 {
-    wxSize sz = GetSize();
-    if (m_small_state)
-        sz.SetWidth(sz.GetWidth() / 2);
+    // FilamentPanel sizes the cards to fit the viewport. A size event must
+    // only lay out the children, never restore the full-width card minimum.
+    const auto [color_row, preset_row] = filament_card_rows(*this, GetClientSize(), m_radius, m_border_width);
 
-    wxSize btn_size;
-    // Reserve the border on both sides and the gap between the two rows.
-    const int inset = std::max(1, static_cast<int>(std::ceil((m_radius + m_border_width) * 0.5)));
-    const int row_gap = std::max(0, m_radius / 2);
-    const int usable_height = std::max(2, sz.GetHeight() - 2 * inset - row_gap);
-    btn_size.SetHeight(std::max(1, static_cast<int>(std::lround(usable_height * FILAMENT_TOP_ROW_HEIGHT_RATIO))));
-    btn_size.SetWidth(std::max(1, sz.GetWidth() - 2 * inset));
-    wxSize param_btn_size(btn_size.GetWidth(), std::max(1, usable_height - btn_size.GetHeight()));
-
-    m_btn_color->SetPosition(wxPoint(inset, inset));
-    m_btn_color->SetSize(btn_size);
-    m_btn_color->update_child_button_size();
-
-    m_btn_param_list->SetSize(param_btn_size);
-    wxPoint param_list_pos(inset, inset + row_gap + btn_size.GetHeight());
-    m_btn_param_list->SetPosition(param_list_pos);
+    // A parent layout can send size events even when the card did not move.
+    // Avoid rebuilding the CFS icon and invalidating every visible color row.
+    if (m_btn_color->GetRect() != color_row) {
+        m_btn_color->SetSize(color_row);
+        m_btn_color->update_child_button_size();
+    }
+    if (m_btn_param_list->GetRect() != preset_row)
+        m_btn_param_list->SetSize(preset_row);
 }
 
 	void FilamentItem::msw_rescale() 
@@ -2099,13 +3062,10 @@ void FilamentItem::update_button_size()
         if (m_popPanel)
             m_popPanel->msw_rescale(this);
 	 
-	    wxSize newSize = wxSize(FromDIP(FILAMENT_BTN_WIDTH), FromDIP(FILAMENT_BTN_HEIGHT));
-	    SetSize(newSize);
-	    update_button_size();
+        update_nozzle_specification();
 
         if (m_btn_param_list) {
-            const bool list_shown = m_popPanel && m_popPanel->m_filamentCombox &&
-                                    m_popPanel->m_filamentCombox->is_drop_down();
+            const bool list_shown = is_preset_list_open();
             m_btn_param_list->SetIcon(list_shown ? "upBtn_black" : "downBtn_black",
                                       list_shown ? "upBtn_white" : "downBtn_white");
             m_btn_param_list->Refresh();
@@ -2117,52 +3077,61 @@ void FilamentItem::update_button_size()
         Layout();
         Refresh();
 
-        if (m_popPanel && m_popPanel->m_filamentCombox && m_popPanel->m_filamentCombox->is_drop_down()) {
+        if (is_preset_list_open()) {
             layout_filament_popup(this, m_popPanel, true);
         }
 	}
 
-void FilamentItem::paintEvent(wxPaintEvent& evt)
+void FilamentItem::paintEvent(wxPaintEvent&)
 {
-	wxPaintDC dc(this);
-	wxSize size = this->GetSize();
-	if (1) {
-		wxRect rc(0, 0, size.x, size.y);
+    wxAutoBufferedPaintDC dc(this);
+    if (!Slic3r::GUI::paint_settings_panel_background(dc, *this)) {
+        const wxColour backdrop = Slic3r::GUI::settings_panel_background(this, GetParent()->GetBackgroundColour());
+        dc.SetBackground(wxBrush(backdrop));
+        dc.Clear();
+    }
 
-		dc.SetPen(wxPen(m_bk_color, m_border_width));
-		dc.SetBrush(wxBrush(m_bk_color));
-        
-        if (!Slic3r::GUI::wxGetApp().dark_mode() && m_bk_color == wxColour("#FFFFFF"))
-            dc.SetPen(wxPen(wxColour("#D0D4DE"), 1, wxPENSTYLE_SOLID));
-        if (m_bk_color == wxColour("#00000000"))
-        {
-            dc.SetPen(wxPen(wxColour("#FFFFFF"), 1, wxPENSTYLE_SOLID));
-            dc.SetBrush(wxBrush(wxColour("#FFFFFF")));
-        }
-            
-   
-		if (m_radius == 0) {
-			dc.DrawRectangle(rc);
-		}
-		else {
-			dc.DrawRoundedRectangle(rc, m_radius - m_border_width);
-		}
+    const wxSize size = GetClientSize();
+    const double one = FromDIP(1);
+    const double height = size.y;
+    if (size.x <= one * 2 || height <= one * 2)
+        return;
 
-        if (m_checked_state) {
-            const double border_width = std::max(1, FromDIP(2));
-            const double inset = border_width * 0.5;
-            if (wxGraphicsContext* gc = wxGraphicsContext::Create(dc)) {
-                gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
-                gc->SetPen(gc->CreatePen(wxGraphicsPenInfo(m_checked_border_color, border_width)));
-                gc->SetBrush(*wxTRANSPARENT_BRUSH);
-                gc->DrawRoundedRectangle(inset, inset,
-                    std::max(0.0, static_cast<double>(size.x) - border_width),
-                    std::max(0.0, static_cast<double>(size.y) - border_width),
-                    std::max(0.0, static_cast<double>(m_radius - m_border_width)));
-                delete gc;
-            }
-        }
-	}
+    std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc));
+    const wxColour base = m_bk_color.IsOk() && m_bk_color.Alpha() != 0 ? m_bk_color : *wxWHITE;
+    if (!gc) {
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(base));
+        dc.DrawRoundedRectangle(0, 0, size.x, height, FromDIP(m_radius));
+        return;
+    }
+
+    const double radius = FromDIP(m_radius);
+    gc->SetPen(*wxTRANSPARENT_PEN);
+
+    const auto draw_face = [&] { gc->DrawRoundedRectangle(0, 0, size.x, height, radius); };
+    gc->SetBrush(wxBrush(base));
+    draw_face();
+
+    // Keep the top highlight on the edge so the filament colour stays even.
+    gc->PushState();
+    gc->Clip(0, 0, size.x, one);
+    gc->SetBrush(wxBrush(wxColour(255, 255, 255, 23)));
+    draw_face();
+    gc->PopState();
+
+
+    const bool white_card = !Slic3r::GUI::wxGetApp().dark_mode() && m_bk_color == *wxWHITE;
+    if (white_card || has_nozzle_compatibility_warning()) {
+        // The inset already centres the stroke on the edge pixels. A second
+        // half-pixel shift on MSW blurs the top/left and clips the other sides.
+        gc->DisableOffset();
+        const double stroke = one;
+        const double inset = stroke * 0.5;
+        gc->SetPen(gc->CreatePen(wxGraphicsPenInfo(has_nozzle_compatibility_warning() ? FILAMENT_NOZZLE_WARNING_COLOR : wxColour("#D0D4DE"), stroke)));
+        gc->SetBrush(*wxTRANSPARENT_BRUSH);
+        gc->DrawRoundedRectangle(inset, inset, size.x - stroke, height - stroke, std::max(0.0, radius - inset));
+    }
 }
 
 int FilamentItem::index()
@@ -2196,27 +3165,34 @@ FilamentPanel::FilamentPanel(wxWindow* parent,
 	const wxSize& size, long style)
 	: wxPanel(parent, id, pos, size, style)
 {
-	m_sizer = new wxWrapSizer(wxHORIZONTAL, 0);
+	m_sizer = new wxFlexGridSizer(0, FILAMENT_COMPACT_COLUMNS, 0, 0);
 	m_box_sizer = new wxBoxSizer(wxVERTICAL);
 	this->SetSizer(m_box_sizer);
 
-    m_filament_scrolled = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition,
-                                                wxDefaultSize, wxVSCROLL | wxTAB_TRAVERSAL);
+    m_filament_scrolled = new Slic3r::GUI::SettingsScrolledWindow(
+        this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxTAB_TRAVERSAL);
+    m_filament_scrollbar = new wxPanel(this, wxID_ANY);
+    m_filament_scrollbar->SetMinSize(wxSize(FromDIP(FILAMENT_GRID_INSET_DIP), 0));
+    m_filament_scrolled->AttachScrollbar(m_filament_scrollbar);
+    m_filament_scrollbar->Bind(wxEVT_MOUSEWHEEL, &FilamentPanel::on_filament_wheel, this);
     m_filament_scrolled->SetBackgroundColour(*wxWHITE);
     // One scroll unit is one card row, so a wheel notch moves the content once.
     // The default helper scrolls several small units and repaints the cards
     // after each one, which is expensive for these owner-drawn child windows.
-    m_filament_scrolled->SetScrollRate(0, FromDIP(FILAMENT_BTN_HEIGHT + 8));
+    m_filament_scrolled->SetScrollRate(0, FromDIP(FILAMENT_BTN_HEIGHT) + 2 * FromDIP(FILAMENT_CARD_MARGIN_DIP));
     m_filament_scrolled->Bind(wxEVT_MOUSEWHEEL, &FilamentPanel::on_filament_wheel, this);
     m_filament_content = new wxPanel(m_filament_scrolled, wxID_ANY);
     m_filament_content->Bind(wxEVT_MOUSEWHEEL, &FilamentPanel::on_filament_wheel, this);
     m_filament_content->SetBackgroundColour(*wxWHITE);
+    Slic3r::GUI::bind_settings_panel_background(*m_filament_scrolled);
+    Slic3r::GUI::bind_settings_panel_background(*m_filament_content);
     m_filament_content->SetSizer(m_sizer);
     Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
         event.Skip();
         update_scroll_height();
     });
 
+    m_box_sizer->AddSpacer(FromDIP(2));
     auto* grouping_sizer = new wxBoxSizer(wxHORIZONTAL);
     grouping_sizer->AddStretchSpacer();
     m_grouping_btn = new Button(this, _L("Filament grouping"));
@@ -2224,11 +3200,12 @@ FilamentPanel::FilamentPanel(wxWindow* parent,
     m_grouping_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { (void)show_filament_grouping_dialog(false); });
     grouping_sizer->Add(m_grouping_btn, 0, wxRIGHT | wxBOTTOM, FromDIP(6));
     m_box_sizer->Add(grouping_sizer, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(6));
-    m_box_sizer->Add(m_filament_scrolled, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(6));
-    m_box_sizer->AddSpacer(FromDIP(8));
-#ifdef __APPLE__
-	m_box_sizer->AddSpacer(FromDIP(20));
-#endif
+    m_box_sizer->AddSpacer(FromDIP(3));
+    auto* viewport_row = new wxBoxSizer(wxHORIZONTAL);
+    viewport_row->Add(m_filament_scrolled, 1, wxEXPAND | wxLEFT, FromDIP(FILAMENT_GRID_INSET_DIP));
+    viewport_row->Add(m_filament_scrollbar, 0, wxEXPAND);
+    m_box_sizer->Add(viewport_row, 0, wxEXPAND | wxBOTTOM,
+                     FromDIP(Slic3r::GUI::settings_material_bottom_gap_dip) - FromDIP(FILAMENT_CARD_MARGIN_DIP));
     refresh_filament_grouping_visibility();
 }
 
@@ -2237,15 +3214,126 @@ FilamentPanel::~FilamentPanel()
     m_lifetime_token.reset();
 }
 
-bool FilamentPanel::supports_filament_nozzle_mapping() const
+static DM::K3FeedReport nozzle_feed_for_slicing(const Slic3r::PresetBundle &bundle)
 {
-    if (Slic3r::GUI::wxGetApp().preset_bundle == nullptr)
+    if (!DM::k3_cfs_grouping_enabled) {
+        DM::K3FeedReport direct_feed;
+        direct_feed.has_cfs = false;
+        return direct_feed;
+    }
+
+    const auto &preset = bundle.printers.get_selected_preset();
+    const std::string mac = Slic3r::get_preset_bound_device_mac(preset);
+    const auto *app_config = Slic3r::GUI::wxGetApp().app_config;
+    return DM::resolve_k3_feed_report(DM::DataCenter::Ins().reported_k3_feed(mac),
+        app_config != nullptr ? app_config->get_k3_offline_cfs_connection(preset, mac) : std::nullopt);
+}
+
+static std::vector<std::optional<Slic3r::FilamentNozzleSupply>> physical_nozzle_supply(
+    const Slic3r::PresetBundle &bundle, size_t count, const DM::K3FeedReport &report)
+{
+    std::vector<std::optional<Slic3r::FilamentNozzleSupply>> supply(count);
+    if (report.nozzles.size() != count)
+        return supply;
+    for (size_t nozzle = 0; nozzle < count; ++nozzle) {
+        const auto &feed = report.nozzles[nozzle];
+        if (!feed)
+            continue;
+        if (feed->diameter == 0.0) {
+            supply[nozzle] = Slic3r::FilamentNozzleSupply{};
+            continue;
+        }
+
+        // The report uses device nozzle IDs in physical list order. Use it
+        // only for the specification currently selected at that position.
+        const auto configured = bundle.get_selected_nozzle_variant(nozzle);
+        const auto reported_flow = feed->flow == 1 ? Slic3r::nvtHighFlow : Slic3r::nvtStandard;
+        if (std::abs(feed->diameter - configured.nozzle_diameter) < EPSILON &&
+            reported_flow == configured.nozzle_volume_type)
+            supply[nozzle] = Slic3r::FilamentNozzleSupply{feed->direct_feed, feed->cfs_slots};
+    }
+    return supply;
+}
+
+bool FilamentPanel::supports_filament_nozzle_mapping(const Slic3r::PresetBundle &bundle)
+{
+    const auto &config = bundle.printers.get_edited_preset().config;
+    const auto *option = config.option<Slic3r::ConfigOptionBool>("support_filament_nozzle_mapping");
+    return option != nullptr && option->value;
+}
+
+static bool same_grouping_nozzle_spec(const Slic3r::NozzleVariantInfo &first, const Slic3r::NozzleVariantInfo &second)
+{
+    return std::abs(first.nozzle_diameter - second.nozzle_diameter) < EPSILON &&
+        first.nozzle_volume_type == second.nozzle_volume_type;
+}
+
+FilamentPanel::SliceGrouping FilamentPanel::slice_grouping(const Slic3r::PresetBundle &bundle, bool slice_all, int plate_index) const
+{
+    const bool pending = bundle.m_project_filament_mapping_pending;
+    if (pending && bundle.m_pending_filament_mapping_mode == Slic3r::fmmManual &&
+        !(supports_independent_feed(&bundle) && nozzle_feed_for_slicing(bundle).has_cfs == false))
+        return SliceGrouping::Confirm;
+    if (!supports_filament_nozzle_mapping(bundle))
+        return pending ? SliceGrouping::ApplyMapping : SliceGrouping::Skip;
+
+    if (supports_independent_feed(&bundle)) {
+        try {
+            if (nozzle_grouping_needs_confirmation(bundle, slice_all, plate_index))
+                return SliceGrouping::ConfirmCurrentMapping;
+        } catch (const Slic3r::ConfigurationError &) {
+            // Leave configuration validation to the existing mapping path.
+        }
+        return SliceGrouping::ApplyMapping;
+    }
+    return !pending && bundle.has_mixed_selected_nozzle_variants()
+        ? SliceGrouping::Confirm : SliceGrouping::ApplyMapping;
+}
+
+static std::set<unsigned int> used_mixed_filament_nozzle_conflicts(Slic3r::GUI::PartPlateList &plates,
+    const std::map<unsigned int, wxString> &conflicts, bool slice_all, int plate_index)
+{
+    std::set<unsigned int> used;
+    if (conflicts.empty())
+        return used;
+
+    const auto collect = [&](const Slic3r::GUI::PartPlate *plate) {
+        if (plate == nullptr)
+            return;
+        for (const int id : plate->get_extruders(true, true)) {
+            if (id > 0 && conflicts.count(static_cast<unsigned int>(id)) != 0)
+                used.insert(static_cast<unsigned int>(id));
+        }
+    };
+    if (slice_all) {
+        for (int index = 0; index < plates.get_plate_count(); ++index)
+            collect(plates.get_plate(index));
+    } else {
+        collect(plate_index >= 0 ? plates.get_plate(plate_index) : plates.get_curr_plate());
+    }
+    return used;
+}
+
+bool FilamentPanel::support_validation_waits_for_filament_grouping(const Slic3r::PresetBundle &bundle, int plate_index) const
+{
+    if (bundle.m_project_filament_mapping_pending) {
+        if (!supports_independent_feed(&bundle) || nozzle_feed_for_slicing(bundle).has_cfs != false)
+            return true;
+        for (size_t slot : used_filament_ids_for_grouping(false, plate_index, true))
+            if (pending_nozzle_replacement(bundle, slot))
+                return true;
+    }
+    const auto grouping = slice_grouping(bundle, false, plate_index);
+    if (grouping == SliceGrouping::Confirm || grouping == SliceGrouping::ConfirmCurrentMapping)
+        return true;
+
+    auto *plater = Slic3r::GUI::wxGetApp().plater();
+    if (plater == nullptr || plater->only_gcode_mode() || plater->using_exported_file())
         return false;
 
-    const Slic3r::DynamicPrintConfig& config =
-        Slic3r::GUI::wxGetApp().preset_bundle->printers.get_edited_preset().config;
-    const auto* option = config.option<Slic3r::ConfigOptionBool>("support_filament_nozzle_mapping");
-    return option != nullptr && option->value;
+    // Defer mapping-dependent validation while a conflicting selection is shown in the filament list.
+    const auto conflicts = Slic3r::GUI::mixed_filament_nozzle_diameter_conflicts(bundle, m_vt_filament.size());
+    return !used_mixed_filament_nozzle_conflicts(plater->get_partplate_list(), conflicts, false, plate_index).empty();
 }
 
 size_t FilamentPanel::nozzle_count_for_mapping() const
@@ -2255,8 +3343,55 @@ size_t FilamentPanel::nozzle_count_for_mapping() const
 
     const Slic3r::DynamicPrintConfig& config =
         Slic3r::GUI::wxGetApp().preset_bundle->printers.get_edited_preset().config;
-    const auto* nozzles = config.option<Slic3r::ConfigOptionFloats>("nozzle_diameter");
-    return nozzles != nullptr ? nozzles->values.size() : 0;
+    return Slic3r::physical_nozzle_count(config);
+}
+
+std::map<unsigned int, wxString> Slic3r::GUI::mixed_filament_nozzle_diameter_conflicts(
+    const PresetBundle &bundle, size_t num_physical)
+{
+    std::map<unsigned int, wxString> conflicts;
+    if (!filament_multi_diameter_mode_enabled(&bundle))
+        return conflicts;
+
+    const auto &mixed = bundle.mixed_filaments;
+    const size_t total = mixed.total_filaments(num_physical);
+    for (size_t id = num_physical + 1; id <= total; ++id) {
+        const auto usage = mixed.expand_filament_usage({static_cast<unsigned int>(id)}, num_physical);
+        if (!usage.valid() || usage.physical_filament_ids.size() < 2)
+            continue;
+
+        wxString components;
+        double first_diameter = 0.0;
+        bool different_diameters = false;
+        try {
+            for (const unsigned int component : usage.physical_filament_ids) {
+                const double diameter = bundle.get_selected_filament_nozzle_variant(component - 1).nozzle_diameter;
+                if (diameter <= EPSILON) {
+                    components.clear();
+                    break;
+                }
+                if (components.empty()) {
+                    first_diameter = diameter;
+                } else {
+                    different_diameters |= std::abs(diameter - first_diameter) > EPSILON;
+                    components += ", ";
+                }
+                components += wxString::Format(_L("Filament %d"), int(component));
+                components += wxString::Format(" (%g mm)", diameter);
+            }
+        } catch (const Slic3r::ConfigurationError &) {
+            continue;
+        }
+
+        if (different_diameters && !components.empty())
+            conflicts.emplace(static_cast<unsigned int>(id), components);
+    }
+    return conflicts;
+}
+
+static wxString mixed_filament_single_diameter_hint()
+{
+    return _L("Set the filaments used on the plate to the same nozzle diameter in the filament list, then switch to single-diameter mode.");
 }
 
 static bool validate_mixed_filament_nozzle_diameters(wxWindow* parent,
@@ -2290,11 +3425,12 @@ static bool validate_mixed_filament_nozzle_diameters(wxWindow* parent,
                                    wxOK | wxICON_WARNING).ShowModal();
     };
 
+    const bool multi_diameter = filament_multi_diameter_mode_enabled(bundle);
     for (const PartPlate* plate : plates) {
         if (plate == nullptr)
             continue;
 
-        const std::vector<int> plate_extruders = plate->get_extruders(true);
+        const std::vector<int> plate_extruders = plate->get_extruders(true, multi_diameter);
         std::vector<unsigned int> logical_filament_ids;
         logical_filament_ids.reserve(plate_extruders.size());
         for (const int filament_id : plate_extruders) {
@@ -2302,14 +3438,43 @@ static bool validate_mixed_filament_nozzle_diameters(wxWindow* parent,
                 logical_filament_ids.emplace_back(static_cast<unsigned int>(filament_id));
         }
 
-        const Slic3r::ExpandedFilamentUsage usage =
-            bundle->mixed_filaments.expand_filament_usage(logical_filament_ids, num_physical);
+        const Slic3r::VirtualFilamentResolver resolver(num_physical, bundle->mixed_filaments,
+                                                      bundle->texture_mapping);
+        std::vector<unsigned int> non_texture_ids;
+        std::vector<unsigned int> texture_physical_ids;
+        for (const unsigned int filament_id : logical_filament_ids) {
+            const auto resolved = resolver.resolve_with_physical_candidates(filament_id);
+            if (resolved.status != Slic3r::VirtualFilamentStatus::Ready) {
+                show_error(_L("Unable to resolve a mixed filament used by the current plate."));
+                return false;
+            }
+            if (multi_diameter && filament_id > num_physical) {
+                show_error(_L("Mixed filaments and texture mapping are not supported in multi-diameter mode. Use physical filaments or switch to single-diameter mode."));
+                return false;
+            }
+            if (resolved.kind == Slic3r::VirtualFilamentKind::TextureMappingZone) {
+                texture_physical_ids.insert(texture_physical_ids.end(),
+                    resolved.potential_physical_ids_1based.begin(), resolved.potential_physical_ids_1based.end());
+            } else {
+                non_texture_ids.push_back(filament_id);
+            }
+        }
+        // Keep upstream's active-weight filtering for FullSpectrum. Texture
+        // zones contribute their candidates without being mistaken for mixed IDs.
+        Slic3r::ExpandedFilamentUsage usage =
+            bundle->mixed_filaments.expand_filament_usage(non_texture_ids, num_physical);
         if (!usage.valid()) {
             show_error(_L("Unable to resolve a mixed filament used by the current plate."));
             return false;
         }
         if (!usage.has_mixed_filament)
             continue;
+        usage.physical_filament_ids.insert(usage.physical_filament_ids.end(),
+                                           texture_physical_ids.begin(), texture_physical_ids.end());
+        std::sort(usage.physical_filament_ids.begin(), usage.physical_filament_ids.end());
+        usage.physical_filament_ids.erase(
+            std::unique(usage.physical_filament_ids.begin(), usage.physical_filament_ids.end()),
+            usage.physical_filament_ids.end());
 
         bool has_diameter = false;
         double first_diameter = 0.0;
@@ -2330,7 +3495,11 @@ static bool validate_mixed_filament_nozzle_diameters(wxWindow* parent,
                 first_diameter = diameter;
                 has_diameter = true;
             } else if (std::abs(diameter - first_diameter) > EPSILON) {
-                show_error(_L("The current plate uses mixed filaments with different nozzle diameters, which is not supported for slicing. Map all filaments on this plate to nozzles of the same diameter and try again."));
+                if (multi_diameter)
+                    show_error(_L("The current plate uses mixed filament and more than one nozzle diameter.") +
+                               "\n" + mixed_filament_single_diameter_hint());
+                else
+                    show_error(_L("The current plate uses mixed filaments with different nozzle diameters, which is not supported for slicing. Map all filaments on this plate to nozzles of the same diameter and try again."));
                 return false;
             }
         }
@@ -2344,9 +3513,159 @@ void FilamentPanel::refresh_filament_grouping_visibility()
         return;
 
     // Temporarily keep the direct grouping entry hidden; custom mode still opens it before slicing.
-    m_grouping_btn->Show(false);
-    if (m_box_sizer != nullptr)
+    if (m_grouping_btn->Hide() && m_box_sizer != nullptr)
         m_box_sizer->Layout();
+}
+
+bool FilamentPanel::synchronize_nozzle_type_sources()
+{
+    auto* bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+    if (bundle == nullptr)
+        return true;
+    try {
+        if (bundle->synchronize_nozzle_type_preset_sources()) {
+            for (auto* item : m_vt_filament)
+                if (item != nullptr)
+                    item->update(false);
+            if (auto* plater = Slic3r::GUI::wxGetApp().plater()) {
+                plater->update_project_dirty_from_presets();
+                plater->invalid_slice_result_need_reslice();
+            }
+        }
+        return true;
+    } catch (const std::exception& error) {
+        Slic3r::GUI::MessageDialog(this, from_u8(error.what()), _L("Filament grouping"),
+                                   wxOK | wxICON_ERROR).ShowModal();
+        return false;
+    }
+}
+
+bool FilamentPanel::update_filament_nozzle_error(bool slice_all, int plate_index, bool show_even_if_dismissed)
+{
+    using namespace Slic3r::GUI;
+    auto* plater = wxGetApp().plater();
+    const auto* bundle = wxGetApp().preset_bundle;
+    if (plater == nullptr)
+        return false;
+
+    const bool checks_nozzles = !plater->only_gcode_mode() && !plater->using_exported_file() &&
+        supports_filament_nozzle_compatibility_warning(bundle);
+    const auto mixed_conflicts = checks_nozzles
+        ? mixed_filament_nozzle_diameter_conflicts(*bundle, m_vt_filament.size())
+        : std::map<unsigned int, wxString>{};
+    auto &plates = plater->get_partplate_list();
+
+    // Include process limits in the preparation-page error. A grouping dialog
+    // cannot resolve a slot with no material + process compatible position.
+    const bool direct_feed = checks_nozzles && supports_independent_feed(bundle) && nozzle_feed_for_slicing(*bundle).has_cfs == false;
+    if (!direct_feed || !bundle->m_project_filament_mapping_pending)
+        m_declined_nozzle_replacements.clear();
+    std::optional<std::vector<bool>> allowed;
+    std::optional<CompatibilityMatrix> matrix;
+    const auto check_process = [&](size_t slot, FilamentNozzleStatus &status) {
+        if (!direct_feed || !status.warning.empty())
+            return;
+        try {
+            if (!allowed)
+                allowed = bundle->get_print_preset_nozzle_compatibility(bundle->prints.get_edited_preset(), true);
+            if (std::all_of(allowed->begin(), allowed->end(), [](bool ok) { return ok; }))
+                return;
+            if (!matrix)
+                matrix = bundle->filament_compatibility_matrix();
+            for (size_t n = 0; n < allowed->size(); ++n)
+                if ((*allowed)[n] && grouping_can_use(*matrix, slot, n))
+                    return;
+            status.warning = _L("No compatible nozzle supports this process. Check the layer heights and nozzle parameters.");
+        } catch (const Slic3r::ConfigurationError &error) {
+            status.warning = _L("Invalid nozzle parameter configuration.") + "\n" + from_u8(error.what());
+        }
+    };
+
+    const auto make_error_message = [&](bool all_plates, int target_plate) {
+        std::pair<wxString, bool> result;
+        auto &[message, has_nozzle_settings_error] = result;
+        if (!checks_nozzles)
+            return result;
+
+        const bool multi = Slic3r::multi_nozzle_diameter_mode_enabled(bundle->project_config);
+        for (const size_t slot : required_filament_ids_for_grouping(all_plates, target_plate)) {
+            if (slot >= bundle->filament_presets.size())
+                continue;
+            auto status = filament_nozzle_status(*bundle, slot, multi);
+            check_process(slot, status);
+            if (direct_feed && slot < m_vt_filament.size() && m_vt_filament[slot]) {
+                const bool declined = m_declined_nozzle_replacements.count(slot) && pending_nozzle_replacement(*bundle, slot);
+                m_vt_filament[slot]->set_nozzle_compatibility_warning(status.warning.empty() && declined
+                    ? _L("Confirm the replacement before slicing, or change the filament or nozzle settings.") : status.warning);
+            }
+            if (status.warning.empty())
+                continue;
+
+            if (!message.empty())
+                message += "\n";
+            message += wxString::Format(_L("Filament %d"), int(slot + 1));
+            if (const auto* preset = bundle->filaments.find_preset(bundle->filament_presets[slot], false))
+                message += " (" + from_u8(preset_display_name_for_filament(*preset)) + ")";
+            if (status.binding)
+                message += " / " + filament_nozzle_specification_label(*status.binding);
+            message += "\n" + status.warning;
+        }
+        has_nozzle_settings_error = !message.empty();
+        const auto used_mixed_conflicts = used_mixed_filament_nozzle_conflicts(plates, mixed_conflicts, all_plates, target_plate);
+        if (!used_mixed_conflicts.empty()) {
+            if (!message.empty())
+                message += "\n";
+            for (const unsigned int id : used_mixed_conflicts) {
+                message += wxString::Format(_L("Mixed filament %d uses different nozzle diameters (%s)."),
+                                            int(id), mixed_conflicts.at(id)) + "\n";
+            }
+            message += mixed_filament_single_diameter_hint();
+        }
+        return result;
+    };
+
+    auto [message, has_nozzle_settings_error] = make_error_message(slice_all, plate_index);
+    const bool has_error = !message.empty();
+    if (auto* frame = wxGetApp().mainframe) {
+        const bool checks_current_plate = !slice_all && (plate_index < 0 || plate_index == plates.get_curr_plate_index());
+        const bool current_plate_error = checks_current_plate ? has_error : !make_error_message(false, -1).first.empty();
+        const bool all_plates_error = current_plate_error || has_error ||
+            (!slice_all && plates.get_plate_count() > 1 && !make_error_message(true, -1).first.empty());
+        frame->set_filament_nozzle_errors(current_plate_error, all_plates_error);
+    }
+
+    // Cancel stops this request only. Keep Slice enabled for a later retry.
+    if (!has_error && !m_declined_nozzle_replacements.empty()) {
+        for (size_t slot : used_filament_ids_for_grouping(slice_all, plate_index)) {
+            const auto it = m_declined_nozzle_replacements.find(slot);
+            if (it == m_declined_nozzle_replacements.end() || !pending_nozzle_replacement(*bundle, slot))
+                continue;
+            if (message.empty())
+                message = _L("Slicing canceled. Check the filament and nozzle settings or slice again to confirm the replacement.");
+            message += "\n" + it->second;
+            has_nozzle_settings_error = true;
+        }
+    }
+
+    auto* notifications = plater->get_notification_manager();
+    if (notifications == nullptr || (message == m_filament_nozzle_error_message && !show_even_if_dismissed))
+        return has_error;
+    m_filament_nozzle_error_message = message;
+
+    if (message.empty()) {
+        notifications->close_notification_of_type(NotificationType::FilamentNozzleCompatibilityError);
+        return false;
+    }
+
+    notifications->push_notification(NotificationType::FilamentNozzleCompatibilityError,
+        NotificationManager::NotificationLevel::ErrorNotificationLevel, into_u8(message),
+        has_nozzle_settings_error ? into_u8(_L("Nozzle settings")) : std::string{}, [](wxEvtHandler*) {
+            if (auto* current_plater = wxGetApp().plater())
+                if (auto* objects = current_plater->sidebar().obj_list())
+                    objects->open_nozzle_settings();
+            return false;
+        });
+    return has_error;
 }
 
 bool FilamentPanel::prepare_filament_nozzle_mapping_for_slice(bool will_post_slice_event, bool slice_all, int plate_index)
@@ -2367,66 +3686,102 @@ bool FilamentPanel::prepare_filament_nozzle_mapping_for_slice(bool will_post_sli
     if (bundle == nullptr)
         return true;
 
+    if (update_filament_nozzle_error(slice_all, plate_index, true)) {
+        m_skip_next_filament_nozzle_mapping_dialog = false;
+        return false;
+    }
+    if (!pending_single_diameter_confirmation(*bundle) && !synchronize_nozzle_type_sources())
+        return false;
+
+    const bool independent_feed = supports_independent_feed(bundle);
+    const auto supply = independent_feed ? std::optional<DM::K3FeedReport>(nozzle_feed_for_slicing(*bundle)) : std::nullopt;
     if (m_skip_next_filament_nozzle_mapping_dialog) {
-        if (!will_post_slice_event)
-            m_skip_next_filament_nozzle_mapping_dialog = false;
-        return true;
+        if (supply == m_confirmed_nozzle_feed) {
+            if (!will_post_slice_event)
+                m_skip_next_filament_nozzle_mapping_dialog = false;
+            return true;
+        }
+        m_skip_next_filament_nozzle_mapping_dialog = false;
     }
 
-    if (bundle->m_project_filament_mapping_pending) {
-        const bool confirmed = bundle->m_pending_filament_mapping_mode == Slic3r::fmmManual
-            ? show_filament_grouping_dialog(slice_all, nullptr, plate_index)
-            : apply_current_filament_nozzle_mapping(slice_all, plate_index);
-        if (confirmed && will_post_slice_event)
-            m_skip_next_filament_nozzle_mapping_dialog = true;
-        return confirmed;
+    // Applying an existing map may still open the dialog to resolve incompatible assignments.
+    // Record the actual outcome once, before the queued slice event takes the skip path above.
+    const int target_plate = plate_index >= 0 || !plater ? plate_index : plater->get_partplate_list().get_curr_plate_index();
+    const auto grouping = slice_grouping(*bundle, slice_all, plate_index);
+    bool dialog_confirmed = false;
+    bool confirmed = true;
+    if (grouping == SliceGrouping::ApplyMapping)
+        confirmed = apply_current_filament_nozzle_mapping(slice_all, plate_index, dialog_confirmed);
+    else if (grouping != SliceGrouping::Skip)
+        confirmed = show_filament_grouping_dialog(slice_all, nullptr, plate_index, nullptr, nullptr,
+                                                  grouping == SliceGrouping::ConfirmCurrentMapping, &dialog_confirmed);
+    if (confirmed && plater) {
+        auto& plates = plater->get_partplate_list();
+        for (int i = 0; i < plates.get_plate_count(); ++i) {
+            if (slice_all || i == target_plate)
+                if (auto* plate = plates.get_plate(i))
+                    plate->set_slice_grouping_confirmed(dialog_confirmed);
+        }
     }
-
-    if (!supports_filament_nozzle_mapping())
+    if (grouping == SliceGrouping::Skip)
         return true;
-
-    if (!bundle->has_mixed_selected_nozzle_variants())
-        return apply_current_filament_nozzle_mapping(slice_all, plate_index);
-
-    // Different nozzle diameters or flow types always require custom grouping before slicing.
-    const bool confirmed = show_filament_grouping_dialog(slice_all, nullptr, plate_index);
-    if (confirmed && will_post_slice_event)
+    if (confirmed && will_post_slice_event) {
         m_skip_next_filament_nozzle_mapping_dialog = true;
+        m_confirmed_nozzle_feed = independent_feed ? std::optional<DM::K3FeedReport>(nozzle_feed_for_slicing(*bundle)) : std::nullopt;
+    }
     return confirmed;
 }
 
-std::vector<size_t> FilamentPanel::used_filament_ids_for_grouping(bool slice_all, int plate_index) const
+std::vector<size_t> FilamentPanel::used_filament_ids_for_grouping(bool slice_all, int plate_index, bool printable_instances_only) const
 {
     std::vector<int> extruders;
-    auto* plater = Slic3r::GUI::wxGetApp().plater();
-    if (plater != nullptr) {
-        PartPlateList& plate_list = plater->get_partplate_list();
+    auto *bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+    const bool printable_only = printable_instances_only || filament_multi_diameter_mode_enabled(bundle);
+    if (auto *plater = Slic3r::GUI::wxGetApp().plater()) {
+        PartPlateList &plates = plater->get_partplate_list();
+        const bool check_constraints = bundle && Slic3r::supports_filament_nozzle_constraints(
+            bundle->printers.get_edited_preset().config);
+        const auto collect = [&](const PartPlate *plate) {
+            if (plate == nullptr)
+                return;
+            const auto plate_extruders = plate->get_extruders(true, printable_only);
+            extruders.insert(extruders.end(), plate_extruders.begin(), plate_extruders.end());
+            if (!printable_only && check_constraints) {
+                // The legacy collector only considers instance zero.
+                const auto model_filaments = plate->get_filament_constraint_model_extruders();
+                extruders.insert(extruders.end(), model_filaments.begin(), model_filaments.end());
+            }
+        };
         if (slice_all) {
-            const auto all_extruders = plate_list.get_extruders(true);
-            extruders.assign(all_extruders.begin(), all_extruders.end());
-        } else {
-            const PartPlate* plate = plate_index >= 0 ? plate_list.get_plate(plate_index) : plate_list.get_curr_plate();
-            if (plate != nullptr)
-                extruders = plate->get_extruders(true);
+            for (int plate = 0; plate < plates.get_plate_count(); ++plate)
+                collect(plates.get_plate(plate));
+        } else if (plate_index >= 0) {
+            collect(plates.get_plate(plate_index));
+        } else if (plates.get_plate_count() > 0) {
+            collect(plates.get_curr_plate());
         }
     }
 
-    std::vector<unsigned int> logical_filament_ids;
-    logical_filament_ids.reserve(extruders.size());
+    // Expand runtime ids only after selecting the printable plates. A stored
+    // virtual colour not used on this plate must not require a nozzle.
+    if (bundle != nullptr && !extruders.empty()) {
+        std::vector<unsigned int> logical;
+        for (int id : extruders)
+            if (id > 0)
+                logical.push_back(static_cast<unsigned int>(id));
+        const auto physical = Slic3r::resolve_runtime_filament_candidates(
+            logical, bundle->filament_presets.size(), bundle->mixed_filaments, bundle->texture_mapping);
+        extruders.assign(physical.physical_ids_1based.begin(), physical.physical_ids_1based.end());
+    }
+    std::vector<size_t> filament_ids;
+    filament_ids.reserve(extruders.size());
     for (const int extruder : extruders) {
-        if (extruder > 0)
-            logical_filament_ids.emplace_back(static_cast<unsigned int>(extruder));
+        if (extruder < 1 || static_cast<size_t>(extruder) > m_vt_filament.size())
+            continue;
+        filament_ids.emplace_back(static_cast<size_t>(extruder - 1));
     }
 
-    std::vector<size_t> filament_ids;
-    auto* bundle = Slic3r::GUI::wxGetApp().preset_bundle;
     if (bundle != nullptr) {
-        const Slic3r::ExpandedFilamentUsage usage =
-            bundle->mixed_filaments.expand_filament_usage(logical_filament_ids, m_vt_filament.size());
-        filament_ids.reserve(usage.physical_filament_ids.size());
-        for (const unsigned int filament_id : usage.physical_filament_ids)
-            filament_ids.emplace_back(size_t(filament_id - 1));
-
         // Grouping runs before slicing, so collect the configured tower filament
         // here rather than relying on a previous Print or G-code result. It may
         // not be referenced by any model, but still needs a nozzle assignment.
@@ -2441,14 +3796,57 @@ std::vector<size_t> FilamentPanel::used_filament_ids_for_grouping(bool slice_all
             !bundle->is_bbl_vendor() && printer_model != nullptr &&
             creality::is_firmwaresoft_mm_printer_from_string(printer_model->value)) {
             filament_ids.emplace_back(size_t(tower_filament->value - 1));
-            std::sort(filament_ids.begin(), filament_ids.end());
-            filament_ids.erase(std::unique(filament_ids.begin(), filament_ids.end()), filament_ids.end());
         }
     }
+    if (!filament_multi_diameter_mode_enabled(bundle)) {
+        const auto required_filaments = required_filament_ids_for_grouping(slice_all, plate_index);
+        filament_ids.insert(filament_ids.end(), required_filaments.begin(), required_filaments.end());
+    }
+    std::sort(filament_ids.begin(), filament_ids.end());
+    filament_ids.erase(std::unique(filament_ids.begin(), filament_ids.end()), filament_ids.end());
     return filament_ids;
 }
 
-Slic3r::FilamentMapAutoInput FilamentPanel::make_filament_map_auto_input(bool slice_all, int plate_index) const
+std::vector<size_t> FilamentPanel::required_filament_ids_for_grouping(bool slice_all, int plate_index) const
+{
+    auto *plater = Slic3r::GUI::wxGetApp().plater();
+    auto *bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+    if (plater == nullptr || bundle == nullptr)
+        return {};
+    if (!Slic3r::supports_filament_nozzle_constraints(bundle->printers.get_edited_preset().config))
+        return {};
+    std::vector<unsigned int> logical_filaments;
+    auto &plates = plater->get_partplate_list();
+    const auto collect = [&](PartPlate *plate) {
+        if (plate == nullptr)
+            return;
+        const auto model_filaments = plate->get_filament_constraint_model_extruders();
+        const size_t total_filaments = bundle->mixed_filaments.total_filaments(m_vt_filament.size());
+        const bool accepts_tool_changes = model_filaments.size() == 1 && total_filaments > 1 &&
+            !(plate->get_real_print_seq() == Slic3r::PrintSequence::ByObject && plate->printable_instance_size() > 1);
+        const auto events = plater->model().plates_custom_gcodes.find(plate->get_index());
+        if (accepts_tool_changes && events != plater->model().plates_custom_gcodes.end() &&
+            !Slic3r::CustomGCode::custom_tool_changes(events->second, total_filaments).empty())
+            return; // The first layer may already replace the original model filament.
+        for (int filament : model_filaments)
+            if (filament > 0)
+                logical_filaments.emplace_back(static_cast<unsigned int>(filament));
+    };
+    if (slice_all)
+        for (int plate = 0; plate < plates.get_plate_count(); ++plate)
+            collect(plates.get_plate(plate));
+    else
+        collect(plate_index >= 0 ? plates.get_plate(plate_index) : plates.get_curr_plate());
+    const auto expanded = Slic3r::resolve_runtime_filament_candidates(
+        logical_filaments, m_vt_filament.size(), bundle->mixed_filaments, bundle->texture_mapping);
+    std::vector<size_t> required;
+    for (unsigned int filament : expanded.physical_ids_1based)
+        required.emplace_back(size_t(filament - 1));
+    return required;
+}
+
+Slic3r::FilamentMapAutoInput FilamentPanel::make_filament_map_auto_input(bool slice_all, int plate_index,
+                                                                     const CompatibilityMatrix &compatibility) const
 {
     Slic3r::FilamentMapAutoInput input;
     input.filament_count = m_vt_filament.size();
@@ -2477,10 +3875,76 @@ Slic3r::FilamentMapAutoInput FilamentPanel::make_filament_map_auto_input(bool sl
     if (colour_option != nullptr)
         input.filament_colours = colour_option->values;
     input.filament_colours.resize(input.filament_count);
+    input.filament_nozzle_compatibility = compatibility.statuses();
+    // Potential support/tower materials must retain a legal placeholder if no
+    // material candidate exists. Only definite model usage blocks this dialog.
+    input.preserve_unavailable_filaments = !compatibility.empty();
     return input;
 }
 
-bool FilamentPanel::apply_current_filament_nozzle_mapping(bool slice_all, int plate_index)
+std::vector<std::vector<size_t>> FilamentPanel::grouping_filaments_by_plate(bool slice_all, int plate_index) const
+{
+    if (!slice_all)
+        return {used_filament_ids_for_grouping(false, plate_index, true)};
+
+    std::vector<std::vector<size_t>> plate_filaments;
+    if (auto *plater = Slic3r::GUI::wxGetApp().plater()) {
+        const auto &plates = plater->get_partplate_list();
+        for (int index = 0; index < plates.get_plate_count(); ++index)
+            plate_filaments.push_back(used_filament_ids_for_grouping(false, index, true));
+    }
+    return plate_filaments;
+}
+
+bool FilamentPanel::nozzle_grouping_needs_confirmation(const Slic3r::PresetBundle &bundle, bool slice_all, int plate_index) const
+{
+    const bool multi = filament_multi_diameter_mode_enabled(&bundle);
+    const auto report = nozzle_feed_for_slicing(bundle);
+    const auto plates = grouping_filaments_by_plate(slice_all, plate_index);
+    std::set<size_t> used_filaments;
+    for (const auto &filaments : plates)
+        used_filaments.insert(filaments.begin(), filaments.end());
+    if (used_filaments.empty())
+        return false;
+
+    const auto compatibility = bundle.filament_compatibility_matrix();
+    const auto nozzle_compatibility = bundle.get_print_preset_nozzle_compatibility(bundle.prints.get_edited_preset(), true);
+    const auto *saved = bundle.project_config.option<Slic3r::ConfigOptionInts>("filament_map");
+    if (report.has_cfs == false)
+        return compatibility.needs_direct_feed_grouping(saved ? saved->values : std::vector<int>{}, nozzle_compatibility, plates);
+
+    const size_t nozzle_count = nozzle_count_for_mapping();
+    std::vector<Slic3r::NozzleVariantInfo> nozzles;
+    std::vector<size_t> nozzle_groups;
+    for (size_t nozzle = 0; nozzle < nozzle_count; ++nozzle) {
+        const auto spec = bundle.get_selected_nozzle_variant(nozzle);
+        const auto equivalent = std::find_if(nozzles.begin(), nozzles.end(),
+            [&](const auto &other) { return same_grouping_nozzle_spec(spec, other); });
+        nozzle_groups.push_back(size_t(equivalent - nozzles.begin()));
+        nozzles.push_back(spec);
+    }
+
+    std::vector<std::vector<int>> candidates(m_vt_filament.size());
+    for (size_t filament : used_filaments) {
+        const auto target = multi ? bundle.get_selected_filament_nozzle_variant(filament) : Slic3r::NozzleVariantInfo{};
+        for (size_t nozzle = 0; nozzle < nozzle_count; ++nozzle) {
+            if ((nozzle_compatibility.empty() ||
+                 (nozzle < nozzle_compatibility.size() && nozzle_compatibility[nozzle])) &&
+                grouping_can_use(compatibility, filament, nozzle) &&
+                (!multi || same_grouping_nozzle_spec(target, nozzles[nozzle])))
+                candidates[filament].push_back(int(nozzle + 1));
+        }
+    }
+
+    const auto grouping = Slic3r::plan_filament_nozzle_grouping(
+        saved != nullptr ? saved->values : std::vector<int>{}, candidates, nozzle_groups, plates,
+        physical_nozzle_supply(bundle, nozzle_count, report));
+    // Supply information decides whether to ask the user. The existing mapping
+    // and validation path still handles the assignment when slicing.
+    return grouping.has_alternative || grouping.needs_supply_confirmation || !grouping.conflicting_filaments.empty();
+}
+
+bool FilamentPanel::apply_current_filament_nozzle_mapping(bool slice_all, int plate_index, bool& dialog_confirmed)
 {
     if (m_filament_nozzle_mapping_in_progress)
         return false;
@@ -2490,6 +3954,10 @@ bool FilamentPanel::apply_current_filament_nozzle_mapping(bool slice_all, int pl
     auto* bundle = Slic3r::GUI::wxGetApp().preset_bundle;
     if (bundle == nullptr || m_vt_filament.empty())
         return true;
+    const bool direct_feed = supports_independent_feed(bundle) && nozzle_feed_for_slicing(*bundle).has_cfs == false;
+    const bool sync_on_confirm = direct_feed && pending_single_diameter_confirmation(*bundle);
+    if (!sync_on_confirm && !synchronize_nozzle_type_sources())
+        return false;
 
     wxWindow* dialog_parent = wxGetApp().mainframe != nullptr
                                   ? static_cast<wxWindow*>(wxGetApp().mainframe)
@@ -2510,11 +3978,26 @@ bool FilamentPanel::apply_current_filament_nozzle_mapping(bool slice_all, int pl
     std::vector<int> current_map =
         saved_map_option != nullptr ? saved_map_option->values : std::vector<int>();
     const bool resolve_pending_map = bundle->m_project_filament_mapping_pending;
-    const Slic3r::FilamentMapAutoInput input = make_filament_map_auto_input(slice_all, plate_index);
+    const CompatibilityMatrix compatibility = bundle->filament_compatibility_matrix();
+    const auto required_filaments = required_filament_ids_for_grouping(slice_all, plate_index);
+    const Slic3r::FilamentMapAutoInput input = make_filament_map_auto_input(slice_all, plate_index, compatibility);
+    const wxString candidate_error = grouping_no_candidate_error(compatibility, input, required_filaments);
+    if (!candidate_error.empty()) {
+        Slic3r::GUI::MessageDialog(dialog_parent, candidate_error, _L("Filament grouping"), wxOK | wxICON_ERROR).ShowModal();
+        return false;
+    }
     std::string error;
-    if (resolve_pending_map) {
+    if (direct_feed) {
+        // A stale physical ID is not a request to change diameter or flow.
+        current_map = compatibility.remap_compatible_nozzles(current_map, input.nozzle_compatibility, input.nozzle_recommendation);
+        // A pending spare may have no candidate. Validate the same placeholder
+        // as full_config() and keep any deferred import choice in the project.
+        for (size_t slot = 0; slot < current_map.size(); ++slot)
+            if (current_map[slot] <= 0 && std::find(required_filaments.begin(), required_filaments.end(), slot) == required_filaments.end())
+                current_map[slot] = 1;
+    } else if (resolve_pending_map) {
         current_map = Slic3r::resolve_effective_filament_map(
-            bundle->m_pending_filament_mapping_mode, {}, input, &error);
+            bundle->m_pending_filament_mapping_mode, compatibility.empty() ? std::vector<int>() : current_map, input, &error);
         if (!error.empty()) {
             Slic3r::GUI::MessageDialog(dialog_parent, from_u8(error), dialog_title,
                                        wxOK | wxICON_WARNING).ShowModal();
@@ -2522,16 +4005,33 @@ bool FilamentPanel::apply_current_filament_nozzle_mapping(bool slice_all, int pl
         }
     }
 
-    error = Slic3r::validate_complete_filament_map(
-        current_map, m_vt_filament.size(), nozzle_count);
+    error = Slic3r::validate_complete_filament_map(current_map, m_vt_filament.size(), nozzle_count);
+    // Direct-feed choices and risks were classified before applying the map.
+    // Only the legacy supply path can request a second grouping pass here.
+    if (error.empty() && std::any_of(required_filaments.begin(), required_filaments.end(), [&](size_t slot) {
+            if (slot >= current_map.size() || current_map[slot] <= 0 || size_t(current_map[slot]) > nozzle_count)
+                return true;
+            const size_t nozzle = size_t(current_map[slot] - 1);
+            return !grouping_can_use(compatibility, slot, nozzle) ||
+                   (nozzle < input.nozzle_compatibility.size() && !input.nozzle_compatibility[nozzle]);
+        })) {
+        if (direct_feed) {
+            update_filament_nozzle_error(slice_all, plate_index, true);
+            return false;
+        }
+        m_filament_nozzle_mapping_in_progress = false;
+        return show_filament_grouping_dialog(slice_all, nullptr, plate_index, &compatibility, &required_filaments, true, &dialog_confirmed);
+    }
     if (!error.empty()) {
         Slic3r::GUI::MessageDialog(dialog_parent, from_u8(error), dialog_title,
                                    wxOK | wxICON_WARNING).ShowModal();
         return false;
     }
 
+    Slic3r::FilamentMapAutoInput structural_input = input;
+    structural_input.filament_nozzle_compatibility.clear();
     (void) Slic3r::resolve_effective_filament_map(
-        Slic3r::fmmManual, current_map, input, &error);
+        Slic3r::fmmManual, current_map, structural_input, &error);
     if (!error.empty()) {
         Slic3r::GUI::MessageDialog(dialog_parent, from_u8(error), dialog_title,
                                    wxOK | wxICON_WARNING).ShowModal();
@@ -2543,38 +4043,56 @@ bool FilamentPanel::apply_current_filament_nozzle_mapping(bool slice_all, int pl
         return false;
 
     const std::vector<int> map_2 = Slic3r::build_filament_map_2(current_map);
-    const std::vector<int> volume_map(current_map.size(), 0);
+    const std::vector<int> volume_map = grouping_volume_map(*bundle, current_map.size());
     const auto* saved_mode =
         project_config.option<Slic3r::ConfigOptionEnum<Slic3r::FilamentMapMode>>("filament_map_mode", false);
     const auto* saved_map_2 = project_config.option<Slic3r::ConfigOptionInts>("filament_map_2", false);
     const auto* saved_volume_map = project_config.option<Slic3r::ConfigOptionInts>("filament_volume_map", false);
-    const bool changed = resolve_pending_map || saved_mode == nullptr || saved_mode->value != Slic3r::fmmAutoForSaving ||
+    const auto mode = direct_feed && saved_mode && saved_mode->value == Slic3r::fmmManual
+        ? Slic3r::fmmManual : Slic3r::fmmAutoForSaving;
+    const bool changed = resolve_pending_map || saved_mode == nullptr || saved_mode->value != mode ||
+                         saved_map_option == nullptr || saved_map_option->values != current_map ||
                          saved_map_2 == nullptr || saved_map_2->values != map_2 ||
                          saved_volume_map == nullptr || saved_volume_map->values != volume_map;
     if (!changed)
         return true;
 
+    SliceReplacements replacements;
+    if (direct_feed && !replacements.confirm(dialog_parent, *bundle, input, m_declined_nozzle_replacements)) {
+        update_filament_nozzle_error(slice_all, plate_index, true);
+        return false;
+    }
+    const auto previous_map = saved_map_option ? saved_map_option->values : std::vector<int>{};
+    if (sync_on_confirm && !synchronize_nozzle_type_sources())
+        return false;
     Slic3r::DynamicPrintConfig new_project_config = project_config;
-    new_project_config.option<Slic3r::ConfigOptionEnum<Slic3r::FilamentMapMode>>("filament_map_mode", true)->value =
-        Slic3r::fmmAutoForSaving;
+    new_project_config.option<Slic3r::ConfigOptionEnum<Slic3r::FilamentMapMode>>("filament_map_mode", true)->value = mode;
     new_project_config.option<Slic3r::ConfigOptionInts>("filament_map", true)->values = current_map;
     new_project_config.option<Slic3r::ConfigOptionInts>("filament_map_2", true)->values = map_2;
     new_project_config.option<Slic3r::ConfigOptionInts>("filament_volume_map", true)->values = volume_map;
+    replacements.apply_confirmed(new_project_config, bundle->printers.get_edited_preset().config);
     project_config.apply(new_project_config);
-    bundle->m_project_filament_mapping_pending = false;
+    bundle->m_project_filament_mapping_pending = !replacements.deferred.empty();
+    if (direct_feed)
+        bundle->set_preserve_project_filament_mapping(!bundle->m_project_filament_mapping_pending);
 
     for (size_t i = 0; i < m_vt_filament.size(); ++i) {
-        if (m_vt_filament[i] != nullptr)
+        if (m_vt_filament[i] != nullptr) {
             m_vt_filament[i]->set_nozzle_no(current_map[i]);
+            if (direct_feed && resolve_pending_map)
+                m_vt_filament[i]->update(false);
+        }
     }
 
     BOOST_LOG_TRIVIAL(warning)
-        << "[K3_EXPORT_TRACE][MAPPING] preserved current map before slicing"
+        << "[K3_EXPORT_TRACE][MAPPING] validated map before slicing"
         << " filament_count=" << current_map.size()
         << " nozzle_count=" << nozzle_count;
     if (auto* plater = Slic3r::GUI::wxGetApp().plater()) {
+        auto runtime = bundle->full_config();
+        Slic3r::refresh_remapped_flush_volumes(*bundle, runtime, previous_map);
         plater->update_project_dirty_from_presets();
-        plater->on_config_change(bundle->full_config());
+        plater->on_config_change(runtime);
         plater->invalid_slice_result_need_reslice();
     }
     return true;
@@ -2589,13 +4107,19 @@ void FilamentPanel::open_filament_grouping_dialog()
     // The grouping was confirmed from the preview panel. Re-slice the current
     // plate after the modal dialog has fully closed, without showing it again.
     m_skip_next_filament_nozzle_mapping_dialog = true;
+    auto *bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+    m_confirmed_nozzle_feed = supports_independent_feed(bundle)
+        ? std::optional<DM::K3FeedReport>(nozzle_feed_for_slicing(*bundle)) : std::nullopt;
     Slic3r::GUI::wxGetApp().CallAfter([]() {
         if (Slic3r::GUI::wxGetApp().mainframe != nullptr)
             Slic3r::GUI::wxGetApp().mainframe->slice_plate(MainFrame::eSlicePlate);
     });
 }
 
-bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_changed, int plate_index)
+bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_changed, int plate_index,
+                                                 const CompatibilityMatrix *compatibility_override,
+                                                 const std::vector<size_t> *required_override,
+                                                 bool prefer_current_mapping, bool* dialog_confirmed)
 {
     if (mapping_changed != nullptr)
         *mapping_changed = false;
@@ -2609,8 +4133,20 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
 
     auto *mapping_bundle = Slic3r::GUI::wxGetApp().preset_bundle;
     if (mapping_bundle == nullptr || m_vt_filament.empty() ||
-        (!supports_filament_nozzle_mapping() && !mapping_bundle->m_project_filament_mapping_pending))
+        (!supports_filament_nozzle_mapping(*mapping_bundle) && !mapping_bundle->m_project_filament_mapping_pending))
         return true;
+    // Defer changing a pending single-diameter project until the user accepts.
+    const bool sync_on_confirm = pending_single_diameter_confirmation(*mapping_bundle);
+    if (!sync_on_confirm && !synchronize_nozzle_type_sources())
+        return false;
+
+    // Regroup can be opened directly from preview, outside the slice preflight.
+    if (auto *plater = Slic3r::GUI::wxGetApp().plater()) {
+        const auto conflicts = Slic3r::GUI::mixed_filament_nozzle_diameter_conflicts(*mapping_bundle, m_vt_filament.size());
+        if (!used_mixed_filament_nozzle_conflicts(plater->get_partplate_list(), conflicts, slice_all, plate_index).empty() &&
+            update_filament_nozzle_error(slice_all, plate_index, true))
+            return false;
+    }
 
     wxWindow* dialog_parent = wxGetApp().mainframe != nullptr
                                   ? static_cast<wxWindow*>(wxGetApp().mainframe)
@@ -2623,11 +4159,6 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
         return false;
     }
 
-    const std::vector<size_t> used_filament_ids = used_filament_ids_for_grouping(slice_all, plate_index);
-    if (used_filament_ids.empty())
-        return validate_mixed_filament_nozzle_diameters(
-            dialog_parent, {}, m_vt_filament.size(), slice_all, plate_index);
-
     Slic3r::PresetBundle* bundle = Slic3r::GUI::wxGetApp().preset_bundle;
     Slic3r::DynamicPrintConfig* project_config = &bundle->project_config;
     const auto* saved_map_option = project_config->option<Slic3r::ConfigOptionInts>("filament_map", false);
@@ -2635,30 +4166,66 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
         saved_map_option != nullptr ? saved_map_option->values : std::vector<int>();
     const bool pending_manual_map = bundle->m_project_filament_mapping_pending &&
                                     bundle->m_pending_filament_mapping_mode == Slic3r::fmmManual;
-    const bool preserve_saved_map = bundle->should_preserve_project_filament_mapping() && !pending_manual_map;
-    if (preserve_saved_map) {
+    const bool direct_feed_slice = dialog_confirmed && supports_independent_feed(bundle) && nozzle_feed_for_slicing(*bundle).has_cfs == false;
+    std::vector<size_t> used_filament_ids = used_filament_ids_for_grouping(slice_all, plate_index);
+    if (pending_manual_map && !direct_feed_slice && Slic3r::has_nozzle_type_parameters(bundle->printers.get_edited_preset().config)) {
+        // Confirming this project's mapping also commits the displayed replacements for spare slots.
+        for (size_t slot = 0; slot < std::min(saved_map.size(), m_vt_filament.size()); ++slot)
+            if (saved_map[slot] == 0 && std::find(used_filament_ids.begin(), used_filament_ids.end(), slot) == used_filament_ids.end())
+                used_filament_ids.push_back(slot);
+    }
+    if (used_filament_ids.empty())
+        return validate_mixed_filament_nozzle_diameters(
+            dialog_parent, {}, m_vt_filament.size(), slice_all, plate_index);
+
+    // Start CFS confirmation and corrections from the saved assignment when complete.
+    const bool must_preserve_map = bundle->should_preserve_project_filament_mapping() && !pending_manual_map && !direct_feed_slice;
+    bool preserve_saved_map = must_preserve_map;
+    if (must_preserve_map || (prefer_current_mapping && !pending_manual_map && !direct_feed_slice)) {
         const std::string saved_map_error = Slic3r::validate_complete_filament_map(
             saved_map, m_vt_filament.size(), nozzle_count);
-        if (!saved_map_error.empty()) {
+        if (must_preserve_map && !saved_map_error.empty()) {
             Slic3r::GUI::MessageDialog(dialog_parent, from_u8(saved_map_error), _L("Filament grouping"),
                                        wxOK | wxICON_WARNING).ShowModal();
             return false;
         }
+        preserve_saved_map = saved_map_error.empty();
     }
 
 
-    const Slic3r::FilamentMapAutoInput automatic_input = make_filament_map_auto_input(slice_all, plate_index);
+    const CompatibilityMatrix owned_compatibility = compatibility_override == nullptr
+        ? bundle->filament_compatibility_matrix() : CompatibilityMatrix();
+    const CompatibilityMatrix &compatibility = compatibility_override != nullptr ? *compatibility_override : owned_compatibility;
+    const auto required_filaments = required_override != nullptr
+        ? *required_override : required_filament_ids_for_grouping(slice_all, plate_index);
+    const Slic3r::FilamentMapAutoInput automatic_input = make_filament_map_auto_input(slice_all, plate_index, compatibility);
+    const wxString candidate_error = grouping_no_candidate_error(compatibility, automatic_input, required_filaments);
+    if (!candidate_error.empty()) {
+        Slic3r::GUI::MessageDialog(dialog_parent, candidate_error, _L("Filament grouping"), wxOK | wxICON_ERROR).ShowModal();
+        return false;
+    }
+    Slic3r::FilamentMapAutoInput structural_input = automatic_input;
+    structural_input.filament_nozzle_compatibility.clear();
     const std::vector<std::string>& preset_names = automatic_input.filament_presets;
     const std::vector<std::string>& filament_types = automatic_input.filament_types;
     const std::vector<std::string>& colours = automatic_input.filament_colours;
 
+    SliceReplacements replacements;
     std::vector<int> initial_map = saved_map;
-    if (pending_manual_map) {
+    if (direct_feed_slice) {
+        if (!replacements.confirm(dialog_parent, *bundle, automatic_input, m_declined_nozzle_replacements)) {
+            update_filament_nozzle_error(slice_all, plate_index, true);
+            return false;
+        }
+        initial_map = compatibility.remap_compatible_nozzles(saved_map, automatic_input.nozzle_compatibility,
+                                                             automatic_input.nozzle_recommendation);
+        initial_map = Slic3r::normalize_filament_map(initial_map, m_vt_filament.size(), nozzle_count);
+    } else if (pending_manual_map) {
         initial_map = Slic3r::normalize_filament_map(saved_map, m_vt_filament.size(), nozzle_count);
     } else if (!preserve_saved_map) {
         std::string automatic_error;
         initial_map = Slic3r::resolve_effective_filament_map(
-            Slic3r::fmmAutoForSaving, {}, automatic_input, &automatic_error);
+            Slic3r::fmmAutoForSaving, saved_map, automatic_input, &automatic_error);
         if (!automatic_error.empty()) {
             Slic3r::GUI::MessageDialog(dialog_parent, from_u8(automatic_error), _L("Filament grouping"),
                                        wxOK | wxICON_WARNING).ShowModal();
@@ -2667,90 +4234,25 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
     }
 
     const bool dark_mode = wxGetApp().dark_mode();
-    const wxColour dialog_background      = dark_mode ? wxColour("#2B2B2B") : wxColour("#EFF0F6");
-    const wxColour card_title_background  = dark_mode ? wxColour("#565658") : wxColour("#F5F6FA");
-    const wxColour card_body_background   = dark_mode ? wxColour("#303031") : wxColour("#FFFFFF");
-    const wxColour card_border             = dark_mode ? wxColour("#4B4C4E") : wxColour("#C5CBD5");
-    const wxColour card_hover_border       = dark_mode ? wxColour("#73767B") : wxColour("#AEB7C4");
+    namespace style = Slic3r::GUI::DialogStyle;
+    const wxColour dialog_background      = style::Surface();
+    const wxColour card_title_background  = dark_mode ? wxColour("#303640") : style::Chrome();
+    const wxColour card_body_background   = style::Sidebar();
+    const wxColour card_border            = style::Divider();
+    const wxColour card_hover_border      = dark_mode ? wxColour("#687789") : wxColour("#AEB7C4");
+    const wxColour matching_border         = dark_mode ? wxColour("#20CE70") : wxColour("#009749");
     const wxColour incompatible_border     = dark_mode ? wxColour("#C75450") : wxColour("#D94841");
     const wxColour incompatible_text       = dark_mode ? wxColour("#FF8A84") : wxColour("#C9362F");
     const wxColour recommendation_text     = wxColour(255, 191, 0); // Existing slice-warning yellow.
-    const wxColour primary_text             = dark_mode ? wxColour("#F2F2F3") : wxColour("#4A535F");
-    const wxColour secondary_text           = dark_mode ? wxColour("#9B9BA0") : wxColour("#7A8492");
-    const wxColour selector_background      = dark_mode ? wxColour("#565658") : wxColour("#FFFFFF");
-    const wxColour selector_border          = dark_mode ? wxColour("#696A6D") : wxColour("#D5D9E1");
-    const wxColour footer_background        = dark_mode ? wxColour("#2B2B2B") : wxColour("#FFFFFF");
-    const wxColour close_icon_colour        = dark_mode ? wxColour("#D7D9DC") : wxColour("#3F4854");
-    const wxColour close_hover_background  = dark_mode ? wxColour("#3A3A3C") : wxColour("#E0E4EC");
-    const wxColour cancel_border             = dark_mode ? wxColour("#6C6E71") : wxColour("#8F98A5");
-    const wxColour cancel_normal             = dark_mode ? wxColour("#2B2B2B") : wxColour("#FFFFFF");
-    const wxColour cancel_hover              = dark_mode ? wxColour("#38383A") : wxColour("#F8F9FB");
-    const wxColour cancel_pressed            = dark_mode ? wxColour("#242425") : wxColour("#F4F5F8");
+    const wxColour primary_text            = style::Text();
+    const wxColour secondary_text          = dark_mode ? wxColour("#B2BAC6") : wxColour("#566170");
+    const wxColour selector_background     = style::Surface();
+    const wxColour selector_border         = style::Divider();
 
-    wxDialog dialog(dialog_parent, wxID_ANY, _L("Nozzle filament settings"), wxDefaultPosition, wxDefaultSize,
-                    wxBORDER_NONE | wxTAB_TRAVERSAL);
+    FilamentGroupingDialog dialog(dialog_parent);
     dialog.SetFont(wxGetApp().normal_font());
-    dialog.SetBackgroundColour(dialog_background);
-    dialog.SetDoubleBuffered(true);
     auto* main_sizer = new wxBoxSizer(wxVERTICAL);
 
-    auto* header = new wxPanel(&dialog, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
-    header->SetBackgroundColour(dialog_background);
-    header->SetMinSize(wxSize(-1, dialog.FromDIP(42)));
-    auto* header_sizer = new wxBoxSizer(wxHORIZONTAL);
-    auto* dialog_title = new wxStaticText(header, wxID_ANY, _L("Nozzle filament settings"));
-    wxFont title_font = Label::Body_13;
-    title_font.SetWeight(wxFONTWEIGHT_BOLD);
-    dialog_title->SetFont(title_font);
-    dialog_title->SetForegroundColour(primary_text);
-    dialog_title->SetBackgroundColour(dialog_background);
-
-#ifdef __WXMSW__
-    const auto begin_dialog_drag = [&dialog](wxMouseEvent&) {
-        const wxPoint mouse_pos = wxGetMousePosition();
-        ::PostMessage((HWND)dialog.GetHandle(), WM_NCLBUTTONDOWN, HTCAPTION,
-                      MAKELPARAM(mouse_pos.x, mouse_pos.y));
-    };
-    header->Bind(wxEVT_LEFT_DOWN, begin_dialog_drag);
-    dialog_title->Bind(wxEVT_LEFT_DOWN, begin_dialog_drag);
-#else
-    bool      dialog_dragging = false;
-    wxPoint   dialog_drag_offset;
-    wxWindow* dialog_drag_capture = nullptr;
-    const auto begin_dialog_drag = [&](wxMouseEvent& event) {
-        dialog_drag_offset = wxGetMousePosition() - dialog.GetPosition();
-        dialog_dragging = true;
-        dialog_drag_capture = dynamic_cast<wxWindow*>(event.GetEventObject());
-        if (dialog_drag_capture == nullptr)
-            dialog_drag_capture = header;
-        if (!dialog_drag_capture->HasCapture())
-            dialog_drag_capture->CaptureMouse();
-    };
-    const auto continue_dialog_drag = [&](wxMouseEvent&) {
-        if (dialog_dragging && wxGetMouseState().LeftIsDown())
-            dialog.Move(wxGetMousePosition() - dialog_drag_offset);
-    };
-    const auto end_dialog_drag = [&](wxMouseEvent&) {
-        dialog_dragging = false;
-        if (dialog_drag_capture != nullptr && dialog_drag_capture->HasCapture())
-            dialog_drag_capture->ReleaseMouse();
-        dialog_drag_capture = nullptr;
-    };
-    header->Bind(wxEVT_LEFT_DOWN, begin_dialog_drag);
-    dialog_title->Bind(wxEVT_LEFT_DOWN, begin_dialog_drag);
-    header->Bind(wxEVT_MOTION, continue_dialog_drag);
-    dialog_title->Bind(wxEVT_MOTION, continue_dialog_drag);
-    header->Bind(wxEVT_LEFT_UP, end_dialog_drag);
-    dialog_title->Bind(wxEVT_LEFT_UP, end_dialog_drag);
-    header->Bind(wxEVT_MOUSE_CAPTURE_LOST, [&](wxMouseCaptureLostEvent&) {
-        dialog_dragging = false;
-        dialog_drag_capture = nullptr;
-    });
-    dialog_title->Bind(wxEVT_MOUSE_CAPTURE_LOST, [&](wxMouseCaptureLostEvent&) {
-        dialog_dragging = false;
-        dialog_drag_capture = nullptr;
-    });
-#endif
     FilamentGroupingChip* active_chip = nullptr;
     const auto cancel_drag = [&]() {
         if (active_chip)
@@ -2760,44 +4262,87 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
         cancel_drag();
         dialog.EndModal(result);
     };
-    auto* close_button = new FilamentGroupingCloseButton(header, close_icon_colour, close_hover_background);
-    close_button->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { end_dialog(wxID_CANCEL); });
-    header_sizer->Add(dialog_title, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, dialog.FromDIP(14));
-    header_sizer->AddStretchSpacer();
-    header_sizer->Add(close_button, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, dialog.FromDIP(14));
-    header->SetSizer(header_sizer);
-    main_sizer->Add(header, 0, wxEXPAND);
 
-    auto* description = new wxStaticText(&dialog, wxID_ANY,
-        _L("Drag filaments to reassign them to different nozzles."));
-    description->SetFont(Label::Body_13);
+    FilamentGroupingMetrics metrics{dialog};
+    const bool multi_diameter = filament_multi_diameter_mode_enabled(bundle);
+    const wxString drag_hint = multi_diameter
+        ? _L("Drag filaments only to nozzles with the same diameter and flow type. To change the specification, use the filament list.")
+        : _L("Drag filaments to reassign them to different nozzles.");
+    auto* description = new wxStaticText(&dialog, wxID_ANY, drag_hint, wxDefaultPosition, wxDefaultSize, wxST_NO_AUTORESIZE);
+    // Keep two lines of feedback in a fixed space so the drop targets stay put.
+    // Longer diagnostics remain available in the tooltip.
     description->SetForegroundColour(secondary_text);
     description->SetBackgroundColour(dialog_background);
-    main_sizer->Add(description, 0, wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, dialog.FromDIP(14));
+    main_sizer->Add(description, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP);
+    auto* description_bottom_gap = main_sizer->AddSpacer(0);
+    const auto set_drag_message = [&](const wxString &message, const wxColour &colour) {
+        const wxString &label = message.empty() ? drag_hint : message;
+        if (description->GetLabel() == label && description->GetForegroundColour() == colour)
+            return;
+        description->SetLabel(label);
+        description->SetForegroundColour(colour);
+        description->SetToolTip(message);
+        description->Wrap(metrics.dip(850));
+        description->Refresh(false);
+    };
 
-    auto* scrolled = new wxScrolledWindow(&dialog, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                           wxVSCROLL | wxBORDER_NONE);
-    scrolled->SetBackgroundColour(dialog_background);
-    scrolled->SetMinSize(wxSize(dialog.FromDIP(860), dialog.FromDIP(524)));
-    scrolled->SetScrollRate(0, dialog.FromDIP(16));
+    auto* card_panel = new wxPanel(&dialog, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE | wxCLIP_CHILDREN);
+    card_panel->SetBackgroundColour(dialog_background);
     const size_t card_columns = std::min<size_t>(2, nozzle_count);
-    auto* card_grid = new wxFlexGridSizer(0, static_cast<int>(card_columns), dialog.FromDIP(16), dialog.FromDIP(16));
+    auto* card_grid = new wxFlexGridSizer(0, static_cast<int>(card_columns), metrics.dip(8), metrics.dip(8));
     for (size_t column = 0; column < card_columns; ++column)
         card_grid->AddGrowableCol(static_cast<int>(column), 1);
-    scrolled->SetSizer(card_grid);
+    card_panel->SetSizer(card_grid);
 
     std::vector<int> manual_map = initial_map;
+    Button *confirm_button = nullptr;
+    size_t unresolved_material_conflicts = 0;
     std::function<void()> rebuild_cards;
     bool rebuild_pending = false;
     bool rebuild_queued = false;
-    std::vector<std::pair<size_t, FilamentGroupingCard*>> cards;
+    struct DropTarget {
+        size_t nozzle;
+        FilamentGroupingCard* card;
+        FilamentGroupingNozzleSelector* selector;
+    };
+    std::vector<DropTarget> cards;
     const auto nozzle_is_compatible = [&automatic_input](size_t nozzle) {
         return nozzle >= 1 && nozzle <= automatic_input.nozzle_count &&
                (automatic_input.nozzle_compatibility.empty() ||
-                automatic_input.nozzle_compatibility[nozzle - 1]);
+                (nozzle <= automatic_input.nozzle_compatibility.size() && automatic_input.nozzle_compatibility[nozzle - 1]));
+    };
+    const auto assignment_is_usable = [&](size_t filament, size_t nozzle) {
+        return nozzle_is_compatible(nozzle) && grouping_can_use(compatibility, filament, nozzle - 1);
+    };
+    // A suggestion is for display only. It must not replace the saved mapping or the CFS decision.
+    const auto unique_target = [&](size_t filament) -> size_t {
+        size_t target = 0;
+        for (size_t nozzle = 1; nozzle <= nozzle_count; ++nozzle) {
+            if (!assignment_is_usable(filament, nozzle))
+                continue;
+            if (target != 0)
+                return 0;
+            target = nozzle;
+        }
+        return target;
+    };
+    const auto assignment_message = [&](size_t filament, size_t nozzle) {
+        if (!nozzle_is_compatible(nozzle))
+            return _L("The current process layer heights are incompatible with this nozzle.");
+        return grouping_compatibility_message(compatibility, filament, nozzle - 1, preset_names, multi_diameter);
     };
     const auto* process_layer_height = bundle->prints.get_edited_preset().config.option<Slic3r::ConfigOptionFloat>("layer_height");
     const auto* initial_layer_height = bundle->prints.get_edited_preset().config.option<Slic3r::ConfigOptionFloat>("initial_layer_print_height");
+    double grid_subdivision = 1.;
+    if (multi_diameter) {
+        Slic3r::DynamicPrintConfig grid_context = bundle->printers.get_edited_preset().config;
+        grid_context.set_key_value("multi_nozzle_diameter_mode", new Slic3r::ConfigOptionBool(true));
+        grid_subdivision = Slic3r::layer_grid_subdivision(grid_context);
+    }
+    // Drag validation already uses PresetBundle's effective grid heights. Display
+    // the same values without modifying the authored process preset.
+    const double displayed_layer_height = process_layer_height == nullptr ? 0. : process_layer_height->value / grid_subdivision;
+    const double displayed_initial_height = initial_layer_height == nullptr ? 0. : initial_layer_height->value / grid_subdivision;
     const auto format_layer_height = [](double height) {
         wxString result = wxString::Format("%.4f", height);
         while (result.EndsWith("0") && result.AfterLast('.').length() > 2)
@@ -2816,57 +4361,128 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
         });
     };
     const auto nozzle_at = [&](const wxPoint& position) -> size_t {
-        if (!scrolled->GetScreenRect().Contains(position))
+        if (!card_panel->GetScreenRect().Contains(position))
             return 0;
-        for (const auto& [nozzle, card] : cards) {
-            if (nozzle_is_compatible(nozzle) && card->GetScreenRect().Contains(position))
-                return nozzle;
+        for (const auto& entry : cards) {
+            if (entry.card->GetScreenRect().Contains(position))
+                return entry.nozzle;
         }
         return 0;
     };
     const auto update_drag_hover = [&](const wxPoint& position) {
+        if (active_chip == nullptr)
+            return;
         const size_t target = nozzle_at(position);
-        for (const auto& [nozzle, card] : cards)
-            card->set_drop_hovered(nozzle == target);
+        const size_t filament = active_chip->filament_id();
+        wxColour feedback = incompatible_text;
+        wxString message;
+        for (const auto& [nozzle, card, selector] : cards) {
+            const bool hovered = nozzle == target;
+            const bool usable = assignment_is_usable(filament, nozzle);
+            const auto status = grouping_status(compatibility, filament, nozzle - 1);
+            const bool warning = usable && (status == CompatibilityStatus::Warning || status == CompatibilityStatus::SevereWarning);
+            wxColour border;
+            if (multi_diameter) {
+                // Disabling the header makes Windows emboss the native nozzle label.
+                selector->set_dimmed(!usable);
+                border = usable ? (warning ? recommendation_text : matching_border) : card_border;
+            }
+            if (hovered) {
+                if (!usable || warning) {
+                    border = warning ? recommendation_text : incompatible_border;
+                    feedback = warning ? recommendation_text : incompatible_text;
+                    message = status == CompatibilityStatus::Forbidden && !nozzle_is_compatible(nozzle)
+                        ? _L("This nozzle does not support the current filament.")
+                        : assignment_message(filament, nozzle);
+                } else if (!multi_diameter)
+                    border = card_hover_border;
+            }
+            card->set_drop_feedback(hovered, border);
+        }
+        set_drag_message(message, message.empty() ? secondary_text : feedback);
     };
     const auto finish_drag = [&](size_t filament, const wxPoint& position, bool dropped) {
         const size_t target = dropped ? nozzle_at(position) : 0;
         active_chip = nullptr;
-        for (const auto& entry : cards)
-            entry.second->set_drop_hovered(false);
-        if (target && filament < manual_map.size() && manual_map[filament] != static_cast<int>(target)) {
+        for (const auto& entry : cards) {
+            entry.selector->set_dimmed(false);
+            entry.card->set_drop_feedback(false);
+        }
+        set_drag_message({}, secondary_text);
+        // Rejected drops keep the original mapping and leave hover feedback cleared.
+        if (target && filament < manual_map.size() && assignment_is_usable(filament, target) &&
+            manual_map[filament] != static_cast<int>(target)) {
             manual_map[filament] = static_cast<int>(target);
             rebuild_pending = true;
         }
         if (rebuild_pending)
             schedule_rebuild_cards();
     };
-    rebuild_cards = [&]() {
-        // DPI changes may also request a rebuild while the source has capture.
-        if (active_chip) {
-            rebuild_pending = true;
-            return;
-        }
-        rebuild_pending = false;
-        scrolled->Freeze();
+    const auto build_cards = [&]() {
+        wxFont title_font = metrics.font(Label::Body_13);
+        title_font.SetWeight(wxFONTWEIGHT_BOLD);
         cards.clear();
         card_grid->Clear(true);
 
+        unresolved_material_conflicts = 0;
+        for (size_t filament : required_filaments)
+            if (filament >= manual_map.size() || manual_map[filament] < 1 ||
+                !assignment_is_usable(filament, size_t(manual_map[filament])))
+                ++unresolved_material_conflicts;
+        if (confirm_button != nullptr)
+            confirm_button->Enable(unresolved_material_conflicts == 0);
         const std::vector<int>& map_to_display = manual_map;
         for (size_t nozzle = 1; nozzle <= nozzle_count; ++nozzle) {
             const bool compatible = nozzle_is_compatible(nozzle);
-            const bool recommended = compatible && (automatic_input.nozzle_recommendation.empty() ||
-                automatic_input.nozzle_recommendation[nozzle - 1]);
-            auto* card = new FilamentGroupingCard(scrolled, dialog_background, card_body_background,
-                                                       compatible ? card_border : incompatible_border, card_hover_border);
+            // In multi-diameter mode the grid is merged into nozzle-specific bands after grouping.
+            const auto &recommended = automatic_input.nozzle_recommendation;
+            const bool show_height_notice = !compatible ||
+                (!multi_diameter && !recommended.empty() && (nozzle > recommended.size() || !recommended[nozzle - 1]));
+            CompatibilityStatus group_status = CompatibilityStatus::Allowed;
+            wxString group_message;
+            // Keep different causes and warnings separate. Equal messages share one list of slot numbers.
+            std::map<std::pair<CompatibilityStatus, wxString>, wxString> grouped_ids;
+            for (size_t filament : used_filament_ids) {
+                if (map_to_display[filament] != static_cast<int>(nozzle))
+                    continue;
+                const auto status = grouping_status(compatibility, filament, nozzle - 1);
+                if (status == CompatibilityStatus::Allowed)
+                    continue;
+                if (!compatible && (status == CompatibilityStatus::Warning || status == CompatibilityStatus::SevereWarning))
+                    continue;
+                const bool higher = Slic3r::filament_compatibility_priority(status) > Slic3r::filament_compatibility_priority(group_status);
+                if (higher)
+                    group_status = status;
+                if (!multi_diameter && !higher)
+                    continue;
+                wxString reason = multi_diameter ? grouping_compatibility_reason(compatibility, filament, nozzle - 1)
+                                           : grouping_compatibility_message(compatibility, filament, nozzle - 1, preset_names);
+                if (multi_diameter && status == CompatibilityStatus::Forbidden) {
+                    const size_t only_target = unique_target(filament);
+                    if (only_target != 0 && grouping_status(compatibility, filament, only_target - 1) == CompatibilityStatus::Allowed)
+                        reason += "\n" + wxString::Format(_L("Reassign to nozzle %d."), int(only_target));
+                }
+                if (std::find(required_filaments.begin(), required_filaments.end(), filament) == required_filaments.end())
+                    reason += "\n" + _L("Compatibility will be checked again if this filament is used by the generated paths.");
+                if (multi_diameter) {
+                    auto &ids = grouped_ids[{status, reason}];
+                    if (!ids.empty())
+                        ids += _L(", ");
+                    ids += wxString::Format("%02d", int(filament + 1));
+                } else
+                    group_message = reason;
+            }
+            const bool group_forbidden = group_status == CompatibilityStatus::Forbidden || group_status == CompatibilityStatus::InvalidConfiguration;
+            const bool group_warning = group_status == CompatibilityStatus::Warning || group_status == CompatibilityStatus::SevereWarning;
+            const wxColour border = !compatible || group_forbidden ? incompatible_border : group_warning ? recommendation_text : card_border;
+            auto* card = new FilamentGroupingCard(card_panel, dialog_background, card_body_background, border);
             if (!compatible)
                 card->SetToolTip(_L("The current process layer heights are incompatible with this nozzle."));
-            cards.emplace_back(nozzle, card);
             auto* card_sizer = new wxBoxSizer(wxVERTICAL);
 
             auto* title = new FilamentGroupingCardSection(card, card_title_background, true, false);
             title->SetBackgroundColour(card_title_background);
-            title->SetMinSize(wxSize(-1, dialog.FromDIP(35)));
+            title->SetMinSize(wxSize(-1, metrics.dip(35)));
             auto* title_sizer = new wxBoxSizer(wxHORIZONTAL);
             auto* title_label = new wxStaticText(title, wxID_ANY,
                 wxString::Format(_L("Nozzle %d"), static_cast<int>(nozzle)));
@@ -2875,29 +4491,51 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
             title_label->SetBackgroundColour(card_title_background);
 
             const Slic3r::NozzleVariantInfo selected_nozzle = bundle->get_selected_nozzle_variant(nozzle - 1);
-            const wxString diameter_label = wxString::Format("%.1fmm", selected_nozzle.nozzle_diameter);
+            const auto *actual_nozzle = nozzle <= compatibility.nozzles.size() ? &compatibility.nozzles[nozzle - 1] : nullptr;
+            const wxString diameter_label = compatibility.empty()
+                ? wxString::Format("%.1fmm", selected_nozzle.nozzle_diameter)
+                : actual_nozzle != nullptr
+                    ? wxString::Format("%g mm - %s", actual_nozzle->diameter, grouping_flow_type(actual_nozzle->volume_type))
+                    : _L("Unknown");
             auto* diameter_selector = new FilamentGroupingNozzleSelector(
-                title, diameter_label, selector_background,
+                title, metrics, diameter_label, selector_background,
                 compatible ? selector_border : incompatible_border,
                 compatible ? primary_text : incompatible_text);
 
-            title_sizer->Add(title_label, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, dialog.FromDIP(13));
-            if (!recommended) {
+            cards.push_back({nozzle, card, diameter_selector});
+            title_sizer->Add(title_label, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, metrics.dip(13));
+            if (show_height_notice && compatibility.empty()) {
                 auto* status = new wxStaticText(title, wxID_ANY, compatible ? _L("Outside recommended range") : _L("Unavailable"));
-                status->SetFont(Label::Body_12);
+                status->SetFont(metrics.font(Label::Body_12));
                 status->SetForegroundColour(compatible ? recommendation_text : incompatible_text);
                 status->SetBackgroundColour(card_title_background);
-                title_sizer->Add(status, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, dialog.FromDIP(8));
+                title_sizer->Add(status, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, metrics.dip(8));
             }
             title_sizer->AddStretchSpacer();
-            title_sizer->Add(diameter_selector, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, dialog.FromDIP(13));
+            title_sizer->Add(diameter_selector, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, metrics.dip(13));
             title->SetSizer(title_sizer);
-            card_sizer->Add(title, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, dialog.FromDIP(2));
+            card_sizer->Add(title, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, metrics.dip(2));
 
             auto* body = new FilamentGroupingCardSection(card, card_body_background, false, true);
             body->SetBackgroundColour(card_body_background);
             auto* body_sizer = new wxBoxSizer(wxVERTICAL);
-            if (!recommended && process_layer_height != nullptr && initial_layer_height != nullptr) {
+            const auto add_notice = [&](const wxString &message, bool forbidden) {
+                auto *risk = new wxStaticText(body, wxID_ANY, message);
+                risk->SetFont(metrics.font(Label::Body_12));
+                risk->SetForegroundColour(forbidden ? incompatible_text : recommendation_text);
+                risk->SetBackgroundColour(card_body_background);
+                risk->Wrap(metrics.dip(386));
+                risk->SetToolTip(message);
+                body_sizer->Add(risk, 0, wxEXPAND | wxALL, metrics.dip(12));
+            };
+            if (compatible && !group_message.empty())
+                add_notice(group_message, group_forbidden);
+            for (auto it = grouped_ids.rbegin(); it != grouped_ids.rend(); ++it) {
+                const auto &[status, reason] = it->first;
+                add_notice(wxString::Format(_L("Filament %s: %s"), it->second, reason),
+                           status == CompatibilityStatus::Forbidden || status == CompatibilityStatus::InvalidConfiguration);
+            }
+            if (show_height_notice && process_layer_height != nullptr && initial_layer_height != nullptr) {
                 const double minimum = compatible
                     ? (selected_nozzle.min_layer_height > 0.0 ? selected_nozzle.min_layer_height : 0.2 * selected_nozzle.nozzle_diameter) : 0.0;
                 const double maximum = compatible
@@ -2910,36 +4548,38 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
                     compatible
                         ? _L("Usable, but printing quality may be affected.")
                         : _L("The current layer heights are outside the range supported by this nozzle."));
-                warning_title->SetFont(Label::Body_13);
-                warning_title->Wrap(dialog.FromDIP(340));
+                warning_title->SetFont(metrics.font(Label::Body_13));
+                warning_title->Wrap(metrics.dip(340));
                 warning_title->SetForegroundColour(compatible ? recommendation_text : incompatible_text);
                 warning_title->SetBackgroundColour(card_body_background);
-                warning_sizer->Add(warning_title, 0, wxBOTTOM, dialog.FromDIP(12));
+                warning_sizer->Add(warning_title, 0, wxBOTTOM, metrics.dip(12));
                 auto* supported_range = new wxStaticText(warning, wxID_ANY,
                     compatible
                         ? wxString::Format(_L("Recommended layer height range: %s-%s mm"),
                             format_layer_height(minimum), format_layer_height(maximum))
                         : wxString::Format(_L("Layer height and initial layer height must be greater than 0 and must not exceed the nozzle diameter (%s mm)."),
                             format_layer_height(selected_nozzle.nozzle_diameter)));
-                supported_range->SetFont(Label::Body_12);
-                supported_range->Wrap(dialog.FromDIP(340));
+                supported_range->SetFont(metrics.font(Label::Body_12));
+                supported_range->Wrap(metrics.dip(340));
                 supported_range->SetForegroundColour(primary_text);
                 supported_range->SetBackgroundColour(card_body_background);
-                warning_sizer->Add(supported_range, 0, wxBOTTOM, dialog.FromDIP(8));
+                warning_sizer->Add(supported_range, 0, wxBOTTOM, metrics.dip(8));
                 auto* current_heights = new wxStaticText(warning, wxID_ANY,
-                    wxString::Format(_L("Current preset first layer height: %s mm, layer height: %s mm"),
-                        format_layer_height(initial_layer_height->value), format_layer_height(process_layer_height->value)));
-                current_heights->SetFont(Label::Body_12);
+                    wxString::Format(multi_diameter
+                        ? _L("Current effective first layer height: %s mm, layer height: %s mm")
+                        : _L("Current preset first layer height: %s mm, layer height: %s mm"),
+                        format_layer_height(displayed_initial_height), format_layer_height(displayed_layer_height)));
+                current_heights->SetFont(metrics.font(Label::Body_12));
                 current_heights->SetForegroundColour(primary_text);
                 current_heights->SetBackgroundColour(card_body_background);
+                current_heights->Wrap(metrics.dip(340));
                 warning_sizer->Add(current_heights);
                 warning->SetSizer(warning_sizer);
                 body_sizer->AddStretchSpacer();
                 body_sizer->Add(warning, 0, wxALIGN_CENTER_HORIZONTAL);
                 body_sizer->AddStretchSpacer();
             }
-            auto* chip_sizer = new wxGridSizer(0, 4, dialog.FromDIP(10),
-                                                dialog.FromDIP(10));
+            auto* chip_sizer = new wxGridSizer(0, 4, metrics.dip(8), metrics.dip(8));
             bool has_filament = false;
             for (const size_t filament : used_filament_ids) {
                 if (map_to_display[filament] != static_cast<int>(nozzle))
@@ -2956,22 +4596,26 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
                     if (!sidebar_name.IsEmpty())
                         display_name = sidebar_name;
                 }
-                auto* chip = new FilamentGroupingChip(body, filament,
+                auto* chip = new FilamentGroupingChip(body, metrics, filament,
                     colour.IsOk() ? colour : wxColour("#4F5965"), display_name,
                     [&](FilamentGroupingChip* source) {
                         if (active_chip)
                             return false;
                         active_chip = source;
+                        set_drag_message({}, secondary_text);
                         return true;
                     }, update_drag_hover, finish_drag);
+                if (grouping_status(compatibility, filament, nozzle - 1) != CompatibilityStatus::Allowed)
+                    chip->SetToolTip(multi_diameter ? assignment_message(filament, nozzle)
+                                              : grouping_compatibility_message(compatibility, filament, nozzle - 1, preset_names));
                 chip_sizer->Add(chip);
                 has_filament = true;
             }
             if (has_filament) {
-                body_sizer->Add(chip_sizer, 0, wxEXPAND | wxALL, dialog.FromDIP(16));
+                body_sizer->Add(chip_sizer, 0, wxEXPAND | wxALL, metrics.dip(8));
             } else if (compatible || process_layer_height == nullptr || initial_layer_height == nullptr) {
                 auto* empty = new wxStaticText(body, wxID_ANY, _L("No filament"));
-                empty->SetFont(Label::Body_13);
+                empty->SetFont(metrics.font(Label::Body_13));
                 empty->SetForegroundColour(secondary_text);
                 empty->SetBackgroundColour(card_body_background);
                 body_sizer->AddStretchSpacer();
@@ -2979,63 +4623,28 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
                 body_sizer->AddStretchSpacer();
             }
             body->SetSizer(body_sizer);
-            card_sizer->Add(body, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, dialog.FromDIP(2));
+            card_sizer->Add(body, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, metrics.dip(2));
             card->SetSizer(card_sizer);
-            card->SetMinSize(wxSize(dialog.FromDIP(422), dialog.FromDIP(254)));
+            wxSize card_size(metrics.dip(422), metrics.dip(254));
+            card_size.IncTo(card_sizer->GetMinSize());
+            card->SetMinSize(card_size);
             card_grid->Add(card, 0, wxEXPAND);
         }
-
-        scrolled->FitInside();
-        scrolled->Layout();
-        dialog.Layout();
-        scrolled->Thaw();
     };
-    main_sizer->Add(scrolled, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, dialog.FromDIP(12));
+    main_sizer->Add(card_panel, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, metrics.dip(8));
 
-    auto* footer = new wxPanel(&dialog, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
-    footer->SetBackgroundColour(footer_background);
-    footer->SetMinSize(wxSize(-1, dialog.FromDIP(48)));
-    auto* footer_sizer = new wxBoxSizer(wxHORIZONTAL);
-    auto* cancel_button = new Button(footer, _L("Cancel"));
-    cancel_button->SetMinSize(wxSize(dialog.FromDIP(90), dialog.FromDIP(30)));
-    cancel_button->SetMaxSize(wxSize(dialog.FromDIP(90), dialog.FromDIP(30)));
-    cancel_button->SetFont(Label::Body_13);
-    cancel_button->SetCornerRadius(4);
-    cancel_button->SetBorderColor(cancel_border);
-    cancel_button->SetBackgroundColor(StateColor(
-        std::pair<wxColour, int>(cancel_pressed, StateColor::Pressed),
-        std::pair<wxColour, int>(cancel_hover, StateColor::Hovered),
-        std::pair<wxColour, int>(cancel_normal, StateColor::Normal)));
-    cancel_button->SetTextColor(StateColor(
-        std::pair<wxColour, int>(primary_text, StateColor::Pressed),
-        std::pair<wxColour, int>(primary_text, StateColor::Hovered),
-        std::pair<wxColour, int>(primary_text, StateColor::Normal)));
-    cancel_button->Bind(wxEVT_BUTTON, [&](wxEvent&) { end_dialog(wxID_CANCEL); });
-
-    auto* confirm_button = new Button(footer, _L("Confirm"));
-    confirm_button->SetMinSize(wxSize(dialog.FromDIP(90), dialog.FromDIP(30)));
-    confirm_button->SetMaxSize(wxSize(dialog.FromDIP(90), dialog.FromDIP(30)));
-    confirm_button->SetFont(Label::Body_13);
-    confirm_button->SetCornerRadius(4);
-    confirm_button->SetForegroundColour(*wxWHITE);
-    confirm_button->SetBorderColor(wxColour("#1FCA63"));
-    confirm_button->SetBackgroundColor(StateColor(
-        std::pair<wxColour, int>(wxColour("#18B957"), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour("#2AD672"), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Normal)));
-    confirm_button->SetTextColor(StateColor(
-        std::pair<wxColour, int>(*wxWHITE, StateColor::Pressed),
-        std::pair<wxColour, int>(*wxWHITE, StateColor::Hovered),
-        std::pair<wxColour, int>(*wxWHITE, StateColor::Normal)));
+    confirm_button = dialog.finish_layout(main_sizer);
     confirm_button->Bind(wxEVT_BUTTON, [&](wxEvent&) {
         cancel_drag();
+        if (unresolved_material_conflicts != 0)
+            return;
         if (!validate_mixed_filament_nozzle_diameters(
                 &dialog, manual_map, m_vt_filament.size(), slice_all, plate_index))
             return;
 
         std::string manual_error;
         (void) Slic3r::resolve_effective_filament_map(
-            Slic3r::fmmManual, manual_map, automatic_input, &manual_error);
+            Slic3r::fmmManual, manual_map, structural_input, &manual_error);
         if (!manual_error.empty()) {
             Slic3r::GUI::MessageDialog(&dialog, from_u8(manual_error), _L("Filament grouping"),
                                        wxOK | wxICON_WARNING).ShowModal();
@@ -3044,72 +4653,60 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
         end_dialog(wxID_OK);
     });
 
-    footer_sizer->AddStretchSpacer();
-    footer_sizer->Add(cancel_button, 0, wxALIGN_CENTER_VERTICAL);
-    footer_sizer->Add(confirm_button, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, dialog.FromDIP(10));
-    footer_sizer->AddStretchSpacer();
-    footer->SetSizer(footer_sizer);
-    main_sizer->Add(footer, 0, wxEXPAND);
-
-    dialog.SetSizer(main_sizer);
-
-    // Keep the dialog in logical (DIP) units when it crosses monitors with
-    // different scale factors. The scrolled card area is allowed to shrink so
-    // the fixed footer can never be pushed outside the top-level window.
+    // Measure the actual rows and native window decorations. Keep the footer
+    // at its system size and only shrink the content when the work area requires it.
     const auto apply_dialog_dpi_layout = [&](bool keep_screen_position) {
-        header->SetMinSize(wxSize(-1, dialog.FromDIP(42)));
-        const wxSize close_size = wxWindow::FromDIP(wxSize(28, 28), &dialog);
-        close_button->SetMinSize(close_size);
-        close_button->SetMaxSize(close_size);
-        if (wxSizerItem* item = header_sizer->GetItem(dialog_title))
-            item->SetBorder(dialog.FromDIP(14));
-        if (wxSizerItem* item = header_sizer->GetItem(close_button))
-            item->SetBorder(dialog.FromDIP(14));
-
-        scrolled->SetMinSize(wxSize(dialog.FromDIP(860), dialog.FromDIP(524)));
-        scrolled->SetScrollRate(0, dialog.FromDIP(16));
-        card_grid->SetVGap(dialog.FromDIP(16));
-        card_grid->SetHGap(dialog.FromDIP(16));
-        if (wxSizerItem* item = main_sizer->GetItem(description))
-            item->SetBorder(dialog.FromDIP(14));
-        if (wxSizerItem* item = main_sizer->GetItem(scrolled))
-            item->SetBorder(dialog.FromDIP(12));
-
-        footer->SetMinSize(wxSize(-1, dialog.FromDIP(48)));
-        const wxSize button_size = wxWindow::FromDIP(wxSize(90, 30), &dialog);
-        cancel_button->SetMinSize(button_size);
-        cancel_button->SetMaxSize(button_size);
-        confirm_button->SetMinSize(button_size);
-        confirm_button->SetMaxSize(button_size);
-        if (wxSizerItem* item = footer_sizer->GetItem(confirm_button))
-            item->SetBorder(dialog.FromDIP(10));
-
-        rebuild_cards();
-
-        wxRect display_area = wxDisplay(&dialog).GetClientArea();
-        const int screen_margin = dialog.FromDIP(12);
-        wxSize desired_size = wxWindow::FromDIP(wxSize(892, 691), &dialog);
-        wxSize minimum_size = wxWindow::FromDIP(wxSize(892, 691), &dialog);
-        if (!display_area.IsEmpty()) {
-            desired_size.SetWidth(std::min(desired_size.GetWidth(),
-                                           std::max(1, display_area.GetWidth() - screen_margin * 2)));
-            desired_size.SetHeight(std::min(desired_size.GetHeight(),
-                                            std::max(1, display_area.GetHeight() - screen_margin * 2)));
+        if (active_chip) {
+            rebuild_pending = true;
+            return;
         }
-        minimum_size.SetWidth(std::min(minimum_size.GetWidth(), desired_size.GetWidth()));
-        minimum_size.SetHeight(std::min(minimum_size.GetHeight(), desired_size.GetHeight()));
+        rebuild_pending = false;
+        const wxRect display_area = wxDisplay(keep_screen_position ? &dialog : dialog_parent).GetClientArea();
+        const int margin = dialog.FromDIP(12);
+        const wxSize available(std::max(1, display_area.width - 2 * margin),
+                               std::max(1, display_area.height - 2 * margin));
+        dialog.Freeze();
+        metrics.scale = 1.0;
+        wxSize desired_size;
+        constexpr int max_passes = 5;
+        for (int pass = 1; pass <= max_passes; ++pass) {
+            const int gap = metrics.dip(8);
+            card_grid->SetVGap(gap);
+            card_grid->SetHGap(gap);
+            main_sizer->GetItem(description)->SetBorder(gap);
+            main_sizer->GetItem(card_panel)->SetBorder(gap);
+            description_bottom_gap->SetMinSize(wxSize(0, gap));
+            description->SetFont(metrics.font(Label::Body_13));
+            description->SetLabel(drag_hint);
+            description->Wrap(metrics.dip(850));
+            description->SetMinSize(wxSize(1, std::max(metrics.dip(36), 2 * description->GetCharHeight())));
 
-        dialog.SetMinSize(wxDefaultSize);
-        dialog.SetMinSize(minimum_size);
+            build_cards();
+            const wxSize grid_size = card_grid->GetMinSize();
+            card_panel->SetMinSize(grid_size);
+            wxSize client = dialog.GetSizer()->GetMinSize();
+            client.x = std::max(client.x, metrics.dip(892));
+            desired_size = dialog.ClientToWindowSize(client);
+            if (pass == max_passes || display_area.IsEmpty() ||
+                (desired_size.x <= available.x && desired_size.y <= available.y))
+                break;
+
+            // Exclude fixed chrome from the scale ratio. Remeasure after scaling
+            // because font rounding and wrapped warnings can change row heights.
+            const double width_ratio = double(available.x) / desired_size.x;
+            const double height_ratio = 1.0 + double(available.y - desired_size.y) / std::max(1, grid_size.y);
+            metrics.scale *= std::max(0.5, std::min(width_ratio, height_ratio) * 0.99);
+        }
+        dialog.SetMinSize(desired_size);
         dialog.SetSize(desired_size);
         dialog.Layout();
-#ifdef __WXMSW__
-        ApplyWindowShadow(&dialog);
-#endif
-        scrolled->FitInside();
+        card_panel->Layout();
+        dialog.Thaw();
         dialog.Refresh(true);
 
-        if (keep_screen_position && !display_area.IsEmpty()) {
+        if (!keep_screen_position)
+            dialog.CenterOnParent();
+        if (!display_area.IsEmpty()) {
             wxPoint position = dialog.GetPosition();
             const wxSize actual_size = dialog.GetSize();
             const int max_x = std::max(display_area.GetLeft(),
@@ -3122,13 +4719,7 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
         }
     };
 
-#ifdef __WXMSW__
-    dialog.Bind(wxEVT_SHOW, [&dialog](wxShowEvent& event) {
-        event.Skip();
-        if (event.IsShown())
-            ApplyWindowShadow(&dialog);
-    });
-#endif
+    rebuild_cards = [&]() { apply_dialog_dpi_layout(true); };
     dialog.Bind(wxEVT_DPI_CHANGED, [&](wxDPIChangedEvent& event) {
         event.Skip();
         dialog.CallAfter([&]() { apply_dialog_dpi_layout(true); });
@@ -3145,22 +4736,23 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
         }
     });
     apply_dialog_dpi_layout(false);
-    dialog.CenterOnParent();
 
     const int dialog_result = dialog.ShowModal();
     cancel_drag();
     dialog.DeletePendingEvents();
     if (dialog_result != wxID_OK)
         return false;
+    if (dialog_confirmed)
+        *dialog_confirmed = true;
 
     const Slic3r::FilamentMapMode selected_mode = Slic3r::fmmManual;
     std::string manual_error;
     std::vector<int> selected_map = Slic3r::resolve_effective_filament_map(
-        selected_mode, manual_map, automatic_input, &manual_error);
+        selected_mode, manual_map, structural_input, &manual_error);
     if (!manual_error.empty())
         return false;
     const std::vector<int> selected_map_2 = Slic3r::build_filament_map_2(selected_map);
-    const std::vector<int> selected_volume_map(selected_map.size(), 0);
+    const std::vector<int> selected_volume_map = grouping_volume_map(*bundle, selected_map.size());
     const auto* saved_mode_option =
         project_config->option<Slic3r::ConfigOptionEnum<Slic3r::FilamentMapMode>>("filament_map_mode", false);
     const auto* saved_map_2_option = project_config->option<Slic3r::ConfigOptionInts>("filament_map_2", false);
@@ -3171,27 +4763,38 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
                          saved_map_option == nullptr || saved_map_option->values != selected_map ||
                          saved_map_2_option == nullptr || saved_map_2_option->values != selected_map_2 ||
                          saved_volume_map_option == nullptr || saved_volume_map_option->values != selected_volume_map;
-    if (!changed)
+    if (!changed) {
+        // Accepting the displayed assignment also confirms an unchanged initial map.
+        bundle->set_preserve_project_filament_mapping(true);
         return true;
+    }
 
+    if (sync_on_confirm && !synchronize_nozzle_type_sources())
+        return false;
     Slic3r::DynamicPrintConfig new_project_config = *project_config;
     new_project_config.option<Slic3r::ConfigOptionEnum<Slic3r::FilamentMapMode>>("filament_map_mode", true)->value = selected_mode;
     new_project_config.option<Slic3r::ConfigOptionInts>("filament_map", true)->values = selected_map;
     new_project_config.option<Slic3r::ConfigOptionInts>("filament_map_2", true)->values = selected_map_2;
     new_project_config.option<Slic3r::ConfigOptionInts>("filament_volume_map", true)->values = selected_volume_map;
+    replacements.apply_confirmed(new_project_config, bundle->printers.get_edited_preset().config);
     project_config->apply(new_project_config);
-    bundle->m_project_filament_mapping_pending = false;
-    bundle->set_preserve_project_filament_mapping(true);
+    bundle->m_project_filament_mapping_pending = !replacements.deferred.empty();
+    bundle->set_preserve_project_filament_mapping(!bundle->m_project_filament_mapping_pending);
 
     for (size_t i = 0; i < m_vt_filament.size(); ++i) {
-        if (m_vt_filament[i] != nullptr)
+        if (m_vt_filament[i] != nullptr) {
             m_vt_filament[i]->set_nozzle_no(selected_map[i]);
+            if (direct_feed_slice && pending_manual_map)
+                m_vt_filament[i]->update(false);
+        }
     }
 
     if (mapping_changed != nullptr)
         *mapping_changed = true;
+    auto runtime = bundle->full_config();
+    Slic3r::refresh_remapped_flush_volumes(*bundle, runtime, saved_map);
     Slic3r::GUI::wxGetApp().plater()->update_project_dirty_from_presets();
-    Slic3r::GUI::wxGetApp().plater()->on_config_change(bundle->full_config());
+    Slic3r::GUI::wxGetApp().plater()->on_config_change(runtime);
     Slic3r::GUI::wxGetApp().plater()->invalid_slice_result_need_reslice();
     return true;
 }
@@ -3199,7 +4802,7 @@ bool FilamentPanel::show_filament_grouping_dialog(bool slice_all, bool* mapping_
 void FilamentPanel::on_filament_wheel(wxMouseEvent& event)
 {
     if (event.GetWheelAxis() != wxMOUSE_WHEEL_VERTICAL || event.ControlDown() ||
-        !m_filament_scrolled->HasScrollbar(wxVERTICAL)) {
+        !m_filament_scrolled->HasVerticalOverflow()) {
         event.Skip();
         return;
     }
@@ -3241,6 +4844,7 @@ bool FilamentPanel::add_filament()
 		if (data.index < map->values.size())
 			filament->set_nozzle_no(map->values[data.index]);
 	}
+
 	filament->Bind(wxEVT_BUTTON, [this](wxEvent& e) {
 		for (auto& f : this->m_vt_filament)
 		{
@@ -3252,10 +4856,13 @@ bool FilamentPanel::add_filament()
 		});
 
 	m_vt_filament.push_back(filament);
-	m_sizer->Add(filament, wxSizerFlags().Border(wxALL, FromDIP(4)));
-	this->GetParent()->Layout();
-    update_scroll_height();
-    this->GetParent()->Layout();
+	m_sizer->Add(filament, wxSizerFlags().Border(wxALL, FromDIP(FILAMENT_CARD_MARGIN_DIP)));
+    // Sidebar batches slot changes under a card update lock. Its final
+    // update() sizes the grid once, after the new cards have their colors.
+    if (!IsFrozen() || !GetContainingSizer()) {
+        update_scroll_height();
+        GetParent()->Layout();
+    }
 
     std::string res = wxGetApp().app_config->get("is_currentMachine_Colors");
     bool isColors = res == "1";
@@ -3265,6 +4872,20 @@ bool FilamentPanel::add_filament()
 	refresh_filament_grouping_visibility();
 	return true;
 }
+
+#ifdef __WXMSW__
+void FilamentItem::set_sidebar_resizing(bool resizing)
+{
+    m_btn_color->set_sidebar_resizing(resizing);
+    m_btn_param_list->set_sidebar_resizing(resizing);
+}
+
+void FilamentPanel::set_sidebar_resizing(bool resizing)
+{
+    for (auto* item : m_vt_filament)
+        item->set_sidebar_resizing(resizing);
+}
+#endif
 
 void FilamentPanel::reflow_for_width()
 {
@@ -3286,55 +4907,53 @@ void FilamentPanel::update_scroll_height()
     if (!m_filament_scrolled || !m_sizer)
         return;
 
-    const int card_width = FromDIP(FILAMENT_BTN_WIDTH + 8);
-    const int row_height = FromDIP(FILAMENT_BTN_HEIGHT + 8);
-    const int width = std::max(card_width, GetClientSize().GetWidth() - FromDIP(12));
-    size_t columns = std::max(1, width / card_width);
-    size_t rows = (m_vt_filament.size() + columns - 1) / columns;
-    const int scrollbar_width = rows > 5
-        ? std::max(0, wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, m_filament_scrolled)) : 0;
-    if (rows > 5) {
-        // The scrollbar can take a card's space when the sidebar is narrow.
-        columns = std::max(1, (width - scrollbar_width) / card_width);
-        rows = (m_vt_filament.size() + columns - 1) / columns;
-    }
-    const int height = static_cast<int>(std::min<size_t>(rows, 5)) * row_height;
+    const int grid_inset = FromDIP(FILAMENT_GRID_INSET_DIP);
+    const int card_margin = FromDIP(FILAMENT_CARD_MARGIN_DIP);
+    const int card_height = FromDIP(FILAMENT_BTN_HEIGHT);
+    const int row_height = card_height + 2 * card_margin;
+    // Pick the columns before the scrollbar takes space. A taller list must
+    // shrink its cards, not wrap a column and create even more rows.
+    const int regular_width = FromDIP(FILAMENT_BTN_WIDTH);
+    const int width = std::max(0, GetClientSize().x - 2 * grid_inset);
+    const int columns = std::max(FILAMENT_COMPACT_COLUMNS, width / (regular_width + 2 * card_margin));
+    m_sizer->SetCols(columns);
+    const int rows = (static_cast<int>(m_vt_filament.size()) + columns - 1) / columns;
+    constexpr int max_visible_rows = 5;
+    const bool show_scrollbar = rows > max_visible_rows;
+    const int height = std::min(rows, max_visible_rows) * row_height;
 
+    auto* viewport_row = m_filament_scrolled->GetContainingSizer();
+    viewport_row->GetItem(m_filament_scrolled)->SetBorder(grid_inset);
+    // The final row already includes one card margin inside the viewport.
+    m_box_sizer->GetItem(viewport_row)->SetBorder(FromDIP(Slic3r::GUI::settings_material_bottom_gap_dip) - card_margin);
+    const int bar_width = show_scrollbar ? FromDIP(Slic3r::GUI::settings_process_scrollbar_width) : grid_inset;
+    m_filament_scrollbar->SetMinSize(wxSize(bar_width, 0));
     m_filament_scrolled->SetMinSize(wxSize(0, height));
     m_filament_scrolled->SetMaxSize(wxSize(-1, height));
     m_box_sizer->Layout();
-    m_filament_scrolled->ShowScrollbars(wxSHOW_SB_NEVER, rows > 5 ? wxSHOW_SB_ALWAYS : wxSHOW_SB_NEVER);
 
-    const int content_width = m_filament_scrolled->GetClientSize().GetWidth();
-    const int content_height = static_cast<int>(rows) * row_height;
+    // Size the cards against the viewport width after reserving the scrollbar track.
+    const int content_width = m_filament_scrolled->GetClientSize().x;
+    const int card_width = std::clamp(content_width / columns - 2 * card_margin, 1, regular_width);
+    const wxSize card_size(card_width, card_height);
+    for (auto* layout_item : m_sizer->GetChildren()) {
+        layout_item->SetBorder(card_margin);
+        if (layout_item->GetWindow()->GetMinSize() != card_size)
+            layout_item->SetMinSize(card_size);
+    }
+    int scroll_unit_x, scroll_unit_y;
+    m_filament_scrolled->GetScrollPixelsPerUnit(&scroll_unit_x, &scroll_unit_y);
+    if (scroll_unit_y != row_height)
+        m_filament_scrolled->SetScrollRate(0, row_height);
+
+    const int content_height = rows * row_height;
     m_filament_scrolled->SetVirtualSize(content_width, content_height);
-    if (rows <= 5)
+    if (!show_scrollbar)
         m_filament_scrolled->Scroll(0, 0);
     const wxPoint origin = m_filament_scrolled->CalcScrolledPosition(wxPoint(0, 0));
     m_filament_content->SetSize(origin.x, origin.y, content_width, content_height);
     m_filament_content->Layout();
-
-    // Use the rows actually laid out by wxWrapSizer. At some sidebar widths its
-    // column count differs from the estimate above, leaving an oversized scroll range.
-    int actual_height = 0;
-    int first_row_y = -1;
-    int row_stride = 0;
-    for (FilamentItem* item : m_vt_filament) {
-        if (!item || !item->IsShown()) continue;
-        const wxRect card = item->GetRect();
-        actual_height = std::max(actual_height, card.GetBottom() + 1 + FromDIP(4));
-        if (first_row_y < 0) first_row_y = card.y;
-        else if (row_stride == 0 && card.y > first_row_y) row_stride = card.y - first_row_y;
-    }
-    int scroll_unit_x, scroll_unit_y;
-    m_filament_scrolled->GetScrollPixelsPerUnit(&scroll_unit_x, &scroll_unit_y);
-    if (row_stride > 0 && row_stride != scroll_unit_y)
-        m_filament_scrolled->SetScrollRate(0, row_stride);
-    const int final_height = actual_height > 0 ? actual_height : content_height;
-    if (final_height != content_height)
-        m_filament_scrolled->SetVirtualSize(content_width, final_height);
-    const wxPoint adjusted_origin = m_filament_scrolled->CalcScrolledPosition(wxPoint(0, 0));
-    m_filament_content->SetSize(adjusted_origin.x, adjusted_origin.y, content_width, final_height);
+    m_filament_scrolled->RefreshScrollbar();
 }
 
 void FilamentPanel::update_box_filament_sync_state(bool sync)
@@ -3530,6 +5149,43 @@ AutoMappingPreparation prepare_auto_mapping(const DM::Device& device_data,
     return result;
 }
 
+// Resolve device names without changing a combobox or a live preset selection.
+std::string resolve_device_filament_preset(const Slic3r::PresetBundle& bundle,
+                                          const std::string& current_name,
+                                          const std::string& requested_name)
+{
+    const std::string clean_name = Slic3r::Preset::remove_suffix_modified(requested_name);
+    if (clean_name.empty())
+        return {};
+    const auto selectable = [&current_name](const Slic3r::Preset& preset) {
+        return preset.name == current_name || (preset.is_visible && preset.is_compatible);
+    };
+    if (const auto* preset = bundle.filaments.find_preset(clean_name, false))
+        return selectable(*preset) ? preset->name : std::string();
+
+    if (const auto* current = bundle.filaments.find_preset(current_name, false)) {
+        const std::string label = bundle.get_preset_display_name_with_material_alias(
+            Slic3r::Preset::TYPE_FILAMENT, *current);
+        if (Slic3r::Preset::remove_suffix_modified(label) == clean_name)
+            return current->name;
+    }
+    const std::string resolved = bundle.get_preset_name_by_alias(Slic3r::Preset::TYPE_FILAMENT, clean_name);
+    if (const auto* preset = bundle.filaments.find_preset(resolved, false))
+        if (selectable(*preset))
+            return preset->name;
+
+    for (const auto& preset : bundle.filaments.get_presets()) {
+        if (preset.is_default || !selectable(preset))
+            continue;
+        if (Slic3r::Preset::remove_suffix_modified(preset.label(true)) == clean_name ||
+            Slic3r::Preset::remove_suffix_modified(preset.label(false)) == clean_name ||
+            Slic3r::Preset::remove_suffix_modified(bundle.get_preset_display_name_with_material_alias(
+                Slic3r::Preset::TYPE_FILAMENT, preset)) == clean_name)
+            return preset.name;
+    }
+    return {};
+}
+
 } // namespace
 
 bool FilamentPanel::SetFilamentProfile(const std::map<std::string, std::string>& section_new)
@@ -3551,6 +5207,211 @@ bool FilamentPanel::SetFilamentProfile(const std::map<std::string, std::string>&
     wxGetApp().app_config->set_section(Slic3r::AppConfig::SECTION_FILAMENTS, section_new);
     wxGetApp().app_config->save();
     return true;
+}
+
+
+std::vector<Slic3r::GUI::DeviceFilamentChoice> Slic3r::GUI::build_device_filament_choices(const PresetBundle& bundle, size_t filament)
+{
+    std::vector<DeviceFilamentChoice> result;
+    if (filament >= bundle.filament_presets.size()) return result;
+    const std::string mac = get_preset_bound_device_mac(bundle.printers.get_selected_preset());
+    if (mac.empty()) return result;
+    auto device_json = DM::DataCenter::Ins().find_printer_by_mac(mac);
+    DM::Device device;
+    if (device_json.is_object()) device = DM::Device::deserialize(device_json);
+    if (!device.valid) {
+        const auto& current = DM::DataCenter::Ins().get_current_device_data();
+        if (current.valid && current.mac == mac) {
+            device = current;
+            device_json = DM::DataCenter::Ins().get_current_device();
+        }
+    }
+    if (!device.valid || device.mac != mac) return result;
+    const bool multi = has_nozzle_type_parameters(bundle.printers.get_edited_preset().config) &&
+        multi_nozzle_diameter_mode_enabled(bundle.project_config);
+    const auto nozzle_list = device_json.find("nozzleList");
+    const nlohmann::json* reported_nozzles = nullptr;
+    if (multi && nozzle_list != device_json.end() && nozzle_list->is_object()) {
+        const auto entries = nozzle_list->find("nozzles");
+        if (entries != nozzle_list->end() && entries->is_array())
+            reported_nozzles = &*entries;
+    }
+    auto boxes = device.materialBoxes;
+    std::sort(boxes.begin(), boxes.end(), [](const auto& a, const auto& b) { return a.box_id < b.box_id; });
+    size_t nozzle_base = 0;
+    for (auto& box : boxes) {
+        if (box.box_type != 0 && box.box_type != 1 && box.box_type != 2) continue;
+        std::sort(box.materials.begin(), box.materials.end(), [](const auto& a, const auto& b) { return a.material_id < b.material_id; });
+        for (const auto& material : box.materials) {
+            if (material.color.empty() || material.material_id < 0) continue;
+            DeviceFilamentChoice choice;
+            choice.device_mac = mac;
+            choice.box_id = box.box_id;
+            choice.material_id = material.material_id;
+            choice.requested_name = material.name;
+            choice.user_material = material.userMaterial;
+            const wxColour color = RemotePrint::Utils::hex_string_to_wxcolour(material.color);
+            if (!color.IsOk()) continue;
+            choice.color = into_u8(color.GetAsString(wxC2S_HTML_SYNTAX));
+            choice.source_label = box.box_type == 1 ? wxString("EXT") :
+                wxString::Format("%d%c", box.box_id, 'A' + material.material_id % 4);
+            const std::string& current = bundle.filament_presets[filament];
+            const Preset* exact = bundle.filaments.find_preset(Preset::remove_suffix_modified(material.name), false);
+            if (!multi) {
+                // In single-diameter mode rows select material and color only. If a
+                // device material has no compatible preset, preserve the current recipe.
+                choice.preset_name = resolve_device_filament_preset(bundle, current, material.name);
+                if (choice.preset_name.empty() && !material.type.empty())
+                    choice.preset_name = resolve_device_filament_preset(bundle, current, "Generic " + material.type);
+                if (choice.preset_name.empty())
+                    choice.preset_name = current;
+                const auto *preset = bundle.filaments.find_preset(choice.preset_name, false);
+                if (preset && !bundle.is_filament_compatible_with_single_diameter(*preset)) {
+                    choice.enabled = false;
+                    choice.reason = _L("This nozzle specification is not supported.");
+                }
+            } else try {
+                // The device reports nozzles in physical order; an empty CFS slot
+                // must not shift the nozzle corresponding to any later slot.
+                const size_t physical = nozzle_base + size_t(material.material_id % 4);
+                if (box.box_type == 1 || reported_nozzles == nullptr || physical >= reported_nozzles->size())
+                    throw ConfigurationError("The device has not reported a nozzle specification for this slot");
+                const auto& report = (*reported_nozzles)[physical];
+                if (!report.is_object() || !report.contains("diameter") || !report["diameter"].is_number() ||
+                    !report.contains("flow") || !report["flow"].is_number_integer())
+                    throw ConfigurationError("The device has not reported a valid nozzle specification for this slot");
+                NozzleVariantInfo variant;
+                variant.nozzle_diameter = report["diameter"].get<double>();
+                if (!std::isfinite(variant.nozzle_diameter) || variant.nozzle_diameter <= 0.0)
+                    throw ConfigurationError("The device has not reported a valid nozzle diameter for this slot");
+                variant.nozzle_volume_type = report["flow"] == 1 ? nvtHighFlow : nvtStandard;
+                choice.physical_nozzle = int(physical);
+                choice.nozzle_diameter = variant.nozzle_diameter;
+                choice.nozzle_volume_type = variant.nozzle_volume_type;
+                choice.preset_name = exact ? exact->name : resolve_device_filament_preset(bundle, current, material.name);
+                if (choice.preset_name.empty() && !material.type.empty())
+                    choice.preset_name = resolve_device_filament_preset(bundle, current, "Generic " + material.type);
+                choice.preset_name = bundle.resolve_device_filament_recipe(choice.preset_name, physical, variant).name;
+            } catch (const ConfigurationError& error) {
+                choice.enabled = false;
+                choice.reason = from_u8(error.what());
+            }
+            result.push_back(std::move(choice));
+        }
+        if (box.box_type != 1) nozzle_base += box.box_type == 0 ? 4 : 1;
+    }
+    return result;
+}
+
+bool Slic3r::GUI::apply_device_filament_choice(size_t filament, const DeviceFilamentChoice& choice)
+{
+    auto* bundle = wxGetApp().preset_bundle;
+    auto* plater = wxGetApp().plater();
+    if (bundle == nullptr || plater == nullptr || !choice.enabled) return false;
+    const auto selection_started = std::chrono::steady_clock::now();
+    LoginTip::getInstance().resetHasSkipToLogin();
+    const int login = LoginTip::getInstance().isFilamentUserMaterialValid(choice.user_material);
+    if (login != 0 && login != 1) return false;
+    try {
+        // A login dialog can dispatch device changes. Validate the source again before committing.
+        const auto fresh = build_device_filament_choices(*bundle, filament);
+        const auto source = std::find_if(fresh.begin(), fresh.end(), [&](const auto& item) {
+            return item.enabled && item.device_mac == choice.device_mac && item.box_id == choice.box_id &&
+                item.material_id == choice.material_id && item.requested_name == choice.requested_name &&
+                item.user_material == choice.user_material && item.color == choice.color && item.physical_nozzle == choice.physical_nozzle &&
+                std::abs(item.nozzle_diameter - choice.nozzle_diameter) < EPSILON &&
+                item.nozzle_volume_type == choice.nozzle_volume_type;
+        });
+        if (source == fresh.end()) throw ConfigurationError("The device filament changed. Please select it again.");
+        const auto resolved_at = std::chrono::steady_clock::now();
+        const std::string old_printer = bundle->printers.get_selected_preset_name();
+        const std::string old_process = bundle->prints.get_selected_preset_name();
+        const auto old_presets = bundle->filament_presets;
+        const auto old_colors = bundle->project_config.option<ConfigOptionStrings>("filament_colour")->values;
+        const auto old_diameters = bundle->project_config.option<ConfigOptionStrings>("filament_diameter_map")->values;
+        const auto old_mapping = bundle->project_config.option<ConfigOptionInts>("filament_map")->values;
+        const auto old_flows = bundle->project_config.option<ConfigOptionInts>("filament_volume_map")->values;
+        NozzleVariantInfo variant;
+        variant.nozzle_diameter = source->nozzle_diameter;
+        variant.nozzle_volume_type = source->nozzle_volume_type;
+        bool hardware_changed = false;
+        if (source->physical_nozzle >= 0) {
+            const auto installed = bundle->get_selected_nozzle_variant(size_t(source->physical_nozzle));
+            hardware_changed = std::abs(installed.nozzle_diameter - variant.nozzle_diameter) >= EPSILON ||
+                installed.nozzle_volume_type != variant.nozzle_volume_type;
+        }
+        // Reuse the runtime configuration produced by atomic validation.
+        DynamicPrintConfig runtime_config;
+        if (!bundle->select_device_filament(filament, source->preset_name, source->color,
+                variant.nozzle_diameter > 0.0 ? &variant : nullptr, source->physical_nozzle, &runtime_config))
+            return true;
+        const auto committed_at = std::chrono::steady_clock::now();
+        plater->reset_scene_filament_source_snapshot();
+        if (hardware_changed || old_printer != bundle->printers.get_selected_preset_name() ||
+            old_process != bundle->prints.get_selected_preset_name()) {
+            plater->refresh_nozzle_configuration();
+        } else {
+            // A per-slot material pick does not change installed hardware or process presets.
+            // Refresh only cards whose recipe, appearance or mapping actually changed.
+            const auto changed_at = [](const auto& before, const auto& after, size_t index) {
+                return index >= before.size() || index >= after.size() || before[index] != after[index];
+            };
+            const auto& colors = bundle->project_config.option<ConfigOptionStrings>("filament_colour")->values;
+            const auto& diameters = bundle->project_config.option<ConfigOptionStrings>("filament_diameter_map")->values;
+            const auto& mapping = bundle->project_config.option<ConfigOptionInts>("filament_map")->values;
+            const auto& flows = bundle->project_config.option<ConfigOptionInts>("filament_volume_map")->values;
+            if (auto* panel = dynamic_cast<FilamentPanel*>(plater->sidebar().filament_panel())) {
+                for (size_t index = 0; index < bundle->filament_presets.size(); ++index) {
+                    if (index == filament || changed_at(old_presets, bundle->filament_presets, index) ||
+                        changed_at(old_colors, colors, index) || changed_at(old_diameters, diameters, index) ||
+                        changed_at(old_mapping, mapping, index) || changed_at(old_flows, flows, index))
+                        panel->update(int(index), false);
+                }
+            }
+            bundle->filaments.update_dirty();
+            if (auto* tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT)) {
+                tab->update_filament_nozzle_variant_switch(true);
+                tab->reload_config();
+                tab->update_preset_choice();
+                tab->update_changed_ui();
+            }
+            plater->sidebar().update_dynamic_filament_list();
+            plater->on_config_change(runtime_config);
+            plater->update_project_dirty_from_presets();
+            plater->invalid_slice_result_need_reslice();
+            if (auto* canvas = plater->get_current_canvas3D()) {
+                canvas->set_as_dirty();
+                canvas->request_extra_frames(3);
+            }
+            wxGetApp().imgui()->set_requires_extra_frame();
+        }
+        const auto refreshed_at = std::chrono::steady_clock::now();
+        plater->sidebar().update_mixed_filament_panel(true);
+        if (wxGetApp().app_config->get("auto_calculate") == "true" ||
+            wxGetApp().app_config->get("auto_calculate_when_filament_change") == "true")
+            plater->sidebar().auto_calc_flushing_volumes(int(filament));
+        auto &config = *wxGetApp().app_config;
+        bundle->export_selections(config);
+        if (hardware_changed && multi_nozzle_diameter_mode_enabled(bundle->project_config)) {
+            bundle->remember_nozzle_selection(config, true);
+            config.save();
+        }
+        Slic3r::put_other_changes();
+        const auto elapsed_ms = [](auto start, auto end) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+        };
+        const auto finished_at = std::chrono::steady_clock::now();
+        BOOST_LOG_TRIVIAL(info) << "CFS selection timings: slot=" << filament
+            << ", resolve_ms=" << elapsed_ms(selection_started, resolved_at)
+            << ", commit_ms=" << elapsed_ms(resolved_at, committed_at)
+            << ", refresh_ms=" << elapsed_ms(committed_at, refreshed_at)
+            << ", finalize_ms=" << elapsed_ms(refreshed_at, finished_at)
+            << ", total_ms=" << elapsed_ms(selection_started, finished_at);
+        return true;
+    } catch (const ConfigurationError& error) {
+        MessageDialog(plater, from_u8(error.what()), _L("Error"), wxOK | wxICON_ERROR).ShowModal();
+        return false;
+    }
 }
 
 void FilamentPanel::on_auto_mapping_filament(const DM::Device& device_data,
@@ -3596,8 +5457,15 @@ void FilamentPanel::on_auto_mapping_filament(const DM::Device& device_data,
                 }
 
                 const auto apply_started_at = std::chrono::steady_clock::now();
-                apply_auto_mapping_filament(std::move(preparation.valid_materials), preparation.is_cfs_mini,
-                                            std::move(preparation.enabled_profiles), preparation.profile_available);
+                try {
+                    apply_auto_mapping_filament(std::move(preparation.valid_materials), preparation.is_cfs_mini,
+                                                std::move(preparation.enabled_profiles), preparation.profile_available, validator);
+                } catch (const std::exception& e) {
+                    BOOST_LOG_TRIVIAL(error) << "Auto filament mapping failed: " << e.what();
+                    if (completion)
+                        completion(false, e.what());
+                    return;
+                }
                 const auto apply_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now() - apply_started_at).count();
                 BOOST_LOG_TRIVIAL(info) << "Auto filament mapping timings: profile_wait_ms=" << preparation.profile_wait_ms
@@ -3612,146 +5480,149 @@ void FilamentPanel::on_auto_mapping_filament(const DM::Device& device_data,
 void FilamentPanel::apply_auto_mapping_filament(std::vector<std::pair<int, DM::Material>> validMaterials,
                                                  bool isCfsMini,
                                                  std::map<std::string, std::string> section_new,
-                                                 bool profile_available)
+                                                 bool profile_available,
+                                                 const AutoMappingValidator& validator)
 {
-    const DM::Device& deviceData = DM::DataCenter::Ins().get_current_device_data();
+    if (validMaterials.empty() || validMaterials.size() > static_cast<size_t>(m_max_count))
+        throw Slic3r::ConfigurationError("Invalid device filament count");
+
+    // Login dialogs can process other UI events. Do not borrow preset/configuration
+    // objects until every dialog has finished and the request is checked again.
+    const std::weak_ptr<int> lifetime_token = m_lifetime_token;
+    LoginTip::getInstance().resetHasSkipToLogin();
+    std::vector<int> login_results;
+    login_results.reserve(validMaterials.size());
+    for (const auto& material : validMaterials) {
+        login_results.push_back(LoginTip::getInstance().isFilamentUserMaterialValid(material.second.userMaterial));
+        if (lifetime_token.expired())
+            throw Slic3r::ConfigurationError("Auto-mapping target is no longer available");
+    }
+    if (validator && !validator())
+        throw Slic3r::ConfigurationError("Auto-mapping request is no longer current");
+
+    auto* preset_bundle = wxGetApp().preset_bundle;
+    auto* app_config = wxGetApp().app_config;
+    auto* plater = wxGetApp().plater();
+    if (preset_bundle == nullptr || app_config == nullptr || plater == nullptr || preset_bundle->filament_presets.empty())
+        throw Slic3r::ConfigurationError("Filament configuration is unavailable");
+
+    const DM::Device deviceData = DM::DataCenter::Ins().get_current_device_data();
+    const size_t old_count = preset_bundle->filament_presets.size();
+    const auto* colors = preset_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_colour");
+    if (colors == nullptr || colors->size() != old_count)
+        throw Slic3r::ConfigurationError("Invalid project filament colors");
+    const std::vector<std::string> old_colors = colors->values;
+    const std::vector<std::string> old_names = preset_bundle->filament_presets;
+    std::vector<std::string> final_names = old_names;
+    const std::string retained_name = final_names.back();
+    final_names.resize(validMaterials.size(), retained_name);
+    std::vector<std::string> final_colors = old_colors;
+    const std::string new_color = validMaterials.size() > old_count
+        ? Slic3r::GUI::Plater::get_next_color_for_filament().GetAsString(wxC2S_HTML_SYNTAX).ToStdString()
+        : std::string();
+    final_colors.resize(validMaterials.size(), new_color);
+    std::vector<FilamentSyncLabels> sync_labels(validMaterials.size());
+    std::vector<bool> sync_slots(validMaterials.size(), false);
+
+    {
+        // Profile visibility participates in name resolution, but is persisted only
+        // after the complete selection has been accepted by the backend.
+        Slic3r::PresetBundle staged(*preset_bundle);
+        if (profile_available && !section_new.empty()) {
+            Slic3r::AppConfig enabled;
+            enabled.set_section(Slic3r::AppConfig::SECTION_FILAMENTS, section_new);
+            for (auto& preset : staged.filaments)
+                preset.set_visible_from_appconfig(enabled);
+        }
+        for (size_t i = 0; i < validMaterials.size(); ++i) {
+            const int login_result = login_results[i];
+            if (login_result == wxID_YES)
+                continue;
+            const auto& material = validMaterials[i];
+            auto labels = FilamentSyncLabels::automatic(deviceData, material.first, material.second.material_id, isCfsMini);
+
+            std::string requested_name = material.second.name;
+            if (login_result != 0 && login_result != 1) {
+                requested_name.clear();
+                labels = {};
+            }
+            if (!requested_name.empty()) {
+                const std::string resolved = resolve_device_filament_preset(staged, final_names[i], requested_name);
+                if (resolved.empty())
+                    throw Slic3r::ConfigurationError("Filament preset not found: " + requested_name);
+                final_names[i] = resolved;
+            }
+            final_colors[i] = material.second.color;
+            sync_labels[i] = labels;
+            sync_slots[i] = true;
+        }
+    }
+
+    const bool selection_changed = preset_bundle->apply_filament_selections(final_names, final_colors);
+    const bool colors_changed = old_colors != final_colors;
+    const bool count_changed = old_count != final_names.size();
+    // No option pointers or preset references from preparation cross this commit.
+    const std::vector<std::string> committed_colors =
+        preset_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_colour")->values;
     const bool profile_changed = profile_available && SetFilamentProfile(section_new);
 
-    if (m_vt_filament.size() != validMaterials.size()) {
-        const bool need_more_filaments = m_vt_filament.size() < validMaterials.size();
-
-        size_t filament_count = validMaterials.size();
-        if (Slic3r::GUI::wxGetApp().preset_bundle->is_the_only_edited_filament(filament_count) || (filament_count == 1)) {
-            Slic3r::GUI::wxGetApp().get_tab(Slic3r::Preset::TYPE_FILAMENT)->select_preset(Slic3r::GUI::wxGetApp().preset_bundle->filament_presets[0], false, "", true);
+    if (count_changed || m_vt_filament.size() != final_names.size()) {
+        plater->on_filaments_change(final_names.size(), -1, false);
+        wxGetApp().get_tab(Slic3r::Preset::TYPE_PRINT)->update();
+    }
+    if (old_names != preset_bundle->filament_presets) {
+        // The old editor slot may now contain another material. Refresh without
+        // on_presets_changed(), which would write the editor back into that slot.
+        plater->sidebar().finish_param_edit();
+        if (auto* tab = wxGetApp().get_tab(Slic3r::Preset::TYPE_FILAMENT)) {
+            tab->update_filament_nozzle_variant_switch(true);
+            tab->reload_config();
+            tab->update_preset_choice();
+            tab->update_changed_ui();
         }
-
-        if (need_more_filaments) {
-            wxColour    new_col   = Slic3r::GUI::Plater::get_next_color_for_filament();
-            std::string new_color = new_col.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
-            Slic3r::GUI::wxGetApp().preset_bundle->set_num_filaments(filament_count, new_color);
-        } else {
-            Slic3r::GUI::wxGetApp().preset_bundle->set_num_filaments(filament_count);
-        }
-        
-        Slic3r::GUI::wxGetApp().plater()->on_filaments_change(filament_count);
-        Slic3r::GUI::wxGetApp().get_tab(Slic3r::Preset::TYPE_PRINT)->update();
     }
 
-    assert(m_vt_filament.size() == validMaterials.size());
-    if (m_vt_filament.size() != validMaterials.size())
-        return;
-
-    auto* preset_bundle = Slic3r::GUI::wxGetApp().preset_bundle;
-    auto* app_config    = Slic3r::GUI::wxGetApp().app_config;
-    auto* plater        = Slic3r::GUI::wxGetApp().plater();
-    if (preset_bundle == nullptr || app_config == nullptr || plater == nullptr)
-        return;
-
-    auto* color_option = preset_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_colour");
-    if (color_option == nullptr)
-        return;
-
-    std::vector<std::string> final_colors = color_option->values;
-    final_colors.resize(validMaterials.size(), "#000000");
-    bool colors_changed = false;
-    bool presets_changed = false;
-
-    LoginTip::getInstance().resetHasSkipToLogin();
-    for (size_t i = 0; i < validMaterials.size(); ++i) {
-        auto& item = m_vt_filament[i];
-        int   filamentUserMaterialRet = 0; // 1:不是用户预设, 0:是用户预设，且用户账号正常, wxID_YES:点击了登录
-        filamentUserMaterialRet       = LoginTip::getInstance().isFilamentUserMaterialValid(validMaterials[i].second.userMaterial);
-        if (filamentUserMaterialRet == (int) wxID_YES) { //  点击了登录
+    for (size_t i = 0; i < validMaterials.size() && i < m_vt_filament.size(); ++i) {
+        if (!sync_slots[i])
             continue;
-        }
-
-        std::string new_filament_color = validMaterials[i].second.color;
-        std::string new_filament_name  = validMaterials[i].second.name;
-
-        char     index_char          = 'A' + (validMaterials[i].second.material_id % 4); // Calculate the letter part (A, B, C, D)
-        wxString material_sync_label = is_f030_rack_mode(deviceData)
-            ? wxString("EXT")
-            : wxString::Format("%d%c", validMaterials[i].first, index_char);
-
-        if (isCfsMini && validMaterials[i].first == 5) 
-        {
-            material_sync_label = "CFS";
-        }
-
-        if (filamentUserMaterialRet != 0 && filamentUserMaterialRet != 1 && filamentUserMaterialRet != (int) wxID_YES) {
-            new_filament_name = "";
-            material_sync_label = "";
-        } else if (filamentUserMaterialRet == 0) {
-            new_filament_name = from_u8(validMaterials[i].second.name).ToStdString();
-        }
-
-        if (final_colors[i] != new_filament_color) {
-            final_colors[i] = new_filament_color;
-            colors_changed = true;
-            if (i < preset_bundle->ams_multi_color_filment.size())
-                preset_bundle->ams_multi_color_filment[i].clear();
-        }
-
-        const std::string preset_name = item->set_filament_selection(from_u8(new_filament_name), false);
-        if (!preset_name.empty() && preset_bundle->filament_presets[i] != preset_name) {
-            preset_bundle->set_filament_preset(i, preset_name);
-            presets_changed = true;
-        }
-
-        item->update_box_sync_state(true, material_sync_label);
-        item->update_box_sync_color(new_filament_color);
-        item->resetCFS(false);
-        if (material_sync_label.empty()) {
-            item->resetCFS(true);
-        }
+        auto* item = m_vt_filament[i];
+        item->apply_box_sync_labels(true, sync_labels[i]);
+        item->update_box_sync_color(validMaterials[i].second.color);
+        item->resetCFS(sync_labels[i].display.empty());
     }
 
-    if (colors_changed)
-        color_option->values = std::move(final_colors);
-
-    const bool selection_changed = colors_changed || presets_changed;
     if (selection_changed) {
         const bool recalc_flush = app_config->get("auto_calculate") == "true" ||
                                   app_config->get("auto_calculate_when_filament_change") == "true";
         if (recalc_flush) {
-            // Recalculate all affected rows/columns in memory. Persistence and
-            // background slicing are triggered once after the entire batch.
             for (size_t i = 0; i < validMaterials.size(); ++i)
                 plater->sidebar().auto_calc_flushing_volumes(static_cast<int>(i), false);
         }
-
         plater->update_project_dirty_from_presets();
         preset_bundle->export_selections(*app_config);
         plater->reset_scene_filament_source_snapshot();
         plater->on_config_change(preset_bundle->full_config());
         plater->sidebar().update_dynamic_filament_list();
         Slic3r::put_other_changes();
-
         for (PartPlate* plate : plater->get_partplate_list().get_plate_list())
             plate->update_slice_result_valid_state(false);
-
         if (colors_changed) {
-            preset_bundle->mixed_filaments.refresh_display_colors(color_option->values);
+            preset_bundle->mixed_filaments.set_outer_wall_thickness(double_wall_outer_thickness());
+            preset_bundle->mixed_filaments.refresh_display_colors(committed_colors);
             plater->sidebar().update_mixed_filament_panel(true);
             if (auto* canvas = plater->get_view3D_canvas3D())
                 canvas->reload_scene(false);
         }
     }
-
-    // Refresh controls without writing config or scheduling slicing per item.
-    if (profile_changed || selection_changed) {
-        for (auto& item : m_vt_filament)
+    if (profile_changed || selection_changed)
+        for (auto* item : m_vt_filament)
             item->update(false);
-    }
-
     m_sizer->Layout();
-
-    for (auto& item : m_vt_filament) {
+    for (auto* item : m_vt_filament)
         item->Refresh();
-    }
 }
 
-void FilamentPanel::on_sync_one_filament(int filament_index, const std::string& new_filament_color, const std::string& new_filament_name, const wxString& sync_label)
+void FilamentPanel::on_sync_one_filament(int filament_index, const std::string& new_filament_color, const std::string& new_filament_name, const FilamentSyncLabels& labels)
 {
 	if(filament_index < 0 || filament_index >= m_vt_filament.size())
 		return;
@@ -3759,12 +5630,9 @@ void FilamentPanel::on_sync_one_filament(int filament_index, const std::string& 
     auto& item = m_vt_filament[filament_index];
     item->update_bk_color(new_filament_color);
     item->set_filament_selection(new_filament_name);
-	item->update_box_sync_state(true, sync_label);
-	item->update_box_sync_color(new_filament_color);
-    item->resetCFS(false);
-    if (sync_label.empty()) {
-        item->resetCFS(true);
-    }
+    item->apply_box_sync_labels(true, labels);
+    item->update_box_sync_color(new_filament_color);
+    item->resetCFS(labels.display.empty());
 
 	item->Refresh();
 }
@@ -3802,16 +5670,19 @@ void FilamentPanel::on_re_sync_all_filaments(const std::string& selected_device_
             Slic3r::GUI::wxGetApp().get_tab(Slic3r::Preset::TYPE_FILAMENT)->select_preset(Slic3r::GUI::wxGetApp().preset_bundle->filament_presets[0], false, "", true);
         }
 
-		if(need_more_filaments)
-		{
+        bool resized = false;
+        if (need_more_filaments) {
             wxColour    new_col   = Slic3r::GUI::Plater::get_next_color_for_filament();
             std::string new_color = new_col.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
-            Slic3r::GUI::wxGetApp().preset_bundle->set_num_filaments(filament_count, new_color);
+            resized = Slic3r::GUI::wxGetApp().preset_bundle->set_num_filaments(
+                filament_count, new_color);
+        } else {
+            resized = Slic3r::GUI::wxGetApp().preset_bundle->set_num_filaments(
+                filament_count);
         }
-		else
-		{
-			Slic3r::GUI::wxGetApp().preset_bundle->set_num_filaments(filament_count);
-		}
+        if (!resized)
+            return;
+
         wxGetApp().preset_bundle->update_filament_presets = false;
         Slic3r::GUI::wxGetApp().plater()->on_filaments_change(filament_count);
         wxGetApp().preset_bundle->update_filament_presets = true;
@@ -3902,7 +5773,6 @@ void FilamentPanel::del_filament(int index/*=-1*/)
 		auto& item = m_vt_filament[m_vt_filament.size() - 1];
 		m_sizer->Detach(item);
 		item->Destroy();
-		this->Layout();
 
 		m_vt_filament.erase(m_vt_filament.end() - 1);
 
@@ -3916,7 +5786,6 @@ void FilamentPanel::del_filament(int index/*=-1*/)
 		{
             m_sizer->Detach(*item);
             (*item)->Destroy();
-            this->Layout();
 
             m_vt_filament.erase(item);
 
@@ -3925,8 +5794,11 @@ void FilamentPanel::del_filament(int index/*=-1*/)
 		}
 	}
 
-    update_scroll_height();
-	this->GetParent()->Layout();
+    // As for add_filament(), leave batched layout to update().
+    if (!IsFrozen()) {
+        update_scroll_height();
+        GetParent()->Layout();
+    }
 }
 
 void FilamentPanel::to_small(bool bSmall /*= true*/)
@@ -3937,7 +5809,7 @@ void FilamentPanel::to_small(bool bSmall /*= true*/)
 	}
 }
 
-void FilamentPanel::update(int index /*=-1*/)
+void FilamentPanel::update(int index /*=-1*/, bool persist_changes /*=true*/)
 {
 	refresh_filament_grouping_visibility();
 	const auto* map = wxGetApp().preset_bundle->project_config.option<Slic3r::ConfigOptionInts>("filament_map", false);
@@ -3948,15 +5820,16 @@ void FilamentPanel::update(int index /*=-1*/)
 	if (-1 == index)
 	{
         for (auto& item : m_vt_filament) {
-            item->update();
+            item->update(persist_changes);
         }
-        if (wxGetApp().preset_bundle->update_filament_presets) {
+        if (persist_changes && wxGetApp().preset_bundle->update_filament_presets &&
+            !Slic3r::has_nozzle_type_parameters(wxGetApp().preset_bundle->printers.get_edited_preset().config)) {
             wxGetApp().preset_bundle->filament_presets.resize(m_vt_filament.size());
             for (size_t i = 0; i < m_vt_filament.size(); ++i) {
                 wxString name = m_vt_filament[i]->preset_name();
                 if (name.empty())
                     continue;
-                wxGetApp().preset_bundle->filament_presets[i] = name.ToStdString();
+                wxGetApp().preset_bundle->set_filament_preset(i, name.ToStdString());
             }
         }
 	}
@@ -3965,15 +5838,18 @@ void FilamentPanel::update(int index /*=-1*/)
         for (auto& item : m_vt_filament) {
 			if (item->index() == index)
 			{
-                item->update();
+                item->update(persist_changes);
 				break;
 			}
         }
 	}
+    update_scroll_height();
+    if (GetParent() != nullptr) GetParent()->Layout();
 }
 
 void FilamentPanel::sys_color_changed()
 {
+    m_filament_scrolled->RefreshScrollbar();
     for (auto& item : m_vt_filament) {
         item->sys_color_changed();
     }
@@ -4269,8 +6145,6 @@ void BoxColorPopPanel::OnSecondColumnItemClicked(wxCommandEvent& event)
 	std::string new_filament_color = item_color.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
 	std::string new_filament_name = item->get_filament_name();
     wxString syncLabel = item->get_material_index_info();
-    if (is_f030_rack_mode(m_device_data))
-        syncLabel = "EXT";
     if (filamentUserMaterialRet != 0 && filamentUserMaterialRet != 1 && filamentUserMaterialRet != (int)wxID_YES) {
         new_filament_name = "";
         syncLabel         = "";
@@ -4281,7 +6155,8 @@ void BoxColorPopPanel::OnSecondColumnItemClicked(wxCommandEvent& event)
 	FilamentPanel* filament_panel = dynamic_cast<FilamentPanel*>(Slic3r::GUI::wxGetApp().sidebar().filament_panel());
 	if(filament_panel)
 	{
-		filament_panel->on_sync_one_filament(m_filament_item_index, new_filament_color, new_filament_name, syncLabel);
+		filament_panel->on_sync_one_filament(m_filament_item_index, new_filament_color, new_filament_name,
+                                             FilamentSyncLabels::selected(m_device_data, syncLabel));
 	}
 }
 
@@ -4586,7 +6461,8 @@ MaterialContextMenu::MaterialContextMenu(wxWindow* parent, int index) : m_index(
             if (!mf.occupies_virtual_slot())
                 continue;
             const size_t slot = items.size() + virtual_ordinal++;
-            if (!mf.is_available(items.size()))
+            // Internal rows only serve another row's inner wall.
+            if (mf.internal || !mf.is_available(items.size()))
                 continue;
             const wxString label = !mf.gradient_component_ids.empty()
                 ? wxString::Format(_L("Mixed %u (F%u+...)"), (unsigned int)(i + 1), mf.component_a)
@@ -4635,18 +6511,18 @@ void MaterialContextMenu::OnDelete()
     Slic3r::GUI::wxGetApp().plater()->sidebar().delete_filament(m_index);
 }
 
-void MaterialContextMenu::OnDecomposeColor()
+static void decompose_filament_color_after_publication(int filament_index)
 {
     auto _filamentPanel = dynamic_cast<FilamentPanel*>(wxGetApp().mainframe->plater()->sidebar().filament_panel());
     if (!_filamentPanel)
         return;
 
     auto items = _filamentPanel->get_filament_items();
-    if (items.empty() || m_index < 0 || static_cast<size_t>(m_index) >= items.size())
+    if (items.empty() || filament_index < 0 || static_cast<size_t>(filament_index) >= items.size())
         return;
 
     // Resolve source target color and physical list from the live FilamentItem views.
-    FilamentItem* source_item = items[m_index];
+    FilamentItem* source_item = items[filament_index];
     if (!source_item)
         return;
 
@@ -4681,38 +6557,29 @@ void MaterialContextMenu::OnDecomposeColor()
         if (i < preset_bundle->filament_presets.size()) {
             const std::string& preset_name = preset_bundle->filament_presets[i];
             Slic3r::Preset* preset = preset_bundle->filaments.find_preset(preset_name);
-            if (preset) {
-                std::string display_type;
-                std::string raw = preset->config.get_filament_type(display_type);
-                if (!raw.empty())
-                    ftype = filament_type_for_color_decompose(preset);
-                // Creality presets (e.g. "Hyper PLA @Creality F031 0.4 nozzle",
-                // "Generic PLA @Creality CR-10 SE 0.4 nozzle") all carry
-                // filament_type="PLA" but should be distinguished in the
-                // color-decompose dropdown. When filament_type_for_color_decompose
-                // falls back to a generic base type (PLA / PETG / ABS / ...),
-                // extract the display type from the preset-name prefix instead.
-                if (ftype == raw && !raw.empty() && !preset_name.empty()) {
-                    const auto at = preset_name.find('@');
-                    std::string prefix = (at == std::string::npos) ? preset_name
-                                                                    : preset_name.substr(0, at);
-                    while (!prefix.empty() && std::isspace(static_cast<unsigned char>(prefix.back())))
-                        prefix.pop_back();
-                    if (!prefix.empty())
-                        ftype = prefix;
-                }
-            }
+            ftype = filament_type_for_color_decompose(preset);
         }
         filament_types.push_back(ftype);
         physical_config_indices.push_back(i);
     }
 
-    // Filament limit info for the in-dialog warning.
-    const size_t current_filament_count = items.size();
-    const size_t max_filament_count = static_cast<size_t>(_filamentPanel->get_filament_items().size() + 32);
+    // Private inner-wall recipes retain runtime IDs but do not consume public
+    // painting slots. The dialog counts physical slots plus its new public row;
+    // the commit also validates the complete N+M+T runtime namespace.
+    const size_t current_filament_count = preset_bundle->filament_presets.size();
+    const Slic3r::TextureMappingLayout runtime_layout = Slic3r::checked_texture_mapping_layout(
+        Slic3r::texture_mapping_id_context(
+            preset_bundle->filament_presets.size(), preset_bundle->mixed_filaments),
+        preset_bundle->texture_mapping.zone_count());
+    const size_t structured_count = preset_bundle->filament_presets.size() +
+        preset_bundle->mixed_filaments.public_virtual_span();
+    const size_t available = runtime_layout.executable() && runtime_layout.total_runtime_channels ?
+        std::min(kMaxPaintFilamentId - structured_count,
+                 kMaxTextureMappingRuntimeChannels - *runtime_layout.total_runtime_channels) : 0;
+    const size_t max_filament_count = current_filament_count + available;
 
     ColorDecomposeDialog dlg(wxGetApp().mainframe,
-                             m_index,
+                             filament_index,
                              target_color,
                              physical_colors,
                              filament_names,
@@ -4725,6 +6592,7 @@ void MaterialContextMenu::OnDecomposeColor()
         return;
 
     ColorDecomposeResult result = dlg.get_result();
+    const std::string required_type = decompose_material_type(result.mode);
     // 注意：CMYW/RYBW 单色 (components.size() == 1) 也要往下走——
     // 可能需要新增该 base color 的物理耗材槽位（参照多色“缺耗材”流程）。
     // Step 2 的 final_components.size() < 2 检查会拦截 mixed filament 创建。
@@ -4733,90 +6601,117 @@ void MaterialContextMenu::OnDecomposeColor()
     // official base-color components need a brand-new physical slot.
     MixedFilamentResult                          mixed_result;
     std::vector<DecomposeMissingComponent>       missing;
-    if (!prepare_decompose_mixed_result(result,
-                                        static_cast<size_t>(m_index),
-                                        static_cast<size_t>(m_index),
-                                        physical_colors,
-                                        filament_types,
-                                        physical_config_indices,
-                                        mixed_result,
-                                        missing))
+    const bool double_wall_mode = result.mode == DecomposeMode::DoubleWallCMYW ||
+                                  result.mode == DecomposeMode::DoubleWallRYBW ||
+                                  result.mode == DecomposeMode::DoubleWallTranslucentCMYW;
+    if (double_wall_mode) {
+        std::set<std::string> known_missing;
+        auto collect_missing = [&](const std::vector<DecomposeComponent>& components) {
+            for (const DecomposeComponent& component : components) {
+                const DecomposeOfficialComponent official = lookup_decompose_official_component(
+                    required_type, result.mode, component.base_color, component.colour);
+                if (find_existing_decompose_component(official, physical_colors, filament_types,
+                                                      physical_config_indices, size_t(-1),
+                                                      required_type) > 0 ||
+                    !known_missing.insert(official.color_hex).second)
+                    continue;
+                DecomposeMissingComponent item;
+                item.official_component = official;
+                item.display_name = decompose_base_color_display(component.base_color) +
+                    wxString(" ") + wxString::FromUTF8(required_type);
+                missing.push_back(std::move(item));
+            }
+        };
+        collect_missing(result.components);
+        collect_missing(result.inner_wall_components);
+    } else if (!prepare_decompose_mixed_result(result,
+                                               static_cast<size_t>(filament_index),
+                                               static_cast<size_t>(filament_index),
+                                               physical_colors,
+                                               filament_types,
+                                               physical_config_indices,
+                                               mixed_result,
+                                               missing)) {
         return;
+    }
 
     // Ask user to confirm creating any missing physical filaments.
     if (!confirm_create_decompose_missing_components(wxGetApp().mainframe, missing))
         return;
 
-    // Capture the source physical identity so we can locate it after we add
-    // new physicals (which shifts the index).
-    const std::string source_preset_name = (static_cast<size_t>(m_index) < preset_bundle->filament_presets.size())
-                                            ? preset_bundle->filament_presets[m_index]
-                                            : std::string();
-    const std::string source_color_hex   = decompose_normalize_color_hex(target_color.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
-
-    // Step 1: create any missing base-color physicals. For MaterialList mode
-    // this list is always empty, so the loop is a no-op.
+    // Match the exact material family before creating physical slots. In
+    // particular, Hyper PLA and Hyper PLA-Translucent are not interchangeable.
+    std::string standard_preset;
     if (!missing.empty()) {
-        // Preserve the existing standard-mode material requirement. Check against
-        // the current printer rather than relying on cached compatibility flags.
+        const std::string source_preset_name =
+            static_cast<size_t>(filament_index) < preset_bundle->filament_presets.size() ?
+            preset_bundle->filament_presets[filament_index] : std::string();
         const auto active_printer = preset_bundle->printers.get_edited_preset_with_vendor_profile();
-        const auto usable_preset = [&](const Slic3r::Preset& preset) {
-            return preset.is_visible && is_compatible_with_printer(
-                preset_bundle->filaments.get_preset_with_vendor_profile(preset), active_printer);
+        const auto usable_preset = [&](Slic3r::Preset* preset) {
+            return preset != nullptr && filament_type_for_color_decompose(preset) == required_type &&
+                   preset->is_visible && is_compatible_with_printer(
+                       preset_bundle->filaments.get_preset_with_vendor_profile(*preset), active_printer);
         };
-        const auto* source_preset = preset_bundle->filaments.find_preset(source_preset_name, false);
-        std::string hyper_pla_preset;
-        if (static_cast<size_t>(m_index) < filament_types.size() && filament_types[m_index] == kDecomposeHyperPlaType &&
-            source_preset != nullptr && usable_preset(*source_preset)) {
-            hyper_pla_preset = source_preset_name;
-        } else {
-            for (const auto& preset : preset_bundle->filaments.get_presets()) {
-                if (preset.name.rfind(kDecomposeHyperPlaType, 0) == 0 && usable_preset(preset)) {
-                    hyper_pla_preset = preset.name;
+        auto* source_preset = preset_bundle->filaments.find_preset(source_preset_name, false);
+        if (usable_preset(source_preset))
+            standard_preset = source_preset_name;
+        if (standard_preset.empty()) {
+            // Prefer the current project's matching printer settings.
+            for (const std::string& name : preset_bundle->filament_presets) {
+                if (usable_preset(preset_bundle->filaments.find_preset(name, false))) {
+                    standard_preset = name;
                     break;
                 }
             }
         }
-
-        if (hyper_pla_preset.empty()) {
-            BOOST_LOG_TRIVIAL(error) << "[ColorDecompose] No compatible Hyper PLA preset for the current printer";
-            show_error(wxGetApp().mainframe, _L("No compatible Hyper PLA preset is available for the current printer."));
-            return;
-        }
-
-        std::vector<wxColour> new_colors;
-        new_colors.reserve(missing.size());
-        for (const auto& m : missing) {
-            wxColour col(m.official_component.color_hex);
-            if (!col.IsOk()) {
-                // Fallback: derive a display colour from the base color name.
-                switch (m.official_component.base_color) {
-                case DecomposeBaseColor::Cyan:    col = wxColour(0, 255, 255); break;
-                case DecomposeBaseColor::Magenta: col = wxColour(255, 0, 255); break;
-                case DecomposeBaseColor::Yellow:  col = wxColour(255, 255, 0); break;
-                case DecomposeBaseColor::White:   col = wxColour(255, 255, 255); break;
-                case DecomposeBaseColor::Red:     col = wxColour(255, 0, 0); break;
-                case DecomposeBaseColor::Green:   col = wxColour(0, 255, 0); break;
-                case DecomposeBaseColor::Blue:    col = wxColour(0, 0, 255); break;
-                default:                          col = wxColour(204, 204, 204); break;
+        if (standard_preset.empty()) {
+            for (const auto& preset : preset_bundle->filaments.get_presets()) {
+                if (usable_preset(preset_bundle->filaments.find_preset(preset.name, false))) {
+                    standard_preset = preset.name;
+                    break;
                 }
             }
-            new_colors.push_back(col);
         }
-        const int target_count = static_cast<int>(preset_bundle->filament_presets.size() + new_colors.size());
-        const std::vector<std::string> new_preset_names(new_colors.size(), hyper_pla_preset);
-        wxGetApp().plater()->sidebar().add_filaments_batch(target_count, new_colors, new_preset_names);
+        if (standard_preset.empty()) {
+            BOOST_LOG_TRIVIAL(error) << "[ColorDecompose] No compatible " << required_type
+                                     << " preset for the current printer";
+            show_error(wxGetApp().mainframe, required_type == kDecomposeHyperPlaTranslucentType
+                ? _L("No compatible Hyper PLA-Translucent preset is available for the current printer.")
+                : _L("No compatible Hyper PLA preset is available for the current printer."));
+            return;
+        }
     }
 
-    // Step 2: compute final component_a / component_b / mix_b_percent.
-    // For MaterialList mode the components are 1-based indices into the
-    // original physical list. For CMYW/RYBW, missing components become the
-    // newly-appended physicals (last N slots), while existing ones keep their
-    // original index because the new slots were added at the tail.
-    auto& mgr = preset_bundle->mixed_filaments;
-    const size_t num_physical_before = items.size();
-    const size_t num_physical_now    = preset_bundle->filament_presets.size();
-    const size_t num_new_physicals   = num_physical_now - num_physical_before;
+    // Build prospective physical components without mutating the project. The
+    // shared append transaction preflights their target N together with the new
+    // FullSpectrum slot and every existing Texture slot before publishing any
+    // part of the change.
+    std::vector<wxColour> new_physical_colors;
+    new_physical_colors.reserve(missing.size());
+    for (const DecomposeMissingComponent &component : missing) {
+        wxColour color(component.official_component.color_hex);
+        if (!color.IsOk()) {
+            switch (component.official_component.base_color) {
+            case DecomposeBaseColor::Cyan:    color = wxColour(0, 255, 255); break;
+            case DecomposeBaseColor::Magenta: color = wxColour(255, 0, 255); break;
+            case DecomposeBaseColor::Yellow:  color = wxColour(255, 255, 0); break;
+            case DecomposeBaseColor::White:   color = wxColour(255, 255, 255); break;
+            case DecomposeBaseColor::Red:     color = wxColour(255, 0, 0); break;
+            case DecomposeBaseColor::Green:   color = wxColour(0, 255, 0); break;
+            case DecomposeBaseColor::Blue:    color = wxColour(0, 0, 255); break;
+            default:                          color = wxColour(204, 204, 204); break;
+            }
+        }
+        new_physical_colors.push_back(color);
+    }
+    const std::vector<std::string> new_physical_preset_names(
+        new_physical_colors.size(), standard_preset);
+
+    // Step 2: compute the final 1-based physical component IDs. Missing
+    // components occupy the prospective physical tail; no project state has
+    // changed yet.
+    const size_t num_physical_before =
+        preset_bundle->filament_presets.size();
 
     // For each component slot: if it was a "missing" base color, point it at
     // the matching newly appended physical. Otherwise keep the existing
@@ -4831,8 +6726,10 @@ void MaterialContextMenu::OnDecomposeColor()
     for (size_t i = 0; i < mixed_result.components.size(); ++i) {
         const unsigned int comp_idx = mixed_result.components[i];
         if (comp_idx == 0) {
-            // Missing physical -> newly appended at the end.
-            unsigned int new_idx = static_cast<unsigned int>(num_physical_now - num_new_physicals + missing_pos + 1);
+            if (missing_pos >= new_physical_colors.size())
+                return;
+            const unsigned int new_idx = static_cast<unsigned int>(
+                num_physical_before + missing_pos + 1);
             final_components.push_back(new_idx);
             ++missing_pos;
         } else {
@@ -4841,183 +6738,173 @@ void MaterialContextMenu::OnDecomposeColor()
         final_ratios.push_back(mixed_result.ratios[i]);
     }
 
-    if (final_components.size() < 2 || final_ratios.size() != final_components.size())
-        return;
+    if (double_wall_mode) {
+        // Resolve both walls against the prospective physical palette. The
+        // shared transaction creates physical slots, the private helper and its
+        // public owner together, preserving all existing M/T references.
+        const size_t target_num_physical = num_physical_before + new_physical_colors.size();
+        std::vector<std::string> prospective_colors;
+        prospective_colors.reserve(target_num_physical);
+        const auto* color_option =
+            preset_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_colour");
+        for (size_t i = 0; i < num_physical_before; ++i)
+            prospective_colors.push_back(color_option != nullptr && i < color_option->values.size()
+                ? color_option->values[i] : "#CCCCCC");
+        for (const wxColour& color : new_physical_colors)
+            prospective_colors.push_back(color.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
 
-    // The MixedFilament API only natively supports 2-color mixes. For 3-color
-    // decompositions we still register the 2 most-weighted components and let
-    // the third be encoded via gradient_component_ids. For the most common
-    // 2-color case this is the natural path.
-    unsigned int comp_a = final_components[0];
-    unsigned int comp_b = final_components[1];
-    int          mix_b  = final_ratios[1];
-    if (final_components.size() >= 3) {
-        // Use first + the heaviest of the remaining as the two-color base, and
-        // append the rest via gradient_component_ids.
-        comp_a = final_components[0];
-        // Pick the largest non-zero ratio as comp_b.
-        size_t b_idx = 1;
-        int    b_w   = final_ratios[1];
-        for (size_t k = 2; k < final_ratios.size(); ++k) {
-            if (final_ratios[k] > b_w) {
-                b_w   = final_ratios[k];
-                b_idx = k;
-            }
-        }
-        comp_b = final_components[b_idx];
-        mix_b  = b_w;
-    }
-
-    // Build a current physical-colour list from the preset bundle for the
-    // add_custom_filament call (it needs the per-slot colours).
-    std::vector<std::string> current_physical_colours;
-    current_physical_colours.reserve(num_physical_now);
-    Slic3r::ConfigOptionStrings* colour_opt = preset_bundle->project_config.option<Slic3r::ConfigOptionStrings>("filament_colour");
-    for (size_t i = 0; i < num_physical_now; ++i) {
-        if (colour_opt && i < colour_opt->values.size() && !colour_opt->values[i].empty())
-            current_physical_colours.push_back(colour_opt->values[i]);
-        else
-            current_physical_colours.push_back("#CCCCCC");
-    }
-
-    // Record the current mixed-filament count so we can locate the newly added row.
-    const size_t mixed_count_before = mgr.mixed_filaments().size();
-
-    mgr.add_custom_filament(comp_a, comp_b, mix_b, current_physical_colours);
-
-    if (mgr.mixed_filaments().size() <= mixed_count_before)
-        return;
-
-    // Find the just-added mixed filament by its position at the end of the list.
-    uint64_t new_stable_id = 0;
-    for (size_t i = mixed_count_before; i < mgr.mixed_filaments().size(); ++i) {
-        if (mgr.mixed_filaments()[i].stable_id != 0) {
-            new_stable_id = mgr.mixed_filaments()[i].stable_id;
-            break;
-        }
-    }
-    if (new_stable_id == 0) {
-        // Fall back: pick the last enabled, non-deleted mixed row.
-        for (auto it = mgr.mixed_filaments().rbegin(); it != mgr.mixed_filaments().rend(); ++it) {
-            if (!it->deleted && it->enabled) {
-                new_stable_id = it->stable_id;
-                break;
-            }
-        }
-    }
-    if (new_stable_id == 0)
-        return;
-
-    // If the result had more than 2 components, attach the additional ones via
-    // the gradient_component_ids / gradient_component_weights so the slicer
-    // can still emit a 3+ colour mixed tool. This is only meaningful for 3+.
-    if (final_components.size() >= 3) {
-        for (auto& mf : mgr.mixed_filaments()) {
-            if (mf.stable_id != new_stable_id)
-                continue;
-            // Use '|'-separated format to support multi-digit filament IDs (>9).
-            // ',' is reserved as the field separator in serialized rows, and ';'
-            // is the row separator, so neither can appear inside the ids payload.
-            // Old compact format (single-char '1'-'9', no separator) is still
-            // supported by decoders for backward compatibility.
-            std::string ids;
-            std::string weights;
-            for (size_t i = 0; i < final_components.size(); ++i) {
-                if (i > 0) {
-                    ids.push_back('|');
-                    weights.push_back('/');
-                }
-                ids.append(std::to_string(final_components[i]));
-                weights.append(std::to_string(final_ratios[i]));
-            }
-            mf.gradient_component_ids      = ids;
-            mf.gradient_component_weights  = weights;
-            // 3-color decomposition uses gradient_component_ids/weights, not gradient_enabled.
-            // gradient_enabled is for 2-color gradient mode (curve editor), which is irrelevant here.
-            mf.gradient_enabled            = false;
-            // distribution_mode must be LayerCycle (not default Simple) for the slicer
-            // to parse gradient_component_ids/weights. See ToolOrdering.cpp L55.
-            mf.distribution_mode           = int(Slic3r::MixedFilament::LayerCycle);
-            break;
-        }
-    }
-
-    // Step 3: source physical filament is intentionally kept in the project.
-    // Previously merge_physical_to_mixed() would absorb the source into the
-    // new mixed filament (deleting the source slot and remapping every object
-    // reference). Per user request the source physical filament must be
-    // preserved after decomposition so the user can compare, switch back, or
-    // remove it manually. The new mixed filament is added to the list, but
-    // the source physical is NOT deleted here.
-    //
-    // Note: the source_physical_idx calculation is retained for any future
-    // "redirect only" path that keeps the source while still remapping model
-    // references, but currently we simply skip the destructive merge.
-    size_t source_physical_idx = static_cast<size_t>(m_index);
-    if (num_new_physicals > 0) {
-        // Source physical slot shifted right by num_new_physicals if it
-        // appeared before the inserted range. The new physicals were appended
-        // at the tail, so anything with index >= num_physical_before is
-        // unchanged. For MaterialList mode this branch is never taken.
-        if (static_cast<size_t>(m_index) < num_physical_before) {
-            // Try to identify the original slot by preset name. This is more
-            // robust than relying on the index because add_filaments_batch may
-            // also have renamed slots in edge cases.
-            for (size_t i = 0; i < preset_bundle->filament_presets.size(); ++i) {
-                if (preset_bundle->filament_presets[i] == source_preset_name) {
-                    // Also verify the color matches to be safe.
-                    std::string cur_hex;
-                    if (colour_opt && i < colour_opt->values.size())
-                        cur_hex = decompose_normalize_color_hex(colour_opt->values[i]);
-                    if (cur_hex == source_color_hex) {
-                        source_physical_idx = i;
-                        break;
+        auto resolve_recipe = [&](const std::vector<DecomposeComponent>& components,
+                                  MixedFilamentResult& recipe) {
+            for (const DecomposeComponent& component : components) {
+                const DecomposeOfficialComponent official = lookup_decompose_official_component(
+                    required_type, result.mode, component.base_color, component.colour);
+                unsigned int resolved = 0;
+                for (size_t i = 0; i < prospective_colors.size(); ++i) {
+                    if (decompose_normalize_color_hex(prospective_colors[i]) != official.color_hex)
+                        continue;
+                    if (i < num_physical_before) {
+                        auto* preset = preset_bundle->filaments.find_preset(preset_bundle->filament_presets[i], false);
+                        if (filament_type_for_color_decompose(preset) != required_type)
+                            continue;
                     }
+                    resolved = static_cast<unsigned int>(i + 1);
+                    break;
+                }
+                if (resolved == 0)
+                    return false;
+                const auto existing = std::find(recipe.components.begin(), recipe.components.end(), resolved);
+                if (existing == recipe.components.end()) {
+                    recipe.components.push_back(resolved);
+                    recipe.ratios.push_back(component.ratio);
+                } else {
+                    recipe.ratios[size_t(existing - recipe.components.begin())] += component.ratio;
                 }
             }
+            return !recipe.components.empty();
+        };
+
+        MixedFilamentResult outer_recipe;
+        MixedFilamentResult inner_recipe;
+        if (!resolve_recipe(result.components, outer_recipe) ||
+            !resolve_recipe(result.inner_wall_components, inner_recipe))
+            return;
+
+        std::vector<MixedFilamentResult> recipes;
+        if (outer_recipe.components == inner_recipe.components && outer_recipe.ratios == inner_recipe.ratios) {
+            // An identical recipe on both walls is one public mixed filament.
+            if (inner_recipe.components.size() > 1)
+                recipes.push_back(std::move(inner_recipe));
         } else {
-            source_physical_idx = m_index + num_new_physicals;
+            unsigned int inner_id = inner_recipe.components.front();
+            if (inner_recipe.components.size() > 1) {
+                inner_recipe.internal = true;
+                inner_id = static_cast<unsigned int>(target_num_physical +
+                    preset_bundle->mixed_filaments.virtual_count() + 1);
+                recipes.push_back(std::move(inner_recipe));
+            }
+            outer_recipe.components = {outer_recipe.components.front()};
+            outer_recipe.ratios = {100};
+            outer_recipe.inner_wall_filaments = {inner_id};
+            recipes.push_back(std::move(outer_recipe));
         }
-    }
-    (void)source_physical_idx; // currently unused; kept for future redirect-only path
 
-    // The destructive merge that previously absorbed the source physical into
-    // the mixed filament is intentionally NOT performed. The source physical
-    // filament remains in the project so the user can decide what to do with
-    // it after the decomposition completes.
-    // (Previously: wxGetApp().plater()->sidebar().merge_physical_to_mixed(source_physical_idx, new_stable_id);)
-
-    // Decompose Color is now non-destructive: it only adds a new mixed
-    // filament entry. The source physical filament is preserved, no object
-    // references are remapped, and no slot is removed. We use Action snapshot
-    // type (not ProjectSeparator) to preserve undo/redo history.
-    if (auto* plater = wxGetApp().plater()) {
-        plater->take_snapshot(std::string("Decompose Color"),
-                              Slic3r::UndoRedo::SnapshotType::Action);
-    }
-
-    // Sync the newly added mixed filament to config BEFORE refreshing the panel.
-    // Without this, update_mixed_filament_panel(true) would clear the custom entry
-    // we just added (via mgr.clear_custom_entries()) and reload from the empty
-    // mixed_filament_definitions string, losing the new entry.
-    if (preset_bundle) {
-        // serialize_custom_entries() produces the JSON string that gets stored
-        // in mixed_filament_definitions; sync_mixed_filament_definitions_to_configs
-        // is a static function in Plater.cpp, so we replicate the essential logic
-        // here by writing to project_config directly.
-        const std::string serialized = mgr.serialize_custom_entries();
-        if (Slic3r::ConfigOptionString *opt = preset_bundle->project_config.option<Slic3r::ConfigOptionString>("mixed_filament_definitions"))
-            opt->value = serialized;
-        else
-            preset_bundle->project_config.set_key_value("mixed_filament_definitions", new Slic3r::ConfigOptionString(serialized));
+        const bool has_mixed_recipe = !recipes.empty();
+        const unsigned int single_id = has_mixed_recipe ? 0 : outer_recipe.components.front();
+        Plater* plater = wxGetApp().plater();
+        if (plater == nullptr)
+            return;
+        std::vector<unsigned int> appended_ids;
+        if ((has_mixed_recipe || !new_physical_colors.empty()) &&
+            !plater->sidebar().append_mixed_filament_results(
+                recipes, new_physical_colors, new_physical_preset_names, &appended_ids)) {
+            BOOST_LOG_TRIVIAL(warning) << "[DecomposeColor] Double-wall transaction was rejected.";
+            return;
+        }
+        if (has_mixed_recipe)
+            apply_double_wall_wall_loops();
+        // The public outer-wall recipe is last; any preceding row is its private helper.
+        if (result.replace_target_on_model)
+            plater->replace_filament_on_model(static_cast<unsigned int>(filament_index + 1),
+                has_mixed_recipe ? appended_ids.back() : single_id);
+        return;
     }
 
-    // Refresh the mixed filament panel so the newly created mixed filament
-    // becomes visible immediately. Without this, the panel stays collapsed
-    // (or stale) until the next UI refresh (e.g. deleting a filament), which
-    // causes the confusing symptom where the mixed filament "appears" only
-    // after a delete operation.
-    if (auto* plater = wxGetApp().plater()) {
-        plater->sidebar().update_mixed_filament_panel(true);
+    if (final_ratios.size() != final_components.size() ||
+        missing_pos != new_physical_colors.size())
+        return;
+    if (final_components.size() < 2) {
+        if (final_components.empty())
+            return;
+        Plater* plater = wxGetApp().plater();
+        if (plater == nullptr)
+            return;
+        if (!new_physical_colors.empty() && !plater->sidebar().append_mixed_filament_results(
+                {}, new_physical_colors, new_physical_preset_names))
+            return;
+        if (result.replace_target_on_model)
+            plater->replace_filament_on_model(static_cast<unsigned int>(filament_index + 1), final_components.front());
+        return;
     }
+
+    // Commit through the shared FullSpectrum transaction. It reserves the new
+    // M slot, shifts every Texture suffix ID by stable zone identity, and
+    // remaps model/painting/global-role references as one operation.
+    mixed_result.components = std::move(final_components);
+    mixed_result.ratios = std::move(final_ratios);
+    Plater *plater = wxGetApp().plater();
+    std::vector<unsigned int> appended_ids;
+    if (plater == nullptr ||
+        !plater->sidebar().append_mixed_filament_results(
+            {mixed_result}, new_physical_colors, new_physical_preset_names, &appended_ids)) {
+        BOOST_LOG_TRIVIAL(warning)
+            << "[DecomposeColor] FullSpectrum transaction was rejected.";
+        return;
+    }
+    if (result.replace_target_on_model)
+        plater->replace_filament_on_model(static_cast<unsigned int>(filament_index + 1), appended_ids.front());
+}
+
+void MaterialContextMenu::OnDecomposeColor()
+{
+    Plater* plater = wxGetApp().plater();
+    auto* bundle = wxGetApp().preset_bundle;
+    auto* panel = plater != nullptr
+        ? dynamic_cast<FilamentPanel*>(plater->sidebar().filament_panel()) : nullptr;
+    if (plater == nullptr || bundle == nullptr || panel == nullptr)
+        return;
+    const auto items = panel->get_filament_items();
+    if (m_index < 0 || size_t(m_index) >= items.size() || items[size_t(m_index)] == nullptr)
+        return;
+
+    wxGetApp().track_usage_event("click_color_decompose");
+    // The popup menu is destroyed as soon as its action returns. Retain only
+    // weak project/panel owners and the source-slot identity across publication.
+    const wxWeakRef<Plater> plater_lifetime(plater);
+    const wxWeakRef<FilamentPanel> panel_lifetime(panel);
+    const uint64_t project_id = plater->model().id().id;
+    const int filament_index = m_index;
+    const auto source_presets = bundle->filament_presets;
+    const wxColour source_color = items[size_t(m_index)]->color();
+    const auto open_when_ready = [plater_lifetime, panel_lifetime, project_id,
+                                  filament_index, source_presets, source_color] {
+        Plater* current = plater_lifetime.get();
+        auto* current_panel = panel_lifetime.get();
+        auto* current_bundle = wxGetApp().preset_bundle;
+        if (current == nullptr || current_panel == nullptr || wxGetApp().plater() != current ||
+            current->model().id().id != project_id ||
+            current->sidebar().filament_panel() != current_panel || current_bundle == nullptr ||
+            current_bundle->filament_presets != source_presets)
+            return;
+        const auto current_items = current_panel->get_filament_items();
+        if (size_t(filament_index) >= current_items.size() ||
+            current_items[size_t(filament_index)] == nullptr ||
+            current_items[size_t(filament_index)]->color() != source_color ||
+            !current->gpu_paint_legacy_annotation_consumer_admitted())
+            return;
+        decompose_filament_color_after_publication(filament_index);
+    };
+    // Decomposing may append physical colors or shift existing private inner
+    // slots. Acquire the exact boundary before asking the user for a recipe.
+    if (!plater->defer_gizmo_action(open_when_ready, true))
+        open_when_ready();
 }

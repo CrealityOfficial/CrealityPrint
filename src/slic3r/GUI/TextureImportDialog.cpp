@@ -1,4 +1,9 @@
 #include "TextureImportDialog.hpp"
+#include "Widgets/ControlAppearance.hpp"
+#include "Widgets/DialogScroll.hpp"
+#include "Widgets/CheckBox.hpp"
+#include "Widgets/DialogRaster.hpp"
+#include "Widgets/PopupListStyle.hpp"
 #include "I18N.hpp"
 #include "GUI_App.hpp"
 #include "MsgDialog.hpp"
@@ -7,7 +12,9 @@
 #include "Widgets/StateColor.hpp"
 #include "Widgets/StaticLine.hpp"
 #include "libslic3r/ColorDecomposeRecipe.hpp"
+#include "DoubleWallConfig.hpp"
 #include "libslic3r/Win10ModelRepair.hpp"
+#include "libslic3r/Utils.hpp"
 
 #include <wx/button.h>
 #include <wx/colour.h>
@@ -23,6 +30,7 @@
 #include <wx/valtext.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -32,6 +40,7 @@
 #include <set>
 #include <sstream>
 #include <utility>
+#include <tuple>
 
 #include <boost/log/trivial.hpp>
 
@@ -260,9 +269,10 @@ void GreenSlider::OnPaint(wxPaintEvent&)
     int ts = FromDIP(8);
     int pen_w = FromDIP(2);
 
-    wxColour greenClr = IsEnabled() ? wxColour(0, 174, 66)
+    const bool enabled = Slic3r::GUI::enabled_for_paint(*this);
+    wxColour greenClr = enabled ? wxColour(0, 174, 66)
                                     : dark_or(wxColour(180, 180, 180), wxColour(90, 90, 96));
-    wxColour grayClr  = IsEnabled() ? dark_or(wxColour(200, 200, 200), wxColour(90, 90, 96))
+    wxColour grayClr  = enabled ? dark_or(wxColour(200, 200, 200), wxColour(90, 90, 96))
                                     : dark_or(wxColour(220, 220, 220), wxColour(70, 70, 76));
 
     int tx = xFromValue();
@@ -352,14 +362,6 @@ static std::string texture_normalize_color_hex(std::string hex)
     return decompose_normalize_color_hex(std::move(hex));
 }
 
-static std::string texture_rgba_to_hex(const std::array<float, 4>& rgba)
-{
-    return wxString::Format("#%02X%02X%02X",
-        (unsigned char)std::clamp(rgba[0] * 255.f, 0.f, 255.f),
-        (unsigned char)std::clamp(rgba[1] * 255.f, 0.f, 255.f),
-        (unsigned char)std::clamp(rgba[2] * 255.f, 0.f, 255.f)).ToStdString();
-}
-
 static bool texture_entry_is_physical(TextureFilamentKind kind)
 {
     return kind == TextureFilamentKind::ExistingPhysical || kind == TextureFilamentKind::NewPhysical;
@@ -370,8 +372,119 @@ static bool texture_entry_is_mixed(TextureFilamentKind kind)
     return kind == TextureFilamentKind::ExistingMixed || kind == TextureFilamentKind::NewMixed;
 }
 
+// 双墙配方按外墙与内墙展示，不能只显示重复的顶层组件。
+static std::vector<int> texture_wall_layers(const TextureFilamentEntry& entry)
+{
+    const size_t inner_count = entry.inner_wall_dialog_indices.size();
+    // 双墙配方固定为 1 层内墙。
+    if (!texture_entry_is_mixed(entry.kind) || entry.mixed_components.empty() ||
+        inner_count != 1)
+        return {};
+    const unsigned int top = entry.mixed_components.front();
+    if (top == 0)
+        return {};
+    const bool single_component_outer = std::all_of(
+        entry.mixed_components.begin(), entry.mixed_components.end(),
+        [top](unsigned int id) { return id == top; });
+    std::vector<int> layers;
+    layers.reserve(inner_count + 1);
+    // 层叠展示的第一列是物理外墙；混色外墙则显示包裹行自身的预测色与编号。
+    layers.push_back(single_component_outer ? (int)top - 1 : entry.dialog_index);
+    for (size_t i = 0; i < inner_count; ++i)
+        layers.push_back(entry.inner_wall_dialog_indices[i]);
+    return layers;
+}
+
+static wxString texture_wall_layer_label(size_t layer)
+{
+    return layer == 0 ? _L("Outer wall") : _L("Inner wall") + wxString::Format(" %d", (int)layer);
+}
+
+static wxString texture_wall_layer_tooltip(const TextureFilamentEntry& entry,
+                                           const std::vector<TextureFilamentEntry>& entries,
+                                           const std::vector<int>& display_numbers)
+{
+    wxString text = filament_name_to_wx_string(entry.name);
+    const auto layers = texture_wall_layers(entry);
+    for (size_t layer = 0; layer < layers.size(); ++layer) {
+        const int idx = layers[layer];
+        if (idx < 0 || idx >= (int)entries.size())
+            continue;
+        const int number = idx < (int)display_numbers.size() && display_numbers[idx] > 0
+            ? display_numbers[idx] : idx + 1;
+        text += "\n" + texture_wall_layer_label(layer) + wxString::Format(" : %d  ", number) +
+                wxString::FromUTF8(entries[idx].color_hex.c_str());
+    }
+    return text;
+}
+
+static void draw_texture_wall_layers(wxDC& dc, wxWindow* window, const wxRect& rect,
+                                     const std::vector<int>& layers,
+                                     const std::vector<std::array<float, 4>>& colors,
+                                     const std::vector<int>& display_numbers,
+                                     const std::string& mapped_color_hex)
+{
+    wxFont font = window->GetFont();
+    font.SetPointSize(8);
+    dc.SetFont(font);
+    const int column_count = (int)layers.size() + 1;
+    const int column_width = rect.width / column_count;
+    const int sw = window->FromDIP(16);
+
+    const std::string normalized_mapped_hex = texture_normalize_color_hex(mapped_color_hex);
+    const wxColour mapped_color(normalized_mapped_hex);
+    if (mapped_color.IsOk()) {
+        const wxString mapped_hex = wxString::FromUTF8(normalized_mapped_hex.c_str());
+        dc.SetTextForeground(texture_import_text_colour());
+        const wxString label = ellipsize_text(dc, mapped_hex, column_width - window->FromDIP(2));
+        dc.DrawText(label, rect.x + (column_width - dc.GetTextExtent(label).x) / 2, rect.y);
+        const int x = rect.x + (column_width - sw) / 2;
+        const int y = rect.y + rect.height - sw;
+        dc.SetBrush(wxBrush(mapped_color));
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.DrawRoundedRectangle(x, y, sw, sw, window->FromDIP(2));
+        draw_filament_swatch_border(dc, mapped_color, x, y, sw, sw, window->FromDIP(2));
+    }
+    for (size_t layer = 0; layer < layers.size(); ++layer) {
+        const int idx = layers[layer];
+        if (idx < 0 || idx >= (int)colors.size())
+            continue;
+        const auto& c = colors[idx];
+        const wxColour color((unsigned char)(c[0] * 255.f), (unsigned char)(c[1] * 255.f),
+                             (unsigned char)(c[2] * 255.f));
+        const int left = rect.x + ((int)layer + 1) * column_width;
+        dc.SetTextForeground(texture_import_text_colour());
+        const wxString label = ellipsize_text(dc, texture_wall_layer_label(layer), column_width - window->FromDIP(2));
+        dc.DrawText(label, left + (column_width - dc.GetTextExtent(label).x) / 2, rect.y);
+        const int x = left + (column_width - sw) / 2;
+        const int y = rect.y + rect.height - sw;
+        dc.SetBrush(wxBrush(color));
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.DrawRoundedRectangle(x, y, sw, sw, window->FromDIP(2));
+        draw_filament_swatch_border(dc, color, x, y, sw, sw, window->FromDIP(2));
+        const int number = idx < (int)display_numbers.size() && display_numbers[idx] > 0
+            ? display_numbers[idx] : idx + 1;
+        const wxString num = wxString::Format("%d", number);
+        const wxSize text_size = dc.GetTextExtent(num);
+        dc.SetTextForeground(color.GetLuminance() < 0.6 ? *wxWHITE : texture_import_gray9000());
+        dc.DrawText(num, x + (sw - text_size.x) / 2, y + (sw - text_size.y) / 2);
+    }
+}
+
+static bool texture_entry_is_translucent_base(const TextureFilamentEntry& entry);
+
+static std::string texture_preset_family(const std::string& preset_name)
+{
+    std::string family = preset_name.substr(0, preset_name.find('@'));
+    while (!family.empty() && std::isspace(static_cast<unsigned char>(family.back())))
+        family.pop_back();
+    return family;
+}
+
 static bool texture_entry_is_pla_basic(const TextureFilamentEntry& entry)
 {
+    if (texture_entry_is_translucent_base(entry))
+        return false;
     return entry.type == DEFAULT_VIRTUAL_FILAMENT_SHORT_TYPE || entry.type == DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE ||
            entry.name.find(DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE) != std::string::npos ||
            entry.preset_name.find(DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE) != std::string::npos;
@@ -392,16 +505,52 @@ static bool texture_entry_official_basic(const TextureFilamentEntry& entry)
     return false;
 }
 
-static Slic3r::ColorDecomposeRecipeMode texture_recipe_mode(TextureAutoMixMode mode)
+// The translucent product family has its own physical presets and measured
+// colors. Never reuse an opaque Hyper PLA slot merely because its color matches.
+static bool texture_entry_is_translucent_base(const TextureFilamentEntry& entry)
 {
-    return mode == TextureAutoMixMode::CMYW ? Slic3r::ColorDecomposeRecipeMode::CMYW :
-                                             Slic3r::ColorDecomposeRecipeMode::RYBW;
+    if (!texture_entry_is_physical(entry.kind))
+        return false;
+    const auto* bundle = wxGetApp().preset_bundle;
+    if (entry.kind == TextureFilamentKind::ExistingPhysical && bundle != nullptr &&
+        entry.project_config_index < bundle->filament_presets.size())
+        return texture_preset_family(bundle->filament_presets[entry.project_config_index]) ==
+               kDecomposeHyperPlaTranslucentType;
+    return entry.type == kDecomposeHyperPlaTranslucentType ||
+           texture_preset_family(entry.preset_name) == kDecomposeHyperPlaTranslucentType ||
+           texture_preset_family(entry.name) == kDecomposeHyperPlaTranslucentType;
 }
 
-static bool starts_with_preset_name(const std::string& name, const char* prefix)
+static Slic3r::ColorDecomposeRecipeMode texture_recipe_mode(TextureAutoMixMode mode)
 {
-    const size_t prefix_len = std::strlen(prefix);
-    return name.size() >= prefix_len && name.compare(0, prefix_len, prefix) == 0;
+    if (mode == TextureAutoMixMode::TranslucentCMYW ||
+        mode == TextureAutoMixMode::DoubleWallTranslucentCMYW)
+        return Slic3r::ColorDecomposeRecipeMode::TranslucentCMYW;
+    return mode == TextureAutoMixMode::RYBW || mode == TextureAutoMixMode::DoubleWallRYBW
+        ? Slic3r::ColorDecomposeRecipeMode::RYBW
+        : Slic3r::ColorDecomposeRecipeMode::CMYW;
+}
+
+enum class TextureDoubleWallCombination {
+    PureOuterMixedInner,
+    PureOuterPureInner,
+    SameMixedBothWalls
+};
+
+static std::string texture_beer_lambert_composite(const std::string& outer_hex,
+                                                  const std::string& inner_hex,
+                                                  double transmittance)
+{
+    // Two-wall optical composition is shared with the mixed-filament display
+    // colour so the preview and the final swatch cannot drift apart.
+    return Slic3r::double_wall_composite_hex(outer_hex, inner_hex, transmittance);
+}
+
+static std::string texture_beer_lambert_inverse_inner(const std::string& target_hex,
+                                                      const std::string& outer_hex,
+                                                      double transmittance)
+{
+    return Slic3r::double_wall_inverse_inner_hex(target_hex, outer_hex, transmittance);
 }
 
 static std::string resolve_default_virtual_filament_preset_name()
@@ -418,21 +567,21 @@ static std::string resolve_default_virtual_filament_preset_name()
         .config.option<ConfigOptionStrings>("default_filament_profile");
     if (default_profiles) {
         for (const std::string& name : default_profiles->values) {
-            if (starts_with_preset_name(name, DEFAULT_VIRTUAL_FILAMENT_NAME) && valid_preset_name(name))
+            if (texture_preset_family(name) == DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE && valid_preset_name(name))
                 return name;
         }
     }
 
     for (const Preset& preset : preset_bundle->filaments.get_presets()) {
         if (preset.is_system && preset.is_visible && preset.is_compatible &&
-            starts_with_preset_name(preset.name, DEFAULT_VIRTUAL_FILAMENT_NAME)) {
+            texture_preset_family(preset.name) == DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE) {
             return preset.name;
         }
     }
 
     for (const Preset& preset : preset_bundle->filaments.get_presets()) {
         if (preset.is_visible && preset.is_compatible &&
-            starts_with_preset_name(preset.name, DEFAULT_VIRTUAL_FILAMENT_NAME)) {
+            texture_preset_family(preset.name) == DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE) {
             return preset.name;
         }
     }
@@ -441,10 +590,50 @@ static std::string resolve_default_virtual_filament_preset_name()
     return valid_preset_name(selected) ? selected : std::string();
 }
 
+static void show_missing_translucent_preset(wxWindow* parent)
+{
+    MessageDialog dialog(parent,
+        _L("No compatible Hyper PLA-Translucent preset is available for the current printer."),
+        _L("Color decomposition"), wxOK | wxICON_WARNING);
+    dialog.ShowModal();
+}
+
+// Keep display order independent of enum values: ordinary mixtures first,
+// followed by the corresponding double-wall modes.
+static constexpr std::array<TextureAutoMixMode, 6> kAutoMixModeOrder = {
+    TextureAutoMixMode::CMYW,
+    TextureAutoMixMode::RYBW,
+    TextureAutoMixMode::TranslucentCMYW,
+    TextureAutoMixMode::DoubleWallCMYW,
+    TextureAutoMixMode::DoubleWallRYBW,
+    TextureAutoMixMode::DoubleWallTranslucentCMYW
+};
+
+static bool is_double_wall_auto_mix_mode(TextureAutoMixMode mode)
+{
+    return mode == TextureAutoMixMode::DoubleWallCMYW ||
+           mode == TextureAutoMixMode::DoubleWallRYBW ||
+           mode == TextureAutoMixMode::DoubleWallTranslucentCMYW;
+}
+
 static wxString auto_mix_mode_label(TextureAutoMixMode mode)
 {
-    return mode == TextureAutoMixMode::CMYW ? _L("One-click CMYW auto-mix") :
-                                             _L("One-click RYBW auto-mix");
+    switch (mode) {
+    case TextureAutoMixMode::CMYW:           return _L("One-click CMYW auto-mix");
+    case TextureAutoMixMode::RYBW:           return _L("One-click RYBW auto-mix");
+    case TextureAutoMixMode::DoubleWallCMYW: return _L("One-click CMYW double-wall mix (Beta)");
+    case TextureAutoMixMode::DoubleWallRYBW: return _L("One-click RYBW double-wall mix (Beta)");
+    case TextureAutoMixMode::DoubleWallTranslucentCMYW: return _L("One-click CMYW translucent filament double-wall mix (Beta)");
+    case TextureAutoMixMode::TranslucentCMYW: return _L("One-click CMYW translucent filament auto-mix");
+    }
+    return wxEmptyString;
+}
+
+// combo 下拉选中项 <-> TextureAutoMixMode 的映射（顺序与 Append 一致）。
+static int auto_mix_mode_selection(TextureAutoMixMode mode, const std::vector<TextureAutoMixMode>& available_modes)
+{
+    const auto it = std::find(available_modes.begin(), available_modes.end(), mode);
+    return it != available_modes.end() ? int(it - available_modes.begin()) : wxNOT_FOUND;
 }
 
 static wxPoint constrained_dialog_position(wxWindow* anchor, const wxSize& dialog_size)
@@ -475,6 +664,17 @@ static wxPoint constrained_dialog_position(wxWindow* anchor, const wxSize& dialo
 // FilamentSelectPopup
 // ============================================================
 
+// The mapping card uses compact text for a single material and larger
+// percentages for mixtures. All choices follow the card opening the list.
+static wxFont mapping_card_font(const wxWindow& card, bool mixed)
+{
+    if (mixed)
+        return ::Label::Body_12;
+    wxFont font = card.GetFont();
+    font.SetPointSize(9);
+    return font;
+}
+
 class FilamentSelectPopup : public PopupWindow
 {
 public:
@@ -485,6 +685,7 @@ public:
                         size_t                                   existing_count,
                         int                                      popup_width,
                         wxWindow*                                dialog_anchor,
+                        const wxFont&                            entry_font,
                         std::function<void(int)>                 on_select,
                         std::function<void(wxColour)>            on_add_filament,
                         std::function<void()>                    on_decompose_color,
@@ -504,10 +705,11 @@ public:
         , m_on_close(std::move(on_close))
         , m_display_numbers(std::move(display_numbers))
     {
+        SetFont(entry_font);
         wxColour pop_bg = dark_or(*wxWHITE, wxColour(0x2D, 0x2D, 0x31));
         SetBackgroundColour(pop_bg);
 
-        m_content = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
+        m_content = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
         m_content->SetBackgroundColour(pop_bg);
         m_content->SetScrollRate(0, FromDIP(5));
         auto* outer = new wxBoxSizer(wxVERTICAL);
@@ -520,9 +722,7 @@ public:
 
         auto add_section_header = [&](const wxString& label) {
             auto* hdr = new wxStaticText(m_content, wxID_ANY, label);
-            wxFont hf = hdr->GetFont();
-            hf.SetPointSize(9);
-            hdr->SetFont(hf);
+            hdr->SetFont(GetFont());
             hdr->SetForegroundColour(header_clr);
             outer->Add(hdr, 0, wxLEFT | wxRIGHT | wxTOP, pad);
             auto* line = new StaticLine(m_content);
@@ -533,7 +733,7 @@ public:
         auto add_section = [&](const wxString& label, TextureFilamentKind kind) {
             bool has_any = false;
             for (const auto& entry : m_entries) {
-                if (entry.kind == kind) {
+                if (entry.kind == kind && !entry.private_inner_mix) {
                     has_any = true;
                     break;
                 }
@@ -542,7 +742,7 @@ public:
                 return;
             add_section_header(label);
             for (const auto& entry : m_entries) {
-                if (entry.kind != kind)
+                if (entry.kind != kind || entry.private_inner_mix)
                     continue;
                 wxPanel* row = texture_entry_is_mixed(entry.kind) ? create_mixed_item_row(entry, row_h)
                                                                   : create_item_row((size_t)entry.dialog_index, row_h);
@@ -578,20 +778,20 @@ public:
 
         auto* decompose_label = new wxStaticText(decompose_box, wxID_ANY, _L("Decompose Color"));
         auto* add_label = new wxStaticText(add_box, wxID_ANY, _L("+ Add Material"));
-        //wxFont af = add_label->GetFont();
-        //af.SetPointSize(10);
-        //add_label->SetFont(af);
-        add_label->SetFont(::Label::Body_12);
-        //decompose_label->SetFont(af);
-        decompose_label->SetFont(::Label::Body_12);
-        const bool add_enabled = !m_can_add_filament || m_can_add_filament();
+        add_label->SetFont(GetFont());
+        decompose_label->SetFont(GetFont());
+        const bool decompose_enabled = !m_can_add_filament || m_can_add_filament();
+        const bool add_enabled = decompose_enabled &&
+            size_t(std::count_if(m_entries.begin(), m_entries.end(),
+                [](const auto& entry) { return texture_entry_is_physical(entry.kind); })) < kMaxPhysicalFilaments;
         add_label->SetForegroundColour(add_enabled ? wxColour(0x00, 0xAE, 0x42) : header_clr);
-        decompose_label->SetForegroundColour(add_enabled ? wxColour(0x00, 0xAE, 0x42) : header_clr);
+        decompose_label->SetForegroundColour(decompose_enabled ? wxColour(0x00, 0xAE, 0x42) : header_clr);
         const wxCursor action_cursor(add_enabled ? wxCURSOR_HAND : wxCURSOR_ARROW);
         add_label->SetCursor(action_cursor);
-        decompose_label->SetCursor(action_cursor);
+        const wxCursor decompose_cursor(decompose_enabled ? wxCURSOR_HAND : wxCURSOR_ARROW);
+        decompose_label->SetCursor(decompose_cursor);
         add_box->SetCursor(action_cursor);
-        decompose_box->SetCursor(action_cursor);
+        decompose_box->SetCursor(decompose_cursor);
 
         // Center each label inside its bordered box.
         auto center_in_box = [&](wxPanel* box, wxStaticText* label) {
@@ -605,7 +805,7 @@ public:
         if (!add_enabled) {
             const wxString add_tip = wxString::Format(
                 _L("The project supports up to %d filaments. Extra filaments will be discarded."),
-                (int)16/*EnforcerBlockerType::ExtruderMax*/);
+                int(kMaxPhysicalFilaments));
             add_label->SetToolTip(add_tip);
             add_box->SetToolTip(add_tip);
         }
@@ -615,11 +815,13 @@ public:
             auto on_decompose_color = m_on_decompose_color;
             m_closing_from_action = true;
             Dismiss();
-            if (on_decompose_color)
+            if (on_decompose_color) {
+                wxGetApp().track_usage_event("click_color_decompose");
                 on_decompose_color();
+            }
         };
-        auto on_add_click = [this](wxMouseEvent&) {
-            if (m_can_add_filament && !m_can_add_filament()) {
+        auto on_add_click = [this, add_enabled](wxMouseEvent&) {
+            if (!add_enabled || (m_can_add_filament && !m_can_add_filament())) {
                 return;
             }
             auto on_add_filament = m_on_add_filament;
@@ -700,12 +902,12 @@ public:
         }
         m_content->SetMinSize(wxSize(pop_w, list_h));
         m_content->SetMaxSize(wxSize(pop_w, list_h));
-        top_sizer->Add(m_content, 0, wxEXPAND);
+        top_sizer->Add(DialogStyle::ScrollArea(*m_content), 0, wxEXPAND);
         top_sizer->AddSpacer(FromDIP(4));
 
         SetSizerAndFit(top_sizer);
 
-        SetSize(pop_w, top_sizer->GetMinSize().y);
+        SetSize(top_sizer->GetMinSize());
     }
 
 private:
@@ -784,10 +986,7 @@ private:
             draw_filament_swatch_border(dc, paint_clr, sq_x, sq_y, sq, sq, sq_r);
 
             {
-                //wxFont nf = p->GetFont();
-                //nf.SetPointSize(9);
-                //dc.SetFont(nf);
-                dc.SetFont(::Label::Body_12);
+                dc.SetFont(GetFont());
                 dc.SetTextForeground(paint_clr.GetLuminance() < 0.6 ? *wxWHITE : texture_import_gray9000());
                 wxString ns = wxString::Format("%d", display_number((int)idx));
                 wxSize tsz = dc.GetTextExtent(ns);
@@ -796,10 +995,7 @@ private:
 
             // Brand icon + material name
             {
-                //wxFont mf = p->GetFont();
-                //mf.SetPointSize(10);
-                //dc.SetFont(mf);
-                dc.SetFont(::Label::Body_12);
+                dc.SetFont(GetFont());
                 dc.SetTextForeground(name_fg);
                 wxString display = name_str;
                 int tx = draw_brand_icon_and_strip(dc, p, display, sq_x + sq + gap1, sz.y / 2);
@@ -846,7 +1042,9 @@ private:
         row->SetBackgroundColour(row_bg);
         row->SetBackgroundStyle(wxBG_STYLE_PAINT);
         row->SetCursor(wxCursor(wxCURSOR_HAND));
-        row->SetToolTip(entry.name.empty() ? wxString::Format("Filament %d", display_number(idx)) : filament_name_to_wx_string(entry.name));
+        row->SetToolTip(texture_wall_layers(entry).empty()
+            ? (entry.name.empty() ? wxString::Format("Filament %d", display_number(idx)) : filament_name_to_wx_string(entry.name))
+            : texture_wall_layer_tooltip(entry, m_entries, m_display_numbers));
 
         row->Bind(wxEVT_PAINT, [this, entry, idx, row_bg, hover_bg, name_fg, plus_fg](wxPaintEvent& e) {
             auto* p = static_cast<wxPanel*>(e.GetEventObject());
@@ -857,9 +1055,13 @@ private:
             dc.SetPen(*wxTRANSPARENT_PEN);
             dc.DrawRectangle(0, 0, sz.x, sz.y);
 
-            wxFont font = p->GetFont();
-            font.SetPointSize(9);
-            dc.SetFont(font);
+            const auto layers = texture_wall_layers(entry);
+            if (!layers.empty()) {
+                draw_texture_wall_layers(dc, p, wxRect(p->FromDIP(2), p->FromDIP(1),
+                    sz.x - p->FromDIP(4), sz.y - p->FromDIP(2)), layers, m_colors_rgba, m_display_numbers, entry.color_hex);
+                return;
+            }
+            dc.SetFont(GetFont());
             int x = p->FromDIP(2);
             const int sw = p->FromDIP(22);
             const int sw_r = p->FromDIP(2);
@@ -1156,11 +1358,48 @@ void TexturePreviewCanvas::set_computing_overlay(bool /*show*/)
 void TexturePreviewCanvas::reset_view()
 {
     m_zoom  = 1.0f;
-    m_rot_x = -30.0f;
-    m_rot_y = 30.0f;
+    m_rot_x = m_default_rot_x;
+    m_rot_y = m_default_rot_y;
     m_pan_x = 0.0f;
     m_pan_y = 0.0f;
     Refresh();
+    notify_view_changed(true);
+}
+
+TexturePreviewCanvas::ViewState TexturePreviewCanvas::get_view_state() const
+{
+    return {m_zoom, m_rot_x, m_rot_y, m_pan_x, m_pan_y};
+}
+
+void TexturePreviewCanvas::set_view_state(const ViewState& state)
+{
+    m_zoom  = state.zoom;
+    m_rot_x = state.rotation_x;
+    m_rot_y = state.rotation_y;
+    m_pan_x = state.pan_x;
+    m_pan_y = state.pan_y;
+    Refresh();
+}
+
+bool TexturePreviewCanvas::notify_view_changed(bool force)
+{
+    const auto now = std::chrono::steady_clock::now();
+    constexpr auto min_interval = std::chrono::milliseconds(16);
+    if (!force && m_last_view_notification.time_since_epoch().count() != 0 &&
+        now - m_last_view_notification < min_interval)
+        return false;
+
+    m_last_view_notification = now;
+    if (m_view_changed_callback)
+        m_view_changed_callback(get_view_state());
+    return true;
+}
+
+void TexturePreviewCanvas::set_default_view(float rotation_x, float rotation_y)
+{
+    m_default_rot_x = rotation_x;
+    m_default_rot_y = rotation_y;
+    reset_view();
 }
 
 wxRect TexturePreviewCanvas::reset_overlay_rect() const
@@ -1230,6 +1469,9 @@ void TexturePreviewCanvas::upload_reset_icon_textures()
 
 bool TexturePreviewCanvas::handle_reset_overlay_mouse(wxMouseEvent& evt)
 {
+    if (!m_reset_overlay_visible)
+        return false;
+
     if (evt.Leaving()) {
         if (m_reset_overlay_pressed) {
             m_reset_overlay_hovered = false;
@@ -1312,16 +1554,62 @@ void TexturePreviewCanvas::ensure_gl_ready()
 
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_LIGHTING);
-    glEnable(GL_LIGHT0);
+    GLint sample_buffers = 0;
+    glGetIntegerv(GL_SAMPLE_BUFFERS, &sample_buffers);
+    if (sample_buffers > 0)
+        glEnable(GL_MULTISAMPLE);
     glEnable(GL_COLOR_MATERIAL);
     glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+}
 
-    GLfloat light_pos[]     = { 0.5f, 1.0f, 1.0f, 0.0f };
-    GLfloat light_ambient[] = { 0.3f, 0.3f, 0.3f, 1.0f };
-    GLfloat light_diffuse[] = { 0.8f, 0.8f, 0.8f, 1.0f };
-    glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
-    glLightfv(GL_LIGHT0, GL_AMBIENT,  light_ambient);
-    glLightfv(GL_LIGHT0, GL_DIFFUSE,  light_diffuse);
+void TexturePreviewCanvas::apply_lighting()
+{
+    // Light positions are specified in eye space, just like the Prepare page's
+    // Gouraud shader. This must be called while MODELVIEW is the identity.
+    glEnable(GL_LIGHT0);
+
+    if (m_prepare_page_rendering) {
+        constexpr GLfloat zero[]          = {0.0f, 0.0f, 0.0f, 1.0f};
+        constexpr GLfloat scene_ambient[] = {0.35f, 0.35f, 0.35f, 1.0f};
+        constexpr GLfloat top_dir[]       = {-0.4574957f, 0.4574957f, 0.7624929f, 0.0f};
+        constexpr GLfloat top_diffuse[]   = {0.48f, 0.48f, 0.48f, 1.0f};
+        constexpr GLfloat top_specular[]  = {0.075f, 0.075f, 0.075f, 1.0f};
+        constexpr GLfloat front_dir[]     = {0.6985074f, 0.1397015f, 0.6985074f, 0.0f};
+        constexpr GLfloat front_diffuse[] = {0.30f, 0.30f, 0.30f, 1.0f};
+        constexpr GLfloat white[]         = {1.0f, 1.0f, 1.0f, 1.0f};
+
+        glLightModelfv(GL_LIGHT_MODEL_AMBIENT, scene_ambient);
+        glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_TRUE);
+        glLightfv(GL_LIGHT0, GL_POSITION, top_dir);
+        glLightfv(GL_LIGHT0, GL_AMBIENT, zero);
+        glLightfv(GL_LIGHT0, GL_DIFFUSE, top_diffuse);
+        glLightfv(GL_LIGHT0, GL_SPECULAR, top_specular);
+
+        glEnable(GL_LIGHT1);
+        glLightfv(GL_LIGHT1, GL_POSITION, front_dir);
+        glLightfv(GL_LIGHT1, GL_AMBIENT, zero);
+        glLightfv(GL_LIGHT1, GL_DIFFUSE, front_diffuse);
+        glLightfv(GL_LIGHT1, GL_SPECULAR, zero);
+
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, white);
+        glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 20.0f);
+    } else {
+        constexpr GLfloat scene_ambient[] = {0.2f, 0.2f, 0.2f, 1.0f};
+        constexpr GLfloat light_pos[]     = {0.5f, 1.0f, 1.0f, 0.0f};
+        constexpr GLfloat light_ambient[] = {0.3f, 0.3f, 0.3f, 1.0f};
+        constexpr GLfloat light_diffuse[] = {0.8f, 0.8f, 0.8f, 1.0f};
+        constexpr GLfloat zero[]          = {0.0f, 0.0f, 0.0f, 1.0f};
+
+        glLightModelfv(GL_LIGHT_MODEL_AMBIENT, scene_ambient);
+        glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, GL_FALSE);
+        glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
+        glLightfv(GL_LIGHT0, GL_AMBIENT, light_ambient);
+        glLightfv(GL_LIGHT0, GL_DIFFUSE, light_diffuse);
+        glLightfv(GL_LIGHT0, GL_SPECULAR, zero);
+        glDisable(GL_LIGHT1);
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, zero);
+        glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
+    }
 }
 
 void TexturePreviewCanvas::on_paint(wxPaintEvent&)
@@ -1354,6 +1642,8 @@ void TexturePreviewCanvas::on_mouse(wxMouseEvent& evt)
             m_drag_mode = DragMode::None;
             if (HasCapture()) ReleaseMouse();
         }
+        notify_view_changed(true);
+        Refresh();
     }
     else if (evt.RightDown()) {
         m_drag_mode = DragMode::Pan;
@@ -1370,6 +1660,8 @@ void TexturePreviewCanvas::on_mouse(wxMouseEvent& evt)
             m_drag_mode = DragMode::None;
             if (HasCapture()) ReleaseMouse();
         }
+        notify_view_changed(true);
+        Refresh();
     }
     else if (evt.Dragging() && m_drag_mode != DragMode::None) {
         wxPoint pos = evt.GetPosition();
@@ -1389,12 +1681,14 @@ void TexturePreviewCanvas::on_mouse(wxMouseEvent& evt)
         }
 
         m_last_mouse_pos = pos;
-        Refresh();
+        if (notify_view_changed())
+            Refresh();
     }
     else if (evt.GetWheelRotation() != 0) {
         float delta = evt.GetWheelRotation() > 0 ? 1.1f : 0.9f;
         m_zoom *= delta;
         m_zoom = std::max(0.1f, std::min(20.0f, m_zoom));
+        notify_view_changed(true);
         Refresh();
     }
 }
@@ -1406,30 +1700,52 @@ void TexturePreviewCanvas::render()
 
     wxSize viewport_sz = gl_viewport_size(this, sz);
     glViewport(0, 0, viewport_sz.x, viewport_sz.y);
-    if (is_dark())
+    if (m_has_custom_background) {
+        constexpr float channel_scale = 1.0f / 255.0f;
+        glClearColor(m_background_colour.Red() * channel_scale,
+                     m_background_colour.Green() * channel_scale,
+                     m_background_colour.Blue() * channel_scale, 1.0f);
+    } else if (is_dark()) {
         glClearColor(0.192f, 0.192f, 0.192f, 1.0f);
-    else
+    } else {
         glClearColor(0.933f, 0.933f, 0.933f, 1.0f);
+    }
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
     float aspect = (float)viewport_sz.x / (float)viewport_sz.y;
-    float dist = m_radius * 3.0f / m_zoom;
+    const float fitted_half_height = m_radius * 1.25f / m_zoom;
+    const bool use_prepare_perspective = m_prepare_page_rendering
+                                         && !m_orthographic_projection
+                                         && m_prepare_camera_distance > 0.0f;
+    float dist = use_prepare_perspective
+        ? std::max(m_prepare_camera_distance, m_radius * 3.0f)
+        : m_radius * 3.0f / m_zoom;
     float near_plane = dist * 0.01f;
     float far_plane  = dist * 10.0f;
-    float fov_rad    = 45.0f * static_cast<float>(M_PI) / 180.0f;
-    float f          = 1.0f / std::tan(fov_rad / 2.0f);
-    float proj[16]   = {};
-    proj[0]  = f / aspect;
-    proj[5]  = f;
-    proj[10] = (far_plane + near_plane) / (near_plane - far_plane);
-    proj[11] = -1.0f;
-    proj[14] = (2.0f * far_plane * near_plane) / (near_plane - far_plane);
-    glMultMatrixf(proj);
+    if (m_prepare_page_rendering && m_orthographic_projection) {
+        const float half_width = fitted_half_height * aspect;
+        glOrtho(-half_width, half_width, -fitted_half_height, fitted_half_height,
+                near_plane, far_plane);
+    } else {
+        // Keep the Prepare page camera distance so fitting the model into this
+        // smaller viewport does not exaggerate perspective distortion.
+        float f = use_prepare_perspective
+            ? dist / fitted_half_height
+            : 1.0f / std::tan(45.0f * static_cast<float>(M_PI) / 360.0f);
+        float proj[16] = {};
+        proj[0]  = f / aspect;
+        proj[5]  = f;
+        proj[10] = (far_plane + near_plane) / (near_plane - far_plane);
+        proj[11] = -1.0f;
+        proj[14] = (2.0f * far_plane * near_plane) / (near_plane - far_plane);
+        glMultMatrixf(proj);
+    }
 
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
+    apply_lighting();
     glTranslatef(0.0f, 0.0f, -dist);
     glTranslatef(m_pan_x, m_pan_y, 0.0f);
     glRotatef(m_rot_x, 1.0f, 0.0f, 0.0f);
@@ -1442,7 +1758,8 @@ void TexturePreviewCanvas::render()
 
 void TexturePreviewCanvas::render_reset_overlay(const wxSize& logical_size, const wxSize& viewport_size)
 {
-    if (logical_size.x <= 0 || logical_size.y <= 0 || viewport_size.x <= 0 || viewport_size.y <= 0)
+    if (!m_reset_overlay_visible || logical_size.x <= 0 || logical_size.y <= 0 ||
+        viewport_size.x <= 0 || viewport_size.y <= 0)
         return;
 
     upload_reset_icon_textures();
@@ -1505,7 +1822,8 @@ void TexturePreviewCanvas::render_textured_original()
 
     upload_textures();
 
-    const bool has_smooth = (m_vertex_normals.size() == m_vertices.size());
+    const bool has_smooth = !m_prepare_page_rendering
+                            && (m_vertex_normals.size() == m_vertices.size());
 
     // Group faces by texture id for batch rendering
     std::map<int, std::vector<size_t>> tex_groups;
@@ -1600,7 +1918,8 @@ void TexturePreviewCanvas::render_mesh()
     }
 
     // Use smooth normals for the original mesh when available
-    const bool has_smooth = !use_painted
+    const bool has_smooth = !m_prepare_page_rendering
+                            && !use_painted
                             && (m_vertex_normals.size() == m_vertices.size());
 
     glDisable(GL_TEXTURE_2D);
@@ -1643,7 +1962,7 @@ void TexturePreviewCanvas::render_mesh()
 // TextureImportDialog
 // ============================================================
 
-wxBEGIN_EVENT_TABLE(TextureImportDialog, DPIDialog)
+wxBEGIN_EVENT_TABLE(TextureImportDialog, StyledDialog)
     EVT_BUTTON(TextureImportDialog::ID_COLOR_4,    TextureImportDialog::on_color_preset_clicked)
     EVT_BUTTON(TextureImportDialog::ID_COLOR_8,    TextureImportDialog::on_color_preset_clicked)
     EVT_BUTTON(TextureImportDialog::ID_COLOR_16,   TextureImportDialog::on_color_preset_clicked)
@@ -1658,16 +1977,20 @@ TextureImportDialog::TextureImportDialog(
     const Slic3r::TexturedMesh&      textured_mesh,
     const std::vector<TextureFilamentEntry>& filament_entries,
     std::function<bool()>            initial_cancel_callback,
-    std::function<bool(int)>         initial_progress_callback)
-    : DPIDialog(parent, wxID_ANY, _L("Import Model"),
-                wxDefaultPosition, wxDefaultSize,
-                (wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER) & ~(wxMINIMIZE_BOX | wxMAXIMIZE_BOX))
+    std::function<bool(int)>         initial_progress_callback,
+    bool                             allow_double_wall)
+    : StyledDialog(parent, wxID_ANY, _L("Import Model"), wxDefaultPosition, wxDefaultSize,
+                   (wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER) & ~(wxMINIMIZE_BOX | wxMAXIMIZE_BOX))
     , m_textured_mesh(textured_mesh)
     , m_filament_entries(filament_entries)
+    , m_allow_double_wall(allow_double_wall)
     , m_initial_cancel_callback(std::move(initial_cancel_callback))
     , m_initial_progress_callback(std::move(initial_progress_callback))
 {
-    SetSize(wxSize(FromDIP(892), FromDIP(692)));
+    for (TextureAutoMixMode mode : kAutoMixModeOrder) {
+        if (m_allow_double_wall || !is_double_wall_auto_mix_mode(mode))
+            m_available_auto_mix_modes.push_back(mode);
+    }
 
     m_filament_colors_rgba.reserve(m_filament_entries.size());
     m_filament_color_strs.reserve(m_filament_entries.size());
@@ -1676,6 +1999,19 @@ TextureImportDialog::TextureImportDialog(
         auto& entry = m_filament_entries[i];
         entry.dialog_index = (int)i;
         entry.color_hex = texture_normalize_color_hex(entry.color_hex);
+        if (texture_entry_is_physical(entry.kind)) {
+            std::string material = texture_preset_family(entry.preset_name);
+            const auto* bundle = wxGetApp().preset_bundle;
+            if (entry.kind == TextureFilamentKind::ExistingPhysical && bundle != nullptr &&
+                entry.project_config_index < bundle->filament_presets.size())
+                material = texture_preset_family(bundle->filament_presets[entry.project_config_index]);
+            if (material.empty())
+                material = entry.type;
+            // These entries are dialog-owned copies; existing project slots are
+            // only referenced by ID on acceptance, never overwritten by this color.
+            entry.color_hex = BaseColorSpectra::display_color_hex(entry.color_hex, material);
+            entry.matching_color_hex = entry.color_hex;
+        }
         if (entry.name.empty())
             entry.name = "Filament " + std::to_string(i + 1);
         m_filament_color_strs.push_back(entry.color_hex);
@@ -1691,10 +2027,18 @@ TextureImportDialog::TextureImportDialog(
     Bind(EVT_TEXTURE_COMPUTE_ERROR,    &TextureImportDialog::on_computation_error,    this);
     Bind(EVT_TEXTURE_MESH_REPAIR_DECISION, &TextureImportDialog::on_mesh_repair_decision_required, this);
 
-    build_ui();
-    SetMinSize(wxSize(FromDIP(800), FromDIP(500)));
-    CenterOnParent();
     wxGetApp().UpdateDlgDarkUI(this);
+    build_ui();
+    update_layout_metrics();
+#ifdef __WXMSW__
+    // DPIAware defers its callback until move end, but wxMSW has already
+    // scaled the fonts. Keep the controls in sync during the drag, too.
+    Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& event) {
+        event.Skip();
+        on_dpi_changed(wxRect());
+    });
+#endif
+    CenterOnParent();
 
     m_preview_canvas->set_mesh_data(m_textured_mesh.vertices, m_textured_mesh.indices);
 
@@ -1811,63 +2155,28 @@ int TextureImportDialog::ShowModal()
     }
 
     ScopedInteractiveBusyCursorSuspender busy_cursor_suspender;
-    return DPIDialog::ShowModal();
+    return StyledDialog::ShowModal();
 }
 
 void TextureImportDialog::build_ui()
 {
-    const wxColour dialog_bg = dark_or(*wxWHITE, wxColour(0x2D, 0x2D, 0x31));
-    SetBackgroundColour(dialog_bg);
-    SetForegroundColour(dark_or(wxColour(50, 58, 61), wxColour(0xEF, 0xEF, 0xF0)));
+    SetBackgroundColour(DialogStyle::Surface());
+    SetForegroundColour(DialogStyle::Text());
 
-    wxBoxSizer* root_sizer = new wxBoxSizer(wxVERTICAL);
+    auto* root = new wxBoxSizer(wxVERTICAL);
+    auto* content = new wxBoxSizer(wxHORIZONTAL);
+    build_preview_panel(this, content);
 
-    auto line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1));
-    line_top->SetBackgroundColour(dark_or(wxColour(166, 169, 170), wxColour(80, 80, 86)));
-    root_sizer->Add(line_top, 0, wxEXPAND);
-
-    wxBoxSizer* main_sizer = new wxBoxSizer(wxVERTICAL);
-
-    wxBoxSizer* top_sizer = new wxBoxSizer(wxHORIZONTAL);
-
-    wxBoxSizer* left_sizer = new wxBoxSizer(wxVERTICAL);
-    build_preview_panel(this, left_sizer);
-    top_sizer->Add(left_sizer, 3, wxEXPAND | wxALL, FromDIP(0));
-
-    wxBoxSizer* right_sizer = new wxBoxSizer(wxVERTICAL);
-    build_params_panel(this, right_sizer);
-    build_mapping_panel(this, right_sizer);
-    top_sizer->Add(right_sizer, 2, wxEXPAND | wxLEFT, FromDIP(8));
-    main_sizer->Add(top_sizer, 4, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(8));
-
-    wxBoxSizer* bottom_sizer = new wxBoxSizer(wxVERTICAL);
-    build_bottom_buttons(bottom_sizer);
-    main_sizer->Add(bottom_sizer, 0, wxEXPAND | wxALL, FromDIP(8));
-
-    root_sizer->Add(main_sizer, 1, wxEXPAND);
-
-    SetSizer(root_sizer);
-    Layout();
+    // Keep the controls at their measured width. The preview takes the extra
+    // space so a minimum width in the sidebar cannot enlarge both columns.
+    m_right_sizer = new wxBoxSizer(wxVERTICAL);
+    build_params_panel(this, m_right_sizer);
+    build_mapping_panel(this, m_right_sizer);
+    content->Add(m_right_sizer, 0, wxEXPAND | wxLEFT, FromDIP(8));
+    root->Add(content, 1, wxEXPAND | wxALL, FromDIP(8));
+    build_bottom_buttons(root);
+    SetDialogContentSizer(root, true, HeaderSize::Compact);
     Bind(wxEVT_MOUSEWHEEL, &TextureImportDialog::dismiss_filament_popup_on_wheel, this);
-
-#ifdef __WXMSW__
-    wxPanel* size_grip_cover = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
-    size_grip_cover->SetBackgroundColour(dialog_bg);
-    size_grip_cover->SetBackgroundStyle(wxBG_STYLE_COLOUR);
-
-    auto update_size_grip_cover = [this, size_grip_cover]() {
-        const int cover_size = FromDIP(20);
-        wxSize client_size = GetClientSize();
-        size_grip_cover->SetSize(client_size.x - cover_size, client_size.y - cover_size, cover_size, cover_size);
-        size_grip_cover->Raise();
-    };
-    update_size_grip_cover();
-
-    Bind(wxEVT_SIZE, [update_size_grip_cover](wxSizeEvent& e) {
-        e.Skip();
-        update_size_grip_cover();
-    });
-#endif
 }
 
 void TextureImportDialog::build_preview_panel(wxWindow* parent, wxSizer* sizer)
@@ -1887,7 +2196,7 @@ void TextureImportDialog::build_preview_panel(wxWindow* parent, wxSizer* sizer)
         dc.DrawRectangle(0, 0, sz.x, sz.y);
         dc.SetBrush(wxBrush(preview_bg));
         dc.SetPen(wxPen(preview_bd, 1));
-        dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, 4);
+        dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, p->FromDIP(4));
     });
 
     wxBoxSizer* container_sizer = new wxBoxSizer(wxVERTICAL);
@@ -1908,14 +2217,9 @@ void TextureImportDialog::build_preview_panel(wxWindow* parent, wxSizer* sizer)
     m_btn_view_multicolor = new Button(m_tab_panel, _L("Multi-Color"));
     m_btn_view_multicolor->SetId(ID_VIEW_MULTICOLOR);
 
-    const int view_button_height = FromDIP(22);
-    m_btn_view_original->SetCornerRadius(FromDIP(4));
-    m_btn_view_original->SetMinSize(wxSize(FromDIP(57), view_button_height));
-    m_btn_view_original->SetFont(::Label::Body_12);
+    DialogStyle::StyleToggleAction(*m_btn_view_original);
+    DialogStyle::StyleToggleAction(*m_btn_view_multicolor);
     m_btn_view_original->SetToolTip(_L("Your input texture model"));
-    m_btn_view_multicolor->SetCornerRadius(FromDIP(4));
-    m_btn_view_multicolor->SetMinSize(wxSize(FromDIP(57), view_button_height));
-    m_btn_view_multicolor->SetFont(::Label::Body_12);
     m_btn_view_multicolor->SetToolTip(_L("Processed multi-color model"));
 
     wxBoxSizer* tab_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -1961,67 +2265,53 @@ void TextureImportDialog::build_preview_panel(wxWindow* parent, wxSizer* sizer)
     m_btn_view_multicolor->Bind(wxEVT_LEAVE_WINDOW, restore_filament_if_outside);
     m_tab_panel->Bind(wxEVT_LEAVE_WINDOW, restore_filament_if_outside);
 
-    auto update_preview_overlay_buttons = [this, preview_container]() {
-        if (m_tab_panel) {
-            m_tab_panel->Fit();
-            // m_tab_panel is a manually positioned overlay (not managed by a sizer),
-            // so align it to the right edge of the preview area instead of relying
-            // on a stretch spacer inside its own sizer.
-            const int margin = FromDIP(8);
-            const int x = std::max(margin, preview_container->GetClientSize().x - m_tab_panel->GetSize().x - margin);
-            m_tab_panel->SetPosition(wxPoint(x, margin));
-            m_tab_panel->Raise();
-        }
-    };
-
-    preview_container->Bind(wxEVT_SIZE, [update_preview_overlay_buttons](wxSizeEvent& e) {
+    preview_container->Bind(wxEVT_SIZE, [this](wxSizeEvent& e) {
         e.Skip();
-        update_preview_overlay_buttons();
+        position_preview_buttons();
     });
-    update_preview_overlay_buttons();
+}
 
-    highlight_view_button(-1);
+void TextureImportDialog::position_preview_buttons()
+{
+    m_tab_panel->Fit();
+    const int margin = FromDIP(8);
+    const int x = m_tab_panel->GetParent()->GetClientSize().x - m_tab_panel->GetSize().x - margin;
+    m_tab_panel->SetPosition(wxPoint(std::max(margin, x), margin));
+    m_tab_panel->Raise();
+}
+
+static wxPanel* create_texture_panel(wxWindow* parent)
+{
+    auto* panel = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE | wxFULL_REPAINT_ON_RESIZE);
+    panel->SetBackgroundColour(DialogStyle::Surface());
+    panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
+    panel->Bind(wxEVT_PAINT, [panel](wxPaintEvent&) {
+        wxAutoBufferedPaintDC dc(panel);
+        dc.SetBackground(wxBrush(panel->GetBackgroundColour()));
+        dc.Clear();
+        dc.SetPen(wxPen(DialogStyle::Divider()));
+        dc.SetBrush(*wxTRANSPARENT_BRUSH);
+        dc.DrawRoundedRectangle(panel->GetClientRect(), panel->FromDIP(4));
+    });
+    return panel;
 }
 
 void TextureImportDialog::build_params_panel(wxWindow* parent, wxSizer* sizer)
 {
     wxSizer* outer_sizer = sizer;
-    wxColour panel_bg = dark_or(wxColour(255, 255, 255), wxColour(0x31, 0x31, 0x31));
-    wxColour panel_bd = dark_or(wxColour(0xD0, 0xD4, 0xDE), wxColour(0x50, 0x50, 0x52));
-
-    wxPanel* panel = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
-    wxSize mapping_panel_size(FromDIP(390), FromDIP(152));
-    panel->SetMinSize(mapping_panel_size);
-    panel->SetMaxSize(mapping_panel_size);
-    panel->SetBackgroundColour(panel_bg);
-    panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
-    panel->Bind(wxEVT_SIZE, [panel](wxSizeEvent& evt) {
-        evt.Skip();
-        panel->Refresh();
-    });
-    panel->Bind(wxEVT_PAINT, [panel_bg, panel_bd](wxPaintEvent& evt) {
-        auto* p = static_cast<wxPanel*>(evt.GetEventObject());
-        wxAutoBufferedPaintDC dc(p);
-        wxSize sz = p->GetClientSize();
-        dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.SetBrush(wxBrush(panel_bg));
-        dc.DrawRectangle(0, 0, sz.x, sz.y);
-        dc.SetPen(wxPen(panel_bd, 1));
-        dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, 4);
-    });
-
+    auto* panel = create_texture_panel(parent);
     parent = panel;
     wxBoxSizer* content_sizer = new wxBoxSizer(wxVERTICAL);
     sizer = content_sizer;
 
-    wxColour label_fg = dark_or(wxColour(50, 58, 61), wxColour(0xEF, 0xEF, 0xF0));
+    const wxColour label_fg = DialogStyle::Text();
 
     wxBoxSizer* color_header_sizer = new wxBoxSizer(wxHORIZONTAL);
     wxStaticText* lbl_colors = new wxStaticText(parent, wxID_ANY, _L("Color Count"));
     lbl_colors->SetForegroundColour(label_fg);
     lbl_colors->SetFont(::Label::Body_14);
     color_header_sizer->Add(lbl_colors, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
-    wxStaticText* lbl_tip = new wxStaticText(parent, wxID_ANY, "(<=64)");
+    wxStaticText* lbl_tip = new wxStaticText(parent, wxID_ANY, wxString::Format("(<=%d)", int(max_filament_count())));
     lbl_tip->SetForegroundColour(wxColour(0xFF, 0x6F, 0x00));
     lbl_tip->SetFont(::Label::Body_12);
     color_header_sizer->Add(lbl_tip, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
@@ -2035,29 +2325,8 @@ void TextureImportDialog::build_params_panel(wxWindow* parent, wxSizer* sizer)
     m_btn_color_auto = new Button(parent, _L("Auto"));
     m_btn_color_auto->SetId(ID_COLOR_AUTO);
 
-    {
-        StateColor preset_bg(
-            std::pair<wxColour, int>(wxColour(27, 136, 68), StateColor::Pressed | StateColor::Checked),
-            std::pair<wxColour, int>(wxColour(61, 203, 115), StateColor::Hovered | StateColor::Checked),
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Checked),
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Pressed),
-            std::pair<wxColour, int>(dark_or(wxColour(238, 238, 238), wxColour(0x4C, 0x4C, 0x55)), StateColor::Hovered),
-            std::pair<wxColour, int>(dark_or(wxColour(255, 255, 255), wxColour(0x2D, 0x2D, 0x31)), StateColor::Normal));
-        StateColor preset_bd(
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Checked),
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-        StateColor preset_text(
-            std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Checked),
-            std::pair<wxColour, int>(dark_or(wxColour(50, 58, 61), wxColour(0xEF, 0xEF, 0xF0)), StateColor::Normal));
-
-        for (auto* btn : {m_btn_color_4, m_btn_color_8, m_btn_color_16}) {
-            btn->SetCornerRadius(FromDIP(4));
-            btn->SetMinSize(wxSize(FromDIP(30), FromDIP(28)));
-            btn->SetBackgroundColor(preset_bg);
-            btn->SetBorderColor(preset_bd);
-            btn->SetTextColor(preset_text);
-        }
-    }
+    for (Button* btn : {m_btn_color_4, m_btn_color_8, m_btn_color_16})
+        DialogStyle::StyleToggleAction(*btn);
 
     update_color_count_preset_buttons();
     color_header_sizer->AddStretchSpacer();
@@ -2110,28 +2379,8 @@ void TextureImportDialog::build_params_panel(wxWindow* parent, wxSizer* sizer)
     m_btn_apply = new Button(parent, _L("Apply"));
     m_btn_apply->SetId(ID_BTN_APPLY);
 
-    {
-        StateColor btn_bg_white(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Pressed),
-            std::pair<wxColour, int>(dark_or(wxColour(238, 238, 238), wxColour(0x4C, 0x4C, 0x55)), StateColor::Hovered),
-            std::pair<wxColour, int>(dark_or(wxColour(255, 255, 255), wxColour(0x2D, 0x2D, 0x31)), StateColor::Normal));
-        StateColor btn_bd_green(
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-        StateColor btn_text_green(
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-
-        m_btn_color_auto->SetCornerRadius(FromDIP(4));
-        m_btn_color_auto->SetMinSize(wxSize(FromDIP(173), FromDIP(32)));
-        m_btn_color_auto->SetBackgroundColor(btn_bg_white);
-        m_btn_color_auto->SetBorderColor(btn_bd_green);
-        m_btn_color_auto->SetTextColor(btn_text_green);
-
-        m_btn_apply->SetCornerRadius(FromDIP(4));
-        m_btn_apply->SetMinSize(wxSize(FromDIP(173), FromDIP(32)));
-        m_btn_apply->SetBackgroundColor(btn_bg_white);
-        m_btn_apply->SetBorderColor(btn_bd_green);
-        m_btn_apply->SetTextColor(btn_text_green);
-    }
+    DialogStyle::StyleAction(*m_btn_color_auto);
+    DialogStyle::StyleAction(*m_btn_apply);
 
     // Defer attaching the Auto/Apply tooltips until the dialog has actually
     // been shown. On macOS, AppKit creates NSTrackingArea and dispatches a
@@ -2153,18 +2402,16 @@ void TextureImportDialog::build_params_panel(wxWindow* parent, wxSizer* sizer)
     });
 
     wxBoxSizer* apply_sizer = new wxBoxSizer(wxHORIZONTAL);
-    apply_sizer->AddStretchSpacer();
-    apply_sizer->Add(m_btn_color_auto, 0, wxRIGHT, FromDIP(12));
-    apply_sizer->Add(m_btn_apply, 0);
-    apply_sizer->AddStretchSpacer();
-    sizer->Add(apply_sizer, 0, wxEXPAND | wxALIGN_RIGHT | wxBOTTOM, FromDIP(2));
+    apply_sizer->Add(m_btn_color_auto, 1, wxEXPAND);
+    apply_sizer->AddSpacer(FromDIP(12));
+    apply_sizer->Add(m_btn_apply, 1, wxEXPAND);
+    sizer->Add(apply_sizer, 0, wxEXPAND | wxBOTTOM, FromDIP(2));
 
-    m_hint_label = new wxStaticText(parent, wxID_ANY,
-        _L("Reminder: parameters changed, click Apply to take effect"));
+    m_hint_label = new wxStaticText(parent, wxID_ANY, wxEmptyString);
     m_hint_label->SetForegroundColour(wxColour(0xFF, 0x6F, 0x00));
     m_hint_label->SetFont(texture_import_section_title_font(parent));
     m_hint_label->Hide();
-    sizer->Add(m_hint_label, 0, wxBOTTOM, FromDIP(2));
+    sizer->Add(m_hint_label, 0, wxEXPAND | wxRESERVE_SPACE_EVEN_IF_HIDDEN | wxBOTTOM, FromDIP(8));
 
     auto* panel_sizer = new wxBoxSizer(wxVERTICAL);
     panel_sizer->Add(content_sizer, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
@@ -2175,55 +2422,23 @@ void TextureImportDialog::build_params_panel(wxWindow* parent, wxSizer* sizer)
 void TextureImportDialog::build_mapping_panel(wxWindow* parent, wxSizer* sizer)
 {
     wxSizer* outer_sizer = sizer;
-    wxColour panel_bg = dark_or(wxColour(255, 255, 255), wxColour(0x31, 0x31, 0x31));
-    wxColour panel_bd = dark_or(wxColour(0xD0, 0xD4, 0xDE), wxColour(0x50, 0x50, 0x52));
-
-    wxPanel* panel = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
-    wxSize mapping_panel_size(FromDIP(390), -1);
-    panel->SetMinSize(mapping_panel_size);
-    panel->SetMaxSize(mapping_panel_size);
-    panel->SetBackgroundColour(panel_bg);
-    panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
-    panel->Bind(wxEVT_SIZE, [panel](wxSizeEvent& evt) {
-        evt.Skip();
-        panel->Refresh();
-    });
-    panel->Bind(wxEVT_PAINT, [panel_bg, panel_bd](wxPaintEvent& evt) {
-        auto* p = static_cast<wxPanel*>(evt.GetEventObject());
-        wxAutoBufferedPaintDC dc(p);
-        wxSize sz = p->GetClientSize();
-        dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.SetBrush(wxBrush(panel_bg));
-        dc.DrawRectangle(0, 0, sz.x, sz.y);
-        dc.SetPen(wxPen(panel_bd, 1));
-        dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, 4);
-    });
-
+    auto* panel = create_texture_panel(parent);
     parent = panel;
     wxBoxSizer* content_sizer = new wxBoxSizer(wxVERTICAL);
     sizer = content_sizer;
 
-    wxColour secondary_fg = dark_or(wxColour(107, 107, 107), wxColour(0x81, 0x81, 0x83));
-
     wxBoxSizer* header_sizer = new wxBoxSizer(wxHORIZONTAL);
 
     wxStaticText* lbl_mapping = new wxStaticText(parent, wxID_ANY, _L("Filament Mapping"));
-    lbl_mapping->SetForegroundColour(secondary_fg);
+    lbl_mapping->SetForegroundColour(DialogStyle::Text());
     lbl_mapping->SetFont(::Label::Body_14);
-    m_auto_mix_font_point_size = lbl_mapping->GetFont().GetPointSize();
     header_sizer->Add(lbl_mapping, 0, wxALIGN_CENTER_VERTICAL);
 
     m_btn_mix_reset = new Button(parent, "", "revert_btn", wxBORDER_NONE, 16);
     m_btn_mix_reset->SetCanFocus(false);
-    m_btn_mix_reset->SetPaddingSize(wxSize(FromDIP(2), FromDIP(2)));
-    {
-        StateColor reset_bg(
-            std::pair<wxColour, int>(dark_or(wxColour(245, 245, 245), wxColour(0x3C, 0x3C, 0x42)), StateColor::Pressed),
-            std::pair<wxColour, int>(dark_or(wxColour(248, 248, 248), wxColour(0x35, 0x35, 0x3A)), StateColor::Hovered),
-            std::pair<wxColour, int>(dark_or(*wxWHITE, wxColour(0x2D, 0x2D, 0x31)), StateColor::Normal));
-        m_btn_mix_reset->SetBackgroundColor(reset_bg);
-        m_btn_mix_reset->SetBorderColor(StateColor());
-    }
+    m_btn_mix_reset->SetBackgroundColor(StateColor(DialogStyle::Surface()));
+    m_btn_mix_reset->SetBorderColor(StateColor());
+    m_btn_mix_reset->UseToolbarButtonFeedback();
     m_btn_mix_reset->SetToolTip(_L("Reset filament mapping to the state before one-click mixing"));
     m_btn_mix_reset->Bind(wxEVT_BUTTON, [this](wxCommandEvent& evt) {
         reset_auto_mix();
@@ -2232,87 +2447,49 @@ void TextureImportDialog::build_mapping_panel(wxWindow* parent, wxSizer* sizer)
     m_btn_mix_reset->Hide();
     header_sizer->Add(m_btn_mix_reset, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(6));
 
-    header_sizer->AddStretchSpacer();
-
     m_combo_auto_mix = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition,
                                   wxSize(FromDIP(178), FromDIP(28)), 0, nullptr, wxCB_READONLY);
     m_combo_auto_mix->SetToolTip(_L("Choose the one-click auto-mix mode for texture color import"));
-    wxFont btn_font = m_combo_auto_mix->GetFont();
-    btn_font.SetPointSize(m_auto_mix_font_point_size);
     m_combo_auto_mix->SetFont(::Label::Body_12);
-    m_combo_auto_mix->Append(auto_mix_mode_label(TextureAutoMixMode::CMYW));
-    m_combo_auto_mix->Append(auto_mix_mode_label(TextureAutoMixMode::RYBW));
-    m_combo_auto_mix->SetSelection(m_auto_mix_mode == TextureAutoMixMode::CMYW ? 0 : 1);
-    {
-        StateColor btn_bg(
-            std::pair<wxColour, int>(dark_or(wxColour(245, 245, 245), wxColour(0x3C, 0x3C, 0x42)), StateColor::Pressed),
-            std::pair<wxColour, int>(dark_or(wxColour(248, 248, 248), wxColour(0x35, 0x35, 0x3A)), StateColor::Hovered),
-            std::pair<wxColour, int>(dark_or(*wxWHITE, wxColour(0x2D, 0x2D, 0x31)), StateColor::Normal));
-        StateColor btn_bd(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-        StateColor btn_text(
-            std::pair<wxColour, int>(texture_import_text_colour(), StateColor::Normal));
-        m_combo_auto_mix->SetBackgroundColor(btn_bg);
-        m_combo_auto_mix->SetBorderColor(btn_bd);
-        m_combo_auto_mix->SetLabelColor(btn_text);
-        m_combo_auto_mix->SetTextColor(btn_text);
-        m_combo_auto_mix->SetCornerRadius(FromDIP(5));
-        auto& drop = m_combo_auto_mix->GetDropDown();
-        drop.SetFont(::Label::Body_12);
-        drop.SetCornerRadius(FromDIP(5));
-        drop.SetUseContentWidth(true, true);
-        drop.SetMaxVisibleItems(2);
-        drop.SetBackgroundColour(dark_or(*wxWHITE, wxColour(0x2D, 0x2D, 0x31)));
-        drop.SetBorderColor(StateColor(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal)));
-        drop.SetTextColor(StateColor(std::pair<wxColour, int>(texture_import_text_colour(), StateColor::Normal)));
-        drop.SetSelectorBorderColor(StateColor(
-            std::pair<wxColour, int>(wxColour(0x15, 0xBF, 0x59), StateColor::Hovered),
-            std::pair<wxColour, int>(dark_or(*wxWHITE, wxColour(0x2D, 0x2D, 0x31)), StateColor::Normal)));
-        drop.SetSelectorBackgroundColor(StateColor(
-            std::pair<wxColour, int>(wxColour(0x1F, 0xCA, 0x63), StateColor::Checked),
-            std::pair<wxColour, int>(dark_or(*wxWHITE, wxColour(0x2D, 0x2D, 0x31)), StateColor::Normal)));
-    }
+    for (TextureAutoMixMode mode : m_available_auto_mix_modes)
+        m_combo_auto_mix->Append(auto_mix_mode_label(mode));
+    m_combo_auto_mix->SetSelection(auto_mix_mode_selection(m_auto_mix_mode, m_available_auto_mix_modes));
+    // Let the standard drop-down fit long translations independently of the sidebar.
+    auto& drop = m_combo_auto_mix->GetDropDown();
+    drop.SetUseContentWidth(true);
+    drop.SetMaxVisibleItems(int(m_available_auto_mix_modes.size()));
     m_combo_auto_mix->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent& evt) {
-        if (evt.GetSelection() == 0)
-            set_auto_mix_mode(TextureAutoMixMode::CMYW);
-        else if (evt.GetSelection() == 1)
-            set_auto_mix_mode(TextureAutoMixMode::RYBW);
+        const int selection = evt.GetSelection();
+        if (selection >= 0 && size_t(selection) < m_available_auto_mix_modes.size())
+            set_auto_mix_mode(m_available_auto_mix_modes[size_t(selection)]);
         evt.Skip();
     });
-    header_sizer->Add(m_combo_auto_mix, 0, wxALIGN_CENTER_VERTICAL);
+    header_sizer->Add(m_combo_auto_mix, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(8));
 
     sizer->Add(header_sizer, 0, wxEXPAND | wxBOTTOM, FromDIP(8));
 
-    m_mapping_scroll = new wxScrolledWindow(parent, wxID_ANY, wxDefaultPosition,
-                                             wxSize(-1, FromDIP(300)));
-    m_mapping_scroll->SetScrollRate(0, FromDIP(10));
-    m_mapping_scroll->SetBackgroundColour(panel_bg);
+    m_mapping_scroll = new DialogStyle::ScrollView(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                                    wxBORDER_NONE | wxVSCROLL);
+    m_mapping_scroll->SetBackgroundColour(panel->GetBackgroundColour());
     m_mapping_scroll->Bind(wxEVT_MOUSEWHEEL, &TextureImportDialog::dismiss_filament_popup_on_wheel, this);
 
     m_mapping_sizer = new wxBoxSizer(wxVERTICAL);
     m_mapping_scroll->SetSizer(m_mapping_sizer);
 
-    sizer->Add(m_mapping_scroll, 1, wxEXPAND | wxBOTTOM, FromDIP(8));
+    sizer->Add(DialogStyle::ScrollArea(*m_mapping_scroll), 1, wxEXPAND | wxBOTTOM, FromDIP(8));
 
-    wxBoxSizer* merge_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_auto_merge_cb         = new wxCheckBox(parent, wxID_ANY, _L("Auto-merge same filament"));
+    m_auto_merge_cb = new wxCheckBox(parent, wxID_ANY, _L("Auto-merge same filament"));
     m_auto_merge_cb->SetToolTip(_L("Automatically merge identical filaments into existing filaments in the project"));
-    m_auto_merge_cb->SetForegroundColour(secondary_fg);
+    m_auto_merge_cb->SetForegroundColour(DialogStyle::Text());
     m_auto_merge_cb->SetValue(true);
     m_auto_merge_cb->Bind(wxEVT_CHECKBOX, &TextureImportDialog::on_auto_merge_toggled, this);
-    merge_sizer->Add(m_auto_merge_cb, 0, wxALIGN_CENTER_VERTICAL);
+    sizer->Add(m_auto_merge_cb, 0, wxEXPAND | wxBOTTOM, FromDIP(8));
 
-    sizer->Add(merge_sizer, 0, wxEXPAND | wxBOTTOM, FromDIP(8));
-
-    m_drop_warning_label =
-        new wxStaticText(parent, wxID_ANY,
-                         wxString::Format(_L("The project supports up to %d filaments. Extra filaments will be discarded."),
-                                          (int) max_filament_count()));
+    m_drop_warning_label = new wxStaticText(parent, wxID_ANY, wxEmptyString);
     m_drop_warning_label->SetForegroundColour(wxColour(0xFF, 0x6F, 0x00));
     m_drop_warning_label->SetFont(texture_import_section_title_font(parent));
     m_drop_warning_label->Hide();
-    sizer->Add(m_drop_warning_label, 0, wxALIGN_LEFT | wxBOTTOM, FromDIP(4));
+    sizer->Add(m_drop_warning_label, 0, wxEXPAND | wxBOTTOM, FromDIP(4));
 
     auto* panel_sizer = new wxBoxSizer(wxVERTICAL);
     panel_sizer->Add(content_sizer, 1, wxEXPAND | wxALL, FromDIP(12));
@@ -2322,52 +2499,20 @@ void TextureImportDialog::build_mapping_panel(wxWindow* parent, wxSizer* sizer)
 
 void TextureImportDialog::build_bottom_buttons(wxBoxSizer* sizer)
 {
-    sizer->AddSpacer(FromDIP(8));
-
-    wxBoxSizer* btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_btn_skip = new Button(this, _L("Skip Matching"));
-    m_btn_skip->SetId(ID_BTN_SKIP);
+    auto* footer = new wxPanel(this);
+    DialogStyle::StyleFooter(*footer);
+    m_btn_skip = new Button(footer, _L("Skip Matching"), wxEmptyString, 0, 0, ID_BTN_SKIP);
     m_btn_skip->SetToolTip(_L("Skip filament mapping and import as a single-color model"));
-    m_btn_skip->SetCornerRadius(FromDIP(5));
-    m_btn_skip->SetMinSize(wxSize(FromDIP(136), FromDIP(40)));
-    {
-        StateColor skip_bg(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Pressed),
-            std::pair<wxColour, int>(dark_or(wxColour(238, 238, 238), wxColour(0x4C, 0x4C, 0x55)), StateColor::Hovered),
-            std::pair<wxColour, int>(dark_or(wxColour(255, 255, 255), wxColour(0x2D, 0x2D, 0x31)), StateColor::Normal));
-        StateColor skip_bd(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-        StateColor skip_text(
-            std::pair<wxColour, int>(dark_or(wxColour(107, 107, 107), wxColour(0xB3, 0xB3, 0xB5)), StateColor::Normal));
-        m_btn_skip->SetBackgroundColor(skip_bg);
-        m_btn_skip->SetBorderColor(skip_bd);
-        m_btn_skip->SetTextColor(skip_text);
-    }
+    DialogStyle::StyleAction(*m_btn_skip);
+    m_btn_ok = new Button(footer, _L("Confirm"), wxEmptyString, 0, 0, wxID_OK);
+    DialogStyle::StyleAction(*m_btn_ok, true);
 
-    m_btn_ok = new Button(this, _L("Confirm"));
-    m_btn_ok->SetId(wxID_OK);
-    m_btn_ok->SetCornerRadius(FromDIP(5));
-    m_btn_ok->SetMinSize(wxSize(FromDIP(156), FromDIP(40)));
-    {
-        StateColor ok_bg(
-            std::pair<wxColour, int>(wxColour(27, 136, 68), StateColor::Pressed),
-            std::pair<wxColour, int>(wxColour(61, 203, 115), StateColor::Hovered),
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-        StateColor ok_bd(
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-        StateColor ok_text(
-            std::pair<wxColour, int>(wxColour("#FFFFFE"), StateColor::Normal));
-        m_btn_ok->SetBackgroundColor(ok_bg);
-        m_btn_ok->SetBorderColor(ok_bd);
-        m_btn_ok->SetTextColor(ok_text);
-    }
-
-    btn_sizer->AddStretchSpacer();
-    btn_sizer->Add(m_btn_skip, 0, wxRIGHT, FromDIP(16));
-    btn_sizer->Add(m_btn_ok, 0);
-    btn_sizer->AddStretchSpacer();
-
-    sizer->Add(btn_sizer, 0, wxEXPAND | wxTOP, FromDIP(8));
+    auto* actions = new wxBoxSizer(wxHORIZONTAL);
+    actions->AddStretchSpacer();
+    actions->Add(m_btn_skip, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+    actions->Add(m_btn_ok, 0, wxALIGN_CENTER_VERTICAL);
+    DialogStyle::SetFooterActions(*footer, actions, 12);
+    sizer->Add(footer, 0, wxEXPAND);
 }
 
 // ---- State machine ----
@@ -2380,82 +2525,16 @@ void TextureImportDialog::set_state(TextureImportState new_state)
 
 void TextureImportDialog::update_ui_for_state()
 {
-    bool computing = (m_state == TextureImportState::Computing);
-    bool ready     = (m_state == TextureImportState::Ready);
-    bool idle      = (m_state == TextureImportState::Idle);
-    bool valid     = has_valid_result();
-
-    // The computation is guarded by a modal progress dialog. Keep the spin
-    // controls in their current visual state to avoid a disable/enable repaint
-    // becoming visible when Apply starts and finishes.
-    m_btn_apply->Enable(!computing);
-    m_btn_color_4->Enable(!computing);
-    m_btn_color_8->Enable(!computing);
-    m_btn_color_16->Enable(!computing);
-    m_btn_color_auto->Enable(!computing);
-    if (m_combo_auto_mix)
-        m_combo_auto_mix->Enable(!computing);
-    if (m_btn_mix_reset)
-        m_btn_mix_reset->Enable(!computing);
-
-    m_btn_ok->Enable(ready && valid);
-    m_btn_skip->Enable(ready || idle);
-
-    m_auto_merge_cb->Enable(!computing);
+    const bool computing = m_state == TextureImportState::Computing;
+    // ProgressDialog is modeless. Guard the computation commands in their
+    // handlers so the buttons keep their normal appearance and focus.
+    m_btn_mix_reset->Enable(!computing);
+    update_confirm_button_state();
+    m_btn_skip->Enable(m_state == TextureImportState::Ready || m_state == TextureImportState::Idle);
+    if (!computing)
+        m_auto_merge_cb->Refresh(false);
 
     m_preview_canvas->set_computing_overlay(computing);
-
-    // Only the hint label's visibility affects layout here; everything else just
-    // toggles enable state or button colours. Track it so the dialog is only
-    // re-laid-out when it actually changes, instead of on every state switch
-    // (which made the spin controls flicker on every Apply click).
-    const bool hint_was_shown = m_hint_label && m_hint_label->IsShown();
-
-    if (ready && valid && is_params_dirty()) {
-        m_btn_ok->Enable(true);
-        StateColor gray_bg(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-        StateColor gray_bd(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-        StateColor gray_text(
-            std::pair<wxColour, int>(dark_or(wxColour(107, 107, 107), wxColour(0xB3, 0xB3, 0xB5)), StateColor::Normal));
-        m_btn_ok->SetBackgroundColor(gray_bg);
-        m_btn_ok->SetBorderColor(gray_bd);
-        m_btn_ok->SetTextColor(gray_text);
-        m_btn_ok->SetToolTip(_L("Reminder: parameters changed, click Apply to take effect"));
-        if (m_hint_label) m_hint_label->Show();
-    } else if (ready && valid) {
-        StateColor ok_bg(
-            std::pair<wxColour, int>(wxColour(27, 136, 68), StateColor::Pressed),
-            std::pair<wxColour, int>(wxColour(61, 203, 115), StateColor::Hovered),
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-        StateColor ok_bd(
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-        StateColor ok_text(
-            std::pair<wxColour, int>(wxColour("#FFFFFE"), StateColor::Normal));
-        m_btn_ok->SetBackgroundColor(ok_bg);
-        m_btn_ok->SetBorderColor(ok_bd);
-        m_btn_ok->SetTextColor(ok_text);
-        m_btn_ok->UnsetToolTip();
-        if (m_hint_label) m_hint_label->Hide();
-    } else {
-        if (m_hint_label) m_hint_label->Hide();
-    }
-
-    m_btn_ok->Refresh();
-
-    // Re-layout only when the hint label appeared/disappeared, and scope it to
-    // that label's parent. A full dialog repaint on each state change was
-    // enough to make the spin controls visibly flash during Apply.
-    const bool hint_is_shown = m_hint_label && m_hint_label->IsShown();
-    if (hint_is_shown != hint_was_shown) {
-        wxWindow* hint_parent = m_hint_label->GetParent();
-        if (hint_parent) {
-            hint_parent->Layout();
-        } else {
-            Layout();
-        }
-    }
 }
 
 // ---- Async computation ----
@@ -2641,6 +2720,7 @@ void TextureImportDialog::on_computation_complete(wxCommandEvent&)
     compact_used_virtual_filaments();
     sort_current_matches_by_filament_index();
     update_filament_color_map();
+    m_mapping_scroll->Scroll(0, 0);
     rebuild_mapping_rows();
 
     m_applied_color_count = m_param_color_count;
@@ -2650,16 +2730,9 @@ void TextureImportDialog::on_computation_complete(wxCommandEvent&)
     update_drop_warning_visibility();
     update_auto_mix_reset_visibility();
 
-    const bool multicolor_was_shown = m_btn_view_multicolor->IsShown();
-    if (!multicolor_was_shown)
+    if (!m_btn_view_multicolor->IsShown()) {
         m_btn_view_multicolor->Show();
-    if (!multicolor_was_shown && m_tab_panel) {
-        m_tab_panel->GetSizer()->Layout();
-        m_tab_panel->Fit();
-        // Keep the overlay right-aligned after its width changed.
-        const int margin = FromDIP(8);
-        const int x = std::max(margin, m_tab_panel->GetParent()->GetClientSize().x - m_tab_panel->GetSize().x - margin);
-        m_tab_panel->SetPosition(wxPoint(x, margin));
+        position_preview_buttons();
     }
 
     m_preview_canvas->set_render_mode(TexturePreviewCanvas::RenderMode::FilamentMap);
@@ -2879,12 +2952,31 @@ void TextureImportDialog::restore_current_match_order(const std::vector<Slic3r::
 
 size_t TextureImportDialog::max_filament_count() const
 {
-    return static_cast<size_t>(64/*EnforcerBlockerType::ExtruderMax*/);
+    return kMaxPaintFilamentId;
+}
+
+size_t TextureImportDialog::physical_filament_count() const
+{
+    return std::count_if(m_filament_entries.begin(), m_filament_entries.end(),
+                         [](const auto& entry) { return texture_entry_is_physical(entry.kind); });
 }
 
 bool TextureImportDialog::can_add_virtual_filament() const
 {
-    return m_filament_colors_rgba.size() < max_filament_count();
+    return m_auto_mix_staging || m_filament_colors_rgba.size() < max_filament_count();
+}
+
+// Mixed entries already carry the library prediction used for scoring.
+// Physical entries and pure helpers compare their official or own color.
+static std::vector<std::array<float, 4>> texture_match_colors(
+    const std::vector<TextureFilamentEntry>& entries,
+    const std::vector<std::array<float, 4>>& display_colors)
+{
+    auto colors = display_colors;
+    for (size_t i = 0; i < std::min(entries.size(), colors.size()); ++i)
+        if (!entries[i].matching_color_hex.empty())
+            colors[i] = parse_color_string(entries[i].matching_color_hex);
+    return colors;
 }
 
 int TextureImportDialog::find_closest_filament_index(const std::array<std::size_t, 3>& color) const
@@ -2892,8 +2984,11 @@ int TextureImportDialog::find_closest_filament_index(const std::array<std::size_
     int best_idx = -1;
     double best_delta = std::numeric_limits<double>::max();
     const size_t filament_count = std::min(m_filament_colors_rgba.size(), max_filament_count());
+    const auto match_colors = texture_match_colors(m_filament_entries, m_filament_colors_rgba);
     for (size_t i = 0; i < filament_count; ++i) {
-        const double delta = Slic3r::compute_delta_e(color, m_filament_colors_rgba[i]);
+        if (i < m_filament_entries.size() && m_filament_entries[i].private_inner_mix)
+            continue;
+        const double delta = Slic3r::compute_delta_e(color, match_colors[i]);
         if (delta < best_delta) {
             best_delta = delta;
             best_idx = (int)i;
@@ -2903,14 +2998,16 @@ int TextureImportDialog::find_closest_filament_index(const std::array<std::size_
 }
 
 int TextureImportDialog::add_virtual_filament(const std::array<float, 4>& rgba, const std::string& hex,
-                                              const std::string& preset_name)
+                                              const std::string& preset_name,
+                                              const std::string& material_type)
 {
     if (m_filament_color_strs.size() != m_filament_colors_rgba.size() ||
         m_filament_names.size() != m_filament_colors_rgba.size() ||
         m_filament_entries.size() != m_filament_colors_rgba.size()) {
         return -1;
     }
-    if (!can_add_virtual_filament()) {
+    if (!can_add_virtual_filament() ||
+        (!m_auto_mix_staging && physical_filament_count() >= kMaxPhysicalFilaments)) {
         // Mark that this do_auto_match() run hit the filament cap and had to
         // drop at least one cluster. The mapping itself still falls back via
         // find_closest_filament_index() below; this flag only drives the
@@ -2925,14 +3022,17 @@ int TextureImportDialog::add_virtual_filament(const std::array<float, 4>& rgba, 
     const int new_idx = (int)m_filament_colors_rgba.size();
     m_filament_colors_rgba.push_back(rgba);
     m_filament_color_strs.push_back(hex);
-    m_filament_names.push_back(DEFAULT_VIRTUAL_FILAMENT_NAME);
+    const std::string display_name = material_type.empty() ? DEFAULT_VIRTUAL_FILAMENT_NAME : material_type;
+    m_filament_names.push_back(display_name);
     TextureFilamentEntry entry;
     entry.kind = TextureFilamentKind::NewPhysical;
     entry.dialog_index = new_idx;
     entry.project_config_index = size_t(-1);
     entry.color_hex = texture_normalize_color_hex(hex);
-    entry.name = DEFAULT_VIRTUAL_FILAMENT_NAME;
+    entry.name = display_name;
+    entry.type = material_type;
     entry.preset_name = preset_name.empty() ? m_default_virtual_filament_preset_name : preset_name;
+    entry.matching_color_hex = entry.color_hex;
     m_filament_entries.push_back(entry);
     m_new_filament_colors.push_back(rgba);
     m_new_filament_preset_names.push_back(preset_name.empty() ? m_default_virtual_filament_preset_name : preset_name);
@@ -2941,7 +3041,9 @@ int TextureImportDialog::add_virtual_filament(const std::array<float, 4>& rgba, 
 
 int TextureImportDialog::add_virtual_mixed_filament(const std::string& color_hex,
                                                     const std::vector<int>& component_dialog_indices,
-                                                    const std::vector<int>& ratios)
+                                                    const std::vector<int>& ratios,
+                                                    const std::vector<int>& inner_wall_dialog_indices,
+                                                    bool private_inner_mix)
 {
     if (m_filament_color_strs.size() != m_filament_colors_rgba.size() ||
         m_filament_names.size() != m_filament_colors_rgba.size() ||
@@ -2956,6 +3058,14 @@ int TextureImportDialog::add_virtual_mixed_filament(const std::string& color_hex
             return -1;
         }
     }
+    // 层叠配方引用物理耗材；双墙模式还允许引用一个混色耗材作为内墙。
+    for (int idx : inner_wall_dialog_indices) {
+        if (idx < 0 || idx >= (int)m_filament_entries.size() ||
+            (!texture_entry_is_physical(m_filament_entries[idx].kind) &&
+             !texture_entry_is_mixed(m_filament_entries[idx].kind))) {
+            return -1;
+        }
+    }
     if (!can_add_virtual_filament()) {
         m_filaments_dropped = true;
         return -1;
@@ -2967,16 +3077,24 @@ int TextureImportDialog::add_virtual_mixed_filament(const std::string& color_hex
     entry.dialog_index = new_idx;
     entry.project_config_index = size_t(-1);
     entry.color_hex = texture_normalize_color_hex(color_hex);
-    entry.name = DEFAULT_VIRTUAL_FILAMENT_NAME;
+    const bool translucent = std::all_of(component_dialog_indices.begin(), component_dialog_indices.end(),
+        [this](int idx) { return texture_entry_is_translucent_base(m_filament_entries[idx]); });
+    entry.name = translucent ? kDecomposeHyperPlaTranslucentType : DEFAULT_VIRTUAL_FILAMENT_NAME;
+    if (translucent)
+        entry.type = kDecomposeHyperPlaTranslucentType;
     entry.mixed_ratios = ratios;
     for (int idx : component_dialog_indices)
         entry.mixed_components.push_back((unsigned int)(idx + 1));
+    entry.inner_wall_dialog_indices = inner_wall_dialog_indices;
+    entry.private_inner_mix = private_inner_mix;
 
     TextureNewMixedFilament mixed;
     mixed.dialog_index = entry.dialog_index;
     mixed.color_hex = entry.color_hex;
     mixed.component_dialog_indices = component_dialog_indices;
     mixed.ratios = ratios;
+    mixed.inner_wall_dialog_indices = inner_wall_dialog_indices;
+    mixed.private_inner_mix = private_inner_mix;
 
     m_filament_entries.push_back(entry);
     m_filament_color_strs.push_back(entry.color_hex);
@@ -3036,6 +3154,14 @@ void TextureImportDialog::compact_used_virtual_filaments()
                 int comp_idx = comp >= 1 ? (int)comp - 1 : -1;
                 if (comp_idx >= (int)m_existing_filament_count && comp_idx < (int)old_entries.size() &&
                     used_virtual_indices.insert(comp_idx).second) {
+                    added_dependency = true;
+                }
+            }
+            // 双墙：内墙引用的基色物理耗材同样是依赖，必须保留，
+            // 否则 compact 会把仅被内墙引用的虚拟物理行裁掉。
+            for (int iw_idx : old_entries[used_idx].inner_wall_dialog_indices) {
+                if (iw_idx >= (int)m_existing_filament_count && iw_idx < (int)old_entries.size() &&
+                    used_virtual_indices.insert(iw_idx).second) {
                     added_dependency = true;
                 }
             }
@@ -3100,6 +3226,7 @@ void TextureImportDialog::compact_used_virtual_filaments()
         mixed.dialog_index = entry.dialog_index;
         mixed.color_hex = entry.color_hex;
         mixed.ratios = entry.mixed_ratios;
+        mixed.private_inner_mix = entry.private_inner_mix;
         mixed.component_dialog_indices.reserve(entry.mixed_components.size());
         bool valid_components = entry.mixed_components.size() >= 2 &&
             entry.mixed_components.size() == entry.mixed_ratios.size();
@@ -3125,17 +3252,33 @@ void TextureImportDialog::compact_used_virtual_filaments()
         entry.mixed_components.clear();
         for (int comp_idx : mixed.component_dialog_indices)
             entry.mixed_components.push_back((unsigned int)(comp_idx + 1));
+        // 内墙引用（此处仍是压缩前的旧 dialog_index）同样经 old_to_new 重映射；
+        // 引用的物理行被裁掉时丢弃内墙但保留混色行（主体色仍然正确）。
+        std::vector<int> remapped_inner_walls;
+        for (int iw_idx : entry.inner_wall_dialog_indices) {
+            auto iw_remap_it = old_to_new.find(iw_idx);
+            int new_iw_idx = iw_remap_it != old_to_new.end() ? iw_remap_it->second : iw_idx;
+            if (new_iw_idx < 0 || new_iw_idx >= (int)m_filament_entries.size() ||
+                (!texture_entry_is_physical(m_filament_entries[new_iw_idx].kind) &&
+                 !texture_entry_is_mixed(m_filament_entries[new_iw_idx].kind))) {
+                continue;
+            }
+            remapped_inner_walls.push_back(new_iw_idx);
+        }
+        entry.inner_wall_dialog_indices = remapped_inner_walls;
+        mixed.inner_wall_dialog_indices = std::move(remapped_inner_walls);
         m_new_mixed_filaments.push_back(mixed);
     }
 
-    auto find_closest_physical_filament_index = [this](const std::array<std::size_t, 3>& color) {
+    const auto match_colors = texture_match_colors(m_filament_entries, m_filament_colors_rgba);
+    auto find_closest_physical_filament_index = [this, &match_colors](const std::array<std::size_t, 3>& color) {
         int best_idx = -1;
         double best_delta = std::numeric_limits<double>::max();
         const size_t filament_count = std::min(m_filament_colors_rgba.size(), max_filament_count());
         for (size_t i = 0; i < filament_count && i < m_filament_entries.size(); ++i) {
             if (!texture_entry_is_physical(m_filament_entries[i].kind))
                 continue;
-            const double delta = Slic3r::compute_delta_e(color, m_filament_colors_rgba[i]);
+            const double delta = Slic3r::compute_delta_e(color, match_colors[i]);
             if (delta < best_delta) {
                 best_delta = delta;
                 best_idx = (int)i;
@@ -3167,49 +3310,81 @@ void TextureImportDialog::compact_used_virtual_filaments()
 
 std::vector<int> TextureImportDialog::compute_display_numbers() const
 {
-    // Assigns each entry a 1-based display number in the order the sidebar will
-    // show after apply: ExistingPhysical, NewPhysical, ExistingMixed, NewMixed.
-    // This keeps the dialog's visible IDs in sync with the post-apply sidebar,
-    // instead of the raw dialog_index (which interleaves physicals and mixeds
-    // by processing order and causes e.g. CMYW to show 4,5,6,8 instead of 3,4,5,6).
-    // MUST mirror ordering in apply_textured_mesh_import_result (Plater.cpp:9896):
-    //   - ExistingPhysical keeps its project_config_index
-    //   - NewPhysical is inserted at existing_physical_count + new_order
-    //   - ExistingMixed shifts to project_config_index + new_physical_count
-    //   - NewMixed is appended after all existing mixeds
+    // Mirror the append transaction's final order without changing dialog IDs:
+    // physicals, existing public mixes, new public mixes, existing private
+    // helpers, then new private helpers. project_config_index remains a raw
+    // occupied mixed slot, even when that slot is not offered in this dialog.
     std::vector<int> result(m_filament_entries.size(), 0);
     int next = 1;
-
-    auto assign_group = [&](TextureFilamentKind kind, bool by_project_config_index) {
-        if (by_project_config_index) {
-            std::vector<const TextureFilamentEntry*> group;
-            for (const auto& e : m_filament_entries)
-                if (e.kind == kind)
-                    group.push_back(&e);
-            std::sort(group.begin(), group.end(),
-                      [](const TextureFilamentEntry* a, const TextureFilamentEntry* b) {
-                          return a->project_config_index < b->project_config_index;
-                      });
-            for (const auto* e : group) {
-                if (e->dialog_index >= 0 && e->dialog_index < (int)result.size())
-                    result[e->dialog_index] = next;
-                ++next;
-            }
-        } else {
-            for (const auto& e : m_filament_entries) {
-                if (e.kind != kind)
-                    continue;
-                if (e.dialog_index >= 0 && e.dialog_index < (int)result.size())
-                    result[e.dialog_index] = next;
-                ++next;
-            }
-        }
+    auto assign_number = [&](const TextureFilamentEntry& entry) {
+        if (entry.dialog_index >= 0 && entry.dialog_index < (int)result.size())
+            result[entry.dialog_index] = next;
+        ++next;
     };
 
-    assign_group(TextureFilamentKind::ExistingPhysical, true);
-    assign_group(TextureFilamentKind::NewPhysical,      false);
-    assign_group(TextureFilamentKind::ExistingMixed,    true);
-    assign_group(TextureFilamentKind::NewMixed,         false);
+    std::vector<const TextureFilamentEntry*> physical_entries;
+    for (const auto& entry : m_filament_entries)
+        if (entry.kind == TextureFilamentKind::ExistingPhysical)
+            physical_entries.push_back(&entry);
+    std::sort(physical_entries.begin(), physical_entries.end(),
+              [](const TextureFilamentEntry* a, const TextureFilamentEntry* b) {
+                  return a->project_config_index < b->project_config_index;
+              });
+    for (const auto* entry : physical_entries)
+        assign_number(*entry);
+    for (const auto& entry : m_filament_entries)
+        if (entry.kind == TextureFilamentKind::NewPhysical)
+            assign_number(entry);
+
+    std::map<size_t, const TextureFilamentEntry*> existing_entries;
+    for (const auto& entry : m_filament_entries)
+        if (entry.kind == TextureFilamentKind::ExistingMixed)
+            existing_entries.emplace(entry.project_config_index, &entry);
+
+    // Hidden helpers and unavailable public rows still occupy real slots.
+    // Account for them even though run_textured_mesh_import_dialog omits them.
+    std::map<size_t, bool> existing_slots;
+    if (const auto* bundle = wxGetApp().preset_bundle) {
+        size_t slot = 0;
+        for (const auto& mixed : bundle->mixed_filaments.mixed_filaments())
+            if (mixed.occupies_virtual_slot())
+                existing_slots.emplace(slot++, mixed.internal);
+    } else {
+        for (const auto& entry : existing_entries)
+            existing_slots.emplace(entry.first, entry.second->private_inner_mix);
+    }
+
+    std::set<int> inner_wall_ids;
+    for (const auto& entry : m_filament_entries)
+        for (int inner_idx : entry.inner_wall_dialog_indices)
+            inner_wall_ids.insert(inner_idx);
+    std::set<int> target_ids;
+    for (const auto& row : m_mapping_rows)
+        if (row.target_filament_idx >= 0)
+            target_ids.insert(row.target_filament_idx);
+    auto is_private_mix = [&inner_wall_ids, &target_ids](const TextureFilamentEntry& entry) {
+        return entry.private_inner_mix ||
+            (inner_wall_ids.count(entry.dialog_index) != 0 &&
+             target_ids.count(entry.dialog_index) == 0);
+    };
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool internal = pass == 1;
+        for (const auto& slot : existing_slots) {
+            if (slot.second != internal)
+                continue;
+            const auto entry = existing_entries.find(slot.first);
+            if (entry != existing_entries.end())
+                assign_number(*entry->second);
+            else
+                ++next;
+        }
+        for (const auto& entry : m_filament_entries) {
+            if (entry.kind == TextureFilamentKind::NewMixed &&
+                is_private_mix(entry) == internal)
+                assign_number(entry);
+        }
+    }
     return result;
 }
 
@@ -3221,6 +3396,8 @@ void TextureImportDialog::dismiss_filament_popup()
     }
 
     FilamentSelectPopup* popup = m_filament_popup;
+    if (size_t(m_filament_popup_row) < m_mapping_rows.size())
+        m_mapping_rows[m_filament_popup_row].target_panel->Refresh(false);
     m_filament_popup = nullptr;
     m_filament_popup_row = -1;
     if (popup->IsShown())
@@ -3231,48 +3408,85 @@ void TextureImportDialog::dismiss_filament_popup()
 
 void TextureImportDialog::set_auto_mix_mode(TextureAutoMixMode mode)
 {
-    m_auto_mix_mode = mode;
-    if (m_combo_auto_mix) {
-        m_combo_auto_mix->SetSelection(mode == TextureAutoMixMode::CMYW ? 0 : 1);
+    if (auto_mix_mode_selection(mode, m_available_auto_mix_modes) == wxNOT_FOUND)
+        return;
+    // The combo event already selected the requested mode. Keep the displayed
+    // mode with the old mapping until the replacement has been accepted.
+    if (m_combo_auto_mix)
+        m_combo_auto_mix->SetSelection(auto_mix_mode_selection(m_auto_mix_mode, m_available_auto_mix_modes));
+    if (is_double_wall_auto_mix_mode(mode)) {
+        m_auto_mix_mode = mode;
+        apply_double_wall_mix(mode);
+    } else if (apply_auto_standard_mix(mode)) {
+        m_auto_mix_mode = mode;
     }
-    apply_auto_standard_mix(mode);
+    if (m_combo_auto_mix)
+        m_combo_auto_mix->SetSelection(auto_mix_mode_selection(m_auto_mix_mode, m_available_auto_mix_modes));
 }
 
-void TextureImportDialog::apply_auto_standard_mix(TextureAutoMixMode mode)
+void TextureImportDialog::apply_double_wall_mix(TextureAutoMixMode mode)
 {
-    if (m_mapping_rows.empty())
+    if (!m_allow_double_wall || m_mapping_rows.empty())
         return;
-    m_filaments_dropped = false;
 
-    auto find_or_add_base_physical = [this](const std::string& color_hex) -> int {
-        const std::string normalized = texture_normalize_color_hex(color_hex);
+    const bool is_rybw = mode == TextureAutoMixMode::DoubleWallRYBW;
+    const bool is_translucent = mode == TextureAutoMixMode::DoubleWallTranslucentCMYW;
+    const std::string base_material = is_translucent
+        ? kDecomposeHyperPlaTranslucentType : DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE;
+    const std::string base_preset = is_translucent
+        ? resolve_translucent_filament_preset_name() : m_default_virtual_filament_preset_name;
+    if (is_translucent && base_preset.empty()) {
+        show_missing_translucent_preset(this);
+        return;
+    }
+    m_filaments_dropped = false;
+    m_double_wall_mapping_applied = false;
+    const char* mode_name = is_translucent ? "Translucent cmyw" : (is_rybw ? "RYBW" : "CMYW");
+    const auto recipe_mode = texture_recipe_mode(mode);
+    // Double-wall seeds/TD are shared with ColorDecomposeDialog. They are
+    // intentionally separate from the ordinary CMYW/RYBW card construction.
+    const auto& outer_specs = decompose_double_wall_base_specs(recipe_mode);
+
+    struct OuterCandidate {
+        std::string hex;
+        double transmittance;
+        Slic3r::ColorDecomposeRecipeResult pure_recipe;
+    };
+    std::vector<OuterCandidate> outers;
+    // 传入当前工艺的外墙线宽，共享预测函数再应用 0.8 倍光学厚度修正。
+    const double outer_wall_thickness = double_wall_outer_thickness();
+    for (const DecomposeDoubleWallBaseSpec& spec : outer_specs) {
+        std::string outer_hex = spec.display_hex;
+        Slic3r::ColorDecomposeRecipeResult base = Slic3r::lookup_standard_base(
+            recipe_mode, DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE, spec.base_color);
+        if (base.valid)
+            outer_hex = Slic3r::recipe_prediction_color_hex(base, base_material);
+        outers.push_back({outer_hex,
+                          Slic3r::double_wall_display_transmittance(outer_hex, outer_wall_thickness),
+                          std::move(base)});
+    }
+
+    auto find_or_add_base_physical = [this, is_translucent, &base_material, &base_preset](const std::string& color_hex) -> int {
+        const std::string normalized = texture_normalize_color_hex(
+            BaseColorSpectra::display_color_hex(color_hex, base_material));
         for (const auto& entry : m_filament_entries) {
-            if (!texture_entry_is_physical(entry.kind))
-                continue;
-            if (texture_normalize_color_hex(entry.color_hex) != normalized)
-                continue;
-            if (texture_entry_is_pla_basic(entry))
+            if (texture_entry_is_physical(entry.kind) &&
+                texture_normalize_color_hex(BaseColorSpectra::display_color_hex(entry.color_hex, base_material)) == normalized &&
+                (is_translucent ? texture_entry_is_translucent_base(entry) : texture_entry_is_pla_basic(entry)))
                 return entry.dialog_index;
         }
-
-        std::array<float, 4> rgba = parse_color_string(normalized);
-        int idx = add_virtual_filament(rgba, normalized, m_default_virtual_filament_preset_name);
-        if (idx >= 0 && idx < (int)m_filament_entries.size()) {
-            m_filament_entries[idx].type = DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE;
-            m_filament_entries[idx].name = DEFAULT_VIRTUAL_FILAMENT_NAME;
-        }
-        return idx;
+        return add_virtual_filament(parse_color_string(normalized), normalized, base_preset, base_material);
     };
 
-    auto find_existing_mixed = [this](const std::vector<int>& component_indices, const std::vector<int>& ratios) -> int {
+    auto find_existing_mixed = [this](const std::vector<int>& components, const std::vector<int>& ratios,
+                                      const std::vector<int>& inner_walls) -> int {
         for (const auto& entry : m_filament_entries) {
-            if (!texture_entry_is_mixed(entry.kind) || entry.mixed_components.size() != component_indices.size() ||
-                entry.mixed_ratios.size() != ratios.size())
+            if (!texture_entry_is_mixed(entry.kind) || entry.private_inner_mix || entry.inner_wall_dialog_indices != inner_walls ||
+                entry.mixed_components.size() != components.size() || entry.mixed_ratios != ratios)
                 continue;
             bool same = true;
-            for (size_t i = 0; i < component_indices.size(); ++i) {
-                if (entry.mixed_components[i] != (unsigned int)(component_indices[i] + 1) ||
-                    entry.mixed_ratios[i] != ratios[i]) {
+            for (size_t i = 0; i < components.size(); ++i) {
+                if (entry.mixed_components[i] != (unsigned int)(components[i] + 1)) {
                     same = false;
                     break;
                 }
@@ -3283,58 +3497,460 @@ void TextureImportDialog::apply_auto_standard_mix(TextureAutoMixMode mode)
         return -1;
     };
 
-    bool changed = false;
-    const auto recipe_mode = texture_recipe_mode(mode);
+    auto set_row_filament = [this](size_t row_index, int filament_idx) {
+        m_mapping_rows[row_index].target_filament_idx = filament_idx;
+        if (row_index >= m_current_matches.size() || filament_idx < 0 ||
+            filament_idx >= (int)m_filament_colors_rgba.size())
+            return;
+        m_current_matches[row_index].filament_index = filament_idx;
+        m_current_matches[row_index].filament_color = m_filament_colors_rgba[filament_idx];
+        m_current_matches[row_index].delta_e = Slic3r::compute_delta_e(
+            m_current_matches[row_index].cluster_color, m_current_matches[row_index].filament_color);
+        if (filament_idx >= (int)m_existing_filament_count)
+            m_current_matches[row_index].delta_e = 0.0;
+    };
+
+    struct BestCombination {
+        bool valid{false};
+        TextureDoubleWallCombination kind{TextureDoubleWallCombination::PureOuterMixedInner};
+        std::string outer_hex;
+        std::string composite_hex;
+        Slic3r::ColorDecomposeRecipeResult inner_recipe;
+        double ranking_error{std::numeric_limits<double>::max()};
+    };
+    struct RowPlan {
+        std::string source_hex;
+        BestCombination best;
+        BestCombination same_mix;
+    };
+    std::vector<RowPlan> plans(m_mapping_rows.size());
+    std::vector<std::string> failed;
+
+    // Prediction pass: no filament entries are created here. This lets us
+    // discard baseline auto-match temporaries before consuming recipe slots.
     for (size_t row_index = 0; row_index < m_mapping_rows.size(); ++row_index) {
-        Slic3r::ColorDecomposeRgb target_rgb;
-        if (!Slic3r::color_decompose_hex_to_rgb(m_mapping_rows[row_index].source_hex, target_rgb))
+        RowPlan& plan = plans[row_index];
+        plan.source_hex = texture_normalize_color_hex(m_mapping_rows[row_index].source_hex);
+        auto consider = [this, row_index](BestCombination& destination,
+                                          TextureDoubleWallCombination kind,
+                                          const std::string& outer_hex,
+                                          const std::string& composite,
+                                          const Slic3r::ColorDecomposeRecipeResult& inner_recipe,
+                                          const Slic3r::ReflectanceSpectrum* pure_spectrum = nullptr) {
+            if (composite.empty() || !inner_recipe.valid || inner_recipe.components.empty())
+                return;
+            double delta = Slic3r::compute_delta_e(
+                m_mapping_rows[row_index].source_color, parse_color_string(composite));
+            if (pure_spectrum) {
+                Slic3r::ColorDecomposeRgb own;
+                if (!Slic3r::color_decompose_hex_to_rgb(composite, own))
+                    return;
+                const auto& target = m_mapping_rows[row_index].source_color;
+                delta = Slic3r::pure_color_match_error(
+                    {static_cast<std::uint8_t>(target[0]), static_cast<std::uint8_t>(target[1]),
+                     static_cast<std::uint8_t>(target[2])}, {own.r, own.g, own.b}, pure_spectrum);
+            }
+            if (delta < destination.ranking_error) {
+                destination.valid = true;
+                destination.kind = kind;
+                destination.outer_hex = outer_hex;
+                destination.composite_hex = composite;
+                destination.inner_recipe = inner_recipe;
+                destination.ranking_error = delta;
+            }
+        };
+
+        for (const OuterCandidate& outer : outers) {
+            const std::string inner_target_hex = texture_beer_lambert_inverse_inner(
+                plan.source_hex, outer.hex, outer.transmittance);
+            Slic3r::ColorDecomposeRgb inner_target;
+            if (!inner_target_hex.empty() &&
+                Slic3r::color_decompose_hex_to_rgb(inner_target_hex, inner_target)) {
+                const auto inner_mix = Slic3r::lookup_standard_recipe(
+                    inner_target, recipe_mode, DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE);
+                if (inner_mix.valid && inner_mix.components.size() >= 2) {
+                    consider(plan.best, TextureDoubleWallCombination::PureOuterMixedInner, outer.hex,
+                             texture_beer_lambert_composite(
+                                 outer.hex, inner_mix.matched_color_hex, outer.transmittance),
+                             inner_mix);
+                }
+            }
+
+            for (const OuterCandidate& pure_inner : outers) {
+                if (!pure_inner.pure_recipe.valid || pure_inner.pure_recipe.components.size() != 1)
+                    continue;
+                // Equal bases are a physical pure color; differing walls remain
+                // optical composites and do not use the pure ranking override.
+                const bool pure = &outer == &pure_inner;
+                const auto& spectrum = pure_inner.pure_recipe.components.front().spectrum;
+                consider(plan.best, TextureDoubleWallCombination::PureOuterPureInner, outer.hex,
+                         pure ? pure_inner.pure_recipe.matched_color_hex :
+                             texture_beer_lambert_composite(
+                                 outer.hex, pure_inner.hex, outer.transmittance),
+                         pure_inner.pure_recipe, pure && spectrum ? &*spectrum : nullptr);
+            }
+        }
+
+        Slic3r::ColorDecomposeRgb source_rgb;
+        if (Slic3r::color_decompose_hex_to_rgb(plan.source_hex, source_rgb)) {
+            const auto same_mix = Slic3r::lookup_standard_recipe(
+                source_rgb, recipe_mode, DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE);
+            if (same_mix.valid && same_mix.components.size() >= 2) {
+                consider(plan.same_mix, TextureDoubleWallCombination::SameMixedBothWalls,
+                         same_mix.matched_color_hex, same_mix.matched_color_hex, same_mix);
+                consider(plan.best, TextureDoubleWallCombination::SameMixedBothWalls,
+                         same_mix.matched_color_hex, same_mix.matched_color_hex, same_mix);
+            }
+        }
+        if (!plan.best.valid)
+            failed.push_back(plan.source_hex);
+    }
+
+    // Baseline auto-match may have created one temporary physical filament per
+    // texture color. Release all such virtual rows before allocating recipes;
+    // otherwise a 48-color import enters this pass with only 16 free slots.
+    for (auto& match : m_current_matches) {
+        if (match.filament_index >= (int)m_existing_filament_count)
+            match.filament_index = -1;
+    }
+    for (auto& row : m_mapping_rows)
+        row.target_filament_idx = -1;
+    compact_used_virtual_filaments();
+
+    // Add the four spectral bases once, before reserving one result slot per
+    // valid row. Existing matching physical filaments are reused.
+    for (const OuterCandidate& outer : outers)
+        find_or_add_base_physical(outer.hex);
+
+    bool changed = false;
+    for (size_t row_index = 0; row_index < plans.size(); ++row_index) {
+        const RowPlan& plan = plans[row_index];
+        if (!plan.best.valid)
             continue;
 
-        auto recipe = Slic3r::lookup_standard_recipe(target_rgb, recipe_mode, DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE);
-        if (!recipe.valid || recipe.components.size() < 2)
-            continue;
+        size_t remaining_valid = 0;
+        for (size_t i = row_index; i < plans.size(); ++i) {
+            if (plans[i].best.valid)
+                ++remaining_valid;
+        }
+        const size_t slots_available = max_filament_count() > m_filament_entries.size()
+            ? max_filament_count() - m_filament_entries.size() : 0;
 
-        std::vector<int> component_dialog_indices;
-        std::vector<int> ratios;
-        for (const auto& comp : recipe.components) {
-            int component_idx = find_or_add_base_physical(comp.color_hex);
-            if (component_idx < 0) {
-                component_dialog_indices.clear();
+        // A pure-outer/mixed-inner result normally costs two slots. When that
+        // would consume the slot reserved for a later color, use the one-slot
+        // same-mix prediction instead. Pure/pure and same-mix each cost one.
+        const BestCombination* selected = &plan.best;
+        if (selected->kind == TextureDoubleWallCombination::PureOuterMixedInner &&
+            plan.same_mix.valid && slots_available <= remaining_valid) {
+            selected = &plan.same_mix;
+        }
+        const BestCombination& best = *selected;
+
+        std::vector<int> inner_components;
+        std::vector<int> inner_ratios;
+        for (const auto& component : best.inner_recipe.components) {
+            const int idx = find_or_add_base_physical(component.color_hex);
+            if (idx < 0) {
+                inner_components.clear();
                 break;
             }
-            component_dialog_indices.push_back(component_idx);
-            ratios.push_back(comp.ratio);
+            inner_components.push_back(idx);
+            inner_ratios.push_back(component.ratio);
         }
-        if (component_dialog_indices.size() < 2 || component_dialog_indices.size() != ratios.size())
+        if (inner_components.empty()) {
+            failed.push_back(plan.source_hex);
             continue;
-
-        int mixed_idx = find_existing_mixed(component_dialog_indices, ratios);
-        if (mixed_idx < 0)
-            mixed_idx = add_virtual_mixed_filament(recipe.matched_color_hex, component_dialog_indices, ratios);
-        if (mixed_idx < 0)
-            continue;
-
-        m_mapping_rows[row_index].target_filament_idx = mixed_idx;
-        if (row_index < m_current_matches.size()) {
-            m_current_matches[row_index].filament_index = mixed_idx;
-            m_current_matches[row_index].filament_color = m_filament_colors_rgba[mixed_idx];
-            m_current_matches[row_index].delta_e = Slic3r::compute_delta_e(
-                m_current_matches[row_index].cluster_color, m_current_matches[row_index].filament_color);
-            if (mixed_idx >= (int)m_existing_filament_count)
-                m_current_matches[row_index].delta_e = 0.0;
         }
+
+        if (best.kind == TextureDoubleWallCombination::SameMixedBothWalls) {
+            int inner_idx = find_existing_mixed(inner_components, inner_ratios, {});
+            if (inner_idx < 0)
+                inner_idx = add_virtual_mixed_filament(best.inner_recipe.matched_color_hex,
+                                                      inner_components, inner_ratios);
+            if (inner_idx < 0) {
+                failed.push_back(plan.source_hex);
+                continue;
+            }
+            // Both walls select this same mixed filament through the global
+            // two-wall setting, so a duplicate wrapper entry is unnecessary.
+            if (inner_idx >= (int)m_existing_filament_count) {
+                m_filament_entries[inner_idx].name =
+                    std::string(mode_name) + " same-mix two-wall " + best.composite_hex;
+                m_filament_names[inner_idx] = m_filament_entries[inner_idx].name;
+            }
+            set_row_filament(row_index, inner_idx);
+            changed = true;
+            continue;
+        }
+
+        const int outer_idx = find_or_add_base_physical(best.outer_hex);
+        if (outer_idx < 0) {
+            failed.push_back(plan.source_hex);
+            continue;
+        }
+        // A two-wall row whose inner wall is the outer filament itself prints
+        // exactly the outer colour and cannot even be shown by the mixed
+        // filament editor (an inner wall must differ from the outer wall). This
+        // happens whenever the source colour equals one of the base colours, so
+        // such a row keeps the plain physical filament instead of a wrapper.
+        int inner_idx = inner_components.front();
+        if (inner_components.size() == 1 && inner_idx == outer_idx) {
+            set_row_filament(row_index, outer_idx);
+            changed = true;
+            continue;
+        }
+        if (inner_components.size() >= 2) {
+            // Keep a separate recipe for each decomposed dual-wall owner, even
+            // when a public mix or another owner's inner recipe has the same
+            // components. Reserve the wrapper slot before creating its helper.
+            if (m_filament_entries.size() + 2 > max_filament_count()) {
+                m_filaments_dropped = true;
+                failed.push_back(plan.source_hex);
+                continue;
+            }
+            inner_idx = add_virtual_mixed_filament(best.inner_recipe.matched_color_hex,
+                                                  inner_components, inner_ratios, {}, true);
+            if (inner_idx < 0) {
+                failed.push_back(plan.source_hex);
+                continue;
+            }
+        }
+        const std::vector<int> outer_components = {outer_idx, outer_idx};
+        const std::vector<int> outer_ratios = {100, 0};
+        const std::vector<int> inner_walls = {inner_idx};
+        int wrapper_idx = find_existing_mixed(outer_components, outer_ratios, inner_walls);
+        if (wrapper_idx < 0)
+            wrapper_idx = add_virtual_mixed_filament(best.composite_hex, outer_components,
+                                                     outer_ratios, inner_walls);
+        if (wrapper_idx < 0) {
+            failed.push_back(plan.source_hex);
+            continue;
+        }
+        m_filament_entries[wrapper_idx].name =
+            std::string(mode_name) + " two-wall " + best.composite_hex;
+        m_filament_names[wrapper_idx] = m_filament_entries[wrapper_idx].name;
+        set_row_filament(row_index, wrapper_idx);
         changed = true;
     }
 
-    if (!changed)
-        return;
+    // Fallback rows must remain valid even when the project already uses
+    // too many slots for every predicted recipe. Prefer an existing physical
+    // filament and keep the failure in the summary shown below.
+    const auto fallback_colors = texture_match_colors(m_filament_entries, m_filament_colors_rgba);
+    for (size_t row_index = 0; row_index < m_mapping_rows.size(); ++row_index) {
+        if (m_mapping_rows[row_index].target_filament_idx >= 0)
+            continue;
+        int fallback_idx = -1;
+        double fallback_delta = std::numeric_limits<double>::max();
+        for (size_t i = 0; i < m_filament_entries.size(); ++i) {
+            if (!texture_entry_is_physical(m_filament_entries[i].kind))
+                continue;
+            const double delta = Slic3r::compute_delta_e(
+                m_mapping_rows[row_index].source_color, fallback_colors[i]);
+            if (delta < fallback_delta) {
+                fallback_delta = delta;
+                fallback_idx = (int)i;
+            }
+        }
+        if (fallback_idx >= 0)
+            set_row_filament(row_index, fallback_idx);
+    }
 
-    m_auto_mix_applied = true;
-    compact_used_virtual_filaments();
-    update_filament_color_map();
-    rebuild_mapping_rows();
-    update_drop_warning_visibility();
-    update_auto_mix_reset_visibility();
+    if (changed) {
+        m_auto_mix_applied = true;
+        m_double_wall_mapping_applied = true;
+        compact_used_virtual_filaments();
+        update_filament_color_map();
+        rebuild_mapping_rows();
+        update_drop_warning_visibility();
+        update_auto_mix_reset_visibility();
+    }
+    if (!failed.empty()) {
+        const wxString message = is_translucent
+            ? wxString::Format(_L("%d color(s) could not be mapped to Translucent cmyw two-wall recipes because the recipe data was unavailable or the filament limit was reached."),
+                               (int)failed.size())
+            : is_rybw
+            ? wxString::Format(_L("%d color(s) could not be mapped to RYBW two-wall recipes because the recipe data was unavailable or the filament limit was reached."),
+                               (int)failed.size())
+            : wxString::Format(_L("%d color(s) could not be mapped to CMYW two-wall recipes because the recipe data was unavailable or the filament limit was reached."),
+                               (int)failed.size());
+        MessageDialog dlg(this, message,
+            auto_mix_mode_label(mode),
+            wxOK | wxICON_INFORMATION);
+        dlg.ShowModal();
+    }
+}
+
+bool TextureImportDialog::apply_auto_standard_mix(TextureAutoMixMode mode)
+{
+    if (m_mapping_rows.empty())
+        return false;
+
+    const bool is_translucent = mode == TextureAutoMixMode::TranslucentCMYW;
+    const std::string base_material = is_translucent
+        ? kDecomposeHyperPlaTranslucentType : DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE;
+    const std::string base_preset = is_translucent
+        ? resolve_translucent_filament_preset_name() : m_default_virtual_filament_preset_name;
+    if (is_translucent && base_preset.empty()) {
+        show_missing_translucent_preset(this);
+        return false;
+    }
+    size_t failed_count = 0;
+    const bool changed = [&]() {
+        // A mode switch replaces temporary rows. Allow the old and new recipes
+        // to coexist privately, then check the final compacted layout. Keeping
+        // old rows until then also preserves mappings whose lookup fails.
+        auto live_state = std::tie(m_filament_colors_rgba, m_filament_color_strs,
+            m_filament_names, m_filament_entries, m_new_filament_colors,
+            m_new_filament_preset_names, m_new_mixed_filaments, m_current_matches,
+            m_mapping_rows, m_filaments_dropped, m_double_wall_mapping_applied,
+            m_auto_mix_applied);
+        auto previous_state = std::apply([](const auto&... values) {
+            return std::make_tuple(values...);
+        }, live_state);
+        ScopeGuard rollback([&] {
+            live_state = std::move(previous_state);
+            m_auto_mix_staging = false;
+        });
+        m_auto_mix_staging = true;
+
+        m_filaments_dropped = false;
+        m_double_wall_mapping_applied = false;
+        auto find_or_add_base_physical = [this, is_translucent, &base_material, &base_preset](const std::string& color_hex) -> int {
+            const std::string normalized = texture_normalize_color_hex(
+                BaseColorSpectra::display_color_hex(color_hex, base_material));
+            for (const auto& entry : m_filament_entries) {
+                if (!texture_entry_is_physical(entry.kind))
+                    continue;
+                if (texture_normalize_color_hex(BaseColorSpectra::display_color_hex(entry.color_hex, base_material)) != normalized)
+                    continue;
+                if (is_translucent ? texture_entry_is_translucent_base(entry) : texture_entry_is_pla_basic(entry))
+                    return entry.dialog_index;
+            }
+
+            return add_virtual_filament(parse_color_string(normalized), normalized, base_preset, base_material);
+        };
+
+        auto find_existing_mixed = [this](const std::vector<int>& component_indices, const std::vector<int>& ratios) -> int {
+            for (const auto& entry : m_filament_entries) {
+                if (!texture_entry_is_mixed(entry.kind) || entry.private_inner_mix || !entry.inner_wall_dialog_indices.empty() ||
+                    entry.mixed_components.size() != component_indices.size() || entry.mixed_ratios.size() != ratios.size())
+                    continue;
+                bool same = true;
+                for (size_t i = 0; i < component_indices.size(); ++i) {
+                    if (entry.mixed_components[i] != (unsigned int)(component_indices[i] + 1) ||
+                        entry.mixed_ratios[i] != ratios[i]) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same)
+                    return entry.dialog_index;
+            }
+            return -1;
+        };
+
+        bool changed = false;
+        const auto recipe_mode = texture_recipe_mode(mode);
+
+        // Map single-component results directly to the standard physical base.
+        // Keep the existing mapping when a recipe cannot be created.
+
+        auto set_row_filament = [this](size_t row_index, int filament_idx) {
+            m_mapping_rows[row_index].target_filament_idx = filament_idx;
+            if (row_index >= m_current_matches.size() ||
+                filament_idx < 0 || filament_idx >= (int)m_filament_colors_rgba.size())
+                return;
+            m_current_matches[row_index].filament_index = filament_idx;
+            m_current_matches[row_index].filament_color = m_filament_colors_rgba[filament_idx];
+            m_current_matches[row_index].delta_e = Slic3r::compute_delta_e(
+                m_current_matches[row_index].cluster_color, m_current_matches[row_index].filament_color);
+            if (filament_idx >= (int)m_existing_filament_count)
+                m_current_matches[row_index].delta_e = 0.0;
+        };
+
+        for (size_t row_index = 0; row_index < m_mapping_rows.size(); ++row_index) {
+            const std::string source_hex = texture_normalize_color_hex(m_mapping_rows[row_index].source_hex);
+            Slic3r::ColorDecomposeRgb target_rgb;
+            if (!Slic3r::color_decompose_hex_to_rgb(source_hex, target_rgb)) {
+                ++failed_count;
+                continue;
+            }
+
+            auto recipe = Slic3r::lookup_standard_recipe(target_rgb, recipe_mode, DEFAULT_VIRTUAL_FILAMENT_BASIC_TYPE);
+            if (!recipe.valid || recipe.components.empty()) {
+                ++failed_count;
+                continue;
+            }
+
+            std::vector<int> component_dialog_indices;
+            std::vector<int> ratios;
+            for (const auto& comp : recipe.components) {
+                int component_idx = find_or_add_base_physical(comp.color_hex);
+                if (component_idx < 0) {
+                    component_dialog_indices.clear();
+                    break;
+                }
+                component_dialog_indices.push_back(component_idx);
+                ratios.push_back(comp.ratio);
+            }
+            if (component_dialog_indices.empty() || component_dialog_indices.size() != ratios.size()) {
+                ++failed_count;
+                continue;
+            }
+
+            if (component_dialog_indices.size() < 2) {
+                set_row_filament(row_index, component_dialog_indices.front());
+                changed = true;
+                continue;
+            }
+
+            int mixed_idx = find_existing_mixed(component_dialog_indices, ratios);
+            if (mixed_idx < 0)
+                mixed_idx = add_virtual_mixed_filament(recipe.matched_color_hex, component_dialog_indices, ratios);
+            if (mixed_idx < 0) {
+                ++failed_count;
+                continue;
+            }
+
+            set_row_filament(row_index, mixed_idx);
+            changed = true;
+        }
+
+        if (!changed)
+            return false;
+        compact_used_virtual_filaments();
+        if (m_filament_colors_rgba.size() > max_filament_count() ||
+            physical_filament_count() > kMaxPhysicalFilaments) {
+            // No partial result is published when the replacement itself does
+            // not fit. Every row keeps its original mapping through rollback.
+            failed_count = m_mapping_rows.size();
+            return false;
+        }
+        m_auto_mix_applied = true;
+        m_auto_mix_staging = false;
+        rollback.reset();
+        return true;
+    }();
+
+    if (changed) {
+        update_filament_color_map();
+        rebuild_mapping_rows();
+        update_drop_warning_visibility();
+        update_auto_mix_reset_visibility();
+    }
+
+    if (failed_count > 0) {
+        const char* mode_name = is_translucent ? "Translucent CMYW" :
+            (mode == TextureAutoMixMode::CMYW ? "CMYW" : "RYBW");
+        const wxString message = wxString::Format(
+            _L("%d color(s) could not be decomposed (%s data unavailable or filament limit reached) "
+               "and keep their original filament mapping."),
+            static_cast<int>(failed_count), mode_name);
+        MessageDialog dlg(this, message, _L("One-click auto-mix"), wxOK | wxICON_INFORMATION);
+        dlg.ShowModal();
+    }
+    return changed;
 }
 
 void TextureImportDialog::reset_auto_mix()
@@ -3396,14 +4012,9 @@ bool TextureImportDialog::add_decomposed_mixed_filament(size_t row_index)
         if (cfg_idx < preset_bundle.filament_presets.size())
             preset = preset_bundle.filaments.find_preset(preset_bundle.filament_presets[cfg_idx]);
         std::string ftype = filament_type_for_color_decompose(preset);
-        // filament_type_for_color_decompose() only special-cases official Bambu
-        // Basic presets; everything else falls back to the raw filament_type, so
-        // "HP-TPU" collapses to "TPU" and "Hyper PLA" to "PLA". The dialog shows
-        // these strings in its "Project Filament List" group, so prefer the
-        // filament's own display name and only keep the generic type as fallback.
-        if (!entry.name.empty())
-            ftype = entry.name;
-        else if (ftype.empty())
+        // Material filters and physical-slot reuse must share the preset family;
+        // the user-facing name is already supplied separately in physical_names.
+        if (ftype.empty())
             ftype = kDecomposePlaShortType;
         physical_types.push_back(ftype);
         physical_dialog_indices.push_back(entry.dialog_index);
@@ -3415,81 +4026,153 @@ bool TextureImportDialog::add_decomposed_mixed_filament(size_t row_index)
     wxColour target(m_mapping_rows[row_index].source_hex);
     ColorDecomposeDialog dlg(this, -1, target, physical_colors, physical_names, physical_types,
                              m_filament_entries.size(), max_filament_count(),
-                             std::move(physical_config_indices));
+                             std::move(physical_config_indices), m_allow_double_wall,
+                             physical_filament_count() - physical_colors.size());
     // Count "new physical filaments" with the exact reuse rule of the write-back
     // loop below: a base color is only new if no existing OR virtual official
     // Bambu Basic filament already carries that color. This keeps the dialog's
     // filament-limit pre-check consistent with what add_decomposed_mixed_filament
     // will actually create, so already-present virtual base colors are not
     // double counted (which previously could wrongly disable OK).
-    dlg.set_missing_physical_calculator([this](const ColorDecomposeResult& result) -> size_t {
-        size_t missing = 0;
-        for (const DecomposeComponent& comp : result.components) {
-            if (comp.filament_index > 0)
-                continue; // reuses a physical slot passed to the dialog, no new filament
-            const std::string comp_hex = texture_normalize_color_hex(
-                comp.colour.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
-            bool found = false;
-            for (const auto& entry : m_filament_entries) {
-                if (!texture_entry_is_physical(entry.kind))
+    auto count_missing_physical = [this](const ColorDecomposeResult& result) -> size_t {
+        std::set<std::string> missing_colors;
+        auto count_components = [&](const std::vector<DecomposeComponent>& components) {
+            for (const DecomposeComponent& comp : components) {
+                if (comp.filament_index > 0)
                     continue;
-                if (texture_normalize_color_hex(entry.color_hex) != comp_hex)
-                    continue;
-                if (texture_entry_official_basic(entry)) {
-                    found = true;
-                    break;
+                const std::string comp_hex = texture_normalize_color_hex(
+                    comp.colour.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
+                bool found = false;
+                for (const auto& entry : m_filament_entries) {
+                    if (texture_entry_is_physical(entry.kind) &&
+                        (decompose_material_type(result.mode) == kDecomposeHyperPlaTranslucentType
+                            ? texture_entry_is_translucent_base(entry) : texture_entry_official_basic(entry)) &&
+                        texture_normalize_color_hex(entry.color_hex) == comp_hex) {
+                        found = true;
+                        break;
+                    }
                 }
+                if (!found)
+                    missing_colors.insert(comp_hex);
             }
-            if (!found)
-                ++missing;
-        }
-        return missing;
-    });
+        };
+        count_components(result.components);
+        count_components(result.inner_wall_components);
+        return missing_colors.size();
+    };
+    dlg.set_missing_physical_calculator(count_missing_physical);
     if (dlg.ShowModal() != wxID_OK)
         return false;
 
-    ColorDecomposeResult result = dlg.get_result();
-    std::vector<int> component_dialog_indices;
-    std::vector<int> ratios;
-    for (const DecomposeComponent& comp : result.components) {
-        ratios.push_back(comp.ratio);
-        if (comp.filament_index > 0) {
-            const size_t physical_idx = (size_t)(comp.filament_index - 1);
-            if (physical_idx >= physical_dialog_indices.size())
-                return false;
-            component_dialog_indices.push_back(physical_dialog_indices[physical_idx]);
-            continue;
-        }
-
-        const std::string comp_hex = texture_normalize_color_hex(comp.colour.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
-        int existing_idx = -1;
-        for (const auto& entry : m_filament_entries) {
-            if (!texture_entry_is_physical(entry.kind))
-                continue;
-            if (texture_normalize_color_hex(entry.color_hex) != comp_hex)
-                continue;
-            if (texture_entry_official_basic(entry)) {
-                existing_idx = entry.dialog_index;
-                break;
-            }
-        }
-        if (existing_idx < 0) {
-            std::array<float, 4> rgba = parse_color_string(comp_hex);
-            existing_idx = add_virtual_filament(rgba, comp_hex);
-            if (existing_idx < 0)
-                return false;
-        }
-        component_dialog_indices.push_back(existing_idx);
+    const ColorDecomposeResult result = dlg.get_result();
+    const bool double_wall = result.mode == DecomposeMode::DoubleWallCMYW ||
+                             result.mode == DecomposeMode::DoubleWallRYBW ||
+                             result.mode == DecomposeMode::DoubleWallTranslucentCMYW;
+    if (double_wall && !m_allow_double_wall)
+        return false;
+    if (result.components.empty() || (double_wall && result.inner_wall_components.empty()))
+        return false;
+    // Ordinary decomposition keeps the original mapping unless it yields a mix.
+    if (!double_wall && result.components.size() < 2)
+        return false;
+    bool same_wall_recipe = double_wall && result.components.size() == result.inner_wall_components.size();
+    for (size_t i = 0; same_wall_recipe && i < result.components.size(); ++i) {
+        same_wall_recipe = result.components[i].colour == result.inner_wall_components[i].colour &&
+                           result.components[i].ratio == result.inner_wall_components[i].ratio;
+    }
+    const size_t mixed_slots = double_wall && !same_wall_recipe
+        ? (result.inner_wall_components.size() >= 2 ? 2 : 1)
+        : (result.components.size() >= 2 ? 1 : 0);
+    const size_t missing = count_missing_physical(result);
+    if (physical_filament_count() + missing > kMaxPhysicalFilaments ||
+        m_filament_entries.size() + missing + mixed_slots > max_filament_count()) {
+        m_filaments_dropped = true;
+        return false;
     }
 
-    if (component_dialog_indices.size() < 2 || component_dialog_indices.size() != ratios.size())
+    const std::string base_material = decompose_material_type(result.mode);
+    const bool is_translucent = base_material == kDecomposeHyperPlaTranslucentType;
+    const std::string base_preset = is_translucent
+        ? resolve_translucent_filament_preset_name() : m_default_virtual_filament_preset_name;
+    if (is_translucent && base_preset.empty() && count_missing_physical(result) > 0) {
+        show_missing_translucent_preset(this);
         return false;
+    }
+    std::map<std::string, int> resolved_base_indices;
+    auto resolve_components = [&](const std::vector<DecomposeComponent>& components,
+                                  std::vector<int>& indices, std::vector<int>& ratios) {
+        for (const DecomposeComponent& comp : components) {
+            ratios.push_back(comp.ratio);
+            if (comp.filament_index > 0) {
+                const size_t physical_idx = (size_t)(comp.filament_index - 1);
+                if (physical_idx >= physical_dialog_indices.size())
+                    return false;
+                indices.push_back(physical_dialog_indices[physical_idx]);
+                continue;
+            }
+            const std::string comp_hex = texture_normalize_color_hex(
+                comp.colour.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
+            const auto resolved = resolved_base_indices.find(comp_hex);
+            if (resolved != resolved_base_indices.end()) {
+                indices.push_back(resolved->second);
+                continue;
+            }
+            int existing_idx = -1;
+            for (const auto& entry : m_filament_entries) {
+                if (texture_entry_is_physical(entry.kind) &&
+                    (decompose_material_type(result.mode) == kDecomposeHyperPlaTranslucentType
+                        ? texture_entry_is_translucent_base(entry) : texture_entry_official_basic(entry)) &&
+                    texture_normalize_color_hex(entry.color_hex) == comp_hex) {
+                    existing_idx = entry.dialog_index;
+                    break;
+                }
+            }
+            if (existing_idx < 0) {
+                existing_idx = add_virtual_filament(parse_color_string(comp_hex), comp_hex,
+                                                     base_preset, base_material);
+                if (existing_idx < 0)
+                    return false;
+            }
+            resolved_base_indices.emplace(comp_hex, existing_idx);
+            indices.push_back(existing_idx);
+        }
+        return true;
+    };
 
+    std::vector<int> component_dialog_indices;
+    std::vector<int> ratios;
+    if (!resolve_components(result.components, component_dialog_indices, ratios))
+        return false;
     const std::string mixed_hex = texture_normalize_color_hex(
         result.matched_color.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
-    int mixed_idx = add_virtual_mixed_filament(mixed_hex, component_dialog_indices, ratios);
+    int mixed_idx = -1;
+    if (double_wall && !same_wall_recipe) {
+        std::vector<int> inner_components;
+        std::vector<int> inner_ratios;
+        if (!resolve_components(result.inner_wall_components, inner_components, inner_ratios))
+            return false;
+        int inner_idx = inner_components.front();
+        if (inner_components.size() >= 2) {
+            const std::string inner_hex = texture_normalize_color_hex(
+                result.inner_wall_color.GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
+            inner_idx = add_virtual_mixed_filament(inner_hex, inner_components, inner_ratios, {}, true);
+            if (inner_idx < 0)
+                return false;
+        }
+        if (component_dialog_indices.size() == 1) {
+            component_dialog_indices.push_back(component_dialog_indices.front());
+            ratios = {100, 0};
+        }
+        mixed_idx = add_virtual_mixed_filament(mixed_hex, component_dialog_indices, ratios, {inner_idx});
+    } else if (component_dialog_indices.size() == 1) {
+        mixed_idx = component_dialog_indices.front();
+    } else {
+        mixed_idx = add_virtual_mixed_filament(mixed_hex, component_dialog_indices, ratios);
+    }
     if (mixed_idx < 0)
         return false;
+    if (double_wall)
+        m_double_wall_mapping_applied = true;
 
     m_mapping_rows[row_index].target_filament_idx = mixed_idx;
     if (row_index < m_current_matches.size())
@@ -3574,6 +4257,8 @@ void TextureImportDialog::show_filament_popup(size_t row_index)
         if (m_filament_popup_row == (int)row_index) {
             m_filament_popup = nullptr;
             m_filament_popup_row = -1;
+            if (row_index < m_mapping_rows.size())
+                m_mapping_rows[row_index].target_panel->Refresh(false);
         }
         if (!closed_by_action) {
             m_skip_next_filament_popup_row = (int)row_index;
@@ -3584,9 +4269,12 @@ void TextureImportDialog::show_filament_popup(size_t row_index)
         }
     };
 
+    const int current = m_mapping_rows[row_index].target_filament_idx;
+    const bool mixed = current >= 0 && size_t(current) < m_filament_entries.size() &&
+                       texture_entry_is_mixed(m_filament_entries[current].kind);
     auto* popup = new FilamentSelectPopup(
         this, m_filament_entries, m_filament_colors_rgba, m_filament_names,
-        m_existing_filament_count, tp->GetSize().x, tp, on_select, on_add_filament,
+        m_existing_filament_count, tp->GetSize().x, tp, mapping_card_font(*tp, mixed), on_select, on_add_filament,
         on_decompose_color,
         [this]() { return can_add_virtual_filament(); },
         on_close,
@@ -3611,6 +4299,7 @@ void TextureImportDialog::show_filament_popup(size_t row_index)
     });
     m_filament_popup = popup;
     m_filament_popup_row = (int)row_index;
+    tp->Refresh(false);
     popup->Popup();
 }
 
@@ -3622,6 +4311,7 @@ void TextureImportDialog::do_auto_match()
     // filaments, so it is the common entry for every "revert one-click mix"
     // path. Clear the applied flag here; callers refresh the reset button.
     m_auto_mix_applied = false;
+    m_double_wall_mapping_applied = false;
 
     // Reset the "filaments were dropped" flag at the start of every run, so it
     // strictly reflects what happens during *this* match (no historical
@@ -3687,12 +4377,14 @@ void TextureImportDialog::do_auto_match()
         for (size_t i = 0; i < m_existing_filament_count; ++i)
             names.push_back(m_filament_names.size() > i ? m_filament_names[i] : "Filament " + std::to_string(i + 1));
 
-        std::vector<std::array<float, 4>> existing_filament_colors(
-            m_filament_colors_rgba.begin(),
-            m_filament_colors_rgba.begin() + std::min(m_existing_filament_count, m_filament_colors_rgba.size()));
+        auto existing_filament_colors = texture_match_colors(m_filament_entries, m_filament_colors_rgba);
+        existing_filament_colors.resize(std::min(m_existing_filament_count, existing_filament_colors.size()));
 
         m_current_matches = Slic3r::match_clusters_to_filaments(
             m_painted.cluster_colors, existing_filament_colors, names);
+        for (auto& match : m_current_matches)
+            if (match.filament_index >= 0 && size_t(match.filament_index) < m_filament_colors_rgba.size())
+                match.filament_color = m_filament_colors_rgba[match.filament_index];
 
         // For clusters with poor match (CIEDE2000 ΔE > 5), create virtual filaments.
         constexpr double NEW_FILAMENT_THRESHOLD = 5.0;
@@ -3779,7 +4471,10 @@ void TextureImportDialog::rebuild_mapping_rows()
             ? display_numbers[idx] : idx + 1;
     };
 
-    auto get_filament_label = [this, display_number](int idx) -> wxString {
+    auto get_filament_label = [this, display_number, display_numbers](int idx) -> wxString {
+        if (idx >= 0 && idx < (int)m_filament_entries.size() &&
+            !texture_wall_layers(m_filament_entries[idx]).empty())
+            return texture_wall_layer_tooltip(m_filament_entries[idx], m_filament_entries, display_numbers);
         if (idx >= 0 && idx < (int)m_filament_names.size())
             return filament_name_to_wx_string(m_filament_names[idx]);
         return wxString::Format("Filament %d", display_number(idx));
@@ -3787,10 +4482,12 @@ void TextureImportDialog::rebuild_mapping_rows()
 
     const wxColour dash_clr   = dark_or(wxColour(179, 179, 179), wxColour(100, 100, 106));
     const wxColour hex_fg     = texture_import_text_colour();
-    const wxColour card_bg    = dark_or(wxColour(235, 235, 235), wxColour(0x3C, 0x3C, 0x42));
-    const wxColour card_bd    = dark_or(wxColour(224, 224, 224), wxColour(0x46, 0x46, 0x4C));
-    const wxColour name_fg    = texture_import_text_colour();
-    const wxColour chev_clr   = dark_or(wxColour(107, 107, 107), wxColour(0xB3, 0xB3, 0xB5));
+    const wxColour name_fg    = DialogStyle::Text();
+    wxBitmap arrow = create_scaled_bitmap(is_dark() ? "settings_dropdown_arrow_dark" : "settings_dropdown_arrow_light",
+                                           m_mapping_scroll, 16);
+#ifdef __WXMSW__
+    arrow.SetScaleFactor(1.0);
+#endif
     // dark_or(light, dark): #EFF0F6 in light mode, #2B2B2B in dark mode.
     const wxColour src_bg     = dark_or(wxColour("#EFF0F6"), wxColour("#2B2B2B"));
 
@@ -3815,7 +4512,6 @@ void TextureImportDialog::rebuild_mapping_rows()
 
         // --- Source card (dashed border, circle + hex) ---
         const int src_w = FromDIP(106);
-        const int target_min_w = FromDIP(236);
         const int row_h = FromDIP(36);
         row.source_panel = new wxPanel(row_panel, wxID_ANY, wxDefaultPosition, wxSize(src_w, row_h),
                                        wxTAB_TRAVERSAL | wxFULL_REPAINT_ON_RESIZE);
@@ -3908,13 +4604,16 @@ void TextureImportDialog::rebuild_mapping_rows()
         // --- Target card (numbered square + material name + chevron) ---
         row.target_panel = new wxPanel(row_panel, wxID_ANY, wxDefaultPosition, wxSize(-1, row_h),
                                        wxTAB_TRAVERSAL | wxFULL_REPAINT_ON_RESIZE);
-        row.target_panel->SetMinSize(wxSize(target_min_w, row_h));
+        // ScrollArea reserves its own track. Only the swatch and arrow have
+        // fixed widths so the target always fits the remaining viewport.
+        row.target_panel->SetMinSize(wxSize(0, row_h));
+        BindParameterControlFeedback(*row.target_panel);
         row.target_panel->SetToolTip(get_filament_label(row.target_filament_idx));
         row.target_panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
         row.target_panel->SetCursor(wxCursor(wxCURSOR_HAND));
 
         row.target_panel->Bind(wxEVT_PAINT, [this, ci, get_target_wxcolor, get_filament_label,
-                                              display_number, card_bg, card_bd, name_fg, chev_clr](wxPaintEvent& e) {
+                                              display_number, display_numbers, name_fg, arrow](wxPaintEvent& e) {
             auto* p = static_cast<wxPanel*>(e.GetEventObject());
             wxAutoBufferedPaintDC dc(p);
             wxSize sz = p->GetClientSize();
@@ -3926,27 +4625,50 @@ void TextureImportDialog::rebuild_mapping_rows()
             if (ci >= m_mapping_rows.size()) return;
             int fil_idx = m_mapping_rows[ci].target_filament_idx;
 
-            int r = p->FromDIP(8);
-            dc.SetBrush(wxBrush(card_bg));
-            dc.SetPen(wxPen(card_bd, 1));
-            dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, r);
+            const wxRect rect = p->GetClientRect();
+            dc.SetBrush(wxBrush(DialogStyle::Chrome()));
+            dc.SetPen(wxPen(DialogStyle::Divider()));
+            dc.DrawRoundedRectangle(rect, p->FromDIP(4));
+            if (m_filament_popup_row == int(ci))
+                PopupListStyle::PaintRow(dc, *p, rect, PopupListStyle::SelectionColour());
+            else if (p->IsEnabled() && p->GetScreenRect().Contains(wxGetMousePosition()))
+                PopupListStyle::PaintRow(dc, *p, rect, PopupListStyle::HoverColour(wxGetMouseState().LeftIsDown()));
 
-            if (fil_idx >= 0 && fil_idx < (int)m_filament_entries.size() &&
-                texture_entry_is_mixed(m_filament_entries[fil_idx].kind)) {
+            // Reserve the same trailing inset as the mix selector for all three
+            // kinds of content (single material, percentages and wall layers).
+            const wxSize arrow_size = arrow.GetLogicalSize();
+            const int arrow_x = sz.x - p->FromDIP(4) - arrow_size.x;
+            dc.DrawBitmap(arrow, arrow_x, (sz.y - arrow_size.y) / 2, true);
+            const int content_right = arrow_x - p->FromDIP(4);
+            const bool mixed = fil_idx >= 0 && size_t(fil_idx) < m_filament_entries.size() &&
+                               texture_entry_is_mixed(m_filament_entries[fil_idx].kind);
+            dc.SetFont(PopupListStyle::ListFont(*p, mapping_card_font(*p, mixed)));
+            if (mixed) {
                 const TextureFilamentEntry& entry = m_filament_entries[fil_idx];
-                dc.SetFont(::Label::Body_12);
 
                 int x = p->FromDIP(6);
                 const int sw = p->FromDIP(20);
                 const int sw_r = p->FromDIP(4);
                 const int sw_y = (sz.y - sw) / 2;
-                for (size_t mi = 0; mi < entry.mixed_components.size() && mi < entry.mixed_ratios.size(); ++mi) {
+                const auto layers = texture_wall_layers(entry);
+                if (!layers.empty())
+                    draw_texture_wall_layers(dc, p, wxRect(x, p->FromDIP(2),
+                        content_right - x, sz.y - p->FromDIP(4)), layers, m_filament_colors_rgba, display_numbers, entry.color_hex);
+                for (size_t mi = 0; layers.empty() && mi < entry.mixed_components.size() && mi < entry.mixed_ratios.size(); ++mi) {
+                    const wxString pct = wxString::Format("%d%%", entry.mixed_ratios[mi]);
+                    const wxSize pct_sz = dc.GetTextExtent(pct);
+                    const wxSize plus_sz = dc.GetTextExtent("+");
+                    const int gap = mi > 0 ? plus_sz.x + p->FromDIP(4) : 0;
+                    dc.SetTextForeground(name_fg);
+                    if (x + gap + sw + p->FromDIP(5) + pct_sz.x > content_right) {
+                        const wxSize dots = dc.GetTextExtent("...");
+                        if (x + dots.x <= content_right)
+                            dc.DrawText("...", x, (sz.y - dots.y) / 2);
+                        break;
+                    }
                     if (mi > 0) {
-                        dc.SetTextForeground(name_fg);
-                        wxString plus = "+";
-                        wxSize psz = dc.GetTextExtent(plus);
-                        dc.DrawText(plus, x, (sz.y - psz.y) / 2);
-                        x += psz.x + p->FromDIP(4);
+                        dc.DrawText("+", x, (sz.y - plus_sz.y) / 2);
+                        x += gap;
                     }
 
                     const unsigned int comp_id = entry.mixed_components[mi];
@@ -3971,21 +4693,9 @@ void TextureImportDialog::rebuild_mapping_rows()
                     x += sw + p->FromDIP(5);
 
                     dc.SetTextForeground(name_fg);
-                    wxString pct = wxString::Format("%d%%", entry.mixed_ratios[mi]);
-                    wxSize pct_sz = dc.GetTextExtent(pct);
                     dc.DrawText(pct, x, (sz.y - pct_sz.y) / 2);
                     x += pct_sz.x + p->FromDIP(5);
-                    if (x > sz.x - p->FromDIP(34))
-                        break;
                 }
-
-                int chev_cx = sz.x - p->FromDIP(12);
-                int chev_cy = sz.y / 2;
-                int hw = p->FromDIP(3);
-                int hh = p->FromDIP(2);
-                dc.SetPen(wxPen(chev_clr, p->FromDIP(1) > 0 ? p->FromDIP(1) : 1));
-                dc.DrawLine(chev_cx - hw, chev_cy - hh, chev_cx, chev_cy + hh);
-                dc.DrawLine(chev_cx, chev_cy + hh, chev_cx + hw, chev_cy - hh);
                 return;
             }
 
@@ -4001,9 +4711,6 @@ void TextureImportDialog::rebuild_mapping_rows()
             draw_filament_swatch_border(dc, fil_clr, sq_x, sq_y, sq, sq, sq_r);
 
             {
-                wxFont num_font = p->GetFont();
-                num_font.SetPointSize(9);
-                dc.SetFont(num_font);
                 dc.SetTextForeground(fil_clr.GetLuminance() < 0.6 ? *wxWHITE : texture_import_gray9000());
                 wxString num_str = wxString::Format("%d", display_number(fil_idx));
                 wxSize nsz = dc.GetTextExtent(num_str);
@@ -4012,29 +4719,15 @@ void TextureImportDialog::rebuild_mapping_rows()
 
             // Brand icon + material name
             {
-                wxFont name_font = p->GetFont();
-                name_font.SetPointSize(9);
-                dc.SetFont(name_font);
                 dc.SetTextForeground(name_fg);
                 wxString name_str = get_filament_label(fil_idx);
                 int text_x = draw_brand_icon_and_strip(dc, p, name_str, sq_x + sq + p->FromDIP(8), sz.y / 2);
-                int max_text_w = sz.x - text_x - p->FromDIP(24);
+                int max_text_w = content_right - text_x;
                 if (max_text_w > 0) {
                     name_str = ellipsize_text(dc, name_str, max_text_w);
                     wxSize tsz = dc.GetTextExtent(name_str);
                     dc.DrawText(name_str, text_x, (sz.y - tsz.y) / 2);
                 }
-            }
-
-            // Dropdown chevron at right edge
-            {
-                int chev_cx = sz.x - p->FromDIP(12);
-                int chev_cy = sz.y / 2;
-                int hw = p->FromDIP(3);
-                int hh = p->FromDIP(2);
-                dc.SetPen(wxPen(chev_clr, p->FromDIP(1) > 0 ? p->FromDIP(1) : 1));
-                dc.DrawLine(chev_cx - hw, chev_cy - hh, chev_cx, chev_cy + hh);
-                dc.DrawLine(chev_cx, chev_cy + hh, chev_cx + hw, chev_cy - hh);
             }
         });
 
@@ -4138,6 +4831,9 @@ void TextureImportDialog::preview_spin_text_value(SpinInput* spin, GreenSlider* 
 
 void TextureImportDialog::on_color_preset_clicked(wxCommandEvent& evt)
 {
+    if (m_state == TextureImportState::Computing)
+        return;
+
     int id = evt.GetId();
     int color_count = m_param_color_count;
     if (id == ID_COLOR_4)  { color_count = 4; }
@@ -4187,7 +4883,8 @@ void TextureImportDialog::on_smooth_spin_text_changed(wxCommandEvent& evt)
 
 void TextureImportDialog::on_apply_clicked(wxCommandEvent&)
 {
-    start_computation();
+    if (m_state != TextureImportState::Computing)
+        start_computation();
 }
 
 void TextureImportDialog::on_auto_merge_toggled(wxCommandEvent&)
@@ -4209,39 +4906,8 @@ void TextureImportDialog::on_auto_merge_toggled(wxCommandEvent&)
 
 void TextureImportDialog::highlight_view_button(int view_index)
 {
-    Button* btns[] = { m_btn_view_original, m_btn_view_multicolor };
-
-    StateColor active_bg(
-        std::pair<wxColour, int>(wxColour(27, 136, 68), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(61, 203, 115), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-    StateColor active_bd(
-        std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-    StateColor active_text(
-        std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal));
-
-    StateColor inactive_bg(
-        std::pair<wxColour, int>(dark_or(wxColour(245, 245, 245), wxColour(0x5C, 0x5C, 0x64)), StateColor::Pressed),
-        std::pair<wxColour, int>(dark_or(wxColour(255, 255, 255), wxColour(0x66, 0x66, 0x6E)), StateColor::Hovered),
-        std::pair<wxColour, int>(dark_or(wxColour(255, 255, 255), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-    StateColor inactive_bd(
-        std::pair<wxColour, int>(dark_or(wxColour(255, 255, 255), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-    StateColor inactive_text(
-        std::pair<wxColour, int>(dark_or(wxColour(104, 104, 104), wxColour(0xD0, 0xD0, 0xD2)), StateColor::Normal));
-
-    for (int i = 0; i < 2; ++i) {
-        if (!btns[i]) continue;
-        if (i == view_index) {
-            btns[i]->SetBackgroundColor(active_bg);
-            btns[i]->SetBorderColor(active_bd);
-            btns[i]->SetTextColor(active_text);
-        } else {
-            btns[i]->SetBackgroundColor(inactive_bg);
-            btns[i]->SetBorderColor(inactive_bd);
-            btns[i]->SetTextColor(inactive_text);
-        }
-        btns[i]->Refresh();
-    }
+    m_btn_view_original->SetValue(view_index == 0);
+    m_btn_view_multicolor->SetValue(view_index == 1);
 }
 
 void TextureImportDialog::on_skip_clicked(wxCommandEvent&)
@@ -4297,65 +4963,10 @@ void TextureImportDialog::update_drop_warning_visibility()
 
 void TextureImportDialog::update_confirm_button_state()
 {
-    if (m_state != TextureImportState::Ready)
-        return;
-
-    // Same rationale as update_ui_for_state(): only the hint label changes the
-    // layout, so avoid a full-dialog Layout() on every call.
-    const bool hint_was_shown = m_hint_label && m_hint_label->IsShown();
-    auto relayout_hint_if_changed = [this, hint_was_shown]() {
-        const bool hint_is_shown = m_hint_label && m_hint_label->IsShown();
-        if (hint_is_shown == hint_was_shown)
-            return;
-        if (wxWindow* hint_parent = m_hint_label->GetParent()) {
-            hint_parent->Layout();
-        } else {
-            Layout();
-        }
-    };
-
-    if (!has_valid_result()) {
-        m_btn_ok->Enable(false);
-        if (m_hint_label) m_hint_label->Hide();
-        m_btn_ok->Refresh();
-        relayout_hint_if_changed();
-        return;
-    }
-
-    bool dirty = is_params_dirty();
-
-    m_btn_ok->Enable(true);
-
-    if (dirty) {
-        StateColor gray_bg(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-        StateColor gray_bd(
-            std::pair<wxColour, int>(dark_or(wxColour(206, 206, 206), wxColour(0x54, 0x54, 0x5B)), StateColor::Normal));
-        StateColor gray_text(
-            std::pair<wxColour, int>(dark_or(wxColour(107, 107, 107), wxColour(0xB3, 0xB3, 0xB5)), StateColor::Normal));
-        m_btn_ok->SetBackgroundColor(gray_bg);
-        m_btn_ok->SetBorderColor(gray_bd);
-        m_btn_ok->SetTextColor(gray_text);
-        m_btn_ok->SetToolTip(_L("Reminder: parameters changed, click Apply to take effect"));
-        if (m_hint_label) m_hint_label->Show();
-    } else {
-        StateColor ok_bg(
-            std::pair<wxColour, int>(wxColour(27, 136, 68), StateColor::Pressed),
-            std::pair<wxColour, int>(wxColour(61, 203, 115), StateColor::Hovered),
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-        StateColor ok_bd(
-            std::pair<wxColour, int>(wxColour(0, 174, 66), StateColor::Normal));
-        StateColor ok_text(
-            std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal));
-        m_btn_ok->SetBackgroundColor(ok_bg);
-        m_btn_ok->SetBorderColor(ok_bd);
-        m_btn_ok->SetTextColor(ok_text);
-        m_btn_ok->UnsetToolTip();
-        if (m_hint_label) m_hint_label->Hide();
-    }
-
-    m_btn_ok->Refresh();
-    relayout_hint_if_changed();
+    const bool valid = m_state == TextureImportState::Ready && has_valid_result();
+    const bool dirty = valid && is_params_dirty();
+    m_btn_ok->Enable(valid && !dirty);
+    m_hint_label->Show(dirty);
 }
 
 void TextureImportDialog::on_ok_clicked(wxCommandEvent&)
@@ -4386,73 +4997,93 @@ std::vector<Slic3r::FilamentMatch> TextureImportDialog::get_matches() const
     return build_matches_from_rows();
 }
 
+void TextureImportDialog::update_layout_metrics()
+{
+    // Preserve the user's logical window size across monitors. DPIAware
+    // handles the DPI event itself, so wxMSW won't resize the top level.
+    wxSize size = IsShown() ? GetSize() : FromDIP(wxSize(1000, 692));
+#ifdef __WXMSW__
+    const int dpi = GetDPI().x;
+    if (IsShown() && m_layout_dpi > 0) {
+        const double ratio = double(dpi) / m_layout_dpi;
+        size = wxSize(wxRound(size.x * ratio), wxRound(size.y * ratio));
+    }
+    m_layout_dpi = dpi;
+#endif
+
+    const int sidebar_width = FromDIP(390);
+    m_right_sizer->SetMinSize(sidebar_width, 0);
+    const wxSize action_size = FromDIP(DialogStyle::action_size_dip());
+    for (Button* button : {m_btn_view_original, m_btn_view_multicolor}) {
+        button->SetPaddingSize(FromDIP(wxSize(8, 0)));
+        button->SetMinSize(action_size);
+    }
+    for (Button* button : {m_btn_color_4, m_btn_color_8, m_btn_color_16}) {
+        button->SetPaddingSize(FromDIP(wxSize(4, 0)));
+        button->SetMinSize(wxSize(FromDIP(30), action_size.y));
+    }
+    for (Button* button : {m_btn_color_auto, m_btn_apply, m_btn_skip, m_btn_ok}) {
+        button->SetPaddingSize(FromDIP(wxSize(10, 0)));
+        button->SetMinSize(action_size);
+    }
+    m_btn_ok->GetContainingSizer()->SetMinSize(0, FromDIP(DialogStyle::footer_height_dip));
+    m_btn_mix_reset->SetPaddingSize(FromDIP(wxSize(2, 2)));
+    m_btn_mix_reset->Rescale();
+    for (SpinInput* spin : {m_color_spin, m_smooth_spin}) {
+        spin->SetMinSize(wxSize(FromDIP(70), -1));
+        spin->SetSize(wxSize(FromDIP(70), action_size.y));
+    }
+    m_combo_auto_mix->SetMinSize(wxSize(FromDIP(178), -1));
+    m_combo_auto_mix->Rescale();
+    m_combo_auto_mix->SetCornerRadius(FromDIP(5));
+    m_combo_auto_mix->GetDropDown().SetCornerRadius(FromDIP(5));
+
+    // Always rewrap from the original translation when the monitor changes.
+    m_hint_label->SetLabel(_L("Reminder: parameters changed, click Apply to take effect"));
+    m_drop_warning_label->SetLabel(wxString::Format(
+        _L("The project supports up to %d filaments. Extra filaments will be discarded."), int(max_filament_count())));
+    for (wxStaticText* label : {m_hint_label, m_drop_warning_label})
+        label->Wrap(sidebar_width - 2 * FromDIP(12));
+
+    m_mapping_scroll->SetMinSize(wxSize(0, FromDIP(48)));
+    m_mapping_scroll->SetScrollRate(0, FromDIP(10));
+    const int tabs_width = m_btn_view_original->GetMinSize().x + m_btn_view_multicolor->GetMinSize().x;
+    m_tab_panel->GetParent()->SetMinSize(wxSize(tabs_width + 3 * FromDIP(8), -1));
+
+    wxSize minimum = FromDIP(wxSize(800, 500));
+    minimum.IncTo(ClientToWindowSize(GetSizer()->GetMinSize()));
+    size.IncTo(minimum);
+    const wxDisplay display(this);
+    if (display.IsOk()) {
+        const wxSize available = display.GetClientArea().GetSize();
+        minimum.DecTo(available);
+        size.DecTo(available);
+    }
+    SetMinSize(minimum);
+    SetSize(size);
+    Layout();
+    position_preview_buttons();
+}
+
 void TextureImportDialog::on_dpi_changed(const wxRect&)
 {
-    // All control sizes below are baked into persistent properties (min size,
-    // corner radius, fixed wxSize) using FromDIP() at build time. The base
-    // DPIAware::rescale() only rescales fonts; it does not recompute these
-    // stored pixel values. Re-apply them here so the layout stays consistent
-    // when the dialog is dragged to a screen with a different DPI.
-    SetMinSize(wxSize(FromDIP(800), FromDIP(500)));
+    if (!GetSizer() || (m_layout_dpi > 0 && m_layout_dpi == GetDPI().x))
+        return;
 
-    const int view_button_height = FromDIP(27);
-    for (Button* btn : {m_btn_view_original, m_btn_view_multicolor}) {
-        if (btn) {
-            btn->SetCornerRadius(view_button_height / 2);
-            btn->SetMinSize(wxSize(FromDIP(57), view_button_height));
-        }
-    }
-
-    for (Button* btn : {m_btn_color_4, m_btn_color_8, m_btn_color_16}) {
-        if (btn) {
-            btn->SetCornerRadius(FromDIP(12));
-            btn->SetMinSize(wxSize(FromDIP(28), FromDIP(28)));
-        }
-    }
-
-    if (m_btn_color_auto) {
-        m_btn_color_auto->SetCornerRadius(FromDIP(5));
-        m_btn_color_auto->SetMinSize(wxSize(FromDIP(60), FromDIP(28)));
-    }
-    if (m_btn_apply) {
-        m_btn_apply->SetCornerRadius(FromDIP(5));
-        m_btn_apply->SetMinSize(wxSize(FromDIP(60), FromDIP(28)));
-    }
-    if (m_combo_auto_mix) {
-        m_combo_auto_mix->SetCornerRadius(FromDIP(5));
-        m_combo_auto_mix->SetMinSize(wxSize(FromDIP(178), FromDIP(28)));
-    }
-    if (m_btn_mix_reset)
-        m_btn_mix_reset->SetPaddingSize(wxSize(FromDIP(2), FromDIP(2)));
-
-    if (m_color_spin)
-        m_color_spin->SetMinSize(wxSize(FromDIP(60), FromDIP(28)));
-    if (m_smooth_spin)
-        m_smooth_spin->SetMinSize(wxSize(FromDIP(60), FromDIP(28)));
-
-    if (m_mapping_scroll) {
-        m_mapping_scroll->SetMinSize(wxSize(-1, FromDIP(300)));
-        m_mapping_scroll->SetScrollRate(0, FromDIP(10));
-    }
-
-    if (m_btn_skip) {
-        m_btn_skip->SetCornerRadius(FromDIP(5));
-        m_btn_skip->SetMinSize(wxSize(FromDIP(136), FromDIP(40)));
-    }
-    if (m_btn_ok) {
-        m_btn_ok->SetCornerRadius(FromDIP(5));
-        m_btn_ok->SetMinSize(wxSize(FromDIP(156), FromDIP(40)));
-    }
-
-    // Mapping rows store their panel sizes (source/target/arrow/row height)
-    // as fixed FromDIP min/max sizes, so rebuild them to pick up the new DPI.
+    // The scroll unit rounds differently at fractional scales. Preserve
+    // relative position so the last row stays fully visible at the bottom.
+    const auto scroll_range = [this] {
+        return std::max(0, m_mapping_scroll->GetScrollLines(wxVERTICAL) -
+                           m_mapping_scroll->GetScrollPageSize(wxVERTICAL));
+    };
+    const int range = scroll_range();
+    const int first = m_mapping_scroll->GetViewStart().y;
+    dismiss_filament_popup();
+    update_layout_metrics();
     rebuild_mapping_rows();
-
-    if (wxSizer* sizer = GetSizer())
-        sizer->Layout();
-    Layout();
-    Refresh();
-    wxGetApp().UpdateDlgDarkUI(this);
+    if (range > 0 && first > 0)
+        m_mapping_scroll->Scroll(0, wxRound(double(first) / range * scroll_range()));
+    RefreshDialogChrome();
 }
 
 }} // namespace Slic3r::GUI

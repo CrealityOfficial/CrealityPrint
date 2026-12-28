@@ -12,6 +12,7 @@
 #include <cereal/archives/binary.hpp>
 
 #include <wx/event.h>
+#include <functional>
 
 #define ENABLE_FIXED_GRABBER 1
 
@@ -164,6 +165,19 @@ public:
     EState get_state() const { return m_state; }
     void set_state(EState state) { m_state = state; on_set_state(); }
 
+    // An asynchronous edit may retain one normal close/tool-switch request until
+    // its Model/undo publication is durable. History loading bypasses this hook.
+    virtual bool defer_deactivation(std::function<void()>, std::function<void()> = {}) { return false; }
+    // Pass viewport gestures through without allowing selection/model edits.
+    virtual bool wants_canvas_navigation_only() const { return false; }
+    // Local visual feedback only. Querying this must not advance asynchronous work.
+    virtual bool wants_busy_cursor() const { return false; }
+    virtual bool finish_queued_paint_input() { return false; }
+    // Release may occur over an ImGui panel or during a retained navigation gesture.
+    virtual bool finish_paint_input_on_release(const wxMouseEvent&) { return false; }
+    virtual bool undo_queued_paint(bool /*redo*/) { return false; }
+    virtual bool queued_paint_history_available(bool /*redo*/) const { return false; }
+
     int get_shortcut_key() const { return m_shortcut_key; }
 
     const std::string& get_icon_filename() const { return m_icon_filename; }
@@ -245,7 +259,7 @@ protected:
     virtual void on_render() = 0;
     virtual void on_render_input_window(float x, float y, float bottom_limit, bool force_update_pos = false) {}
 
-    bool GizmoImguiBegin(const std::string& name, int flags);
+    bool GizmoImguiBegin(const std::string& name, int flags, float drag_region_height = 0.f);
     bool GizmoImguiRenderSimpleCloseButton();
     void GizmoImguiEnd();
     void GizmoImguiSetNextWIndowPos(float &x, float y, int flag, float pivot_x = 0.0f, float pivot_y = 0.0f, bool force_update_pos = false);

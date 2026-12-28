@@ -5,6 +5,7 @@
 #include <string>
 #include <boost/algorithm/string.hpp>
 
+#include <wx/dc.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
@@ -163,10 +164,12 @@ void BitmapComboBox::OnDrawItem(wxDC& dc,
     }
 
     wxString text = GetString(item);
-    if (!text.empty())
+    if (!text.empty()) {
+        wxDCFontChanger font(dc, GetFont());
         dc.DrawText(text,
             rect.x + m_imgAreaWidth + 1,
             rect.y + (rect.height - dc.GetCharHeight()) / 2);
+    }
 }
 #endif
 

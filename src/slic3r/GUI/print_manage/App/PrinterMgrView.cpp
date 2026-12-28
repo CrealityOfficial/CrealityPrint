@@ -9,10 +9,12 @@
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/MainFrame.hpp"
+#include "slic3r/GUI/simple/MCPChatPanel.hpp"
 #include "slic3r/GUI/Notebook.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 #include "libslic3r/miniz_extension.hpp"
 #include "libslic3r_version.h"
 #include "slic3r/Utils/TestHelper.hpp"
@@ -240,7 +242,8 @@ PrinterMgrView::PrinterMgrView(wxWindow *parent)
         : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize)
  {
     BOOST_LOG_TRIVIAL(warning) <<__FUNCTION__ << " Address: " << (void*) this;
-    wxBoxSizer* topsizer = new wxBoxSizer(wxVERTICAL);
+    // Leave room for the shared AI Agent dock beside the device page.
+    wxBoxSizer* topsizer = new wxBoxSizer(wxHORIZONTAL);
 
       // Create the webview
     m_browser = WebView::CreateWebView(this, "");
@@ -381,6 +384,11 @@ PrinterMgrView::PrinterMgrView(wxWindow *parent)
         url.Replace(wxT("#"), wxT("%23"));
         wxURI uri(url);
         wxString encodedUrl = uri.BuildURI();
+        // The device-page bundle injects unquoted CSS url(...) font sources.
+        // Parentheses are URI-legal, but must stay percent-encoded so an install
+        // directory such as "Creality Print 7.3(UE)" cannot terminate that CSS URL.
+        encodedUrl.Replace(wxT("("), wxT("%28"));
+        encodedUrl.Replace(wxT(")"), wxT("%29"));
         encodedUrl = wxT("file://")+encodedUrl;
         this->load_url(encodedUrl, wxString());
 
@@ -981,6 +989,28 @@ std::string filterInvalidFileNameChars(const std::string& input) {
     return result;
 }
 
+void PrinterMgrView::ask_ai_about_device_error(const json& snapshot)
+{
+    if (!snapshot.is_object()) return;
+    const std::string code = json_string_value(snapshot, "errorCode");
+    if (code.empty()) return;
+    const std::string description = json_string_value(snapshot, "description");
+    const auto device_type = snapshot.value("deviceType", -1);
+    AskAIAboutDiagnostic({
+        {"source", "device_notification"}, {"severity", "error"}, {"scenario", "device_error"},
+        {"message", "[" + code + "]" + (description.empty() ? "" : " " + description)},
+        {"facts", {
+            {"error_code", code},
+            {"device_address", json_string_value(snapshot, "deviceAddress")},
+            {"device_name", json_string_value(snapshot, "deviceName")},
+            {"device_model", json_string_value(snapshot, "deviceModel")},
+            {"device_mac", json_string_value(snapshot, "deviceMac")},
+            {"connection_type", device_type == 0 ? "lan" : device_type == 1 ? "cloud" : ""},
+            {"print_file", json_string_value(snapshot, "task")}
+        }}
+    });
+}
+
 void PrinterMgrView::OnScriptMessage(wxWebViewEvent& evt)
 {
     try
@@ -1018,6 +1048,10 @@ void PrinterMgrView::OnScriptMessage(wxWebViewEvent& evt)
                     m_ws_proxy->HandleCommand(j["payload"]);
                 return;
             }
+        }
+        if (strCmd == "ask_ai_device_error") {
+            ask_ai_about_device_error(j.value("data", json::object()));
+            return;
         }
         if (strCmd == "set_device_detail_state") {
             if (m_ws_proxy) {
@@ -1084,7 +1118,7 @@ void PrinterMgrView::OnScriptMessage(wxWebViewEvent& evt)
             }
 
             PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_plate(plateIndex);
-            if (plate)
+            if (plate && !plate->has_tower_overlap())
             {
                 // upload analytics data here
                 AnalyticsDataUploadManager::getInstance().triggerUploadTasks(AnalyticsUploadTiming::ON_CLICK_START_PRINT_CMD,
@@ -1270,6 +1304,12 @@ void PrinterMgrView::OnScriptMessage(wxWebViewEvent& evt)
             commandJson["command"] = "send_print_cmd";
             commandJson["data"] = j["data"].dump(-1, ' ', true);
             ExecuteScriptCommand(RemotePrint::Utils::url_encode(commandJson.dump(-1, ' ', true)));
+        }else if (strCmd == "select_device_log_directory")
+        {
+            selectDeviceLogDirectory(j);
+        }else if (strCmd == "release_device_log_directory")
+        {
+            m_device_log_directories.erase(json_string_value(j, "requestId"));
         }else if (strCmd == "download_device_log")
         {
             startDeviceLogDownload(j);
@@ -1579,31 +1619,38 @@ std::string PrinterMgrView::get_plate_data_on_show()
     nlohmann::json filament_types_json = nlohmann::json::array();
 
     for (const auto& preset_name : filament_presets) {
-        std::string     filament_type;
-        Slic3r::Preset* preset = wxGetApp().preset_bundle->filaments.find_preset(preset_name);
-        if (preset) {
+        std::string filament_type = "PLA";
+        if (Slic3r::Preset* preset = wxGetApp().preset_bundle->filaments.find_preset(preset_name))
             preset->get_filament_type(filament_type);
-            filament_types_json.push_back(filament_type);
-            filament_types.emplace_back(filament_type);
-        }
+        filament_types_json.push_back(filament_type);
+        filament_types.emplace_back(filament_type);
     }
 
-    // Append types for mixed (virtual) filaments to stay in sync with
-    // extruder_colors which already includes mixed display colors.
+    // Keep type slots aligned with the N physical + M FullSpectrum + T Texture
+    // color vector. Broken virtual definitions retain a placeholder instead of
+    // compressing every following runtime ID.
     {
-        const auto& mixed        = wxGetApp().preset_bundle->mixed_filaments.mixed_filaments();
-        size_t      num_physical = filament_types.size();
-        for (const auto& mf : mixed) {
-            if (!mf.enabled || mf.deleted)
-                continue;
-            std::string ft;
-            if (mf.component_a >= 1 && mf.component_a <= num_physical) {
-                ft = filament_types[mf.component_a - 1];
-            } else {
-                ft = "PLA";
+        const PresetBundle& bundle = *wxGetApp().preset_bundle;
+        const size_t num_physical = bundle.filament_presets.size();
+        const VirtualFilamentResolver resolver(num_physical,
+                                               bundle.mixed_filaments,
+                                               bundle.texture_mapping);
+        const size_t runtime_slots = bundle.mixed_filaments.virtual_count() +
+                                     bundle.texture_mapping.zone_count();
+        for (size_t offset = 0; offset < runtime_slots; ++offset) {
+            std::string filament_type = "PLA";
+            const ResolvedVirtualFilament resolved =
+                resolver.resolve_with_physical_candidates(
+                    static_cast<unsigned int>(num_physical + offset + 1));
+            if (!resolved.potential_physical_ids_1based.empty()) {
+                const size_t physical_index =
+                    resolved.potential_physical_ids_1based.front() - 1;
+                if (physical_index < num_physical &&
+                    physical_index < filament_types.size())
+                    filament_type = filament_types[physical_index];
             }
-            filament_types.emplace_back(ft);
-            filament_types_json.push_back(ft);
+            filament_types.emplace_back(filament_type);
+            filament_types_json.push_back(filament_type);
         }
     }
 
@@ -1658,7 +1705,9 @@ std::string PrinterMgrView::get_plate_data_on_show()
 
             std::string default_gcode_name = "";
 
-            std::vector<int> plate_extruders = plate->get_extruders(true);
+            // Sliced plate statistics contain executable physical tool IDs.
+            // Do not index physical material metadata with logical N+M+T IDs.
+            std::vector<int> plate_extruders = plate->get_used_extruders();
 
             if (Slic3r::GUI::wxGetApp().plater()->only_gcode_mode()) {
                 wxString   last_loaded_gcode = Slic3r::GUI::wxGetApp().plater()->get_last_loaded_gcode();
@@ -1803,6 +1852,23 @@ std::string getFileNameFromURL(const std::string& url) {
     return fileName;
 }
 
+void PrinterMgrView::selectDeviceLogDirectory(const nlohmann::json& request)
+{
+    const std::string request_id = json_string_value(request, "requestId");
+    if (request_id.empty())
+        return;
+
+    nlohmann::json result = {{"requestId", request_id}, {"status", "cancelled"}};
+    wxDirDialog dialog(this, _L("Please Select"), "", wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+    if (dialog.ShowModal() == wxID_OK) {
+        const wxString directory = dialog.GetPath();
+        m_device_log_directories.insert_or_assign(request_id, directory);
+        result["status"] = "success";
+        result["path"] = into_u8(directory);
+    }
+    post_device_webview_command(make_device_webview_handle(m_browser), "device_log_directory_result", std::move(result));
+}
+
 void PrinterMgrView::startDeviceLogDownload(const nlohmann::json& request)
 {
     const DeviceWebViewHandle weak_browser = make_device_webview_handle(m_browser);
@@ -1833,14 +1899,32 @@ void PrinterMgrView::startDeviceLogDownload(const nlohmann::json& request)
         send_result("failed", "invalid_request", 0, "");
         return;
     }
-    wxDirDialog dialog(this, _L("Please Select"), "", wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
-    if (dialog.ShowModal() != wxID_OK) {
-        send_result("cancelled", "", 0, "");
+    wxString directory;
+    const bool preselected = request.contains("directoryId");
+    if (preselected) {
+        const auto selected = m_device_log_directories.find(json_string_value(request, "directoryId"));
+        if (selected == m_device_log_directories.end()) {
+            send_result("failed", "invalid_directory", 0, "");
+            return;
+        }
+        directory = selected->second;
+        m_device_log_directories.erase(selected);
+    } else {
+        wxDirDialog dialog(this, _L("Please Select"), "", wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+        if (dialog.ShowModal() != wxID_OK) {
+            send_result("cancelled", "", 0, "");
+            return;
+        }
+        directory = dialog.GetPath();
+    }
+    const fs::path target_directory = into_path(directory);
+    boost::system::error_code directory_error;
+    if (!fs::is_directory(target_directory, directory_error)) {
+        send_result("failed", "invalid_directory", 0, "");
         return;
     }
-    const fs::path target_path = into_path(dialog.GetPath()) / into_path(from_u8(filename));
-    const std::string saved_path = into_u8(dialog.GetPath()) + "/" + filename;
-    if (fs::exists(target_path)) {
+    const fs::path target_path = target_directory / into_path(from_u8(filename));
+    if (!preselected && fs::exists(target_path)) {
         MessageDialog overwrite_dialog(this,
             wxString::Format(_L("A file exists with the same name: %s, do you want to override it."), from_u8(filename)),
             _L("Overwrite file"), wxYES_NO | wxNO_DEFAULT);
@@ -1853,7 +1937,7 @@ void PrinterMgrView::startDeviceLogDownload(const nlohmann::json& request)
     send_progress(0);
     // Only the lifetime-checked webview handle crosses into the worker thread.
     // Transfer progress never reports success; the result follows file close/rename.
-    boost::thread download_thread = Slic3r::create_thread([url, target_path, saved_path, request_id, send_progress, send_result] {
+    boost::thread download_thread = Slic3r::create_thread([url, target_path, preselected, request_id, send_progress, send_result] {
         fs::path tmp_path = target_path;
         tmp_path += "." + filterInvalidFileNameChars(request_id) + ".download";
         auto remove_partial = [&tmp_path] {
@@ -1881,7 +1965,7 @@ void PrinterMgrView::startDeviceLogDownload(const nlohmann::json& request)
             }).on_error([send_result](std::string, std::string error, unsigned status) {
                 BOOST_LOG_TRIVIAL(error) << "Log download failed: HTTP " << status << ", " << error;
                 send_result("failed", status ? "http_error" : "network_error", status, "");
-            }).on_complete([tmp_path, target_path, saved_path, send_result, remove_partial](std::string body, unsigned status) {
+            }).on_complete([tmp_path, target_path, preselected, send_result, remove_partial](std::string body, unsigned status) {
                 if (status != 200) {
                     send_result("failed", "http_error", status, "");
                     return;
@@ -1899,10 +1983,26 @@ void PrinterMgrView::startDeviceLogDownload(const nlohmann::json& request)
                         send_result("failed", "file_write_failed", status, "");
                         return;
                     }
-                    if (fs::exists(target_path))
-                        fs::remove(target_path);
-                    fs::rename(tmp_path, target_path);
-                    send_result("success", "", status, saved_path);
+                    fs::path saved_path = target_path;
+                    {
+                        static std::mutex commit_mutex;
+                        const std::lock_guard<std::mutex> lock(commit_mutex);
+                        if (preselected) {
+                            // Background exports save alongside existing archives without opening a dialog.
+                            const fs::path stem = target_path.stem();
+                            const fs::path extension = target_path.extension();
+                            for (unsigned suffix = 1; fs::exists(fs::symlink_status(saved_path)); ++suffix) {
+                                fs::path name = stem;
+                                name += " (" + std::to_string(suffix) + ")";
+                                name += extension;
+                                saved_path = target_path.parent_path() / name;
+                            }
+                        } else if (fs::exists(target_path)) {
+                            fs::remove(target_path);
+                        }
+                        fs::rename(tmp_path, saved_path);
+                    }
+                    send_result("success", "", status, into_u8(from_path(saved_path)));
                 } catch (const std::exception& error) {
                     remove_partial();
                     BOOST_LOG_TRIVIAL(error) << "Saving log archive failed: " << error.what();

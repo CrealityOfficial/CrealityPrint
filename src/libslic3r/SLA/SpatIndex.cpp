@@ -133,19 +133,24 @@ bool BoxIndex::remove(const BoxIndexEl& el)
 std::vector<BoxIndexEl> BoxIndex::query(const BoundingBox &qrbb,
                                         BoxIndex::QueryType qt)
 {
+    std::vector<BoxIndexEl> ret;
+    query(qrbb, qt, ret);
+    return ret;
+}
+
+void BoxIndex::query(const BoundingBox& qrbb, BoxIndex::QueryType qt, std::vector<BoxIndexEl>& output)
+{
     namespace bgi = boost::geometry::index;
 
-    std::vector<BoxIndexEl> ret; ret.reserve(m_impl->m_store.size());
+    output.clear();
 
     switch (qt) {
     case qtIntersects:
-        m_impl->m_store.query(bgi::intersects(qrbb), std::back_inserter(ret));
+        m_impl->m_store.query(bgi::intersects(qrbb), std::back_inserter(output));
         break;
     case qtWithin:
-        m_impl->m_store.query(bgi::within(qrbb), std::back_inserter(ret));
+        m_impl->m_store.query(bgi::within(qrbb), std::back_inserter(output));
     }
-
-    return ret;
 }
 
 size_t BoxIndex::size() const

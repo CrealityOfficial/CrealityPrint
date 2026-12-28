@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="150" height="486" viewBox="-8 0 75 243">
+  <linearGradient id="surface" x1="0%" y1="0%" x2="0%" y2="100%">
+    <stop stop-color="#FDFEFF"/>
+    <stop offset="1" stop-color="#EBECEF"/>
+  </linearGradient>
+  <g transform="translate(0 1)" fill="none" stroke="#30364B">
+    <path d="M-8 .5H45C55.2 .5 63.5 8.8 63.5 19V221C63.5 231.2 55.2 239.5 45 239.5H-8" stroke-width="5" stroke-opacity=".012"/>
+    <path d="M-8 .5H45C55.2 .5 63.5 8.8 63.5 19V221C63.5 231.2 55.2 239.5 45 239.5H-8" stroke-width="3" stroke-opacity=".017"/>
+    <path d="M-8 .5H45C55.2 .5 63.5 8.8 63.5 19V221C63.5 231.2 55.2 239.5 45 239.5H-8" stroke-width="1" stroke-opacity=".021"/>
+  </g>
+  <path d="M-8 .5H45C55.2 .5 63.5 8.8 63.5 19V221C63.5 231.2 55.2 239.5 45 239.5H-8Z" fill="url(#surface)"/>
+  <path d="M-8 .5H45C55.2 .5 63.5 8.8 63.5 19V221C63.5 231.2 55.2 239.5 45 239.5H-8" fill="none" stroke="#D6D9E3" stroke-width="1"/>
+  <path d="M-8 1.5H45C54.7 1.5 62.5 9.3 62.5 19" fill="none" stroke="#FFFFFF" stroke-opacity=".86"/>
+</svg>

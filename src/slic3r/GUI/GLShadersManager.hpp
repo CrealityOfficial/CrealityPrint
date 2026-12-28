@@ -11,7 +11,15 @@ namespace Slic3r {
 
 class GLShadersManager
 {
+    struct LazyShaderProgram
+    {
+        std::string                      name;
+        GLShaderProgram::ShaderFilenames filenames;
+        bool                             initialization_failed{false};
+    };
+
     std::vector<std::unique_ptr<GLShaderProgram>> m_shaders;
+    std::vector<LazyShaderProgram>                m_lazy_shaders;
 
 public:
     std::pair<bool, std::string> init();

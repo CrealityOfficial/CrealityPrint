@@ -17,6 +17,28 @@ static const ColorRGBA SELECTED_COLOR = {0.08f, 0.75f, 0.35f, 1.0f};
 static const ColorRGBA ERR_COLOR = {1.0f, 0.3f, 0.3f, 0.5f};
 static const ColorRGBA HOVER_COLOR = {0.08f, 0.75f, 0.35f, 0.5f};
 
+namespace {
+
+// The slicer accepts painted ears on or below the bed. Allow for float round-off.
+constexpr double bed_z = -EPSILON;
+
+Transform3d marker_transform(const Transform3d &instance, const BrimPoint &point)
+{
+    Transform3d marker = Transform3d::Identity();
+    marker.translation() = instance * point.pos.cast<double>();
+    marker.scale(Vec3d{point.head_front_radius, point.head_front_radius, 0.2});
+    return marker;
+}
+
+Vec3f project_to_bed(const Transform3d &instance, const Vec3f &object_hit)
+{
+    Vec3d world_hit = instance * object_hit.cast<double>();
+    world_hit.z() = bed_z;
+    return (instance.inverse() * world_hit).cast<float>();
+}
+
+} // namespace
+
 static ModelVolume *get_model_volume(const Selection &selection, Model &model)
 {
     const Selection::IndicesList &idxs = selection.get_volume_idxs();
@@ -107,14 +129,9 @@ void GLGizmoBrimEars::on_render()
 
 void GLGizmoBrimEars::render_points(const Selection &selection)
 {
-    auto editing_cache = m_editing_cache;
-    if (render_hover_point) { editing_cache.push_back(*render_hover_point); }
-
-    size_t cache_size = editing_cache.size();
-
-    bool has_points = (cache_size != 0);
-
-    if (!has_points) return;
+    const size_t saved_count  = m_editing_cache.size();
+    const size_t marker_count = saved_count + (render_hover_point ? 1 : 0);
+    if (marker_count == 0) return;
 
     const auto shader = wxGetApp().get_shader("gouraud_light");
     if (shader == nullptr)
@@ -124,20 +141,23 @@ void GLGizmoBrimEars::render_points(const Selection &selection)
         shader->stop_using();
     });
 
-    const Camera&      camera                          = wxGetApp().plater()->get_camera();
-    const Transform3d& view_matrix                     = camera.get_view_matrix();
-    const GLVolume    *vol                             = selection.get_volume(*selection.get_volume_idxs().begin());
-    const Transform3d &instance_scaling_matrix_inverse = vol->get_instance_transformation().get_scaling_factor_matrix().inverse();
-    const Transform3d &instance_matrix                 = vol->get_instance_transformation().get_matrix();
+    const Camera      &camera          = wxGetApp().plater()->get_camera();
+    const Transform3d &view_matrix     = camera.get_view_matrix();
+    const GLVolume    *vol             = selection.get_volume(*selection.get_volume_idxs().begin());
+    const Transform3d &instance_matrix = vol->get_instance_transformation().get_matrix();
 
     shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+    // The world-aligned cylinder has radial side normals and vertical cap normals.
+    shader->set_uniform("view_normal_matrix", Matrix3d(view_matrix.linear()));
+    shader->set_uniform("emission_factor", 0.5f);
 
     ColorRGBA render_color;
-    for (size_t i = 0; i < cache_size; ++i) {
-        const BrimPoint &brim_point     = editing_cache[i].brim_point;
-        const bool      &point_selected = editing_cache[i].selected;
-        const bool      &hover          = editing_cache[i].is_hover;
-        const bool      &error          = editing_cache[i].is_error;
+    for (size_t i = 0; i < marker_count; ++i) {
+        const CacheEntry &entry = i < saved_count ? m_editing_cache[i] : *render_hover_point;
+        const BrimPoint &brim_point = entry.brim_point;
+        const bool point_selected = entry.selected;
+        const bool hover = entry.is_hover;
+        const bool error = entry.is_error;
         // keep show brim ear
         // if (is_mesh_point_clipped(brim_point.pos.cast<double>()))
         //     continue;
@@ -161,32 +181,12 @@ void GLGizmoBrimEars::render_points(const Selection &selection)
         }
 
         m_cylinder.model.set_color(render_color);
-        shader->set_uniform("emission_factor", 0.5f);
-
-        if (vol->is_left_handed()) glFrontFace(GL_CW);
-
-        // Matrices set, we can render the point mark now.
-        // If in editing mode, we'll also render a cone pointing to the sphere.
-        if (editing_cache[i].normal == Vec3f::Zero()) m_c->raycaster()->raycaster()->get_closest_point(editing_cache[i].brim_point.pos, &editing_cache[i].normal);
-
-        Eigen::Quaterniond q;
-        q.setFromTwoVectors(Vec3d{0., 0., 1.}, instance_scaling_matrix_inverse * editing_cache[i].normal.cast<double>());
-
-        double radius = (double) brim_point.head_front_radius * RenderPointScale;
-        const Transform3d center_matrix =
-            instance_matrix
-            * Geometry::translation_transform(brim_point.pos.cast<double>())
-            // Inverse matrix of the instance scaling is applied so that the mark does not scale with the object.
-            * instance_scaling_matrix_inverse
-            * q
-            * Geometry::scale_transform(Vec3d{radius, radius, .2});
+        const Transform3d center_matrix = marker_transform(instance_matrix, brim_point);
         if (i < m_grabbers.size()) {
             m_grabbers[i].raycasters[0]->set_transform(center_matrix);
         }
         shader->set_uniform("view_model_matrix", view_matrix * center_matrix);
         m_cylinder.model.render();
-
-        if (vol->is_left_handed()) glFrontFace(GL_CCW);
     }
 }
 
@@ -350,17 +350,10 @@ bool GLGizmoBrimEars::gizmo_event(SLAGizmoEventType action, const Vec2d &mouse_p
     int          active_inst = m_c->selection_info()->get_active_instance();
 
     if (action == SLAGizmoEventType::Moving) {
-        // First check that the mouse pointer is on an object.
-        const Selection     &selection = m_parent.get_selection();
-        const ModelInstance *mi        = mo->instances[0];
-        Plater              *plater    = wxGetApp().plater();
-        if (!plater) return false;
-        const Camera           &camera       = wxGetApp().plater()->get_camera();
-        const GLVolume         *volume       = selection.get_volume(*selection.get_volume_idxs().begin());
-        Transform3d             inverse_trsf = volume->get_instance_transformation().get_matrix_no_offset().inverse();
+        if (!wxGetApp().plater()) return false;
         std::pair<Vec3f, Vec3f> pos_and_normal;
         if (unproject_on_mesh2(mouse_position, pos_and_normal)) {
-            render_hover_point = CacheEntry(BrimPoint(pos_and_normal.first, m_new_point_head_diameter / 2.f), false, (inverse_trsf * m_world_normal).cast<float>(), true);
+            render_hover_point.emplace(BrimPoint(pos_and_normal.first, m_new_point_head_diameter / 2.f), true);
         } else {
             render_hover_point.reset();
         }
@@ -388,18 +381,10 @@ bool GLGizmoBrimEars::gizmo_event(SLAGizmoEventType action, const Vec2d &mouse_p
         if (m_selection_empty) {
             std::pair<Vec3f, Vec3f> pos_and_normal;
             if (unproject_on_mesh2(mouse_position, pos_and_normal)) {
-                // we got an intersection
-                const Selection &selection    = m_parent.get_selection();
-                const GLVolume  *volume       = selection.get_volume(*selection.get_volume_idxs().begin());
-                Transform3d      trsf         = volume->get_instance_transformation().get_matrix();
-                Transform3d      inverse_trsf = volume->get_instance_transformation().get_matrix_no_offset().inverse();
-                // BBS brim ear postion is placed on the bottom side
-                Vec3d world_pos  = trsf * pos_and_normal.first.cast<double>();
-                world_pos[2]     = -0.0001;
-                Vec3d object_pos = trsf.inverse() * world_pos;
-                // brim ear always face up
+                const Transform3d &instance = m_last_hit_volume->get_instance_transformation().get_matrix();
+                const Vec3f object_pos = project_to_bed(instance, pos_and_normal.first);
                 Plater::TakeSnapshot snapshot(wxGetApp().plater(), "Add brim ear");
-                add_point_to_cache(object_pos.cast<float>(), m_new_point_head_diameter / 2.f, false, (inverse_trsf * m_world_normal).cast<float>());
+                add_point_to_cache(object_pos, m_new_point_head_diameter / 2.f);
                 m_parent.set_as_dirty();
                 m_wait_for_up_event = true;
                 find_single();
@@ -428,17 +413,14 @@ bool GLGizmoBrimEars::gizmo_event(SLAGizmoEventType action, const Vec2d &mouse_p
         m_selection_rectangle.stop_dragging();
         for (size_t idx : points_idxs) points_inside.push_back(points[idx].cast<float>());
 
-        // Only select/deselect points that are actually visible. We want to check not only
-        // the point itself, but also the center of base of its cone, so the points don't hide
-        // under every miniature irregularity on the model. Remember the actual number and
-        // append the cone bases.
-        size_t orig_pts_num = points_inside.size();
+        // Also test 1 mm above each center to allow for small surface irregularities.
+        const size_t orig_pts_num = points_inside.size();
         for (size_t idx : points_idxs)
-            points_inside.emplace_back((trafo.get_matrix().cast<float>() * (m_editing_cache[idx].brim_point.pos + m_editing_cache[idx].normal)).cast<float>());
+            points_inside.emplace_back((points[idx] + Vec3d::UnitZ()).cast<float>());
 
         for (size_t idx :
              m_c->raycaster()->raycaster()->get_unobscured_idxs(trafo, wxGetApp().plater()->get_camera(), points_inside, m_c->object_clipper()->get_clipping_plane())) {
-            if (idx >= orig_pts_num) // this is a cone-base, get index of point it belongs to
+            if (idx >= orig_pts_num) // Map the raised visibility sample back to its ear.
                 idx -= orig_pts_num;
             if (rectangle_status == GLSelectionRectangle::Deselect)
                 unselect_point(points_idxs[idx]);
@@ -555,10 +537,8 @@ void GLGizmoBrimEars::on_dragging(const UpdateData& data)
     if (m_hover_id != -1) {
         std::pair<Vec3f, Vec3f> pos_and_normal;
         if (!unproject_on_mesh2(data.mouse_pos.cast<double>(), pos_and_normal)) return;
-        m_editing_cache[m_hover_id].brim_point.pos[0] = pos_and_normal.first.x();
-        m_editing_cache[m_hover_id].brim_point.pos[1] = pos_and_normal.first.y();
-        //m_editing_cache[m_hover_id].normal            = pos_and_normal.second;
-        m_editing_cache[m_hover_id].normal = Vec3f(0, 0, 1);
+        const Transform3d &instance = m_last_hit_volume->get_instance_transformation().get_matrix();
+        m_editing_cache[m_hover_id].brim_point.pos = project_to_bed(instance, pos_and_normal.first);
         find_single();
     }
 }
@@ -650,13 +630,9 @@ void GLGizmoBrimEars::on_render_input_window(float x, float y, float bottom_limi
     std::vector<wxString> text_list       = {m_desc["head_diameter"], m_desc["max_angle"], m_desc["detection_radius"], m_desc["clipping_of_view"]};
     float                 widest_text     = m_imgui->find_widest_text(text_list);
     float                 caption_size    = widest_text + space_size + ImGui::GetStyle().WindowPadding.x;
-    float                 input_text_size = m_imgui->scaled(10.0f);
-    float                 button_size     = ImGui::GetFrameHeight();
-
-    float list_width      = input_text_size + ImGui::GetStyle().ScrollbarSize + 2 * currt_scale;
 
     const float slider_icon_width = m_imgui->get_slider_icon_size().x;
-    const float slider_width      = list_width - space_size;
+    const float slider_width      = 178.0f * currt_scale;
     const float drag_left_width   = caption_size + slider_width + space_size;
 
     // adjust window position to avoid overlap the view toolbar
@@ -738,8 +714,7 @@ void GLGizmoBrimEars::on_render_input_window(float x, float y, float bottom_limi
     }
     ImGui::PopStyleVar(1);
 
-    float get_cur_y = ImGui::GetContentRegionMax().y + ImGui::GetFrameHeight() + y;
-    show_tooltip_information(x, get_cur_y);
+    show_tooltip_information();
 
     if (glb_cfg.opt_enum<BrimType>("brim_type") != btPainted) {
         ImGui::SameLine();
@@ -792,35 +767,13 @@ void GLGizmoBrimEars::on_render_input_window(float x, float y, float bottom_limi
     ImGuiWrapper::pop_toolbar_style();
 }
 
-void GLGizmoBrimEars::show_tooltip_information(float x, float y)
+void GLGizmoBrimEars::show_tooltip_information()
 {
-    std::array<std::string, 4> info_array  = std::array<std::string, 4>{"left_click", "right_click", "ctrl_mouse_wheel", "alt_mouse_wheel"};
-    float                      caption_max = 0.f;
-    for (const auto &t : info_array) { caption_max = std::max(caption_max, m_imgui->calc_text_size(m_desc[t + "_caption"]).x); }
-
-    ImTextureID normal_id = m_parent.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_TOOLTIP);
-    ImTextureID hover_id  = m_parent.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_TOOLTIP_HOVER);
-
-    caption_max += m_imgui->calc_text_size(": "sv).x + 35.f;
-
-    float  scale       = m_parent.get_scale();
-    ImVec2 button_size = ImVec2(25 * scale, 25 * scale); // ORCA: Use exact resolution will prevent blur on icon
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, 0}); // ORCA: Dont add padding
-    ImGui::ImageButton3(normal_id, hover_id, button_size);
-
-    if (ImGui::IsItemHovered()) {
-        ImGui::BeginTooltip2(ImVec2(x, y));
-        auto draw_text_with_caption = [this, &caption_max](const wxString &caption, const wxString &text) {
-            m_imgui->text_colored(ImGuiWrapper::COL_ACTIVE, caption);
-            ImGui::SameLine(caption_max);
-            m_imgui->text_colored(ImGuiWrapper::COL_WINDOW_BG, text);
-        };
-
-        for (const auto &t : info_array) draw_text_with_caption(m_desc.at(t + "_caption") + ": ", m_desc.at(t));
-        ImGui::EndTooltip();
-    }
-    ImGui::PopStyleVar(2);
+    const char* tip_items[] = {"left_click", "right_click", "ctrl_mouse_wheel", "alt_mouse_wheel"};
+    GLGizmosManager::ShortcutHelpRows rows;
+    for (const auto& item : tip_items)
+        rows.emplace_back(m_desc.at(std::string(item) + "_caption"), m_desc.at(item));
+    m_parent.get_gizmos_manager().render_shortcut_help(rows);
 }
 
 bool GLGizmoBrimEars::on_is_activable() const
@@ -952,20 +905,17 @@ void GLGizmoBrimEars::reload_cache()
 
 Points GLGizmoBrimEars::generate_points(Polygon &obj_polygon, float ear_detection_length, float brim_ears_max_angle, bool is_outer)
 {
-    const coordf_t angle_threshold = (180 - brim_ears_max_angle) * PI / 180.0;
-    Points         pt_ears;
+    if (!obj_polygon.is_valid())
+        return {};
+
     if (ear_detection_length > 0) {
-        double detect_length = ear_detection_length / SCALING_FACTOR;
-        Points points = obj_polygon.points;
-        points.push_back(points.front());
-        points = MultiPoint::_douglas_peucker(points, detect_length);
-        if (points.size() > 4) {
-            points.erase(points.end() - 1);
-        }
-        obj_polygon.points = points;
+        obj_polygon.douglas_peucker(ear_detection_length / SCALING_FACTOR);
+        if (!obj_polygon.is_valid())
+            return {};
     }
-    append(pt_ears, is_outer ? obj_polygon.convex_points(angle_threshold) : obj_polygon.concave_points(angle_threshold));
-    return pt_ears;
+
+    const coordf_t angle_threshold = (180 - brim_ears_max_angle) * PI / 180.0;
+    return is_outer ? obj_polygon.convex_points(angle_threshold) : obj_polygon.concave_points(angle_threshold);
 }
 
 void GLGizmoBrimEars::first_layer_slicer()
@@ -1008,13 +958,11 @@ void GLGizmoBrimEars::auto_generate()
 {
     const Selection &selection = m_parent.get_selection();
     const GLVolume  *volume    = selection.get_volume(*selection.get_volume_idxs().begin());
-    Transform3d      trsf      = volume->get_instance_transformation().get_matrix();
-    Vec3f            normal    = (volume->get_instance_transformation().get_matrix_no_offset().inverse() * m_world_normal).cast<float>();
-    auto             add_point = [this, &trsf, &normal](const Point &p) {
-        Vec3d world_pos  = {float(p.x() * SCALING_FACTOR), float(p.y() * SCALING_FACTOR), -0.0001};
-        Vec3d object_pos = trsf.inverse() * world_pos;
-        // m_editing_cache.emplace_back(BrimPoint(object_pos.cast<float>(), m_new_point_head_diameter / 2), false, normal);
-        add_point_to_cache(object_pos.cast<float>(), m_new_point_head_diameter / 2, false, normal);
+    const Transform3d world_to_object = volume->get_instance_transformation().get_matrix().inverse();
+    auto add_point = [this, &world_to_object](const Point &p) {
+        const Vec3d world_pos{float(p.x() * SCALING_FACTOR), float(p.y() * SCALING_FACTOR), bed_z};
+        const Vec3d object_pos = world_to_object * world_pos;
+        add_point_to_cache(object_pos.cast<float>(), m_new_point_head_diameter / 2.f);
     };
     for (const ExPolygon &ex_poly : m_first_layer) {
         Polygon  out_poly   = ex_poly.contour;
@@ -1081,13 +1029,13 @@ void GLGizmoBrimEars::get_detection_radius_max()
     }
 }
 
-bool GLGizmoBrimEars::add_point_to_cache(Vec3f pos, float head_radius, bool selected, Vec3f normal)
+bool GLGizmoBrimEars::add_point_to_cache(const Vec3f &pos, float head_radius)
 {
     BrimPoint point(pos, head_radius);
     for (int i = 0; i < m_editing_cache.size(); i++) {
         if (m_editing_cache[i].brim_point == point) { return false; }
     }
-    m_editing_cache.emplace_back(point, selected, normal);
+    m_editing_cache.emplace_back(point);
     update_model_object();
     return true;
 }

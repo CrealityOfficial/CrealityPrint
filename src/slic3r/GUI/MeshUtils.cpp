@@ -112,7 +112,7 @@ void MeshClipper::render_cut(const ColorRGBA& color, const std::vector<size_t>* 
         for (size_t i=0; i<m_result->cut_islands.size(); ++i) {
             if (ignore_idxs && std::binary_search(ignore_idxs->begin(), ignore_idxs->end(), i))
                 continue;
-            CutIsland& isl = m_result->cut_islands[i];
+            CutIsland& isl = *m_result->cut_islands[i];
             isl.model.set_color(isl.disabled ? ColorRGBA(0.5f, 0.5f, 0.5f, 1.f) : color);
             isl.model.render();
         }
@@ -143,7 +143,7 @@ void MeshClipper::render_contour(const ColorRGBA& color, const std::vector<size_
         for (size_t i=0; i<m_result->cut_islands.size(); ++i) {
             if (ignore_idxs && std::binary_search(ignore_idxs->begin(), ignore_idxs->end(), i))
                 continue;
-            const CutIsland& isl = m_result->cut_islands[i];
+            const CutIsland& isl = *m_result->cut_islands[i];
             const ColorRGBA contour_color = isl.disabled ? ColorRGBA(1.f, 0.f, 0.f, 1.f) : color;
             const Vec3d contour_offset = 0.002 * m_plane.get_normal().normalized();
 
@@ -192,7 +192,7 @@ int MeshClipper::is_projection_inside_cut(const Vec3d& point_in) const
     Point pt_2d = Point::new_scale(Vec2d(point.x(), point.y()));
 
     for (int i=0; i<int(m_result->cut_islands.size()); ++i) {
-        const CutIsland& isl = m_result->cut_islands[i];
+        const CutIsland& isl = *m_result->cut_islands[i];
         if (isl.expoly_bb.contains(pt_2d) && isl.expoly.contains(pt_2d))
             return i; // TODO: handle intersecting contours
     }
@@ -201,7 +201,8 @@ int MeshClipper::is_projection_inside_cut(const Vec3d& point_in) const
 
 bool MeshClipper::has_valid_contour() const
 {
-    return m_result && std::any_of(m_result->cut_islands.begin(), m_result->cut_islands.end(), [](const CutIsland& isl) { return !isl.expoly.empty(); });
+    return m_result && std::any_of(m_result->cut_islands.begin(), m_result->cut_islands.end(),
+        [](const std::unique_ptr<CutIsland>& isl) { return isl && !isl->expoly.empty(); });
 }
 
 std::vector<Vec3d> MeshClipper::point_per_contour() const {
@@ -210,7 +211,8 @@ std::vector<Vec3d> MeshClipper::point_per_contour() const {
         return out;
     }
     assert(m_result);
-    for (auto isl : m_result->cut_islands) {
+    for (const std::unique_ptr<CutIsland>& island : m_result->cut_islands) {
+        const CutIsland& isl = *island;
         assert(isl.expoly.contour.size() > 2);
         // Now return a point lying inside the contour but not in a hole.
         // We do this by taking a point lying close to the edge, repeating
@@ -347,8 +349,8 @@ void MeshClipper::recalculate_triangles()
     for (const ExPolygon& exp : expolys) {
         triangles2d.clear();
 
-        m_result->cut_islands.push_back(CutIsland());
-        CutIsland& isl = m_result->cut_islands.back();
+        m_result->cut_islands.emplace_back(std::make_unique<CutIsland>());
+        CutIsland& isl = *m_result->cut_islands.back();
 
         if (m_fill_cut) {
             triangles2d = triangulate_expolygon_2f(exp, m_trafo.get_matrix().matrix().determinant() < 0.);
@@ -435,8 +437,8 @@ void MeshClipper::recalculate_triangles()
 
     // Now sort the islands so they are in defined order. This is a hack needed by cut gizmo, which sometimes
     // flips the normal of the cut, in which case the contours stay the same but their order may change.
-    std::sort(m_result->cut_islands.begin(), m_result->cut_islands.end(), [](const CutIsland& a, const CutIsland& b) {
-        return a.hash < b.hash;
+    std::sort(m_result->cut_islands.begin(), m_result->cut_islands.end(), [](const std::unique_ptr<CutIsland>& a, const std::unique_ptr<CutIsland>& b) {
+        return a->hash < b->hash;
     });
 }
 

@@ -2,9 +2,10 @@
 #define slic3r_GUI_PROGRESSDIALOG_hpp_
 
 #include "wx/dialog.h"
+#include "DialogWindow.hpp"
 #include "wx/progdlg.h"
 #include "wx/weakref.h"
-#include "wx/simplebook.h"
+#include "wx/scrolwin.h"
 #include "Button.hpp"
 #include "../wxExtensions.hpp"
 
@@ -12,28 +13,19 @@ class WXDLLIMPEXP_FWD_CORE wxButton;
 class WXDLLIMPEXP_FWD_CORE wxEventLoop;
 class WXDLLIMPEXP_FWD_CORE wxGauge;
 class WXDLLIMPEXP_FWD_CORE wxStaticText;
-class WXDLLIMPEXP_FWD_CORE wxWindowDisabler;
-
-#define PROGRESSDIALOG_SIMPLEBOOK_SIZE wxSize(FromDIP(320),FromDIP(38))
-#define PROGRESSDIALOG_GAUGE_SIZE wxSize(FromDIP(320), FromDIP(6))
-#define PROGRESSDIALOG_CANCEL_BUTTON_SIZE wxSize(FromDIP(60), FromDIP(24))
-#define PROGRESSDIALOG_DEF_BK wxColour(255,255,255)
-#define PROGRESSDIALOG_GREY_700 wxColour(107,107,107)
 
 #define wxPD_NO_PROGRESS 0x0100
 
 namespace Slic3r { namespace GUI {
 
-class WXDLLIMPEXP_CORE ProgressDialog : public wxDialog
+class WXDLLIMPEXP_CORE ProgressDialog : public DialogWindow
 {
 public:
     ProgressDialog();
     ProgressDialog(const wxString &title, const wxString &message, int maximum = 100, wxWindow *parent = NULL, int style = wxPD_APP_MODAL | wxPD_AUTO_HIDE, bool adaptive = false);
 
-	void OnPaint(wxPaintEvent &evt);
     virtual ~ProgressDialog();
 
-    virtual void DoSetSize(int x, int y, int width, int height, int sizeFlags = wxSIZE_AUTO);
     bool Create(const wxString &title, const wxString &message, int maximum = 100, wxWindow *parent = NULL, int style = wxPD_APP_MODAL | wxPD_AUTO_HIDE);
 
     virtual bool Update(int value, const wxString &newmsg = wxEmptyString, bool *skip = NULL);
@@ -57,8 +49,6 @@ public:
     // Must provide overload to avoid hiding it (and warnings about it)
     virtual void Update() wxOVERRIDE { wxDialog::Update(); }
 
-    virtual bool Show(bool show = true) wxOVERRIDE;
-
     // This enum is an implementation detail and should not be used
     // by user code.
     enum State {
@@ -69,18 +59,8 @@ public:
         Dismissed          // was closed by user after finishing
     };
 
-    int m_mode = 0;          // 0 is 1line mode 1 is 2line mode
-
-    bool                m_adaptive = {false};
-    wxSizer *           m_sizer_main = {nullptr};
-    wxPanel *           m_top_line= {nullptr};
-    wxSimplebook *      m_simplebook= {nullptr};
-    wxPanel *           m_panel_2line= {nullptr};
-    wxPanel *           m_panel_1line= {nullptr};
-    Button*             m_button_cancel = {nullptr};
-    //wxWindow *          m_block_left = {nullptr};
-    //wxWindow *          m_block_right = {nullptr};
-    wxScrolledWindow*   m_msg_scrolledWindow = {nullptr};
+    bool m_adaptive = false;
+    Button* m_button_cancel = nullptr;
 
 protected:
     // Update just the m_maximum field, this is used by public SetRange() but,
@@ -101,7 +81,6 @@ protected:
     // Return the progress dialog style. Prefer to use HasPDFlag() if possible.
     int  GetPDStyle() const { return m_pdStyle; }
     void SetPDStyle(int pdStyle) { m_pdStyle = pdStyle; }
-    void set_panel_height(int height);
 
     // Updates estimated times from a given progress bar value and stores the
     // results in provided arguments.
@@ -122,18 +101,11 @@ protected:
     // callback to disable "hard" window closing
     void OnClose(wxCloseEvent &);
 
-    // called to disable the other windows while this dialog is shown
-    void DisableOtherWindows();
-
-    // must be called to re-enable the other windows temporarily disabled while
-    // the dialog was shown
-    void ReenableOtherWindows();
-
     // Store the parent window as wxWindow::m_parent and also set the top level
     // parent reference we store in this class itself.
     void SetTopParent(wxWindow *parent);
 
-	wxString FormatString(wxString title);
+    void FormatString(const wxString& title);
     // return the top level parent window of this dialog (may be NULL)
     wxWindow *GetTopParent() const { return m_parentTop; }
 
@@ -187,7 +159,8 @@ private:
     wxGauge *m_gauge;
     // the message displayed
     wxStaticText *m_msg;
-    wxStaticText *m_msg_2line;
+    wxScrolledWindow* m_msg_scrolledWindow = nullptr;
+    wxString m_message;
     // displayed elapsed, estimated, remaining time
     wxStaticText *m_elapsed, *m_estimated, *m_remaining;
 
@@ -205,7 +178,6 @@ private:
     bool m_skip;
 
     // the abort and skip buttons (or NULL if none)
-    wxButton *m_btnAbort;
     wxButton *m_btnSkip;
 
     // saves the time when elapsed time was updated so there is only one
@@ -220,9 +192,6 @@ private:
     // counts the confirmations
     int           m_ctdelay;
     unsigned long m_display_estimated;
-
-    // for wxPD_APP_MODAL case
-    wxWindowDisabler *m_winDisabler;
 
     // Temporary event loop created by the dialog itself if there is no
     // currently active loop when it is created.

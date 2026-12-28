@@ -122,8 +122,8 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
     // Start Z for interpolation (may be clamped for the first layer).
     z = start_z;
 
-    std::vector<SpiralVase::SpiralPoint>* current_layer = new std::vector<SpiralVase::SpiralPoint>();
-    std::vector<SpiralVase::SpiralPoint>* previous_layer = m_previous_layer;
+    auto current_layer = std::make_unique<std::vector<SpiralPoint>>();
+    auto *previous_layer = m_previous_layer.get();
 
     bool smooth_spiral = m_smooth_spiral;
     std::string new_gcode;
@@ -146,7 +146,8 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
                 // If this is the initial Z move of the layer, replace it with a
                 // (redundant) move to the last Z of previous layer.
                 line.set(reader, Z, z);
-                new_gcode += line.raw() + '\n';
+                new_gcode += line.raw();
+                new_gcode.push_back('\n');
                 return;
             } else {
                 float dist_XY = line.dist_XY(reader);
@@ -163,7 +164,8 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
                             // We add this new layer at the very end
                             GCodeReader::GCodeLine transitionLine(line);
                             transitionLine.set(reader, E, line.e() * (1 - factor), 5 /*decimal_digits*/);
-                            transition_gcode += transitionLine.raw() + '\n';
+                            transition_gcode += transitionLine.raw();
+                            transition_gcode.push_back('\n');
                         }
                         // This line is the core of Spiral Vase mode, ramp up the Z smoothly
                         line.set(reader, Z, z + factor * layer_height);
@@ -196,7 +198,8 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
                                 }
                             }
                         }
-                        new_gcode += line.raw() + '\n';
+                        new_gcode += line.raw();
+                        new_gcode.push_back('\n');
                     }
                     return;
                     /*  Skip travel moves: the move to first perimeter point will
@@ -209,16 +212,18 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
                 }
             }
         }
-        new_gcode += line.raw() + '\n';
+        new_gcode += line.raw();
+        new_gcode.push_back('\n');
         if(transition_out) {
-            transition_gcode += line.raw() + '\n';
+            transition_gcode += line.raw();
+            transition_gcode.push_back('\n');
         }
     });
 
-    delete m_previous_layer;
-    m_previous_layer = current_layer;
+    m_previous_layer = std::move(current_layer);
     
-    return new_gcode + transition_gcode;
+    new_gcode += transition_gcode;
+    return new_gcode;
 }
 
 }

@@ -157,10 +157,6 @@ static constexpr const char* kResidentFilamentPanelXKey                    = "re
 static constexpr const char* kResidentFilamentPanelYKey                    = "resident_filament_panel_y";
 static constexpr const char* kResidentFilamentPanelWidthKey                = "resident_filament_panel_w";
 static constexpr const char* kResidentFilamentPanelHeightKey               = "resident_filament_panel_h";
-static constexpr const char* kProModeLayoutSection                          = "pro_mode";
-static constexpr const char* kAIChatFloatPosOverrideKey                    = "ai_chat_float_pos_user_override";
-static constexpr const char* kAIChatFloatPosXKey                           = "ai_chat_float_pos_x";
-static constexpr const char* kAIChatFloatPosYKey                           = "ai_chat_float_pos_y";
 static bool parse_layout_float(const std::string& value, float& out)
 {
     if (value.empty())
@@ -1216,27 +1212,6 @@ void GLCanvas3D::_ensure_preset_icon_tex(unsigned icon_w_px, unsigned icon_h_px)
 }
 
 
-void GLCanvas3D::_ensure_ai_chat_logo_tex(unsigned icon_w_px, unsigned icon_h_px) const
-{
-    if (m_ai_chat_logo_tex != nullptr)
-        return;
-
-    icon_w_px = std::max(1u, icon_w_px);
-    icon_h_px = std::max(1u, icon_h_px);
-
-    ImTextureID new_tex = nullptr;
-    const std::string logo_path = Slic3r::resources_dir() + "/web/image/ai_chat_float_logo.svg";
-    if (IMTexture::load_from_svg_file(logo_path, icon_w_px, icon_h_px, new_tex)) {
-        GLint previous_texture = 0;
-        glsafe(::glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture));
-        glsafe(::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(reinterpret_cast<uintptr_t>(new_tex))));
-        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
-        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
-        glsafe(::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture)));
-        m_ai_chat_logo_tex = new_tex;
-    }
-}
-
 ImVec2 GLCanvas3D::compute_toolbar_popup_pos_px(
                                            float group_left_px, float group_right_px,
                                            float pref_w, float pref_h,
@@ -1948,6 +1923,7 @@ void GLCanvas3D::_render_overlays_easymode()
     _render_extra_popup();
 
     _render_imgui_select_plate_toolbar();
+    _render_assembly_view_thumbnail_toolbar();
     _render_return_toolbar();
 
     _render_paint_toolbar();
@@ -1955,152 +1931,210 @@ void GLCanvas3D::_render_overlays_easymode()
     _render_assemble_view_toolbar();
 
     _render_3d_navigator();
+}
 
-    // _render_ai_chat_toggle_easymode();
+namespace {
+// 8 x 7, in reading order: idle PNG, the 50 WebP frames at 25 fps, then navigation_tools.svg.
+constexpr unsigned agent_columns = 8, agent_rows = 7, agent_cell_size = 100;
+constexpr int agent_frame_count = 50, agent_frame_ms = 40;
+constexpr float agent_size = 40.0f, agent_hover_size = 44.0f, agent_bottom = 18.0f;
 
+bool agent_launcher_visible()
+{
+    // The embedded chat stays alive when collapsed, so check its host's visibility.
+    const auto* plater = wxGetApp().plater();
+    const auto* floating = MCPChatWindow::Get();
+    return plater && !plater->is_ai_sidebar_visible() && !(floating && floating->IsShown());
+}
+
+void draw_agent_sprite(ImDrawList* draw, ImTextureID texture, int index, ImVec2 center, float size)
+{
+    const ImVec2 uv(float(index % agent_columns) / agent_columns, float(index / agent_columns) / agent_rows);
+    const ImVec2 half(size * 0.5f, size * 0.5f);
+    draw->AddImage(texture, center - half, center + half, uv, uv + ImVec2(1.0f / agent_columns, 1.0f / agent_rows));
+}
+
+bool begin_agent_overlay(const char* name)
+{
+    constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    if (!ImGui::Begin(name, nullptr, flags))
+        return false;
+
+    // Keep painting and hit testing above the cards without stealing focus from a popup.
+    if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))
+        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+    return true;
+}
+
+bool render_agent_bubble(ImTextureID texture, ImVec2 center, float scale, float canvas_width, bool& hovered)
+{
+    auto* imgui = wxGetApp().imgui();
+    const bool bold = imgui->push_bold_font();
+    std::string label = _u8L("AI Agent");
+    if (label == u8"AI 智能体")
+        label = u8"AI智能体";
+    ImFont* font = ImGui::GetFont();
+    const float font_size = 14.0f * scale;
+    const float width = std::ceil(font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, label.c_str()).x + 54.0f * scale);
+    const ImVec2 size(width, 30.0f * scale);
+    const float radius = 0.5f * agent_hover_size * scale;
+    const float gap = 11.0f * scale;
+    const bool left = center.x + radius + gap + width > canvas_width;
+    const ImVec2 pos(std::round(center.x + (left ? -radius - gap - width : radius + gap)),
+                     std::round(center.y - 0.5f * size.y));
+    // Include the gap in the hit target so moving from the avatar to the label keeps it open.
+    ImGui::SetNextWindowPos(pos - ImVec2(left ? 0.0f : gap, 0.0f));
+    const ImVec2 hit_size(size.x + gap, size.y);
+    ImGui::SetNextWindowSize(hit_size);
+    bool clicked = false;
+    if (begin_agent_overlay("##ai_chat_bubble")) {
+        clicked = ImGui::InvisibleButton("##open_agent", hit_size);
+        hovered |= ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (hovered) {
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+            const bool dark = wxGetApp().dark_mode();
+            const ImU32 bg = dark ? IM_COL32(37, 47, 51, 255) : IM_COL32(246, 254, 251, 255);
+            const ImU32 edge = dark ? IM_COL32(76, 118, 105, 255) : IM_COL32(145, 193, 177, 255);
+            const ImU32 fg = dark ? IM_COL32(245, 252, 250, 255) : IM_COL32(26, 51, 46, 255);
+            const float inset = 0.5f * scale;
+            const ImVec2 border(inset, inset);
+            draw->AddRectFilled(pos + border, pos + size - border, bg, 8.0f * scale);
+            draw->AddRect(pos + border, pos + size - border, edge, 8.0f * scale, ImDrawFlags_RoundCornersAll, scale);
+            const float sign = left ? 1.0f : -1.0f;
+            const ImVec2 base(pos.x + (left ? width - 2.0f * scale : 2.0f * scale), center.y);
+            const ImVec2 tip = base + ImVec2(sign * 6.0f * scale, 0);
+            const ImVec2 dy(0, 5.0f * scale);
+            draw->AddTriangleFilled(base - dy, tip, base + dy, bg);
+            draw->AddLine(base - dy + ImVec2(sign * scale, 0), tip, edge, scale);
+            draw->AddLine(tip, base + dy + ImVec2(sign * scale, 0), edge, scale);
+            draw_agent_sprite(draw, texture, agent_frame_count + 1, ImVec2(pos.x + 16.0f * scale, center.y), 14.0f * scale);
+            draw->AddText(font, font_size, ImVec2(pos.x + 28.0f * scale, center.y - font_size * 0.5f), fg, label.c_str());
+            const ImVec2 arrow(pos.x + width - 15.0f * scale, center.y);
+            const ImVec2 corner(3.0f * scale, 0);
+            draw->AddLine(arrow - ImVec2(0, 3 * scale), arrow + corner, fg, scale);
+            draw->AddLine(arrow + corner, arrow + ImVec2(0, 3 * scale), fg, scale);
+        }
+    }
+    ImGui::End();
+    if (bold)
+        imgui->pop_bold_font();
+    return clicked;
+}
+} // namespace
+
+void GLCanvas3D::_ensure_ai_chat_logo_tex(unsigned width, unsigned height) const
+{
+    if (!m_ai_chat_logo_tex)
+        IMTexture::load_from_png_file(Slic3r::resources_dir() + "/images/ai_agent_atlas.png", width, height, m_ai_chat_logo_tex);
+}
+
+float GLCanvas3D::get_easy_mode_overlay_safe_bottom_px() const
+{
+    // The floating assistant never consumes space in the notification stack.
+    return wxGetApp().easy_mode() ? 18.0f * get_scale() : 0.0f;
 }
 
 void GLCanvas3D::_render_ai_chat_toggle()
 {
-    if (wxGetApp().easy_mode())
+    if (!agent_launcher_visible()) {
+        m_ai_chat_float_dragging = false;
+        m_ai_chat_float_dragged_this_action = false;
+        return;
+    }
+
+    _ensure_ai_chat_logo_tex(agent_columns * agent_cell_size, agent_rows * agent_cell_size);
+    if (!m_ai_chat_logo_tex)
         return;
 
-    const float scale  = get_scale();
-    const float btn_w  = 48.0f * scale;
-    const float btn_h  = 48.0f * scale;
-    const float window_pad = 8.0f * scale;
-    const float window_w = btn_w + window_pad * 2.0f;
-    const float window_h = btn_h + window_pad * 2.0f;
-    const float logo_w = 48.0f * scale;
-    const float logo_h = 48.0f * scale;
-    const ImVec2 canvas_sz = ImGui::GetIO().DisplaySize;
+    const float scale = get_scale();
+    const Size canvas = get_canvas_size();
+    const float radius = 0.5f * agent_hover_size * scale;
+    const ImVec2 half(radius, radius);
+    const ImVec2 bounds(float(canvas.get_width()), float(canvas.get_height()));
+    const auto clamp_center = [&](ImVec2 p) { return ImMax(half, ImMin(p, bounds - half)); };
 
-    auto clamp_pos = [&](ImVec2 pos) {
-        pos.x = std::max(0.0f, std::min(pos.x, std::max(0.0f, canvas_sz.x - window_w)));
-        pos.y = std::max(0.0f, std::min(pos.y, std::max(0.0f, canvas_sz.y - window_h)));
-        return pos;
-    };
-
-    auto default_pos = [&]() {
-        const float slice_h = 82.0f * scale;
-        const float slice_right = canvas_sz.x - _right_leaning_widget_margin() - 6.0f * scale;
-        const float slice_top = canvas_sz.y - slice_h - 6.0f * scale;
-        return clamp_pos(ImVec2(slice_right - window_w, slice_top - window_h - 8.0f * scale));
-    };
-
-    const std::string override_key = kAIChatFloatPosOverrideKey;
-    const std::string pos_x_key = kAIChatFloatPosXKey;
-    const std::string pos_y_key = kAIChatFloatPosYKey;
-
-    if (!m_ai_chat_float_dragging) {
+    // Only a deliberate drag overrides the lower-left anchor, and only for this session.
+    if (!m_ai_chat_float_pos_loaded || !m_ai_chat_float_pos_user_override) {
+        const float left = m_canvas_type == ECanvasType::CanvasPreview ? get_preview_plate_toolbar_right() : 0.0f;
+        m_ai_chat_float_pos = ImVec2(left / scale + 25.0f + agent_size * 0.5f, bounds.y / scale - agent_bottom - agent_size * 0.5f);
         m_ai_chat_float_pos_loaded = true;
-        m_ai_chat_float_pos_user_override = false;
-        m_ai_chat_float_pos = default_pos();
-
-        AppConfig* app_config = wxGetApp().app_config;
-        if (app_config != nullptr) {
-            std::string override_value;
-            if (app_config->get(kProModeLayoutSection, override_key, override_value) &&
-                (override_value == "true" || override_value == "1")) {
-                float saved_x = 0.0f;
-                float saved_y = 0.0f;
-                if (parse_layout_float(app_config->get(kProModeLayoutSection, pos_x_key), saved_x) &&
-                    parse_layout_float(app_config->get(kProModeLayoutSection, pos_y_key), saved_y)) {
-                    m_ai_chat_float_pos_user_override = true;
-                    m_ai_chat_float_pos = clamp_pos(ImVec2(saved_x, saved_y));
-                }
+    }
+    ImVec2 center = clamp_center(m_ai_chat_float_pos * scale);
+    if (m_ai_chat_float_dragging) {
+        const ImVec2 delta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 4.0f * scale);
+        if (ImLengthSqr(delta) > 0.0f)
+            m_ai_chat_float_dragged_this_action = true;
+        center = clamp_center(center + delta);
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            if (m_ai_chat_float_dragged_this_action) {
+                m_ai_chat_float_pos = center * (1.0f / scale);
+                m_ai_chat_float_pos_user_override = true;
+                request_extra_frame();
             }
+            m_ai_chat_float_dragging = false;
         }
     }
-
-    if (!m_ai_chat_float_pos_user_override)
-        m_ai_chat_float_pos = default_pos();
-    else
-        m_ai_chat_float_pos = clamp_pos(m_ai_chat_float_pos);
-
-    _ensure_ai_chat_logo_tex((unsigned)std::max(1.0f, logo_w), (unsigned)std::max(1.0f, logo_h));
-
-    ImGui::SetNextWindowPos(m_ai_chat_float_pos, ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(window_w, window_h), ImGuiCond_Always);
-
-    ImGuiWindowFlags ai_flags = ImGuiWindowFlags_NoTitleBar  | ImGuiWindowFlags_NoResize |
-                                ImGuiWindowFlags_NoMove      | ImGuiWindowFlags_NoScrollbar |
-                                ImGuiWindowFlags_NoBackground;
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        // Auto-open AI assistant on first render in simple mode
-        // static bool s_ai_auto_opened = false;
-        // if (!s_ai_auto_opened) {
-        //     s_ai_auto_opened = true;
-        //     Slic3r::GUI::MCPChatWindow::Show();
-        // }
-
-    if (ImGui::Begin("##ai_chat_toggle", nullptr, ai_flags)) {
-        // ImGui::PushStyleColor(ImGuiCol_Button,         ImVec4(0.00f, 0.73f, 0.42f, 1.0f));
-        // ImGui::PushStyleColor(ImGuiCol_ButtonHovered,  ImVec4(0.00f, 0.63f, 0.36f, 1.0f));
-        // ImGui::PushStyleColor(ImGuiCol_ButtonActive,   ImVec4(0.00f, 0.53f, 0.30f, 1.0f));
-        // ImGui::PushStyleColor(ImGuiCol_Text,           ImVec4(1, 1, 1, 1));
-        // ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, btn_w / 2);
-        //
-        // if (ImGui::Button("AI", ImVec2(btn_w, btn_h)))
-
-        ImGui::SetCursorPos(ImVec2(window_pad, window_pad));
-        const bool pressed = ImGui::InvisibleButton("##ai_chat_logo_button", ImVec2(btn_w, btn_h));
-        const bool hovered = ImGui::IsItemHovered();
-        const bool active  = ImGui::IsItemActive();
-
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::SetNextWindowPos(center - half);
+    ImGui::SetNextWindowSize(half * 2.0f);
+    bool clicked = false;
+    if (begin_agent_overlay("##ai_chat_toggle")) {
+        const bool pressed = ImGui::InvisibleButton("##ai_chat_logo_button", half * 2.0f);
         if (ImGui::IsItemActivated()) {
-            m_ai_chat_float_dragging = false;
+            m_ai_chat_float_dragging = true;
             m_ai_chat_float_dragged_this_action = false;
         }
+        clicked = pressed && !m_ai_chat_float_dragged_this_action;
 
-        if (active && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4.0f * scale)) {
-            ImGuiIO& io = ImGui::GetIO();
-            m_ai_chat_float_pos_user_override = true;
-            m_ai_chat_float_dragging = true;
-            m_ai_chat_float_dragged_this_action = true;
-            m_ai_chat_float_pos = clamp_pos(ImVec2(m_ai_chat_float_pos.x + io.MouseDelta.x,
-                                                   m_ai_chat_float_pos.y + io.MouseDelta.y));
-        }
+        // This canvas renders on demand, so advance the wave by elapsed time.
+        using Clock = std::chrono::steady_clock;
+        static const auto epoch = Clock::now();
+        float& hover_start = *ImGui::GetStateStorage()->GetFloatRef(ImGui::GetID("hover_start"), -1.0f);
+        if (ImGui::IsWindowAppearing())
+            hover_start = -1.0f;
+        const bool was_hovered = hover_start >= 0.0f;
+        // Dropping the launcher under the pointer is not a new hover.
+        const bool over_avatar = ImGui::IsItemHovered() && m_mouse.position.x() >= 0 && m_mouse.position.y() >= 0;
+        if (!m_ai_chat_float_dragging && !over_avatar)
+            m_ai_chat_float_dragged_this_action = false;
+        const bool can_hover = !ImGui::IsAnyMouseDown() && !ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                               !m_ai_chat_float_dragged_this_action;
+        bool hovered = can_hover && over_avatar;
+        if (hovered || (was_hovered && !m_ai_chat_float_dragging))
+            clicked |= render_agent_bubble(m_ai_chat_logo_tex, center, scale, bounds.x, hovered);
 
-        if (m_ai_chat_float_pos_user_override && m_ai_chat_float_dragging && ImGui::IsItemDeactivated()) {
-            AppConfig* app_config = wxGetApp().app_config;
-            if (app_config != nullptr) {
-                app_config->set(kProModeLayoutSection, override_key, "true");
-                app_config->set(kProModeLayoutSection, pos_x_key, std::to_string(m_ai_chat_float_pos.x));
-                app_config->set(kProModeLayoutSection, pos_y_key, std::to_string(m_ai_chat_float_pos.y));
-                app_config->save();
-                // m_ai_chat_float_dragging = false;
+        int frame = 0;
+        if (hovered && can_hover) {
+            const float now = std::chrono::duration<float>(Clock::now() - epoch).count();
+            if (!was_hovered)
+                hover_start = now;
+            const int elapsed_ms = int(1000.0f * (now - hover_start));
+            if (elapsed_ms < agent_frame_count * agent_frame_ms) {
+                frame = 1 + elapsed_ms / agent_frame_ms;
+                schedule_extra_frame(agent_frame_ms - elapsed_ms % agent_frame_ms);
             }
+        } else if (!hovered) {
+            hover_start = -1.0f;
         }
-
-        ImDrawList* draw_list = ImGui::GetWindowDrawList();
-        const ImVec2 pos      = ImGui::GetItemRectMin();
-        const ImVec2 center(pos.x + btn_w * 0.5f, pos.y + btn_h * 0.5f);
-
-        if (m_ai_chat_logo_tex != nullptr) {
-            const float anim_t = static_cast<float>(ImGui::GetTime());
-            const float bob_y = std::sin(anim_t * 1.5f) * 2.0f * scale;
-            const float pulse = hovered ? 1.08f : (1.0f + std::sin(anim_t * 2.0f) * 0.035f);
-            const float draw_w = logo_w * pulse;
-            const float draw_h = logo_h * pulse;
-            const ImVec2 logo_min(center.x - draw_w * 0.5f, center.y - draw_h * 0.5f + bob_y);
-            const ImVec2 logo_max(center.x + draw_w * 0.5f, center.y + draw_h * 0.5f + bob_y);
-            draw_list->AddImage(m_ai_chat_logo_tex, logo_min, logo_max);
-        }
-
-        if (pressed && !m_ai_chat_float_dragged_this_action)
-            Slic3r::GUI::MCPChatWindow::Toggle();
-
-        if (ImGui::IsItemDeactivated())
-            m_ai_chat_float_dragging = false;
+        if (hovered || m_ai_chat_float_dragging)
+            set_cursor(ECursorType::Hand);
+        else if ((was_hovered || ImGui::IsMouseReleased(ImGuiMouseButton_Left)) && m_cursor_type == ECursorType::Hand)
+            set_cursor(ECursorType::Standard);
+        draw_agent_sprite(ImGui::GetWindowDrawList(), m_ai_chat_logo_tex, frame, center,
+                          (hovered && can_hover ? agent_hover_size : agent_size) * scale);
     }
-
     ImGui::End();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(3);
 
-    //can not call this every frame; fix:[#17078] Keeping the GPU continuously occupied during the preparation phase, even without performing any additional operations, will cause the software to crash.
-    // request_extra_frame();
+    if (clicked) {
+        set_cursor(ECursorType::Standard);
+        ShowProAISliceAssistantWithEmbeddedSession();
+    }
 }
 
 void GLCanvas3D::close_device_list_popup()

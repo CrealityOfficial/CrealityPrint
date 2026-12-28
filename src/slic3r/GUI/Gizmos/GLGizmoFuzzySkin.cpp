@@ -1,4 +1,4 @@
-#include "GLGizmoFuzzySkin.hpp"
+﻿#include "GLGizmoFuzzySkin.hpp"
 
 #include "libslic3r/Model.hpp"
 #include "libslic3r/ModelVolume.hpp"
@@ -13,9 +13,11 @@
 #include "slic3r/GUI/MsgDialog.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
+#include "slic3r/Utils/TestHelper.hpp"
 
 #include <glad/gl.h>
 #include <algorithm>
+#include <cmath>
 
 namespace Slic3r::GUI {
 
@@ -132,57 +134,34 @@ void GLGizmoFuzzySkin::render_triangles(const Selection& selection) const
         shader->set_uniform("slope.actived", m_parent.is_using_slope());
         shader->set_uniform("slope.volume_world_normal_matrix", normal_matrix);
         shader->set_uniform("slope.normal_z", normal_z);
-        m_triangle_selectors[mesh_id]->render(m_imgui, trafo_matrix);
+        render_selector_mesh(mesh_id, trafo_matrix);
 
         if (is_left_handed)
             glsafe(::glFrontFace(GL_CCW));
     }
 }
 
-void GLGizmoFuzzySkin::show_tooltip_information(float caption_max, float x, float y)
+void GLGizmoFuzzySkin::show_tooltip_information()
 {
-    ImTextureID normal_id = m_parent.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_TOOLTIP);
-    ImTextureID hover_id  = m_parent.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_TOOLTIP_HOVER);
-
-    caption_max += m_imgui->calc_text_size(std::string_view{": "}).x + 15.f;
-
-    float  scale       = m_parent.get_scale();
-    #ifdef WIN32
-        int dpi = get_dpi_for_window(wxGetApp().GetTopWindow());
-        scale *= (float) dpi / (float) DPI_DEFAULT;
-    #endif // WIN32
-    ImVec2 button_size = ImVec2(25 * scale, 25 * scale); // ORCA: Use exact resolution will prevent blur on icon
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, 0}); // ORCA: Dont add padding
-    ImGui::ImageButton3(normal_id, hover_id, button_size);
-
-    if (ImGui::IsItemHovered()) {
-        ImGui::BeginTooltip2(ImVec2(x, y));
-        auto draw_text_with_caption = [this, &caption_max](const wxString& caption, const wxString& text) {
-            m_imgui->text_colored(ImGuiWrapper::COL_ACTIVE, caption);
-            ImGui::SameLine(caption_max);
-            m_imgui->text_colored(ImGuiWrapper::COL_WINDOW_BG, text);
-        };
-
-        std::vector<std::string> tip_items;
-        switch (m_tool_type) {
-            case ToolType::BRUSH:
-                if (m_cursor_type == TriangleSelector::POINTER) {
-                    tip_items = {"add_fuzzy_skin", "remove_fuzzy_skin", "clipping_of_view"};
-                } else {
-                    tip_items = {"add_fuzzy_skin", "remove_fuzzy_skin", "cursor_size", "clipping_of_view"};
-                }
-                break;
-            case ToolType::SMART_FILL:
-                tip_items = {"add_fuzzy_skin", "remove_fuzzy_skin", "smart_fill_angle", "clipping_of_view"};
-                break;
-            default:
-                break;
-        }
-        for (const auto &t : tip_items) draw_text_with_caption(m_desc.at(t + "_caption") + ": ", m_desc.at(t));
-        ImGui::EndTooltip();
+    std::vector<std::string> tip_items;
+    switch (m_tool_type)
+    {
+    case ToolType::BRUSH:
+        if (m_cursor_type == TriangleSelector::POINTER)
+            tip_items = {"add_fuzzy_skin", "remove_fuzzy_skin", "clipping_of_view"};
+        else
+            tip_items = {"add_fuzzy_skin", "remove_fuzzy_skin", "cursor_size", "clipping_of_view"};
+        break;
+    case ToolType::SMART_FILL:
+        tip_items = {"add_fuzzy_skin", "remove_fuzzy_skin", "smart_fill_angle", "clipping_of_view"};
+        break;
+    default:
+        break;
     }
-    ImGui::PopStyleVar(2);
+    GLGizmosManager::ShortcutHelpRows rows;
+    for (const auto& item : tip_items)
+        rows.emplace_back(m_desc.at(std::string(item) + "_caption"), m_desc.at(item));
+    m_parent.get_gizmos_manager().render_shortcut_help(rows);
 }
 
 void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_limit, bool force_update_pos)
@@ -190,6 +169,7 @@ void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_lim
     (void)force_update_pos;
     if (!m_c->selection_info()->model_object())
         return;
+    if (Test::enable_test) Test::gpu_paint_test_begin_ui_frame();
 
     const float approx_height = m_imgui->scaled(22.f);
     y = std::min(y, bottom_limit - approx_height);
@@ -208,8 +188,7 @@ void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_lim
 
     // First calculate width of all the texts that are could possibly be shown. We will decide set the dialog width based on that:
     const float space_size = m_imgui->get_style_scaling() * 8;
-    const float clipping_slider_left  = std::max(m_imgui->calc_text_size(m_desc.at("clipping_of_view")).x + m_imgui->scaled(1.5f),
-        m_imgui->calc_text_size(m_desc.at("reset_direction")).x + m_imgui->scaled(1.5f) + ImGui::GetStyle().FramePadding.x * 2);
+    const float clipping_slider_left = m_imgui->clipping_slider_offset(m_desc.at("clipping_of_view"), m_desc.at("reset_direction"));
     const float cursor_slider_left     = m_imgui->calc_text_size(m_desc.at("cursor_size")).x + m_imgui->scaled(1.5f);
     const float smart_fill_slider_left = m_imgui->calc_text_size(m_desc.at("smart_fill_angle")).x + m_imgui->scaled(1.5f);
 
@@ -239,7 +218,7 @@ void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_lim
     const float sliders_left_width = std::max(smart_fill_slider_left, std::max(cursor_slider_left, clipping_slider_left));
     const float slider_icon_width  = m_imgui->get_slider_icon_size().x;
     float window_width = minimal_slider_width + sliders_left_width + slider_icon_width;
-    const float empty_button_width = m_imgui->calc_button_size("").x;
+    const ImVec2 tool_size(28.f * m_parent.get_scale(), 28.f * m_parent.get_scale());
 
     window_width                   = std::max(window_width, total_text_max);
     window_width                   = std::max(window_width, button_width);
@@ -267,26 +246,13 @@ void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_lim
         std::string  str_label = std::string("");
         std::wstring btn_name  = icons[i] + boost::nowide::widen(str_label);
 
-        if (i != 0) ImGui::SameLine((empty_button_width + m_imgui->scaled(1.75f)) * i + m_imgui->scaled(1.5f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0);
-		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 1.f, 1.f, 1.f));						// ORCA: Fixes icon rendered without colors while using Light theme
-        ImGui::PushStyleColor(ImGuiCol_Button, m_is_dark_mode ? ImVec4(0.43f, 0.43f, 0.447f, 1.f) : ImVec4(1.f, 1.f, 1.f, 1.f));	// ORCA use orca color for selected tool / brush
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGuiWrapper::COL_CREALITY);	// ORCA use orca color for selected tool / brush
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGuiWrapper::COL_CREALITY);	// ORCA use orca color for selected tool / brush
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0);
-        if (m_current_tool == tool_ids[i]) {
-    
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGuiWrapper::COL_CREALITY);	// ORCA use orca color for selected tool / brush
- 
+        if (i != 0) ImGui::SameLine();
+        const bool btn_clicked = ImGuiWrapper::paint_tool_button(into_u8(btn_name).c_str(), tool_size, m_current_tool == tool_ids[i]);
+        if (Test::enable_test) {
+            static constexpr const char* ids[]={"tool.circle","tool.sphere","tool.pointer","tool.fill"};
+            const auto a=ImGui::GetItemRectMin(), b=ImGui::GetItemRectMax();
+            Test::gpu_paint_test_record_ui_rect(ids[i],a.x,a.y,b.x,b.y,true,m_current_tool==tool_ids[i]);
         }
-        bool btn_clicked = ImGui::Button(into_u8(btn_name).c_str());
-        if (m_current_tool == tool_ids[i])
-        {
-            ImGui::PopStyleColor(1);
-        }
-        ImGui::PopStyleColor(4);
-        ImGui::PopStyleVar(3);
 
         if (btn_clicked && m_current_tool != tool_ids[i]) {
             m_current_tool = tool_ids[i];
@@ -315,6 +281,10 @@ void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_lim
         ImGui::SameLine(circle_max_width);
         ImGui::PushItemWidth(sliders_width);
         m_imgui->bbl_slider_float_style("##cursor_radius", &m_cursor_radius, CursorRadiusMin, CursorRadiusMax, "%.2f", 1.0f, true);
+        if (Test::enable_test) {
+            const auto a=ImGui::GetItemRectMin(), b=ImGui::GetItemRectMax();
+            Test::gpu_paint_test_record_ui_rect("cursor.radius",a.x,a.y,b.x,b.y,true,false);
+        }
         ImGui::SameLine(drag_left_width + circle_max_width);
         ImGui::PushItemWidth(1.5 * slider_icon_width);
         ImGui::BBLDragFloat("##cursor_radius_input", &m_cursor_radius, 0.05f, 0.0f, 0.0f, "%.2f");
@@ -329,7 +299,7 @@ void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_lim
         ImGui::AlignTextToFramePadding();
         m_imgui->text(m_desc["smart_fill_angle"]);
         std::string format_str = std::string("%.f") +
-                                 I18N::translate_utf8("°", "Degree sign to use in the respective slider in fuzzy skin gizmo, "
+                                 I18N::translate_utf8("掳", "Degree sign to use in the respective slider in fuzzy skin gizmo, "
                                                            "placed after the number with no whitespace in between.");
         ImGui::SameLine(sliders_left_width);
         ImGui::PushItemWidth(sliders_width);
@@ -344,23 +314,9 @@ void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_lim
     }
 
     ImGui::Separator();
-    if (m_c->object_clipper()->get_position() == 0.f) {
-        ImGui::AlignTextToFramePadding();
-        m_imgui->text(m_desc.at("clipping_of_view"));
-    }
-    else {
-        if (m_imgui->button(m_desc.at("reset_direction"))) {
-            wxGetApp().CallAfter([this](){
-                    m_c->object_clipper()->set_position_by_ratio(-1., false);
-                });
-        }
-    }
-
     auto clp_dist = float(m_c->object_clipper()->get_position());
-    ImGui::SameLine(sliders_left_width);
-
-    ImGui::PushItemWidth(sliders_width);
-    bool slider_clp_dist = m_imgui->bbl_slider_float_style("##clp_dist", &clp_dist, 0.f, 1.f, "%.2f", 1.0f, true);
+    const bool slider_clp_dist = render_section_view_slider(clp_dist, sliders_left_width, sliders_width,
+        m_desc.at("clipping_of_view"), m_desc.at("reset_direction"));
 
     ImGui::SameLine(drag_left_width + sliders_left_width);
     ImGui::PushItemWidth(1.5 * slider_icon_width);
@@ -370,28 +326,41 @@ void GLGizmoFuzzySkin::on_render_input_window(float x, float y, float bottom_lim
     ImGui::Separator();
 
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 10.0f));
-    float get_cur_y = ImGui::GetContentRegionMax().y + ImGui::GetFrameHeight() + y;
-    show_tooltip_information(caption_max, x, get_cur_y);
+    show_tooltip_information();
 
     float f_scale = m_parent.get_gizmos_manager().get_layout_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f * f_scale));
 
     ImGui::SameLine();
 
-    if (m_imgui->button(m_desc.at("remove_all"))) {
-        Plater::TakeSnapshot snapshot(wxGetApp().plater(), _u8L("Reset selection"), UndoRedo::SnapshotType::GizmoAction);
-        ModelObject         *mo  = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
-        int                  idx = -1;
-        if (mo != nullptr)
-        for (ModelVolume *mv : mo->volumes)
-            if (mv->is_model_part()) {
-                ++idx;
-                m_triangle_selectors[idx]->reset();
-                m_triangle_selectors[idx]->request_update_render_data(true);
-            }
-
-        update_model_object();
-        m_parent.set_as_dirty();
+    const bool remove_all_clicked = m_imgui->button(m_desc.at("remove_all"));
+    if (Test::enable_test) {
+        const auto a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        Test::gpu_paint_test_record_ui_rect("erase_all", a.x, a.y, b.x, b.y, !wants_canvas_navigation_only());
+    }
+    if (remove_all_clicked && !wants_canvas_navigation_only() &&
+        !enqueue_gpu_region_operation(GpuPaintOperationKind::ClearAll, 0)) {
+        const auto reset = [this]() {
+            if (!prepare_gpu_paint_legacy_reset_snapshot())
+                return;
+            const size_t snapshot_before = wxGetApp().plater()->get_active_snapshot_time();
+            Plater::TakeSnapshot snapshot(wxGetApp().plater(), _u8L("Reset selection"), UndoRedo::SnapshotType::GizmoAction);
+            if (wxGetApp().plater()->get_active_snapshot_time() <= snapshot_before)
+                return;
+            clear_gpu_paint_after_legacy_reset();
+            ModelObject* mo = m_c->selection_info()->model_object();
+            int idx = -1;
+            for (ModelVolume* mv : mo->volumes)
+                if (mv->is_model_part()) {
+                    ++idx;
+                    m_triangle_selectors[idx]->reset();
+                    m_triangle_selectors[idx]->request_update_render_data(true);
+                }
+            update_model_object();
+            m_parent.set_as_dirty();
+        };
+        if (!defer_internal_reset(reset))
+            reset();
     }
     ImGui::PopStyleVar(2);
     GizmoImguiEnd();
@@ -412,7 +381,8 @@ void GLGizmoFuzzySkin::update_model_object()
             continue;
 
         ++idx;
-        updated |= mv->fuzzy_skin_facets.set(*m_triangle_selectors[idx]);
+        updated |= update_gpu_paint_model_annotation(
+            idx, *mv, mv->fuzzy_skin_facets);
     }
 
     if (updated) {
@@ -447,7 +417,7 @@ void GLGizmoFuzzySkin::update_from_model_object(bool first_update)
         const TriangleMesh* mesh = &mv->mesh();
         m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh, ebt_colors));
         // Reset of TriangleSelector is done inside TriangleSelectorGUI's constructor, so we don't need it to perform it again in deserialize().
-        m_triangle_selectors.back()->deserialize(mv->fuzzy_skin_facets.get_data(), false);
+        deserialize_gpu_paint_selector(*m_triangle_selectors.back(), *mv);
         m_triangle_selectors.back()->request_update_render_data();
     }
 }
@@ -463,3 +433,5 @@ wxString GLGizmoFuzzySkin::handle_snapshot_action_name(bool shift_down, GLGizmoP
 }
 
 } // namespace Slic3r::GUI
+
+

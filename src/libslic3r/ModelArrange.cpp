@@ -5,6 +5,7 @@
 #include <libslic3r/ModelVolume.hpp>
 #include <libslic3r/Geometry/ConvexHull.hpp>
 #include <libslic3r/Print.hpp>
+#include <libslic3r/VirtualFilamentResolver.hpp>
 
 #include "FDM/Filament.hpp"
 #include "libslic3r/FDM/Filament.hpp"
@@ -20,6 +21,31 @@ static void append_unique_extruder_id(std::vector<int>& extruders, int extruder_
         return;
     if (std::find(extruders.begin(), extruders.end(), extruder_id) == extruders.end())
         extruders.push_back(extruder_id);
+}
+
+static std::vector<int> resolve_arrange_extruder_ids(
+    const std::vector<int>   &runtime_ids_1based,
+    const DynamicPrintConfig &config)
+{
+    std::vector<unsigned int> runtime_ids;
+    runtime_ids.reserve(runtime_ids_1based.size());
+    for (const int runtime_id_1based : runtime_ids_1based)
+        if (runtime_id_1based > 0)
+            runtime_ids.emplace_back(static_cast<unsigned int>(runtime_id_1based));
+
+    const PhysicalFilamentCandidateResolution resolved =
+        resolve_runtime_filament_candidates(runtime_ids, config);
+    std::vector<int> physical_ids;
+    physical_ids.reserve(resolved.physical_ids_1based.size());
+    for (const unsigned int physical_id_1based : resolved.physical_ids_1based)
+        physical_ids.emplace_back(static_cast<int>(physical_id_1based));
+
+    // ArrangePolygon historically requires a non-empty vector. Zero is an
+    // explicit unresolved sentinel: it is never used as a physical-array index
+    // or counted as a tool by arrange consumers.
+    if (physical_ids.empty())
+        physical_ids.emplace_back(0);
+    return physical_ids;
 }
 
 static std::vector<int> get_arrange_group_extruder_ids(ModelInstance* instance, const DynamicPrintConfig& config)
@@ -167,42 +193,68 @@ arrangement::ArrangePolygon get_arrange_poly(ModelInstance* inst, const Slic3r::
 ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const Slic3r::DynamicPrintConfig& config)
 {
     ArrangePolygon ap = get_arrange_poly(PtrWrapper{ instance }, config);
-    ap.arrange_group_extrude_ids = get_arrange_group_extruder_ids(instance, config);
+    const std::vector<int> runtime_extrude_ids = ap.extrude_ids;
+    const std::vector<int> runtime_group_extrude_ids =
+        get_arrange_group_extruder_ids(instance, config);
+    ap.extrude_ids = resolve_arrange_extruder_ids(runtime_extrude_ids, config);
+    ap.arrange_group_extrude_ids = runtime_group_extrude_ids == runtime_extrude_ids ?
+        ap.extrude_ids : resolve_arrange_extruder_ids(runtime_group_extrude_ids, config);
 
-    //BBS: add temperature information
+    const auto primary_physical = std::find_if(
+        ap.extrude_ids.begin(), ap.extrude_ids.end(),
+        [](int id_1based) { return id_1based > 0; });
+    const int primary_physical_id =
+        primary_physical == ap.extrude_ids.end() ? 0 : *primary_physical;
+    const size_t primary_physical_index = primary_physical_id > 0 ?
+        static_cast<size_t>(primary_physical_id - 1) : size_t(0);
+
+    // BBS: add temperature information. Virtual IDs have already been
+    // expanded; unresolved ID 0 must never reach a physical config array.
     if (config.has("curr_bed_type")) {
         ap.bed_temp = 0;
         ap.first_bed_temp = 0;
         BedType curr_bed_type = config.opt_enum<BedType>("curr_bed_type");
 
         const ConfigOptionInts* bed_opt = config.option<ConfigOptionInts>(get_bed_temp_key(curr_bed_type));
-        if (bed_opt != nullptr)
-            ap.bed_temp = bed_opt->get_at(ap.extrude_ids.front()-1);
+        if (primary_physical_id > 0 && bed_opt != nullptr &&
+            primary_physical_index < bed_opt->values.size())
+            ap.bed_temp = bed_opt->values[primary_physical_index];
 
         const ConfigOptionInts* bed_opt_1st_layer = config.option<ConfigOptionInts>(get_bed_temp_1st_layer_key(curr_bed_type));
-        if (bed_opt_1st_layer != nullptr)
-            ap.first_bed_temp = bed_opt_1st_layer->get_at(ap.extrude_ids.front()-1);
+        if (primary_physical_id > 0 && bed_opt_1st_layer != nullptr &&
+            primary_physical_index < bed_opt_1st_layer->values.size())
+            ap.first_bed_temp = bed_opt_1st_layer->values[primary_physical_index];
     }
 
-    if (config.has("nozzle_temperature")) //get the print temperature
-        ap.print_temp = config.opt_int("nozzle_temperature", ap.extrude_ids.front() - 1);
-    if (config.has("nozzle_temperature_initial_layer")) //get the nozzle_temperature_initial_layer
-        ap.first_print_temp = config.opt_int("nozzle_temperature_initial_layer", ap.extrude_ids.front() - 1);
-
-    if (config.has("temperature_vitrification")) {
-        ap.vitrify_temp = config.opt_int("temperature_vitrification", ap.extrude_ids.front() - 1);
+    if (primary_physical_id > 0) {
+        if (const ConfigOptionInts *opt = config.option<ConfigOptionInts>("nozzle_temperature");
+            opt != nullptr && primary_physical_index < opt->values.size())
+            ap.print_temp = opt->values[primary_physical_index];
+        if (const ConfigOptionInts *opt = config.option<ConfigOptionInts>("nozzle_temperature_initial_layer");
+            opt != nullptr && primary_physical_index < opt->values.size())
+            ap.first_print_temp = opt->values[primary_physical_index];
+        if (const ConfigOptionInts *opt = config.option<ConfigOptionInts>("temperature_vitrification");
+            opt != nullptr && primary_physical_index < opt->values.size())
+            ap.vitrify_temp = opt->values[primary_physical_index];
     }
 
-    // get filament temp types
+    // Combine material compatibility across every physical component of a
+    // FullSpectrum or Texture assignment.
     auto* filament_types_opt = dynamic_cast<const ConfigOptionStrings*>(config.option("filament_type"));
     if (filament_types_opt) {
         std::set<int> filament_temp_types;
-        for (auto i : ap.extrude_ids) {
-            std::string type_str = filament_types_opt->get_at(i-1);
-            int temp_type = creality::Filament::get_filament_temp_type(type_str);
+        for (const int physical_id_1based : ap.extrude_ids) {
+            if (physical_id_1based <= 0)
+                continue;
+            const size_t physical_index = static_cast<size_t>(physical_id_1based - 1);
+            if (physical_index >= filament_types_opt->values.size())
+                continue;
+            const std::string &type_str = filament_types_opt->values[physical_index];
+            const int temp_type = creality::Filament::get_filament_temp_type(type_str);
             filament_temp_types.insert(temp_type);
         }
-        ap.filament_temp_type = creality::Filament::get_compatible_filament_type(filament_temp_types);
+        if (!filament_temp_types.empty())
+            ap.filament_temp_type = creality::Filament::get_compatible_filament_type(filament_temp_types);
     }
 
     // get brim width

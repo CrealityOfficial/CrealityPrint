@@ -40,7 +40,7 @@ void EnableLiteModeDialog::onLinkClicked(wxHtmlLinkEvent& event)
 }
 
 EnableLiteModeDialog::EnableLiteModeDialog(wxWindow* parent, wxWindowID id, const wxString& title, enum ButtonStyle btn_style, const wxPoint& pos, const wxSize& size, long style)
-    :DPIDialog(parent, id, title, pos, size, style)
+    :DPIWebDialog(parent, id, title, pos, size, style)
 {
     std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));

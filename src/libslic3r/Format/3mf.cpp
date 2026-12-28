@@ -18,8 +18,10 @@
 
 #include "3mf.hpp"
 
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -278,90 +280,107 @@ namespace Slic3r {
 //! return same string
 #define L(s) (s)
 #define _(s) Slic3r::I18N::translate(s)
-void XMLCALL PrusaFileParser::start_element_handler(void *userData, const char *name, const char **attributes)
+
+namespace {
+struct ApplicationMetadata
 {
-    PrusaFileParser *prusa_parser = (PrusaFileParser *) userData;
-    if (prusa_parser != nullptr) { prusa_parser->_start_element_handler(name, attributes); }
-}
+    XML_Parser       parser;
+    ThreeMFVendor    vendor;
+    std::string_view marker;
+    bool             in_application = false;
+    bool             found = false;
+    size_t           matched = 0;
 
-void XMLCALL PrusaFileParser::characters_handler(void *userData, const XML_Char *s, int len)
-{
-    PrusaFileParser *prusa_parser = (PrusaFileParser *) userData;
-    if (prusa_parser != nullptr) { prusa_parser->_characters_handler(s, len); }
-}
+    static void XMLCALL start(void *data, const char *name, const char **attrs)
+    {
+        auto &self = *static_cast<ApplicationMetadata *>(data);
+        // Model metadata precedes resources. Leave the mesh to the actual importer.
+        if (std::strcmp(name, RESOURCES_TAG) == 0) {
+            XML_StopParser(self.parser, XML_FALSE);
+            return;
+        }
+        if (std::strcmp(name, METADATA_TAG) != 0)
+            return;
 
-bool PrusaFileParser::check_3mf_from_prusa(const std::string filename)
-{
-    mz_zip_archive archive;
-    mz_zip_zero_struct(&archive);
-    if (!open_zip_reader(&archive, filename)) {
-        // throw Slic3r::RuntimeError("Loading 3mf file failed.");
-        return false;
-    }
-
-    const std::string sub_relationship_file = "3D/_rels/3dmodel.model.rels";
-    int               sub_index             = mz_zip_reader_locate_file(&archive, sub_relationship_file.c_str(), nullptr, 0);
-    if (sub_index == -1) {
-        const std::string model_file       = "3D/3dmodel.model";
-        int               model_file_index = mz_zip_reader_locate_file(&archive, model_file.c_str(), nullptr, 0);
-        if (model_file_index != -1) {
-            int depth = 0;
-            m_parser  = XML_ParserCreate(nullptr);
-            XML_SetUserData(m_parser, (void *) this);
-            XML_SetElementHandler(m_parser, start_element_handler, nullptr);
-            XML_SetCharacterDataHandler(m_parser, characters_handler);
-
-            mz_zip_archive_file_stat stat;
-            if (!mz_zip_reader_file_stat(&archive, model_file_index, &stat)) goto EXIT;
-
-            void *parser_buffer = XML_GetBuffer(m_parser, (int) stat.m_uncomp_size);
-            if (parser_buffer == nullptr) goto EXIT;
-
-            mz_bool res = mz_zip_reader_extract_file_to_mem(&archive, stat.m_filename, parser_buffer, (size_t) stat.m_uncomp_size, 0);
-            if (res == 0) goto EXIT;
-
-            XML_ParseBuffer(m_parser, (int) stat.m_uncomp_size, 1);
+        self.in_application = false;
+        self.matched = 0;
+        for (; *attrs; attrs += 2) {
+            if (std::strcmp(attrs[0], "name") == 0) {
+                self.in_application = self.vendor == ThreeMFVendor::Prusa
+                    ? std::strstr(attrs[1], "Application") != nullptr
+                    : std::strcmp(attrs[1], "Application") == 0;
+                break;
+            }
         }
     }
 
-EXIT:
-    close_zip_reader(&archive);
-    return m_from_prusa;
-}
-
-void PrusaFileParser::_characters_handler(const XML_Char *s, int len)
-{
-    if (m_is_application_key) {
-        std::string str(s, len);
-        if (!str.empty() && str.find("PrusaSlicer") != std::string::npos) m_from_prusa = true;
-    }
-}
-
-void PrusaFileParser::_start_element_handler(const char *name, const char **attributes)
-{
-    if (::strcmp(name, "metadata") == 0) {
-        unsigned int num_attributes = (unsigned int) XML_GetSpecifiedAttributeCount(m_parser);
-
-        std::string str_name = get_attribute_value_string(attributes, num_attributes, "name");
-        if (!str_name.empty() && str_name.find("Application") != std::string::npos) { m_is_application_key = true; }
-    }
-}
-
-const char *PrusaFileParser::get_attribute_value_charptr(const char **attributes, unsigned int attributes_size, const char *attribute_key)
-{
-    if ((attributes == nullptr) || (attributes_size == 0) || (attributes_size % 2 != 0) || (attribute_key == nullptr)) return nullptr;
-
-    for (unsigned int a = 0; a < attributes_size; a += 2) {
-        if (::strcmp(attributes[a], attribute_key) == 0) return attributes[a + 1];
+    static void XMLCALL end(void *data, const char *name)
+    {
+        if (std::strcmp(name, METADATA_TAG) == 0)
+            static_cast<ApplicationMetadata *>(data)->in_application = false;
     }
 
-    return nullptr;
-}
+    static void XMLCALL text(void *data, const XML_Char *s, int len)
+    {
+        auto &self = *static_cast<ApplicationMetadata *>(data);
+        if (!self.in_application)
+            return;
 
-std::string PrusaFileParser::get_attribute_value_string(const char **attributes, unsigned int attributes_size, const char *attribute_key)
+        // Expat can split a marker across callbacks. Neither marker repeats its first letter.
+        const auto marker = self.marker;
+        for (int i = 0; i < len; ++i) {
+            if (s[i] == marker[self.matched])
+                ++self.matched;
+            else
+                self.matched = s[i] == marker[0] ? 1 : 0;
+            if (self.matched == marker.size()) {
+                self.found = true;
+                XML_StopParser(self.parser, XML_FALSE);
+                return;
+            }
+        }
+    }
+
+    static size_t read(void *data, mz_uint64, const void *buffer, size_t size)
+    {
+        auto &self = *static_cast<ApplicationMetadata *>(data);
+        // ZIP64 entry sizes may exceed 4 GiB. Only pass a single miniz block to Expat.
+        if (size > size_t(std::numeric_limits<int>::max()))
+            return 0;
+        return XML_Parse(self.parser, static_cast<const char *>(buffer), int(size), XML_FALSE) == XML_STATUS_OK ? size : 0;
+    }
+};
+} // namespace
+
+bool is_3mf_from_vendor(const std::string &filename, ThreeMFVendor vendor)
 {
-    const char *text = get_attribute_value_charptr(attributes, attributes_size, attribute_key);
-    return (text != nullptr) ? text : "";
+    mz_zip_archive archive{};
+    if (!open_zip_reader(&archive, filename))
+        return false;
+
+    ScopeGuard close_archive([&] { close_zip_reader(&archive); });
+    if (vendor == ThreeMFVendor::Prusa) {
+        if (mz_zip_reader_locate_file(&archive, "3D/_rels/3dmodel.model.rels", nullptr, 0) != -1)
+            return false;
+    } else if (mz_zip_reader_locate_file(&archive, "Metadata/creality.config", nullptr, 0) != -1) {
+        return true;
+    }
+
+    const int index = mz_zip_reader_locate_file(&archive, MODEL_FILE.c_str(), nullptr, 0);
+    if (index == -1)
+        return false;
+
+    ApplicationMetadata metadata{XML_ParserCreate(nullptr), vendor, vendor == ThreeMFVendor::Prusa ? "PrusaSlicer" : "Creality"};
+    if (!metadata.parser)
+        return false;
+
+    ScopeGuard free_parser([&] { XML_ParserFree(metadata.parser); });
+    XML_SetUserData(metadata.parser, &metadata);
+    XML_SetElementHandler(metadata.parser, ApplicationMetadata::start, ApplicationMetadata::end);
+    XML_SetCharacterDataHandler(metadata.parser, ApplicationMetadata::text);
+    // Stopping the probe intentionally aborts extraction. The importer validates the full entry.
+    mz_zip_reader_extract_to_callback(&archive, index, ApplicationMetadata::read, &metadata, 0);
+    return metadata.found;
 }
 
 ModelVolumeType type_from_string(const std::string &s)

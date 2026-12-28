@@ -2,6 +2,7 @@
 #define slic3r_GUI_AboutDialog_hpp_
 
 #include <wx/wx.h>
+#include "Widgets/StyledDialog.hpp"
 #include <wx/intl.h>
 #include <wx/html/htmlwin.h>
 
@@ -55,10 +56,11 @@ private:
 
 
 
-class AboutDialog : public DPIDialog
+class AboutDialog : public StyledDialog
 {
     ScalableBitmap  m_logo_bitmap;
     wxStaticBitmap* m_logo;
+    wxStaticText*   m_official_introduction = nullptr;
     wxStaticText*   m_website_html;
     wxStaticText*   m_email_html;
     int             m_copy_rights_btn_id { wxID_ANY };
@@ -71,6 +73,7 @@ protected:
     void on_dpi_changed(const wxRect &suggested_rect) override;
     
 private:
+    void layout_official_introduction();
     void onLinkClicked(wxHtmlLinkEvent &event);
     void onCloseDialog(wxEvent &);
     void onCopyrightBtn(wxEvent &);

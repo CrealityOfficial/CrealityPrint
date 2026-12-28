@@ -54,6 +54,16 @@ class VTabbarPrinter;
 class TabbarCtrlPrinter;
 class TabbarCtrlFilament;
 class TabbarController;
+class ProcessHeaderSwitch;
+
+// Paint the thumb's glow into the existing toolbar gaps on both sides.
+namespace PresetScopeLayout {
+constexpr int shadow_inset = 12;
+constexpr int left_margin = 16 - shadow_inset;
+constexpr int filter_gap = 24 - shadow_inset;
+}
+
+SwitchButton* make_preset_editor_scope_switch(wxWindow* parent, const wxString& left, const wxString& right);
 
 ///////////////////////////////////////////////////////////////////////////
 
@@ -104,32 +114,7 @@ protected:
 ///////////////////////////////////////////////////////////////////////////////
 /// Class ParamsPanel
 ///////////////////////////////////////////////////////////////////////////////
-class MyTreeItemData : public wxTreeItemData
-{
-public:
-    MyTreeItemData(const wxString& data) : m_data(data) {}
-    wxString GetData() const { return m_data; }
-    void     setData(const wxString& data) { m_data = data; }
-
-private:
-    wxString m_data = wxString();
-};
-
-class CustomTreeCtrl : public wxTreeCtrl
-{
-public:
-    CustomTreeCtrl(wxWindow*      parent,
-                   wxWindowID     id,
-                   const wxPoint& pos   = wxDefaultPosition,
-                   const wxSize&  size  = wxDefaultSize,
-                   long           style = wxTR_HIDE_ROOT | wxTR_NO_LINES);
-
-private:
-    void         OnPaint(wxPaintEvent& event);
-
-private:
-    wxTreeItemId m_lastHoverItem; // Record the last hovered item
-};
+class PresetListView;
 
 class ParamsPanel : public wxPanel
 {
@@ -142,6 +127,11 @@ class ParamsPanel : public wxPanel
         void free_sizers();
         void delete_subwindows();
         void refresh_tabs();
+        void add_process_title_controls();
+        void rescale_process_title_controls();
+        void create_preset_editor_header();
+        void refresh_preset_editor_layout();
+        void show_preset_details(bool show);
 
 	protected:
         wxBoxSizer* m_top_sizer { nullptr };
@@ -149,7 +139,7 @@ class ParamsPanel : public wxPanel
         wxBoxSizer* m_mode_sizer { nullptr };
         // // BBS: new layout
         StaticBox* m_top_panel{ nullptr };
-        ScalableButton* m_process_icon{ nullptr };
+        wxWindow* m_process_scope_divider { nullptr };
         wxStaticText* m_title_label { nullptr };
         SwitchButton* m_mode_region { nullptr };
         ScalableButton *m_tips_arrow{nullptr};
@@ -196,6 +186,7 @@ class ParamsPanel : public wxPanel
         //wxBoxSizer* m_right_sizer { nullptr };
         wxScrolledWindow* m_page_view { nullptr };
         wxBoxSizer* m_page_sizer { nullptr };
+        wxPanel*   m_process_parameter_area { nullptr };
         StaticBox* m_color_border_box { nullptr };
 
         HoverBorderIcon*		m_setting_btn { nullptr };
@@ -279,6 +270,8 @@ class ParamsPanel : public wxPanel
 
         wxScrolledWindow* get_paged_view() { return m_page_view;}
         wxPanel*    get_current_tab() { return m_current_tab; }
+        wxWindow*   get_parameter_content_window() const;
+        wxPanel*    get_process_parameter_area() const { return m_process_parameter_area; }
         void sys_color_changed();
         ImageTooltipPanel*    get_image_tooltip_panel() { return m_img_tooltip_panel; }
         void tab_page_relayout();
@@ -292,6 +285,7 @@ class ParamsPanel : public wxPanel
         void ShowDeleteButton(bool show);
 
         void OnPanelShowInit(const std::string& printer = "");
+        void refresh_preset_editor_theme();
         void OnPanelShowExit();
         void OnParentDialogOpen();
 
@@ -312,9 +306,7 @@ class ParamsPanel : public wxPanel
         void updatePresetsList(const std::vector<wxString>& systemList, const std::vector<wxString>& userList, const std::vector<wxString>& projectList);
         void setCurVentor(const std::string& curVentor);
         void setCurType(const std::string& curType);
-        std::string getPresetType(Preset reset);
-        wxTreeItemId getItemIdByName(const wxString& name);
-        wxTreeItemId             SelectRowRecursive(const wxTreeItemId& item, const wxString& text);
+        std::string getPresetType(const Preset& preset);
         bool SelectRowByString(const wxString& text);
         std::vector<std::string> filterVentor();
         std::vector<std::string> filterPresetType(const std::string& vector);
@@ -339,23 +331,27 @@ class ParamsPanel : public wxPanel
         wxString m_printerType = wxString();
         wxString m_curPreset = wxString();
         std::map<wxString, wxString> m_preset_name_by_display;
-        //wxTreeItemId                                                   m_curItem;
 
         wxColor m_normal_color = wxColor(110, 110, 115);
         wxColor m_hover_color = wxColor(23, 204, 95);
 
-        bool            m_IsNeed          = true;
         PageState m_ps = PS_SYSTEM;
         WindowState m_ws = WS_PRINTER;
-        wxPanel* m_btnsPanel = nullptr;
-        wxButton* m_btn_save = nullptr;
-        wxButton* m_btn_saveAs = nullptr;
-        wxButton* m_btn_delete = nullptr;
-        wxButton* m_btn_resets = nullptr;
-        Button*         m_btn_system      = nullptr;
-        Button*         m_btn_user        = nullptr;
+        ProcessHeaderSwitch* m_preset_type_switch = nullptr;
+        Button* m_btn_save = nullptr;
+        Button* m_btn_saveAs = nullptr;
+        Button* m_btn_delete = nullptr;
+        Button* m_btn_resets = nullptr;
+        wxPanel* m_preset_editor_title_bar = nullptr;
+        wxPanel* m_preset_filter_row = nullptr;
+        wxStaticText* m_preset_empty_message = nullptr;
+        wxStaticText* m_preset_editor_title = nullptr;
+        Button* m_preset_editor_close = nullptr;
+        wxPanel* m_preset_editor_printer_header = nullptr;
+        wxPanel* m_preset_editor_filament_header = nullptr;
+        wxWindow* m_preset_editor_sidebar_rule = nullptr;
         wxPanel* m_bottomBtnsPanel = nullptr;
-        CustomTreeCtrl* m_preset_listBox  = nullptr;
+        PresetListView* m_preset_list = nullptr;
         
         std::unordered_set<wxString>  m_print_list;
         std::unordered_set<wxString>  m_ventor_list;

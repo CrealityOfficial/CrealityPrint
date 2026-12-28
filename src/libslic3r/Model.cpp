@@ -1,4 +1,7 @@
 #include "Model.hpp"
+#include "AssemblyModelSupport.hpp"
+#include "LegacyK3Project.hpp"
+#include "PrintBase.hpp"
 #include "BuildVolume.hpp"
 #include "Format/AMF.hpp"
 #include "Format/svg.hpp"
@@ -9,7 +12,10 @@
 #include <boost/log/trivial.hpp>
 
 #include <chrono>
+#include <cmath>
+#include <atomic>
 #include <future>
+#include <mutex>
 
 // Transtltion
 #include "I18N.hpp"
@@ -50,6 +56,90 @@ const std::vector<std::string> CONST_FILAMENTS = {
     // BBS initialization of static variables
     std::map<size_t, ExtruderParams> Model::extruderParamsMap = { {0,{"",0,0}}};
     GlobalSpeedMap Model::printSpeedMap{};
+// Updated together with printSpeedMap; stores only the currently selected
+// runtime identities and speeds used by the existing automatic-brim estimate.
+static DynamicPrintConfig model_speed_parameters;
+static std::mutex model_speed_parameters_mutex;
+void migrate_legacy_k3_model_process(Model &model, const DynamicPrintConfig &project,
+    const DynamicPrintConfig &printer, const DynamicPrintConfig &process, bool multi, const LegacyK3ConflictResolver &resolve,
+    LegacyProjectRecovery *recovery)
+{
+    std::vector<std::pair<ModelConfig *, DynamicPrintConfig>> migrated;
+    std::vector<LegacyK3LocalConflict> conflicts;
+    std::vector<size_t> entries_with_conflicts;
+    const auto collect = [&](ModelConfig &config, const LegacyK3Scope &scope) {
+        const auto keys = config.keys();
+        if (std::none_of(keys.begin(), keys.end(), [](const std::string &key) {
+                return print_options_with_variant.count(key) != 0 || is_process_variant_selector(key);
+            }))
+            return;
+        const size_t previous_count = conflicts.size();
+        LegacyK3ChooseLocalValue record;
+        if (resolve) {
+            record = [&](const LegacyK3LocalConflict &conflict) {
+                conflicts.push_back(conflict);
+                conflicts.back().scope = scope;
+                return size_t{0}; // Temporary choice during validation. Never applied to the model.
+            };
+        }
+        auto preview = migrate_legacy_k3_local_process(config.get(), project, printer, process, multi, record, recovery);
+        if (previous_count != conflicts.size())
+            entries_with_conflicts.push_back(migrated.size());
+        migrated.emplace_back(&config, std::move(preview));
+    };
+    for (size_t i = 0; i < model.objects.size(); ++i) {
+        auto *object = model.objects[i];
+        LegacyK3Scope object_scope;
+        object_scope.object_name = object->name;
+        object_scope.object_number = i + 1;
+        collect(object->config, object_scope);
+        for (size_t j = 0; j < object->volumes.size(); ++j) {
+            auto *volume = object->volumes[j];
+            auto scope = object_scope;
+            scope.kind = LegacyK3ScopeKind::Volume;
+            scope.part_name = volume->name;
+            scope.part_number = j + 1;
+            collect(volume->config, scope);
+        }
+        for (auto &range : object->layer_config_ranges) {
+            auto scope = object_scope;
+            scope.kind = LegacyK3ScopeKind::HeightRange;
+            scope.min_height = range.first.first;
+            scope.max_height = range.first.second;
+            collect(range.second, scope);
+        }
+    }
+    for (auto &material : model.materials) {
+        LegacyK3Scope scope;
+        scope.kind = LegacyK3ScopeKind::Material;
+        scope.part_name = material.first;
+        collect(material.second->config, scope);
+    }
+
+    if (!conflicts.empty()) {
+        std::vector<size_t> choices;
+        if (!resolve(conflicts, choices))
+            throw CanceledException();
+        if (choices.size() != conflicts.size())
+            throw ConfigurationError("Missing legacy K3 conflict selections");
+        size_t next = 0;
+        const LegacyK3ChooseLocalValue choose = [&](const LegacyK3LocalConflict &conflict) {
+            if (next >= choices.size() || choices[next] >= conflict.candidates.size())
+                throw ConfigurationError("Invalid legacy K3 conflict selection for " + conflict.key);
+            return choices[next++];
+        };
+        for (size_t index : entries_with_conflicts) {
+            auto &entry = migrated[index];
+            entry.second = migrate_legacy_k3_local_process(entry.first->get(), project, printer, process, multi, choose, recovery);
+        }
+        if (next != choices.size())
+            throw ConfigurationError("Unused legacy K3 conflict selections");
+    }
+    // Commit only after every local table has been validated and all choices applied.
+    for (auto &entry : migrated)
+        entry.first->assign_config(std::move(entry.second));
+}
+
 Model& Model::assign_copy(const Model &rhs)
 {
     this->copy_id(rhs);
@@ -99,6 +189,14 @@ Model& Model::assign_copy(const Model &rhs)
     this->md_name = rhs.md_name;
     this->md_value = rhs.md_value;
 
+    this->step_import_path = rhs.step_import_path;
+    this->step_import_tree_nodes = rhs.step_import_tree_nodes;
+    this->m_assembly_tree_data = rhs.m_assembly_tree_data;
+    this->m_assembly_tree_json_str = rhs.m_assembly_tree_json_str;
+    this->m_assembly_steps_tree_data = rhs.m_assembly_steps_tree_data;
+    this->m_assembly_steps_json_str = rhs.m_assembly_steps_json_str;
+    this->m_assembly_model_json_str = rhs.m_assembly_model_json_str;
+
     this->texture_mesh = rhs.texture_mesh;
 
     return *this;
@@ -145,6 +243,13 @@ Model& Model::assign_copy(Model &&rhs)
     rhs.model_info.reset();
     this->profile_info = rhs.profile_info;
     rhs.profile_info.reset();
+    this->step_import_path = std::move(rhs.step_import_path);
+    this->step_import_tree_nodes = std::move(rhs.step_import_tree_nodes);
+    this->m_assembly_tree_data = std::move(rhs.m_assembly_tree_data);
+    this->m_assembly_tree_json_str = std::move(rhs.m_assembly_tree_json_str);
+    this->m_assembly_steps_tree_data = std::move(rhs.m_assembly_steps_tree_data);
+    this->m_assembly_steps_json_str = std::move(rhs.m_assembly_steps_json_str);
+    this->m_assembly_model_json_str = std::move(rhs.m_assembly_model_json_str);
     return *this;
 }
 
@@ -263,7 +368,8 @@ Model Model::read_from_file(const std::string& input_file, DynamicPrintConfig* c
                             StepIsUtf8Fn               stepIsUtf8Fn,
                             BBLProject *               project,
                             int                        plate_id,
-                            ObjImportColorFn           objFn)
+                            ObjImportColorFn           objFn,
+                            ObjSiblingGrantFn          grant_fn)
 {
     Model model;
 
@@ -298,7 +404,7 @@ Model Model::read_from_file(const std::string& input_file, DynamicPrintConfig* c
     else if (boost::algorithm::iends_with(input_file, ".obj")) {
         ObjInfo                 obj_info;
         ObjParser::MtlData      mtl_data;
-        result = load_obj(input_file.c_str(), &model, obj_info, message, nullptr, &mtl_data);
+        result = load_obj(input_file.c_str(), &model, obj_info, message, nullptr, &mtl_data, grant_fn);
         if (result){
             if (obj_info.has_uv_png && !obj_info.uvs.empty() && !model.objects.empty()) {
                 auto        tex_mesh = std::make_shared<TexturedMesh>();
@@ -416,7 +522,8 @@ Model Model::read_from_file(const std::string& input_file, DynamicPrintConfig* c
 // BBS: backup & restore
 // Loading model from a file (3MF or AMF), not from a simple geometry file (STL or OBJ).
 Model Model::read_from_archive(const std::string& input_file, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, En3mfType& out_file_type, LoadStrategy options,
-        PlateDataPtrs* plate_data, std::vector<Preset*>* project_presets, Semver* file_version, Import3mfProgressFn proFn, BBLProject *project)
+        PlateDataPtrs* plate_data, std::vector<Preset*>* project_presets, Semver* file_version, Import3mfProgressFn proFn, BBLProject *project,
+        ColorGroupMap* color_groups, VolumeColorBindings* volume_colors, LegacyProjectRecovery *recovery, ModelOnlyFilamentMap *model_filaments)
 {
     assert(config != nullptr);
     assert(config_substitutions != nullptr);
@@ -436,15 +543,19 @@ Model Model::read_from_archive(const std::string& input_file, DynamicPrintConfig
 
     bool result = false;
     bool cb_cancel = false;
+    // The parser runs on a worker. Only the caller may run the UI callback.
+    std::atomic_bool cancel_requested{false};
+    const auto poll_cancel = [&cancel_requested](int, int, int, bool& cancel) {
+        cancel = cancel_requested.load(std::memory_order_relaxed);
+    };
 
     std::future<ArchiveLoadResult> fut = std::async(std::launch::async, [&]() {
         ArchiveLoadResult load_result;
         if (boost::algorithm::iends_with(input_file, ".3mf") || boost::algorithm::iends_with(input_file, ".cxprj")) {
-            PrusaFileParser prusa_file_parser;
             const auto archive_type_detect_start = ArchiveImportClock::now();
             if constexpr (kDetailedModelImportTimingLogs)
                 BOOST_LOG_TRIVIAL(warning) << "[MODEL_IMPORT_TIMING] level=1 parent=ARCHIVE_IMPORT_TOTAL stage=ARCHIVE_TYPE_DETECT START";
-            const bool is_prusa_3mf = prusa_file_parser.check_3mf_from_prusa(input_file);
+            const bool is_prusa_3mf = is_3mf_from_vendor(input_file, ThreeMFVendor::Prusa);
             BOOST_LOG_TRIVIAL(warning) << "[MODEL_IMPORT_TIMING] level=1 parent=ARCHIVE_IMPORT_TOTAL stage=ARCHIVE_TYPE_DETECT END elapsed_ms="
                                        << archive_import_elapsed_ms(archive_type_detect_start)
                                        << " format=" << (is_prusa_3mf ? "prusa_3mf" : "bbs_3mf");
@@ -460,7 +571,7 @@ Model Model::read_from_archive(const std::string& input_file, DynamicPrintConfig
             } else {
                 // BBS: add part plate related logic
                 // BBS: backup & restore
-                load_result.result = load_bbs_3mf(input_file.c_str(), config, config_substitutions, &model, plate_data, project_presets, &load_result.is_bbl_3mf, file_version, nullptr, options, project);
+                load_result.result = load_bbs_3mf(input_file.c_str(), config, config_substitutions, &model, plate_data, project_presets, &load_result.is_bbl_3mf, file_version, poll_cancel, options, project, 0, color_groups, volume_colors, recovery, model_filaments);
             }
             BOOST_LOG_TRIVIAL(warning) << "[MODEL_IMPORT_TIMING] level=1 parent=ARCHIVE_IMPORT_TOTAL stage=FORMAT_LOAD END elapsed_ms="
                                        << archive_import_elapsed_ms(format_load_start)
@@ -485,10 +596,16 @@ Model Model::read_from_archive(const std::string& input_file, DynamicPrintConfig
     while (fut.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
         if (proFn) {
             proFn(IMPORT_STAGE_READ_FILES, 0, 3, cb_cancel);
+            if (cb_cancel)
+                cancel_requested.store(true, std::memory_order_relaxed);
         }
     }
 
+    // The worker borrows the caller's model, configuration and plate data.
+    // Always join it, even for formats without parser cancellation points.
     ArchiveLoadResult load_result = fut.get();
+    if (cancel_requested.load(std::memory_order_relaxed))
+        throw Slic3r::RuntimeError(_L("Canceled"));
     const auto archive_finalize_start = ArchiveImportClock::now();
     if constexpr (kDetailedModelImportTimingLogs)
         BOOST_LOG_TRIVIAL(warning) << "[MODEL_IMPORT_TIMING] level=1 parent=ARCHIVE_IMPORT_TOTAL stage=ARCHIVE_FINALIZE START";
@@ -617,6 +734,131 @@ ModelObject* Model::add_object(const ModelObject &other)
     return new_object;
 }
 
+static constexpr double assembly_object_spacing = 10.0;
+
+static BoundingBoxf3 model_object_assembly_bounding_box(const ModelObject& object,
+                                                        bool initialized_instances_only)
+{
+    BoundingBoxf3 box;
+    for (ModelInstance* instance : object.instances) {
+        if (instance == nullptr || (initialized_instances_only && !instance->is_assemble_initialized()))
+            continue;
+
+        const Geometry::Transformation& instance_transform = instance->is_assemble_initialized() ?
+            instance->get_assemble_transformation() : instance->get_transformation();
+        for (const ModelVolume* volume : object.volumes) {
+            if (volume == nullptr || !volume->is_model_part())
+                continue;
+            const Transform3d world = instance_transform.get_matrix() *
+                                      volume->get_assemble_transformation().get_matrix();
+            box.merge(volume->mesh().bounding_box().transformed(world));
+        }
+    }
+    return box;
+}
+
+void Model::set_assembly_pos(ModelObject* model_object)
+{
+    if (model_object == nullptr || model_object->instances.empty())
+        return;
+
+    // Imported STEP/3MF data may already contain an authoritative assembly pose.
+    // Only fill missing poses; never replace an existing assembly layout.
+    const bool needs_initialization = std::any_of(model_object->instances.begin(), model_object->instances.end(),
+        [](ModelInstance* instance) {
+            return instance != nullptr && !instance->is_assemble_initialized();
+        });
+    if (!needs_initialization)
+        return;
+
+    const BoundingBoxf3 initialized_object_box =
+        model_object_assembly_bounding_box(*model_object, true);
+    BoundingBoxf3 scene_box;
+    for (ModelObject* object : objects) {
+        if (object != nullptr && object != model_object)
+            scene_box.merge(model_object_assembly_bounding_box(*object, true));
+    }
+
+    const double row_start_x = initialized_object_box.defined ? initialized_object_box.min.x() :
+                               (scene_box.defined ? scene_box.max.x() + assembly_object_spacing : 0.0);
+    const double row_center_y = scene_box.defined ? scene_box.center().y() : 0.0;
+    const double row_min_z = initialized_object_box.defined ? initialized_object_box.min.z() :
+                             (scene_box.defined ? scene_box.min.z() : 0.0);
+    double next_y = initialized_object_box.defined ? initialized_object_box.max.y() + assembly_object_spacing : row_center_y;
+    bool first_instance = !initialized_object_box.defined;
+
+    for (ModelInstance* instance : model_object->instances) {
+        if (instance == nullptr || instance->is_assemble_initialized())
+            continue;
+
+        // Keep rotation, scale and mirroring, but discard the plate translation.
+        Geometry::Transformation transform = instance->get_transformation();
+        transform.set_offset(Vec3d::Zero());
+
+        BoundingBoxf3 local_box;
+        for (const ModelVolume* volume : model_object->volumes) {
+            if (volume == nullptr || !volume->is_model_part())
+                continue;
+            const Transform3d world = transform.get_matrix() *
+                                      volume->get_assemble_transformation().get_matrix();
+            local_box.merge(volume->mesh().bounding_box().transformed(world));
+        }
+        if (!local_box.defined)
+            continue;
+
+        Vec3d offset;
+        offset.x() = row_start_x - local_box.min.x();
+        offset.y() = first_instance ? row_center_y - local_box.center().y() : next_y - local_box.min.y();
+        offset.z() = row_min_z - local_box.min.z();
+        transform.set_offset(offset);
+        instance->set_assemble_transformation(transform);
+
+        BoundingBoxf3 placed_box = local_box;
+        placed_box.translate(offset);
+        next_y = placed_box.max.y() + assembly_object_spacing;
+        first_instance = false;
+    }
+}
+
+void place_prepare_copy_in_assembly(Model& model, ModelObject& copy)
+{
+    for (ModelVolume* volume : copy.volumes) {
+        if (volume->is_model_part()) {
+            volume->ensure_part_guid(true);
+            volume->set_assembly_src_guid({});
+        }
+    }
+    model.set_assembly_pos(&copy);
+}
+
+void place_appended_assembly(Model& model, std::size_t first_new_object)
+{
+    BoundingBoxf3 existing, added;
+    const auto& objects = model.objects;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        if (i < first_new_object)
+            existing.merge(model_object_assembly_bounding_box(*objects[i], true));
+        else
+            added.merge(model_object_assembly_bounding_box(*objects[i], false));
+    }
+    if (!existing.defined || !added.defined)
+        return;
+
+    // A 3MF inserted as geometry can contain a complete assembly. Move the
+    // group beside the current scene without changing its internal transforms.
+    const Vec3d shift(existing.max.x() + assembly_object_spacing - added.min.x(),
+                      existing.center().y() - added.center().y(),
+                      existing.min.z() - added.min.z());
+    for (size_t i = first_new_object; i < objects.size(); ++i) {
+        for (ModelInstance* instance : objects[i]->instances) {
+            Geometry::Transformation pose = instance->is_assemble_initialized() ?
+                instance->get_assemble_transformation() : instance->get_transformation();
+            pose.set_offset(pose.get_offset() + shift);
+            instance->set_assemble_transformation(pose);
+        }
+    }
+}
+
 void Model::delete_object(size_t idx)
 {
     ModelObjectPtrs::iterator i = this->objects.begin() + idx;
@@ -675,6 +917,8 @@ void Model::clear_objects()
         delete o;
     }
     this->objects.clear();
+    step_import_path.clear();
+    step_import_tree_nodes.clear();
     object_backup_id_map.clear();
     next_object_backup_id = 1;
 }
@@ -1206,6 +1450,14 @@ void Model::load_from(Model& model)
     mk_version = model.mk_version;
     md_name = model.md_name;
     md_value = model.md_value;
+    texture_mesh = std::move(model.texture_mesh);
+    step_import_path = model.step_import_path;
+    step_import_tree_nodes = model.step_import_tree_nodes;
+    m_assembly_tree_data = model.m_assembly_tree_data;
+    m_assembly_tree_json_str = model.m_assembly_tree_json_str;
+    m_assembly_steps_tree_data = model.m_assembly_steps_tree_data;
+    m_assembly_steps_json_str = model.m_assembly_steps_json_str;
+    m_assembly_model_json_str = model.m_assembly_model_json_str;
     model.design_info.reset();
     model.model_info.reset();
     model.profile_info.reset();
@@ -1261,10 +1513,66 @@ static void add_cut_volume(TriangleMesh& mesh, ModelObject* object, const ModelV
     vol->cut_info = src_volume->cut_info;
 }
 
+static double shared_model_max_speed(const DynamicPrintConfig& reference, const DynamicPrintConfig* local)
+{
+    const auto* variants = reference.option<ConfigOptionStrings>("print_nozzle_types");
+    if (variants == nullptr || variants->empty())
+        throw ConfigurationError("Missing automatic-brim process identities");
+    // Validate identity syntax without treating repeated physical runtime rows
+    // as duplicate source-table declarations.
+    const DynamicPrintConfig no_local_values;
+    local_process_parameter_row(local ? *local : no_local_values, reference, 0);
+
+    auto speed = [&](const std::string& key, size_t row, double percent_base) {
+        const ConfigOption* option = reference.option(key);
+        int local_index = local ? local_process_parameter_value_index(*local, reference, key, row) : -1;
+        if (local_index >= 0)
+            option = local->option(key);
+        const auto* values = dynamic_cast<const ConfigOptionVectorBase*>(option);
+        if (values == nullptr || values->empty())
+            throw ConfigurationError("Missing automatic-brim speed: " + key);
+        if (local_index < 0 && values->size() != 1 && values->size() != variants->size())
+            throw ConfigurationError("Invalid automatic-brim speed table: " + key);
+        const size_t index = local_index >= 0 ? size_t(local_index) : values->size() == 1 ? 0 : row;
+        if (values->is_nil(index))
+            throw ConfigurationError("Undefined automatic-brim speed: " + key);
+        double value;
+        if (const auto* floats = dynamic_cast<const ConfigOptionVector<double>*>(values))
+            value = floats->values.at(index);
+        else if (const auto* percentages = dynamic_cast<const ConfigOptionVector<FloatOrPercent>*>(values))
+            value = percentages->values.at(index).get_abs_value(percent_base);
+        else
+            throw ConfigurationError("Invalid automatic-brim speed type: " + key);
+        if (!std::isfinite(value))
+            throw ConfigurationError("Invalid automatic-brim speed: " + key);
+        return value;
+    };
+
+    double maximum = 0.0;
+    for (size_t row = 0; row < variants->size(); ++row) {
+        const double outer = speed("outer_wall_speed", row, 0.0);
+        maximum = std::max(maximum, outer);
+        for (const char* key : {"inner_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed",
+                                "top_surface_speed", "support_speed", "small_perimeter_speed"})
+            maximum = std::max(maximum, speed(key, row, outer));
+    }
+    return maximum > 0.0 ? maximum : 250.0;
+}
+
 //BBS
 // BBS set print speed table and find maximum speed
 void Model::setPrintSpeedTable(const DynamicPrintConfig& config, const PrintConfig& print_config) {
     //Slic3r::DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    DynamicPrintConfig selected_speed_parameters;
+    double shared_maximum = 0.0;
+    if (has_nozzle_type_parameters(config)) {
+        // Preserve the declared process types without manufacturing legacy row identities.
+        if (const ConfigOption* types = config.option("print_nozzle_types"))
+            selected_speed_parameters.set_key_value("print_nozzle_types", types->clone());
+        selected_speed_parameters.apply_only(config, {"inner_wall_speed", "outer_wall_speed", "sparse_infill_speed",
+            "internal_solid_infill_speed", "top_surface_speed", "support_speed", "small_perimeter_speed"}, true);
+        shared_maximum = shared_model_max_speed(selected_speed_parameters, nullptr);
+    }
     printSpeedMap.maxSpeed = 0;
 
     // todo multi_extruders: the following parameters need get exact filament id
@@ -1300,6 +1608,9 @@ void Model::setPrintSpeedTable(const DynamicPrintConfig& config, const PrintConf
     }
 
 
+    if (!selected_speed_parameters.empty())
+        printSpeedMap.maxSpeed = shared_maximum;
+
     //auto& print = wxGetApp().plater()->get_partplate_list().get_current_fff_print();
     //auto print_config = print.config();
     //printSpeedMap.bed_poly.points = get_bed_shape(*(wxGetApp().plater()->config()));
@@ -1316,6 +1627,10 @@ void Model::setPrintSpeedTable(const DynamicPrintConfig& config, const PrintConf
         }
     }
     printSpeedMap.bed_poly = diff({ printSpeedMap.bed_poly }, exclude_polys)[0];
+    {
+        std::lock_guard<std::mutex> lock(model_speed_parameters_mutex);
+        model_speed_parameters = std::move(selected_speed_parameters);
+    }
 }
 
 // find temperature of heatend and bed and matierial of an given extruder
@@ -1509,8 +1824,160 @@ bool Model::obj_import_face_color_deal(const std::vector<unsigned char> &face_fi
     return false;
 }
 
+// Encode one 3MF triangle with the same facet representation as OBJ vertex colors.
+static std::string encode_3mf_triangle(const std::array<unsigned char, 3> &ids,
+                                       const Vec3i32 &face, const std::vector<Vec3f> &vertices)
+{
+    std::string color[3];
+    for (int i = 0; i < 3; ++i) {
+        get_real_filament_id(ids[i], color[i]);
+        if (color[i].empty())
+            return {};
+    }
+    if (ids[0] == ids[1] && ids[1] == ids[2])
+        return color[0];
+    if (ids[0] == ids[1])
+        return color[2] + color[0] + color[0] + "A";
+    if (ids[1] == ids[2])
+        return color[0] + color[1] + color[1] + "2";
+    if (ids[0] == ids[2])
+        return color[1] + color[0] + color[0] + "6";
+
+    const Vec3f &v0 = vertices[face[0]];
+    const Vec3f &v1 = vertices[face[1]];
+    const Vec3f &v2 = vertices[face[2]];
+    const Vec3f e01 = (v1 - v0).normalized();
+    const Vec3f e02 = (v2 - v0).normalized();
+    const Vec3f e10 = -e01;
+    const Vec3f e12 = (v2 - v1).normalized();
+    const float angle0 = std::acos(std::clamp(e01.dot(e02), -1.f, 1.f));
+    const float angle1 = std::acos(std::clamp(e10.dot(e12), -1.f, 1.f));
+    const float angle2 = float(PI) - angle0 - angle1;
+    if (angle0 >= angle1 && angle0 >= angle2)
+        return color[0] + color[1] + color[2] + color[1] + color[2] + "53";
+    if (angle1 >= angle2)
+        return color[0] + color[1] + color[2] + color[0] + color[2] + "93";
+    return color[0] + color[1] + color[2] + color[1] + color[0] + "13";
+}
+
+bool Model::apply_3mf_color_mapping(Model *model, const VolumeColorBindings &volume_colors,
+                                    const std::map<std::pair<int, int>, unsigned char> &filament_by_color)
+{
+    if (model == nullptr || filament_by_color.empty())
+        return false;
+
+    struct PendingVolume {
+        ModelVolume *volume;
+        unsigned char base;
+        std::vector<std::string> facets;
+    };
+    std::vector<PendingVolume> pending;
+
+    auto mapped_id = [&](int group_id, int color_index) -> unsigned char {
+        auto it = filament_by_color.find({group_id, color_index});
+        return it == filament_by_color.end() || it->second >= CONST_FILAMENTS.size() ? 0 : it->second;
+    };
+
+    // Validate the whole mapping before changing any model configuration.
+    for (ModelObject *object : model->objects) {
+        for (ModelVolume *volume : object->volumes) {
+            auto binding_it = volume_colors.find(volume->id().id);
+            if (binding_it == volume_colors.end())
+                continue;
+            const VolumeColorBinding &binding = binding_it->second;
+            const auto &mesh = volume->mesh().its;
+            if (binding.triangles.size() != mesh.indices.size())
+                return false;
+
+            unsigned char base = binding.group_id >= 0 ? mapped_id(binding.group_id, binding.color_index) : 0;
+            if (binding.group_id >= 0 && base == 0)
+                return false;
+            if (base == 0) {
+                // A volume with no object default may still be entirely one face color.
+                unsigned char uniform = 0;
+                bool all_uniform = !binding.triangles.empty();
+                for (const TriangleColorBinding &face : binding.triangles) {
+                    if (face.group_id < 0 || face.indices[0] != face.indices[1] || face.indices[0] != face.indices[2]) {
+                        all_uniform = false;
+                        break;
+                    }
+                    unsigned char id = mapped_id(face.group_id, face.indices[0]);
+                    if (id == 0 || (uniform != 0 && uniform != id)) {
+                        all_uniform = false;
+                        break;
+                    }
+                    uniform = id;
+                }
+                if (all_uniform)
+                    base = uniform;
+            }
+            PendingVolume item {volume, base, std::vector<std::string>(mesh.indices.size())};
+            for (size_t i = 0; i < binding.triangles.size(); ++i) {
+                const TriangleColorBinding &face = binding.triangles[i];
+                if (face.group_id < 0)
+                    continue;
+                std::array<unsigned char, 3> ids;
+                for (int j = 0; j < 3; ++j) {
+                    ids[j] = mapped_id(face.group_id, face.indices[j]);
+                    if (ids[j] == 0)
+                        return false;
+                }
+                if (ids[0] == base && ids[1] == base && ids[2] == base)
+                    continue;
+                item.facets[i] = encode_3mf_triangle(ids, mesh.indices[i], mesh.vertices);
+                if (item.facets[i].empty())
+                    return false;
+            }
+            pending.emplace_back(std::move(item));
+        }
+    }
+
+    std::unordered_map<ModelVolume *, unsigned char> volume_bases;
+    for (PendingVolume &item : pending) {
+        if (item.base != 0)
+            item.volume->config.set("extruder", item.base);
+        volume_bases[item.volume] = item.base;
+        item.volume->mmu_segmentation_facets.reset();
+        item.volume->mmu_segmentation_facets.reserve(item.facets.size());
+        for (size_t i = 0; i < item.facets.size(); ++i)
+            if (!item.facets[i].empty())
+                item.volume->mmu_segmentation_facets.set_triangle_from_string(i, item.facets[i]);
+    }
+    for (ModelObject *object : model->objects) {
+        if (object->volumes.empty())
+            continue;
+        unsigned char common_base = 0;
+        bool all_mapped = true;
+        bool same_base = true;
+        for (ModelVolume *volume : object->volumes) {
+            auto it = volume_bases.find(volume);
+            if (it == volume_bases.end() || it->second == 0) {
+                all_mapped = false;
+                break;
+            }
+            if (common_base != 0 && common_base != it->second)
+                same_base = false;
+            common_base = it->second;
+        }
+        if (all_mapped) {
+            if (same_base)
+                object->config.set("extruder", common_base);
+            else
+                object->config.erase("extruder");
+        }
+    }
+    return !pending.empty();
+}
+
 // update the maxSpeed of an object if it is different from the global configuration
 double Model::findMaxSpeed(const ModelObject* object) {
+    DynamicPrintConfig selected_speed_parameters;
+    {
+        std::lock_guard<std::mutex> lock(model_speed_parameters_mutex);
+        selected_speed_parameters = model_speed_parameters;
+    }
+    if (!selected_speed_parameters.empty())
+        return shared_model_max_speed(selected_speed_parameters, &object->config.get());
     auto objectKeys = object->config.keys();
     double objMaxSpeed = -1.;
     if (objectKeys.empty())
@@ -1700,6 +2167,16 @@ bool model_mmu_segmentation_data_changed(const ModelObject& mo, const ModelObjec
     return model_property_changed(mo, mo_new,
         [](const ModelVolumeType t) { return t == ModelVolumeType::MODEL_PART; },
         [](const ModelVolume &mv_old, const ModelVolume &mv_new){ return mv_old.mmu_segmentation_facets.timestamp_matches(mv_new.mmu_segmentation_facets); });
+}
+
+bool model_surface_color_data_changed(const ModelObject &mo, const ModelObject &mo_new)
+{
+    return model_property_changed(mo, mo_new,
+        [](const ModelVolumeType type) { return type == ModelVolumeType::MODEL_PART; },
+        [](const ModelVolume &old_volume, const ModelVolume &new_volume) {
+            return old_volume.surface_color_data.timestamp_matches(
+                new_volume.surface_color_data);
+        });
 }
 
 bool model_fuzzy_skin_data_changed(const ModelObject &mo, const ModelObject &mo_new)

@@ -255,6 +255,7 @@ public:
 
     void render(const GLCanvas3D& parent,GLToolbarItem::EType type = GLToolbarItem::Action);
     bool on_mouse(wxMouseEvent& evt, GLCanvas3D& parent);
+    bool contains_mouse(const Vec2d& mouse_pos, const GLCanvas3D& parent) const;
 
 
 private:
@@ -271,8 +272,6 @@ private:
     void update_hover_state_horizontal(const Vec2d& mouse_pos, GLCanvas3D& parent);
     void update_hover_state_vertical(const Vec2d& mouse_pos, GLCanvas3D& parent);
 
-    // returns the id of the item under the given mouse position or -1 if none
-    bool contains_mouse(const Vec2d& mouse_pos, const GLCanvas3D& parent) const;
     bool contains_mouse_horizontal(const Vec2d& mouse_pos, const GLCanvas3D& parent) const;
     bool contains_mouse_vertical(const Vec2d& mouse_pos, const GLCanvas3D& parent) const;
 

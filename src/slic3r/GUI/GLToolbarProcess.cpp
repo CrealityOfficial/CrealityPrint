@@ -1,13 +1,24 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/libslic3r.h"
+#include "libslic3r/Utils.hpp"
+#include <glad/gl.h>
 
 #include "GLToolbarProcess.h"
+#include "imgui/control_feedback.h"
+#include "GUI.hpp"
+#include "GUI_Colors.hpp"
+#include <memory>
+#include "nanosvg/nanosvg.h"
+#include "nanosvg/nanosvgrast.h"
 
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Tab.hpp"
+#include "ParamsPanel.hpp"
+#include <cmath>
+#include <algorithm>
 
 #include <wx/event.h>
 #include <wx/bitmap.h>
@@ -18,7 +29,14 @@
 namespace Slic3r {
 namespace GUI {
 namespace ProcessBar {
-	
+
+    void GLToolbar::set_enabled(bool enable)
+    {
+        m_enabled = enable;
+        if (!enable)
+            m_mouse_capture.reset();
+    }
+
 	const GLToolbarItem::ActionCallback GLToolbarItem::Default_Action_Callback = []() {};
 	const GLToolbarItem::VisibilityCallback GLToolbarItem::Default_Visibility_Callback = []()->bool { return true; };
 	const GLToolbarItem::EnablingCallback GLToolbarItem::Default_Enabling_Callback = []()->bool { return true; };
@@ -133,34 +151,30 @@ namespace ProcessBar {
 		return ret;
 	}
 
-	void GLToolbarItem::render(unsigned int tex_id, float left, float right, float bottom, float top, unsigned int tex_width, unsigned int tex_height, unsigned int icon_size) const
-	{
-		auto uvs = [this](unsigned int tex_width, unsigned int tex_height, unsigned int icon_size) -> GLTexture::Quad_UVs
-		{
-			assert((tex_width != 0) && (tex_height != 0));
-			GLTexture::Quad_UVs ret;
-			// tiles in the texture are spaced by 1 pixel
-			float icon_size_px = (float)(tex_width - 1) / ((float)Num_States + (float)Num_Rendered_Highlight_States);
-			char render_state = (m_highlight_state == NotHighlighted ? m_state : Num_States + m_highlight_state);
-			float inv_tex_width = 1.0f / (float)tex_width;
-			float inv_tex_height = 1.0f / (float)tex_height;
-			// tiles in the texture are spaced by 1 pixel
-			float u_offset = 1.0f * inv_tex_width;
-			float v_offset = 1.0f * inv_tex_height;
-			float du = icon_size_px * inv_tex_width;
-			float dv = icon_size_px * inv_tex_height;
-			float left = u_offset + (float)render_state * du;
-			float right = left + du - u_offset;
-			float top = v_offset + (float)m_data.sprite_id * dv;
-			float bottom = top + dv - v_offset;
-			ret.left_top = { left, top };
-			ret.left_bottom = { left, bottom };
-			ret.right_bottom = { right, bottom };
-			ret.right_top = { right, top };
-			return ret;
-		};
+    static GLTexture::Quad_UVs process_icon_uvs(unsigned int width, unsigned int height, unsigned int row, unsigned int state)
+    {
+        assert(width > 0 && height > 0);
+        // Each tile starts after a one-pixel gutter on both axes.
+        constexpr int states = GLToolbarItem::Num_States + GLToolbarItem::Num_Rendered_Highlight_States;
+        const float stride = float(width - 1) / states;
+        const float left = (1.f + state * stride) / width;
+        const float right = (state + 1) * stride / width;
+        const float top = (1.f + row * stride) / height;
+        const float bottom = (row + 1) * stride / height;
+        GLTexture::Quad_UVs uvs;
+        uvs.left_top = {left, top};
+        uvs.left_bottom = {left, bottom};
+        uvs.right_bottom = {right, bottom};
+        uvs.right_top = {right, top};
+        return uvs;
+    }
 
-		GLTexture::render_sub_texture(tex_id, left, right, bottom, top, uvs(tex_width, tex_height, icon_size));
+	void GLToolbarItem::render(unsigned int tex_id, float left, float right, float bottom, float top, unsigned int tex_width, unsigned int tex_height, unsigned int /*icon_size*/) const
+	{
+        // Hovering an already selected page retains the solid green tab.
+        const unsigned int state = m_highlight_state != NotHighlighted ? Num_States + m_highlight_state
+                                                                       : is_pressed() ? Pressed : m_state;
+        GLTexture::render_sub_texture(tex_id, left, right, bottom, top, process_icon_uvs(tex_width, tex_height, m_data.sprite_id, state));
 
 		if (is_pressed())
 		{
@@ -231,19 +245,100 @@ namespace ProcessBar {
 		}
 	}
 
-	bool GLToolbar::init(const BackgroundTexture::Metadata& background_texture)
-	{
-		std::string path = resources_dir() + "/images/";
-		bool res = false;
+    namespace {
+    // The original 30 DIP buttons used 26-unit SVGs. Centre the current
+    // 24-unit artwork at the same scale without changing its paths or tint.
+    constexpr float process_icon_viewport = 26.f;
 
-		if (!background_texture.filename.empty())
-			res = m_background_texture.texture.load_from_png_file(path + background_texture.filename, false, GLTexture::SingleThreaded, false);
+    // Only the left corners are rounded. The right edge meets the sidebar.
+    float process_box_distance(float x, float y, float width, float height, float left_radius)
+    {
+        const float radius = x < width * 0.5f ? left_radius : 0.f;
+        const float dx = radius - std::min(x, width - x);
+        const float dy = radius - std::min(y, height - y);
+        return std::hypot(std::max(0.f, dx), std::max(0.f, dy)) + std::min(0.f, std::max(dx, dy)) - radius;
+    }
 
-		if (res)
-			m_background_texture.metadata = background_texture;
+    float coverage(float distance) { return std::clamp(0.5f - distance, 0.f, 1.f); }
 
-		return res;
-	}
+    // GLTexture uses straight-alpha RGBA.
+    void blend(unsigned char* pixel, const wxColour& color, float opacity)
+    {
+        if (opacity <= 0.f)
+            return;
+        const float background = (1.f - opacity) * (pixel[3] / 255.f);
+        const float alpha = opacity + background;
+        const unsigned char rgb[] = {color.Red(), color.Green(), color.Blue()};
+        for (int c = 0; c < 3; ++c)
+            pixel[c] = static_cast<unsigned char>(std::lround((rgb[c] * opacity + pixel[c] * background) / alpha));
+        pixel[3] = static_cast<unsigned char>(std::lround(alpha * 255.f));
+    }
+
+    // Cache the shadow outside the layout bounds. Changing the visible page
+    // count re-rasterizes the corners rather than stretching a fixed image.
+    void update_background(GLTexture& texture, int width, int height, int pad, float scale)
+    {
+        const int w = width + 2 * pad, h = height + 2 * pad;
+        if (texture.get_id() && texture.get_width() == w && texture.get_height() == h)
+            return;
+
+        const bool dark = wxGetApp().dark_mode();
+        const wxColour fill_top = dark ? wxColour("#222830") : LightTheme::color(LightTheme::Role::ProcessToolbarBackground);
+        const wxColour border_top(dark ? "#4B5563" : "#C6D2DE");
+        const wxColour inset = dark ? *wxWHITE : wxColour(82, 107, 133);
+        const auto distance = [=](float x, float y) {
+            return process_box_distance(x, y, width, height, 9.f * scale);
+        };
+        // The CSS shadow blur radius is twice the Gaussian standard deviation.
+        const auto blurred = [scale](float d, float blur) {
+            return 0.5f * std::erfc(d * std::sqrt(2.f) / (blur * scale));
+        };
+        std::vector<unsigned char> pixels(w * h * 4, 0);
+        for (int row = 0; row < h; ++row) {
+            // Both light gradients end at white on the last visible row, excluding shadow padding.
+            const float y = row + 0.5f - pad;
+            const float t = std::clamp(float(row - pad) / std::max(1, height - 1), 0.f, 1.f);
+            const auto row_color = [dark, t](const wxColour& top) {
+                if (dark)
+                    return top;
+                const auto channel = [t](int c) { return std::lround(c + (255 - c) * t); };
+                return wxColour(channel(top.Red()), channel(top.Green()), channel(top.Blue()));
+            };
+            const wxColour fill = row_color(fill_top);
+            const wxColour border = row_color(border_top);
+            for (int col = 0; col < w; ++col) {
+                const float x = col + 0.5f - pad;
+                auto* pixel = &pixels[(row * w + col) * 4];
+                const float d = distance(x, y);
+                const float outer = coverage(d);
+                const float inner = coverage(d + scale);
+                const float shadow = blurred(-distance(x, y - scale) - scale, 1.f);
+                if (dark) {
+                    blend(pixel, *wxBLACK, 0.22f * blurred(distance(x, y - 2.f * scale), 5.f));
+                    blend(pixel, fill, outer);
+                    blend(pixel, inset, 0.14f * inner * shadow);
+                    blend(pixel, border, 0.35f * (outer - inner));
+                } else {
+                    // Draw the opaque rim first so the rounded edge is antialiased only once.
+                    blend(pixel, border, outer);
+                    blend(pixel, fill, inner);
+                    blend(pixel, inset, 0.10f * inner * shadow);
+                }
+            }
+        }
+        texture.reset();
+        texture.load_from_raw_data(pixels, w, h, false, false);
+    }
+    } // namespace
+
+    bool GLToolbar::init(const BackgroundTexture::Metadata& background_texture)
+    {
+        // The actual height and DPI are known only when the toolbar is laid out.
+        m_background_texture.metadata = background_texture;
+        m_background_texture.texture.reset();
+        m_icons_texture_dirty = true;
+        return true;
+    }
 
 	bool GLToolbar::init_arrow(const std::string& filename)
 	{
@@ -450,6 +545,8 @@ namespace ProcessBar {
 
 	std::string GLToolbar::get_tooltip() const
 	{
+		if (!m_enabled)
+			return {};
 		std::string tooltip;
 
 		for (GLToolbarItem* item : m_items)
@@ -526,8 +623,9 @@ namespace ProcessBar {
 
 	bool GLToolbar::on_mouse(wxMouseEvent& evt, GLCanvas3D& parent)
 	{
-		if (!m_enabled)
-			return false;
+        auto* plater = wxGetApp().plater();
+        if (!m_enabled || !plater || plater->is_sidebar_collapsed() || plater->get_current_canvas3D() != &parent)
+            return false;
 
 		const Vec2d mouse_pos((double)evt.GetX(), (double)evt.GetY());
 		bool processed = false;
@@ -538,12 +636,16 @@ namespace ProcessBar {
 				// prevents loosing selection into the scene if mouse down was done inside the toolbar and mouse up was down outside it,
 				// as when switching between views
 				m_mouse_capture.reset();
+				update_hover_state(mouse_pos, parent);
+				parent.set_as_dirty();
 				return true;
 			}
 			m_mouse_capture.reset();
 		}
 
-		if (evt.Moving())
+		if (evt.Leaving())
+			update_hover_state(Vec2d(-1.0, -1.0), parent);
+		else if (evt.Moving() || evt.LeftDown() || evt.LeftDClick())
 			update_hover_state(mouse_pos, parent);
 		else if (evt.LeftUp()) {
 			if (m_mouse_capture.left) {
@@ -587,7 +689,7 @@ namespace ProcessBar {
 				if (item_id != -2 && !m_items[item_id]->is_separator() && !m_items[item_id]->is_disabled() &&
 					(m_pressed_toggable_id == -1 || m_items[item_id]->get_last_action_type() == GLToolbarItem::Left)) {
 					// mouse is inside an icon
-					do_action(GLToolbarItem::Left, item_id, parent, true);
+					do_action(GLToolbarItem::Left, item_id, parent, false);
 					parent.set_as_dirty();
 				}
 			}
@@ -772,7 +874,7 @@ namespace ProcessBar {
 							}	
 						}
 						
-						parent.render();
+						parent.set_as_dirty();
 						switch (type)
 						{
 						default:
@@ -944,9 +1046,10 @@ namespace ProcessBar {
 					right += icons_size * item->get_extra_size_ratio();
 
 				GLToolbarItem::EState state = item->get_state();
+				// Adjacent buttons share an edge. Only the next row includes it.
 				const bool inside = (left <= (float)scaled_mouse_pos.x()) &&
-					((float)scaled_mouse_pos.x() <= right) &&
-					(bottom <= (float)scaled_mouse_pos.y()) &&
+					((float)scaled_mouse_pos.x() < right) &&
+					(bottom < (float)scaled_mouse_pos.y()) &&
 					((float)scaled_mouse_pos.y() <= top);
 
 				switch (state)
@@ -1159,8 +1262,8 @@ namespace ProcessBar {
 
 				// mouse inside the separator
 				if (left <= (float)scaled_mouse_pos.x() &&
-					(float)scaled_mouse_pos.x() <= right &&
-					bottom <= (float)scaled_mouse_pos.y() &&
+					(float)scaled_mouse_pos.x() < right &&
+					bottom < (float)scaled_mouse_pos.y() &&
 					(float)scaled_mouse_pos.y() <= top)
 					return id;
 
@@ -1170,8 +1273,8 @@ namespace ProcessBar {
 				if (id < m_items.size() - 1) {
 					// mouse inside the gap
 					if (left <= (float)scaled_mouse_pos.x() &&
-						(float)scaled_mouse_pos.x() <= right &&
-						bottom <= (float)scaled_mouse_pos.y() &&
+						(float)scaled_mouse_pos.x() < right &&
+						bottom < (float)scaled_mouse_pos.y() &&
 						(float)scaled_mouse_pos.y() <= top)
 						return -2;
 				}
@@ -1191,8 +1294,8 @@ namespace ProcessBar {
 
 				// mouse inside the icon
 				if (left <= (float)scaled_mouse_pos.x() &&
-					(float)scaled_mouse_pos.x() <= right &&
-					bottom <= (float)scaled_mouse_pos.y() &&
+					(float)scaled_mouse_pos.x() < right &&
+					bottom < (float)scaled_mouse_pos.y() &&
 					(float)scaled_mouse_pos.y() <= top)
 					return id;
 
@@ -1202,8 +1305,8 @@ namespace ProcessBar {
 				if (id < m_items.size() - 1) {
 					// mouse inside the gap
 					if (left <= (float)scaled_mouse_pos.x() &&
-						(float)scaled_mouse_pos.x() <= right &&
-						bottom <= (float)scaled_mouse_pos.y() &&
+						(float)scaled_mouse_pos.x() < right &&
+						bottom < (float)scaled_mouse_pos.y() &&
 						(float)scaled_mouse_pos.y() <= top)
 						return -2;
 				}
@@ -1436,7 +1539,32 @@ namespace ProcessBar {
 		if (cnv_w == 0 || cnv_h == 0)
 			return;
 
-		const float inv_cnv_w = 1.0f / cnv_w;
+        // The canvas may extend under the rounded sidebar. At fractional DPI
+        // the visible GL viewport can end a couple of pixels before the card.
+        // Draw up to the same card edge as the collapse handle, keeping mouse
+        // coordinates relative to the original canvas.
+        int viewport_width = cnv_size.get_width();
+        ScopeGuard restore_viewport;
+#ifdef __WXMSW__
+        auto* plater = wxGetApp().plater();
+        const auto* canvas = parent.get_wxglcanvas();
+        if (canvas && plater->get_sidebar_docking_state() == Sidebar::Right && !plater->is_sidebar_collapsed()) {
+            const float scale = cnv_size.get_scale_factor();
+            const int drawable_width = int(std::lround(canvas->GetSize().x * scale));
+            const int edge = int(std::lround(plater->get_prepare_toolbar_edges(*canvas).second * scale));
+            if (edge > viewport_width && edge <= drawable_width) {
+                GLint previous[4];
+                glsafe(::glGetIntegerv(GL_VIEWPORT, previous));
+                viewport_width = edge;
+                glsafe(::glViewport(0, 0, viewport_width, cnv_size.get_height()));
+                restore_viewport = ScopeGuard([previous] {
+                    glsafe(::glViewport(previous[0], previous[1], previous[2], previous[3]));
+                });
+                m_layout.left = edge - 0.5f * cnv_w - get_width();
+            }
+        }
+#endif
+        const float inv_cnv_w = 1.0f / viewport_width;
 		const float inv_cnv_h = 1.0f / cnv_h;
 
 		const float icons_size_x = 2.0f * m_layout.icons_size * m_layout.scale * inv_cnv_w;
@@ -1451,12 +1579,16 @@ namespace ProcessBar {
 		const float separator_stride = separator_size + gap_size;
 		const float icon_stride = icons_size_y + gap_size;
 
-		float left = 2.0f * m_layout.left * inv_cnv_w;
+        float left = 2.0f * (m_layout.left + 0.5f * cnv_w) * inv_cnv_w - 1.0f;
 		float top = 2.0f * m_layout.top * inv_cnv_h;
 		const float right = left + width;
 		const float bottom = top - height;
 
-		render_background(left, top, right, bottom, border_w, border_h);
+        // The halo is visual only. Keep it out of hit testing and sidebar alignment.
+        const int pad = int(std::ceil(10.f * m_layout.scale));
+        update_background(m_background_texture.texture, std::lround(get_width()), std::lround(get_height()), pad, m_layout.scale);
+        const float pad_x = 2.f * pad * inv_cnv_w, pad_y = 2.f * pad * inv_cnv_h;
+        render_background(left - pad_x, top + pad_y, right + pad_x, bottom - pad_y, border_w, border_h);
 
 		left += border_w;
 		top -= border_h;
@@ -1492,8 +1624,16 @@ namespace ProcessBar {
 					tex_height = m_icons_texture.get_height();
 					if ((tex_id == 0) || (tex_width <= 0) || (tex_height <= 0))
 						return;
-					item->render(tex_id, left, left + icons_size_x, top - icons_size_y, top, (unsigned int)tex_width, (unsigned int)tex_height, (unsigned int)(m_layout.icons_size * m_layout.scale));
-					//BBS: GUI refactor: GLToolbar
+                    // Changing the page can reset its hover state during the mouse-down callback.
+                    // Use this toolbar's capture to distinguish a held tab from persistent selection.
+                    if (m_mouse_capture.left && item->is_pressed() && !item->is_left_toggable() &&
+                        !item->is_right_toggable() && item->get_highlight() == GLToolbarItem::NotHighlighted) {
+                        const auto uvs = process_icon_uvs(tex_width, tex_height, item->m_data.sprite_id, GLToolbarItem::HoverPressed);
+                        GLTexture::render_sub_texture(tex_id, left, left + icons_size_x, top - icons_size_y, top, uvs);
+                    } else {
+                        item->render(tex_id, left, left + icons_size_x, top - icons_size_y, top,
+                                     tex_width, tex_height, (unsigned int)(m_layout.icons_size * m_layout.scale));
+                    }
 				}
 				if (item->is_action_with_text())
 				{
@@ -1506,57 +1646,77 @@ namespace ProcessBar {
 		}
 	}
 
-	bool GLToolbar::generate_icons_texture()
-	{
-		std::string path = resources_dir() + "/images/";
-		std::vector<std::string> filenames;
-		for (GLToolbarItem* item : m_items) {
-			const std::string& icon_filename = item->get_icon_filename();
-			if (!icon_filename.empty())
-				filenames.push_back(path + icon_filename);
-		}
+    bool GLToolbar::generate_icons_texture()
+    {
+        // Preserve the existing sprite layout, including the one-pixel UV gutter.
+        // The highlight and the hit target fill the cell.
+        const int cell = std::lround(m_layout.icons_size * m_layout.scale);
+        const int stride = cell + 1;
+        constexpr int states = GLToolbarItem::Num_States + GLToolbarItem::Num_Rendered_Highlight_States;
+        const int width = states * stride + 1;
+        const int height = static_cast<int>(m_items.size()) * stride + 1;
+        if (cell <= 0)
+            return false;
 
-		std::vector<std::pair<int, bool>> states;
-		//1: white only, 2: gray only, 0 : normal
-		//true/false: apply background or not
-		if (m_type == Normal) {
-			states.push_back({ 1, false }); // Normal
-			states.push_back({ 1, true }); // Pressed
-			states.push_back({ 2, false }); // Disabled
-			states.push_back({ 0, false }); // Hover
-			states.push_back({ 1, true }); // HoverPressed
-			states.push_back({ 2, false }); // HoverDisabled
-			states.push_back({ 0, false }); // HighlightedShown
-			states.push_back({ 2, false }); // HighlightedHidden
-		}
-		else {
-			states.push_back({ 1, false }); // Normal
-			states.push_back({ 1, true });  // Pressed
-			states.push_back({ 2, false }); // Disabled
-			states.push_back({ 0, false }); // Hover
-			states.push_back({ 1, true });  // HoverPressed
-			states.push_back({ 1, false }); // HoverDisabled
-			states.push_back({ 0, false }); // HighlightedShown
-			states.push_back({ 1, false }); // HighlightedHidden
-		}
+        const bool dark = wxGetApp().dark_mode();
+        const wxColour selected("#1FCA63");
+        const wxColour normal = LightTheme::color(LightTheme::Role::ProcessToolbarIcon);
+        const wxColour disabled = dark ? wxColour(124, 135, 148) : wxColour(145, 153, 166);
+        std::vector<unsigned char> atlas(width * height * 4, 0);
+        std::vector<unsigned char> glyph(cell * cell * 4);
+        std::unique_ptr<NSVGrasterizer, decltype(&nsvgDeleteRasterizer)> raster(nsvgCreateRasterizer(), nsvgDeleteRasterizer);
+        if (!raster)
+            return false;
 
-		unsigned int sprite_size_px = (unsigned int)(m_layout.icons_size * m_layout.scale);
-		//    // force even size
-		//    if (sprite_size_px % 2 != 0)
-		//        sprite_size_px += 1;
+        for (const auto* item : m_items) {
+            if (item->is_separator() || item->get_icon_filename().empty())
+                continue;
+            const std::string filename = resources_dir() + "/images/" + item->get_icon_filename();
+            std::unique_ptr<NSVGimage, decltype(&nsvgDelete)> svg(nsvgParseFromFile(filename.c_str(), "px", 96.f), nsvgDelete);
+            if (!svg || svg->width <= 0.f || svg->height <= 0.f || item->m_data.sprite_id >= m_items.size())
+                continue;
+            const float factor = cell / std::max({process_icon_viewport, svg->width, svg->height});
+            nsvgRasterize(raster.get(), svg.get(), (cell - svg->width * factor) * 0.5f, (cell - svg->height * factor) * 0.5f,
+                          factor, glyph.data(), cell, cell, cell * 4);
 
-		std::vector<std::string> borders;
-		borders.push_back(path + "none.svg");
-		borders.push_back(path + "process_border_hover.svg");
-		borders.push_back(path + "process_border_press.svg");
-        borders.push_back(path + "none.svg");
+            // Modified pages retain their amber ink in both themes.
+            const bool modified = item->get_icon_filename().find("_modified.svg") != std::string::npos;
+            const bool tint = !dark && !modified;
+            const int row = 1 + item->m_data.sprite_id * stride;
+            for (int y = 0; y < cell; ++y) {
+                for (int x = 0; x < cell; ++x) {
+                    auto* pixel = &atlas[((row + y) * width + x + 1) * 4];
+                    const auto* ink = &glyph[(y * cell + x) * 4];
+                    const float alpha = ink[3] / 255.f;
+                    const wxColour original(ink[0], ink[1], ink[2]);
+                    const wxColour& color = tint ? normal : original;
+                    const auto tile = [&](int state) { return pixel + state * stride * 4; };
 
-		bool res = m_icons_texture.load_from_svg_files_as_sprites_array(filenames, borders, states, sprite_size_px, false);
-		if (res)
-			m_icons_texture_dirty = false;
+                    blend(tile(GLToolbarItem::Normal), color, alpha);
+                    blend(tile(GLToolbarItem::Disabled), disabled, 0.5f * alpha);
+                    auto* hover = tile(GLToolbarItem::Hover);
+                    const float cell_mask = coverage(process_box_distance(x + 0.5f, y + 0.5f, cell, cell, 6.f * m_layout.scale));
+                    blend(hover, dark ? *wxWHITE : *wxBLACK, cell_mask * ControlFeedback::hover(dark).alpha / 255.f);
+                    blend(hover, color, alpha);
 
-		return res;
-	}
+                    auto* pressed = tile(GLToolbarItem::HoverPressed);
+                    blend(pressed, selected, cell_mask * ControlFeedback::press(dark).alpha / 255.f);
+                    blend(pressed, color, alpha);
+
+                    auto* active = tile(GLToolbarItem::Pressed);
+                    blend(active, selected, cell_mask);
+                    blend(active, modified ? original : *wxWHITE, alpha);
+                    std::copy_n(tile(GLToolbarItem::Disabled), 4, tile(GLToolbarItem::HoverDisabled));
+                    std::copy_n(hover, 4, tile(GLToolbarItem::Num_States + GLToolbarItem::HighlightedShown));
+                    std::copy_n(tile(m_type == Normal ? GLToolbarItem::Disabled : GLToolbarItem::Normal), 4,
+                                tile(GLToolbarItem::Num_States + GLToolbarItem::HighlightedHidden));
+                }
+            }
+        }
+        m_icons_texture.reset();
+        m_icons_texture_dirty = !m_icons_texture.load_from_raw_data(atlas, width, height, false, false);
+        return !m_icons_texture_dirty;
+    }
 
 	bool GLToolbar::update_items_visibility()
 	{

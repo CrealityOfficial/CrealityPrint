@@ -13,6 +13,7 @@ class TabCtrl : public StaticBox
     wxBoxSizer * sizer = nullptr;
 
     int sel = -1;
+    bool m_horizontal_tabs = false;
     wxFont bold;
 
 public:
@@ -20,7 +21,8 @@ public:
              wxWindowID      id,
              const wxPoint & pos       = wxDefaultPosition,
              const wxSize &  size      = wxDefaultSize,
-             long            style     = 0);
+             long            style     = 0,
+             bool            horizontal_tabs = false);
 
     ~TabCtrl();
 
@@ -35,6 +37,7 @@ public:
     void DeleteAllItems();
 
     unsigned int GetCount() const;
+    int GetPreferredTabWidth() const;
 
     int  GetSelection() const;
 
@@ -55,7 +58,7 @@ public:
     
     void AssignImageList(wxImageList *imageList);
 
-    void SetItemTextColour(unsigned int item, const StateColor& col);
+    void SetItemTextColour(unsigned int item, const wxColour* modified_colour);
 
     /* fakes */
     int GetFirstVisibleItem() const;
@@ -71,6 +74,7 @@ private:
 #endif
 
     void relayout();
+    void updateHorizontalTabWidth(Button& button);
 
     void buttonClicked(wxCommandEvent & event);
     void keyDown(wxKeyEvent &event);

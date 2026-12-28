@@ -1,12 +1,13 @@
 #pragma once
 #include <wx/wx.h>
+#include "slic3r/GUI/Widgets/DialogWindow.hpp"
 #include "Widgets/ProgressBar.hpp"
 
 namespace Slic3r { namespace GUI {
 
 class Plater; // 前置声明
 
-class UploadDialog : public wxDialog
+class UploadDialog : public DialogWindow
 {
 public:
     explicit UploadDialog(Plater* plater);

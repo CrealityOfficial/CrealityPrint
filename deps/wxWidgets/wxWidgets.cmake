@@ -38,7 +38,18 @@ if (MSVC)
     endif ()
 else ()
     set(_wx_edge "-DwxUSE_WEBVIEW_EDGE=OFF")
-    set(_wx_patch_command "")
+    # Linux: apply the FromDIP text-scaling patch (fonts scale with GDK text
+    # scaling but the toolkit pixel values do not; GitHub #440/#516/#589).
+    set(_wx_patch_command ${CMAKE_COMMAND}
+        -Dwx_SOURCE_DIR=<SOURCE_DIR>
+        -Dwx_PATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/0004-gtk-fromdip-apply-text-scaling-factor.patch
+        -P ${CMAKE_CURRENT_LIST_DIR}/apply-fromdip-text-scale-patch.cmake)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND DEP_WX_GTK3)
+        list(APPEND _wx_patch_command COMMAND ${CMAKE_COMMAND}
+            -Dwx_SOURCE_DIR=<SOURCE_DIR>
+            -Dwx_PATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/0005-gtk-wayland-sync-gl-context.patch
+            -P ${CMAKE_CURRENT_LIST_DIR}/apply-wayland-gl-patch.cmake)
+    endif()
     set(_wx_gettext_args "")
 endif ()
 

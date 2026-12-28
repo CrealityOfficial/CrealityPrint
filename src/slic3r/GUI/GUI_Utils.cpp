@@ -1,5 +1,7 @@
 #include "GUI.hpp"
 #include "GUI_Utils.hpp"
+#include "Widgets/ButtonPaint.hpp"
+#include <wx/dcbuffer.h>
 #include "GUI_App.hpp"
 
 #include <algorithm>
@@ -604,6 +606,48 @@ bool download_file(const std::string& server, const std::string& path, const std
         return false;
     }
     return true;
+}
+
+void bind_button_paint(wxWindow& button, std::function<void(wxDC&)> paint,
+                       std::function<bool()> should_paint)
+{
+    button.SetBackgroundStyle(wxBG_STYLE_PAINT);
+#ifdef __WXGTK3__
+    // Native GTK buttons draw their own contents instead of sending wxEVT_PAINT.
+    auto draw = [&button, paint = std::move(paint), should_paint = std::move(should_paint)](cairo_t* cr) -> gboolean {
+        if (should_paint && !should_paint())
+            return FALSE;
+        const wxSize size = button.GetClientSize();
+        if (size.x <= 0 || size.y <= 0)
+            return FALSE;
+        wxBitmap bitmap;
+        if (!bitmap.CreateWithLogicalSize(size, button.GetContentScaleFactor(), 32))
+            return FALSE;
+        wxMemoryDC dc(bitmap);
+        paint(dc);
+        dc.SelectObject(wxNullBitmap);
+        cairo_save(cr);
+        const double scale = bitmap.GetScaleFactor();
+        cairo_scale(cr, 1.0 / scale, 1.0 / scale);
+        gdk_cairo_set_source_pixbuf(cr, bitmap.GetPixbuf(), 0, 0);
+        cairo_paint(cr);
+        cairo_restore(cr);
+        return TRUE;
+    };
+    using Draw = decltype(draw);
+    g_signal_connect_data(button.GetHandle(), "draw", G_CALLBACK(+[](GtkWidget*, cairo_t* cr, gpointer data) -> gboolean {
+        return (*static_cast<Draw*>(data))(cr);
+    }), new Draw(std::move(draw)), +[](gpointer data, GClosure*) { delete static_cast<Draw*>(data); }, GConnectFlags(0));
+#else
+    button.Bind(wxEVT_PAINT, [&button, paint = std::move(paint), should_paint = std::move(should_paint)](wxPaintEvent& event) {
+        if (should_paint && !should_paint()) {
+            event.Skip();
+            return;
+        }
+        wxAutoBufferedPaintDC dc(&button);
+        paint(dc);
+    });
+#endif
 }
 
 #ifdef __WXGTK__

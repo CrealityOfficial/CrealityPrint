@@ -381,6 +381,14 @@ inline Slic3r::ExPolygons shrink_ex(const Slic3r::Polygons &polygons, const floa
     { assert(delta > 0); return offset_ex(polygons, -delta, joinType, miterLimit); }
 inline Slic3r::ExPolygons shrink_ex(const Slic3r::ExPolygons &polygons, const float delta, ClipperLib::JoinType joinType = DefaultJoinType, double miterLimit = DefaultMiterLimit) 
     { assert(delta > 0); return offset_ex(polygons, -delta, joinType, miterLimit); }
+// Shrink normalized polygons and union the result with another normalized polygon set.
+// This performs the negative-offset cleanup and the union in a single Clipper solve.
+Slic3r::Polygons shrink_and_union(const Slic3r::Polygons &polygons,
+                                  float                   delta,
+                                  const Slic3r::Polygons &additional_polygons,
+                                  ClipperLib::JoinType    join_type = DefaultJoinType,
+                                  double                  miter_limit = DefaultMiterLimit);
+
 
 // Wherever applicable, please use the opening() / closing() variants instead, they convey their purpose better.
 // Input polygons for negative offset shall be "normalized": There must be no overlap / intersections between the input polygons.
@@ -420,6 +428,11 @@ inline Slic3r::ExPolygons opening_ex(const Slic3r::ExPolygons &polygons, const f
     { assert(delta > 0); return offset2_ex(polygons, - delta, delta, joinType, miterLimit); }
 inline Slic3r::ExPolygons opening_ex(const Slic3r::Surfaces &surfaces, const float delta, ClipperLib::JoinType joinType = DefaultJoinType, double miterLimit = DefaultMiterLimit) 
     { assert(delta > 0); return offset2_ex(surfaces, - delta, delta, joinType, miterLimit); }
+
+// Opt-in coarse parallel offset for large ExPolygons collections. Holes remain
+// attached to their contour; raw paths are collected in original input order.
+Slic3r::ExPolygons offset_ex_parallel(const Slic3r::ExPolygons& polygons, float delta);
+Slic3r::ExPolygons opening_ex_parallel(const Slic3r::ExPolygons& polygons, float delta);
 
 Slic3r::Lines _clipper_ln(ClipperLib::ClipType clipType, const Slic3r::Lines &subject, const Slic3r::Polygons &clip);
 

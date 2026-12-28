@@ -15,10 +15,14 @@ SupportParameters::SupportParameters(const PrintObject &object)
     this->soluble_interface_non_soluble_base =
         // Zero z-gap between the overhangs and the support interface.
         slicing_params.soluble_interface &&
-        // Interface extruder soluble.
-        object_config.support_interface_filament.value > 0 && print_config.filament_soluble.get_at(object_config.support_interface_filament.value - 1) &&
+        // Runtime support IDs must be resolved before reading physical properties.
+        object_config.support_interface_filament.value > 0 &&
+        object.print()->filament_is_soluble_for_runtime(
+            static_cast<unsigned int>(object_config.support_interface_filament.value)) &&
         // Base extruder: Either "print with active extruder" not soluble.
-        (object_config.support_filament.value == 0 || ! print_config.filament_soluble.get_at(object_config.support_filament.value - 1));
+        (object_config.support_filament.value == 0 ||
+         !object.print()->filament_is_soluble_for_runtime(
+             static_cast<unsigned int>(object_config.support_filament.value)));
 
     {
         int num_top_interface_layers    = std::max(0, object_config.support_interface_top_layers.value);

@@ -3,6 +3,7 @@
 
 #include "libslic3r.h"
 #include <vector>
+#include <optional>
 #include "Layer.hpp"
 #include "Flow.hpp"
 #include "Polygon.hpp"
@@ -69,6 +70,10 @@ public:
     const ExPolygons            *lower_slices;
     double                       layer_height;
     int                          layer_id;
+    // Detached multi-diameter tasks keep their real layer index while first-layer
+    // rules follow the actual bed contact. Unset preserves the legacy entry points.
+    std::optional<bool>           bed_contact_override;
+    std::optional<double>         nozzle_diameter_override;
     coordf_t                     slice_z;
     Flow                         perimeter_flow;
     Flow                         ext_perimeter_flow;
@@ -83,6 +88,8 @@ public:
     SurfaceCollection           *fill_surfaces;
     //BBS
     ExPolygons                  *fill_no_overlap;
+    // Optional coverage metadata; does not change generated paths.
+    ExPolygons                  *single_wall_top_regions = nullptr;
 
     //BBS
     Flow                        smaller_ext_perimeter_flow;
@@ -129,8 +136,19 @@ public:
             m_ext_mm3_per_mm(-1), m_mm3_per_mm(-1), m_mm3_per_mm_overhang(-1), m_ext_mm3_per_mm_smaller_width(-1)
         {}
 
+    bool is_first_layer() const { return bed_contact_override.value_or(layer_id == 0); }
+    bool is_above_first_layer() const { return bed_contact_override ? !*bed_contact_override : layer_id > 0; }
+    bool is_above_first_object_layer() const {
+        return bed_contact_override ? !*bed_contact_override : layer_id > object_config->raft_layers;
+    }
+    // These consumers only distinguish the first layer; this does not renumber paths.
+    int first_layer_parameter_id() const {
+        return bed_contact_override ? (*bed_contact_override ? 0 : 1) : layer_id;
+    }
+
     void        process_classic();
     void        process_arachne();
+    void        process_arachne(bool preserve_closed_wall_fragments);
 
     void        add_infill_contour_for_arachne( ExPolygons infill_contour, int loops, coord_t ext_perimeter_spacing, coord_t perimeter_spacing, coord_t min_perimeter_infill_spacing, coord_t spacing, bool is_inner_part );
 
@@ -143,6 +161,7 @@ public:
 
 private:
     std::vector<Polygons>     generate_lower_polygons_series(float width);
+    coord_t additional_wall_overlap() const;
     void split_top_surfaces(const ExPolygons &orig_polygons, ExPolygons &top_fills, ExPolygons &non_top_polygons, ExPolygons &fill_clip) const;
     void apply_extra_perimeters(ExPolygons& infill_area);
     void process_no_bridge(Surfaces& all_surfaces, coord_t perimeter_spacing, coord_t ext_perimeter_width);

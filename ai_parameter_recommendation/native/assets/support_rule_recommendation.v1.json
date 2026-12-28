@@ -1,0 +1,28 @@
+{
+  "version": "geometry_five_parameters_v1",
+  "status": "engineering_heuristics_not_print_validated",
+  "normal_min_planar_share": 0.75,
+  "normal_min_vertical_reachable_share": 0.95,
+  "normal_max_support_height_mm": 30.0,
+  "planar_min_resultant": 0.95,
+  "planar_max_normal_spread_deg": 10.0,
+  "grid_min_planar_share": 0.90,
+  "grid_min_planar_area_mm2": 400.0,
+  "hybrid_min_planar_share": 0.35,
+  "hybrid_min_region_count": 3,
+  "small_region_area_mm2": 6.0,
+  "lean_min_offset_height_ratio": 0.2,
+  "lean_min_small_region_count": 3,
+  "lean_min_small_region_height_span_ratio": 0.25,
+  "lean_min_alignment_share": 0.8,
+  "likely_filtered_min_projected_share": 0.9,
+  "default_remove_small_overhang": true,
+  "default_build_plate_only": true,
+  "unknown_path_policy": "preserve_baseline_if_valid_else_default",
+  "notes": [
+    "正式支撑开关沿用现有纯几何结果，不以拆除未知关闭支撑",
+    "类型样式阈值为可调工程初值，不是已验证的打印边界",
+    "小悬空投影代理不等于切片删除集合；尖端不得只因面积小关闭过滤",
+    "仅板的关闭需要具体路径及模型落脚证据；单根受阻射线不够"
+  ]
+}

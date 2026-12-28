@@ -1,9 +1,49 @@
 #include "PlateSettingsDialog.hpp"
+#include "Widgets/DialogRaster.hpp"
 #include "MsgDialog.hpp"
 #include "libslic3r/common_header/common_header.h"
+#include "libslic3r/PresetBundle.hpp"
 namespace Slic3r { namespace GUI {
 static constexpr int MIN_LAYER_VALUE = 2;
 static constexpr int MAX_LAYER_VALUE = INT_MAX - 1;
+
+static std::vector<std::string> structured_sequence_filament_colours()
+{
+    std::vector<std::string> colours =
+        wxGetApp().plater()->get_extruder_colors_from_plater_config();
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr)
+        return colours;
+
+    // Structured layer sequences are accepted only for the stable N + M
+    // prefix. Texture zones are wall treatments and are rejected in these
+    // explicit tool-order arrays by PrintApply.
+    const size_t structured_count = bundle->filament_presets.size() +
+                                    bundle->mixed_filaments.virtual_count();
+    colours.resize(structured_count, "#FFFFFF");
+    return colours;
+}
+
+static std::vector<int> sanitize_structured_sequence(
+    const std::vector<int> &requested,
+    size_t                  structured_count)
+{
+    std::vector<int> result;
+    result.reserve(structured_count);
+    std::vector<bool> seen(structured_count, false);
+    for (const int runtime_id_1based : requested) {
+        if (runtime_id_1based <= 0 ||
+            size_t(runtime_id_1based) > structured_count ||
+            seen[size_t(runtime_id_1based - 1)])
+            continue;
+        seen[size_t(runtime_id_1based - 1)] = true;
+        result.emplace_back(runtime_id_1based);
+    }
+    for (size_t index = 0; index < structured_count; ++index)
+        if (!seen[index])
+            result.emplace_back(int(index + 1));
+    return result;
+}
 
 wxDEFINE_EVENT(EVT_SET_BED_TYPE_CONFIRM, wxCommandEvent);
 wxDEFINE_EVENT(EVT_NEED_RESORT_LAYERS, wxCommandEvent);
@@ -250,7 +290,7 @@ OtherLayersSeqPanel::OtherLayersSeqPanel(wxWindow* parent)
         }
         if (!std::is_sorted(result.begin(), result.end())) {
             std::sort(result.begin(), result.end());
-            sync_layers_print_seq(1, result);
+            sync_layers_print_seq(2, result);
         }
         result.swap(m_layer_seq_infos);
         });
@@ -293,7 +333,7 @@ void OtherLayersSeqPanel::append_layer(const LayerSeqInfo* layer_info)
         end_layer_input->set_layer_number(MAX_LAYER_VALUE);
     }
 
-    const std::vector<std::string> extruder_colours = wxGetApp().plater()->get_extruder_colors_from_plater_config();
+    const std::vector<std::string> extruder_colours = structured_sequence_filament_colours();
     std::vector<int> order(extruder_colours.size());
     for (int i = 0; i < order.size(); i++) {
         order[i] = i + 1;
@@ -303,7 +343,10 @@ void OtherLayersSeqPanel::append_layer(const LayerSeqInfo* layer_info)
     if (layer_info) {
         begin_layer_input->set_layer_number(layer_info->begin_layer_number);
         end_layer_input->set_layer_number(layer_info->end_layer_number);
-        drag_canvas->set_shape_list(extruder_colours, layer_info->print_sequence);
+        drag_canvas->set_shape_list(
+            extruder_colours,
+            sanitize_structured_sequence(layer_info->print_sequence,
+                                         extruder_colours.size()));
     }
 
     wxBoxSizer* single_layer_input_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -363,17 +406,36 @@ void OtherLayersSeqPanel::sync_layers_print_seq(int selection, const std::vector
 }
 
 
+static void add_plate_actions(wxDialog& dialog, wxSizer& layout, Button*& confirm, Button*& cancel)
+{
+    auto* footer = new wxPanel(&dialog);
+    DialogStyle::StyleFooter(*footer);
+    auto* actions = new wxBoxSizer(wxHORIZONTAL);
+    actions->AddStretchSpacer();
+    cancel = new Button(footer, _L("Cancel"), wxEmptyString, 0, 0, wxID_NO);
+    confirm = new Button(footer, _L("OK"), wxEmptyString, 0, 0, wxID_YES);
+    DialogStyle::StyleAction(*cancel);
+    DialogStyle::StyleAction(*confirm, true);
+    actions->Add(cancel, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, dialog.FromDIP(8));
+    actions->Add(confirm, 0, wxALIGN_CENTER_VERTICAL);
+    DialogStyle::SetFooterActions(*footer, actions, 12);
+    layout.Add(footer, 0, wxEXPAND);
+    cancel->Bind(wxEVT_BUTTON, [&dialog](wxCommandEvent&) {
+        if (dialog.IsModal())
+            dialog.EndModal(wxID_NO);
+        else
+            dialog.Close();
+    });
+}
+
 PlateSettingsDialog::PlateSettingsDialog(wxWindow* parent, const wxString& title, bool only_layer_seq, const wxPoint& pos, const wxSize& size, long style)
-:DPIDialog(parent, wxID_ANY, title, pos, size, style)
+    : StyledDialog(parent, wxID_ANY, title, pos, size, style)
 {
     std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
 
-    SetBackgroundColour(*wxWHITE);
-    wxBoxSizer* m_sizer_main = new wxBoxSizer(wxVERTICAL);
-    auto m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(650), -1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-    m_sizer_main->Add(m_line_top, 0, wxEXPAND, 0);
+    auto* m_sizer_main = new wxBoxSizer(wxVERTICAL);
+    m_sizer_main->SetMinSize(FromDIP(wxSize(650, -1)));
 
     wxFlexGridSizer* top_sizer = new wxFlexGridSizer(0, 2, FromDIP(5), 0);
     top_sizer->AddGrowableCol(0,1);
@@ -460,7 +522,7 @@ PlateSettingsDialog::PlateSettingsDialog(wxWindow* parent, const wxString& title
     top_sizer->Add(first_layer_txt, 0, wxALIGN_CENTER_VERTICAL | wxALIGN_LEFT | wxTOP | wxBOTTOM, FromDIP(5));
     top_sizer->Add(m_first_layer_print_seq_choice, 0, wxALIGN_CENTER_VERTICAL | wxALIGN_RIGHT | wxTOP | wxBOTTOM, FromDIP(5));
 
-    const std::vector<std::string> extruder_colours = wxGetApp().plater()->get_extruder_colors_from_plater_config();
+    const std::vector<std::string> extruder_colours = structured_sequence_filament_colours();
     std::vector<int> order(extruder_colours.size());
     for (int i = 0; i < order.size(); i++) {
         order[i] = i + 1;
@@ -478,22 +540,8 @@ PlateSettingsDialog::PlateSettingsDialog(wxWindow* parent, const wxString& title
     m_sizer_main->Add(m_other_layers_seq_panel, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(30));
 
 
-    auto sizer_button = new wxBoxSizer(wxHORIZONTAL);
-    StateColor btn_bg_grey(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(150, 150, 155), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal));
-
-    StateColor btn_bg_white(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-        std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
-
-    m_button_ok = new Button(this, _L("OK"));
-    m_button_ok->SetBackgroundColor(btn_bg_grey);
-    m_button_ok->SetBorderColor(wxColour(38, 46, 48));
-    m_button_ok->SetTextColor(wxColour(38, 46, 48));
-    m_button_ok->SetFont(Label::Body_12);
-    m_button_ok->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetCornerRadius(FromDIP(12));
+    m_sizer_main->AddSpacer(FromDIP(16));
+    add_plate_actions(*this, *m_sizer_main, m_button_ok, m_button_cancel);
     m_button_ok->Bind(wxEVT_BUTTON, [this](auto& e) {
         wxCommandEvent evt(EVT_SET_BED_TYPE_CONFIRM, GetId());
         static_cast<wxEvtHandler*>(m_other_layers_seq_panel)->ProcessEvent(evt);
@@ -506,34 +554,12 @@ PlateSettingsDialog::PlateSettingsDialog(wxWindow* parent, const wxString& title
             this->Close();
         });
 
-    m_button_cancel = new Button(this, _L("Cancel"));
-    m_button_cancel->SetBackgroundColor(btn_bg_white);
-    m_button_cancel->SetBorderColor(wxColour(38, 46, 48));
-    m_button_cancel->SetFont(Label::Body_12);
-    m_button_cancel->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetCornerRadius(FromDIP(12));
-    m_button_cancel->Bind(wxEVT_BUTTON, [this](auto& e) {
-        if (this->IsModal())
-            EndModal(wxID_NO);
-        else
-            this->Close();
-        });
-
-    sizer_button->AddStretchSpacer();
-    sizer_button->Add(m_button_ok, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_cancel, 0, wxALL, FromDIP(5));
-    sizer_button->Add(FromDIP(30),0, 0, 0);
-
-    m_sizer_main->Add(sizer_button, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(20));
-
-    SetSizer(m_sizer_main);
-    Layout();
-    m_sizer_main->Fit(this);
-
-    CenterOnParent();
-
     wxGetApp().UpdateDlgDarkUI(this);
+    SetBackgroundColour(DialogStyle::Surface());
+    DialogStyle::StyleContent(*this);
+    SetDialogContentSizer(m_sizer_main, true, HeaderSize::Compact);
+    Fit();
+    CenterOnParent();
 
     if (only_layer_seq) {
         for (auto item : top_sizer->GetChildren()) {
@@ -604,8 +630,10 @@ void PlateSettingsDialog::sync_first_layer_print_seq(int selection, const std::v
 {
     if (m_first_layer_print_seq_choice != nullptr) {
         if (selection == 2) {
-            const std::vector<std::string> extruder_colours = wxGetApp().plater()->get_extruder_colors_from_plater_config();
-            m_drag_canvas->set_shape_list(extruder_colours, seq);
+            const std::vector<std::string> extruder_colours = structured_sequence_filament_colours();
+            m_drag_canvas->set_shape_list(
+                extruder_colours,
+                sanitize_structured_sequence(seq, extruder_colours.size()));
         }
         m_first_layer_print_seq_choice->SetSelection(selection);
 
@@ -672,8 +700,12 @@ wxString PlateSettingsDialog::to_print_sequence_name(PrintSequence print_seq) {
 
 void PlateSettingsDialog::on_dpi_changed(const wxRect& suggested_rect)
 {
-    m_button_ok->Rescale();
-    m_button_cancel->Rescale();
+    for (auto* action : {m_button_ok, m_button_cancel}) {
+        action->SetPaddingSize(FromDIP(wxSize(10, 0)));
+        action->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
+    }
+    RefreshDialogChrome();
+    Fit();
 }
 
 wxString PlateSettingsDialog::get_plate_name() const {
@@ -690,17 +722,13 @@ std::vector<int> PlateSettingsDialog::get_first_layer_print_seq()
 
 //PlateNameEditDialog
 PlateNameEditDialog::PlateNameEditDialog(wxWindow *parent, wxWindowID id, const wxString &title, const wxPoint &pos, const wxSize &size, long style)
-    : DPIDialog(parent, id, title, pos, size, style)
+    : StyledDialog(parent, id, title, pos, size, style)
 {
     std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
 
-    SetBackgroundColour(*wxWHITE);
-    wxBoxSizer *m_sizer_main = new wxBoxSizer(wxVERTICAL);
-    auto        m_line_top   = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(400), -1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-    m_sizer_main->Add(m_line_top, 0, wxEXPAND, 0);
-    m_sizer_main->Add(0, 0, 0, wxTOP, FromDIP(5));
+    auto* m_sizer_main = new wxBoxSizer(wxVERTICAL);
+    m_sizer_main->SetMinSize(FromDIP(wxSize(400, -1)));
 
     wxFlexGridSizer *top_sizer = new wxFlexGridSizer(0, 2, FromDIP(5), 0);
     top_sizer->AddGrowableCol(0, 1);
@@ -733,64 +761,31 @@ PlateNameEditDialog::PlateNameEditDialog(wxWindow *parent, wxWindowID id, const 
 
     m_sizer_main->Add(top_sizer, 0, wxEXPAND | wxALL, FromDIP(30));
 
-    auto       sizer_button = new wxBoxSizer(wxHORIZONTAL);
-    StateColor btn_bg_grey(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(150, 150, 155), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal));
-
-    StateColor btn_bg_white(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-                            std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
-
-    m_button_ok = new Button(this, _L("OK"));
-    m_button_ok->SetBackgroundColor(btn_bg_grey);
-    m_button_ok->SetBorderColor(wxColour(38, 46, 48));
-    m_button_ok->SetFont(Label::Body_12);
-    m_button_ok->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetCornerRadius(FromDIP(12));
-    m_button_ok->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
-        if (this->IsModal())
+    add_plate_actions(*this, *m_sizer_main, m_button_ok, m_button_cancel);
+    m_button_ok->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (IsModal())
             EndModal(wxID_YES);
         else
-            this->Close();
+            Close();
     });
-
-    m_button_cancel = new Button(this, _L("Cancel"));
-    m_button_cancel->SetBackgroundColor(btn_bg_white);
-    m_button_cancel->SetBorderColor(wxColour(38, 46, 48));
-    m_button_cancel->SetFont(Label::Body_12);
-    m_button_cancel->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetCornerRadius(FromDIP(12));
-    m_button_cancel->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
-        if (this->IsModal())
-            EndModal(wxID_NO);
-        else
-            this->Close();
-    });
-
-    sizer_button->AddStretchSpacer();
-    sizer_button->Add(m_button_ok, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_cancel, 0, wxALL, FromDIP(5));
-    sizer_button->Add(FromDIP(30), 0, 0, 0);
-
-    m_sizer_main->Add(sizer_button, 0, wxEXPAND, FromDIP(20));
-
-    SetSizer(m_sizer_main);
-    Layout();
-    m_sizer_main->Fit(this);
-
-    CenterOnParent();
-
     wxGetApp().UpdateDlgDarkUI(this);
+    SetBackgroundColour(DialogStyle::Surface());
+    DialogStyle::StyleContent(*this);
+    SetDialogContentSizer(m_sizer_main, true, HeaderSize::Compact);
+    Fit();
+    CenterOnParent();
 }
 
 PlateNameEditDialog::~PlateNameEditDialog() {}
 
 void PlateNameEditDialog::on_dpi_changed(const wxRect &suggested_rect)
 {
-    m_button_ok->Rescale();
-    m_button_cancel->Rescale();
+    for (auto* action : {m_button_ok, m_button_cancel}) {
+        action->SetPaddingSize(FromDIP(wxSize(10, 0)));
+        action->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
+    }
+    RefreshDialogChrome();
+    Fit();
 }
 
 

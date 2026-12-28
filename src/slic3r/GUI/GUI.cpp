@@ -1,13 +1,25 @@
 #include "GUI.hpp"
+#include "imgui/checkbox_style.h"
+#include "GUI_Colors.hpp"
 #include "GUI_App.hpp"
 #include "format.hpp"
 #include "I18N.hpp"
+#include "Widgets/Label.hpp"
 
 #include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #ifdef __APPLE__
 #include "slic3r/Utils/MacDarkMode.hpp"
 #endif
+#include <wx/bitmap.h>
+#include <wx/dc.h>
+#include <wx/dcbuffer.h>
+#include <wx/dcmemory.h>
+#include <wx/fontenum.h>
+#include <wx/image.h>
+#include <cmath>
+#include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -46,6 +58,542 @@ namespace GUI {
 #if __APPLE__
 IOPMAssertionID assertionID;
 #endif
+
+namespace {
+
+const wxColour settings_dark_top("#252A32");
+const wxColour settings_dark_bottom("#20242A");
+const wxColour settings_light_top("#F4F5F9");
+const wxColour settings_light_bottom("#FBFBFD");
+
+constexpr int settings_area_opacity(bool dark)
+{
+    return dark ? 35 : 55;
+}
+
+wxColour settings_overlay_colour(const wxColour& base, bool dark)
+{
+    // Precompose the area tint because native child windows are opaque.
+    const wxColour tint = settings_panel_area_tint(dark);
+    const int opacity = settings_area_opacity(dark);
+    const auto blend = [opacity](int background, int foreground) {
+        return ((100 - opacity) * background + opacity * foreground + 50) / 100;
+    };
+    return wxColour(blend(base.Red(), tint.Red()), blend(base.Green(), tint.Green()),
+                    blend(base.Blue(), tint.Blue()));
+}
+
+} // namespace
+
+wxColour settings_panel_area_tint(bool dark)
+{
+    const int alpha = (255 * settings_area_opacity(dark) + 50) / 100;
+    return dark ? wxColour(0x4B, 0x55, 0x63, alpha) : wxColour(255, 255, 255, alpha);
+}
+
+void style_settings_heading(wxStaticText& label)
+{
+    const bool dark = wxGetApp().dark_mode();
+    wxFont font = Label::Body_14;
+    const wxString face = "Noto Sans SC";
+    if (wxFontEnumerator::IsValidFacename(face))
+        font.SetFaceName(face);
+    const auto* parent = label.GetParent();
+    const bool sidebar = parent && (parent->GetName() == "right_settings_material_header" ||
+                                    parent->GetName() == "right_settings_header");
+    font.SetWeight(sidebar ? wxFONTWEIGHT_BOLD : wxFONTWEIGHT_MEDIUM);
+    constexpr int size_dip = 16;
+#ifdef __WXMSW__
+    // Let wxMSW scale the point size to the label's monitor.
+    font.SetFractionalPointSize(size_dip * 72.0 / 96.0);
+    font.WXAdjustToPPI(label.GetDPI());
+#else
+    font.SetPixelSize(wxSize(0, label.FromDIP(size_dip)));
+#endif
+    if (label.GetName() != settings_heading_window_name) {
+        label.SetName(settings_heading_window_name);
+        bind_settings_label_background(label);
+    }
+    label.SetFont(font);
+    label.SetForegroundColour(dark ? wxColour("#DBDBDB") : wxColour("#20232D"));
+}
+
+int settings_process_scrollbar_right_inset(const wxWindow& window)
+{
+    return window.FromDIP(settings_card_margin) + window.FromDIP(4);
+}
+
+bool in_process_parameter_list(const wxWindow* window)
+{
+    for (; window && !window->IsTopLevel(); window = window->GetParent())
+        if (window->GetName() == "right_settings_scroll_surface")
+            return true;
+    return false;
+}
+
+const wxWindow* preset_parameter_surface(const wxWindow* window)
+{
+    for (; window && !window->IsTopLevel(); window = window->GetParent())
+        if (window->GetName() == "preset_editor_parameter_surface")
+            return window;
+    return nullptr;
+}
+
+wxColour settings_panel_background(wxWindow* window, const wxColour& colour)
+{
+    if (!window || !colour.IsOk() || colour.Alpha() != wxALPHA_OPAQUE)
+        return colour;
+
+    if (preset_parameter_surface(window)) {
+        const bool dark = wxGetApp().dark_mode();
+        if (colour == *wxWHITE || colour == wxColour("#4B4B4D") ||
+            colour == wxColour("#F8F8FB") || colour == wxColour("#F4F5F9") ||
+            colour == wxColour("#2D323A"))
+            return wxColour(dark ? "#2D323A" : "#FFFFFF");
+    }
+
+    bool is_header = false;
+    bool is_material_area = false;
+    bool is_material_body = false;
+    bool is_process_body = false;
+    bool is_preset_header = false;
+    bool is_difference_row = false;
+    bool is_settings = false;
+    for (wxWindow* parent = window; parent; parent = parent->GetParent()) {
+        is_header |= parent->GetName() == "right_settings_header";
+        is_material_body |= parent->GetName() == "right_settings_material_body";
+        is_material_area |= is_material_body || parent->GetName() == "right_settings_material_header";
+        is_process_body |= parent->GetName() == "right_settings_process_content";
+        is_preset_header |= parent->GetName() == "right_settings_preset_header";
+        is_difference_row |= parent->GetName() == "right_settings_difference_row";
+        if (parent->GetName() == "right_settings_panel") {
+            is_settings = true;
+            break;
+        }
+        // Preset editors and popup menus keep their own palettes.
+        if (parent->IsTopLevel())
+            break;
+    }
+    if (!is_settings)
+        return colour;
+
+    const wxColour legacy_body(0x22, 0x22, 0x22);
+    const wxColour material = settings_dark_top;
+    const wxColour process(0x25, 0x2C, 0x34);
+    static const wxColour material_body = settings_overlay_colour(settings_dark_top, true);
+    static const wxColour process_body = settings_overlay_colour(wxColour("#22272E"), true);
+    static const wxColour light_material_body = settings_overlay_colour(settings_light_top, false);
+    static const wxColour light_process_body = settings_overlay_colour(wxColour("#F8F8FB"), false);
+    const bool tinted_process = is_process_body && !is_preset_header;
+    // Native child windows do not alpha-compose backgrounds. Precompose the
+    // #2B2B2B title at 50% opacity over the opaque #222222 settings surface.
+    constexpr int title_channel = (0x2B + 0x22 + 1) / 2;
+    const wxColour title(title_channel, title_channel, title_channel);
+    if (!wxGetApp().dark_mode()) {
+        const bool was_dark_surface = colour == legacy_body || colour == title || colour == material || colour == process ||
+                                      colour == material_body || colour == process_body;
+        const wxString& name = window->GetName();
+        const bool is_process_container = name == "right_settings_process_panel" ||
+                                          name == "right_settings_preset_container" || name == "right_settings_scroll_surface";
+        if ((is_header || is_material_area || is_preset_header || is_difference_row || tinted_process || is_process_container) &&
+            (colour == *wxWHITE || was_dark_surface || colour == settings_light_top || colour == wxColour("#F8F8FB") ||
+             colour == light_material_body || colour == light_process_body ||
+             colour == LightTheme::color(LightTheme::Role::NavigationBackground) ||
+             colour == LightTheme::color(LightTheme::Role::PanelBackground))) {
+            if (is_material_body)
+                return light_material_body;
+            if (tinted_process)
+                return light_process_body;
+            return settings_light_top;
+        }
+        if (was_dark_surface)
+            return LightTheme::color(LightTheme::Role::PanelBackground);
+        return colour;
+    }
+
+    // Only replace neutral surfaces; material colours, green selections and
+    // hover/focus feedback must retain their semantic colours.
+    static const wxColour surfaces[] = {
+        wxColour("#FFFFFF"), wxColour("#F7F8FA"), wxColour("#F8F8FB"), wxColour("#F8F8F8"),
+        wxColour("#F1F1F1"), wxColour("#F4F4F4"), wxColour("#F0F0F1"),
+        wxColour("#FEFFFF"), wxColour("#CECECE"),
+        wxColour("#4B4B4D"), wxColour("#4B4B4C"), wxColour("#36363C"),
+        wxColour("#36363B"), wxColour("#36363D"), wxColour("#333337"),
+        wxColour("#242428"), wxColour("#54545B"), legacy_body, title, material, process,
+        material_body, process_body, settings_light_top, light_material_body, light_process_body
+    };
+    for (const wxColour& surface : surfaces) {
+        if (colour != surface)
+            continue;
+        if (is_material_body)
+            return material_body;
+        if (tinted_process)
+            return process_body;
+        return material;
+    }
+    return colour;
+}
+
+static double settings_gradient_dither(int x, int y)
+{
+    // Ordered dithering spreads fractional channel values across adjacent pixels.
+    static constexpr int dither[8][8] = {
+        { 0, 48, 12, 60,  3, 51, 15, 63}, {32, 16, 44, 28, 35, 19, 47, 31},
+        { 8, 56,  4, 52, 11, 59,  7, 55}, {40, 24, 36, 20, 43, 27, 39, 23},
+        { 2, 50, 14, 62,  1, 49, 13, 61}, {34, 18, 46, 30, 33, 17, 45, 29},
+        {10, 58,  6, 54,  9, 57,  5, 53}, {42, 26, 38, 22, 41, 25, 37, 21}
+    };
+    return (dither[y % 8][x % 8] + 0.5) / 64.0;
+}
+
+template<class Sample>
+static wxImage make_settings_gradient_image(const wxSize& size, double radius, Sample sample)
+{
+    if (size.x <= 0 || size.y <= 0)
+        return {};
+
+    wxImage image(size.x, size.y, false);
+    if (!image.IsOk())
+        return {};
+    if (radius > 0.0)
+        image.InitAlpha();
+    auto* rgb = image.GetData();
+    auto* alpha = image.HasAlpha() ? image.GetAlpha() : nullptr;
+    for (int y = 0; y < size.y; ++y) {
+        const double t = double(y) / std::max(1, size.y - 1);
+        const auto [r, g, b] = sample(t);
+        const double corner_y = std::max(0.0, radius - std::min(y + 0.5, size.y - y - 0.5));
+        for (int x = 0; x < size.x; ++x) {
+            const double threshold = settings_gradient_dither(x, y);
+            *rgb++ = static_cast<unsigned char>(r + threshold);
+            *rgb++ = static_cast<unsigned char>(g + threshold);
+            *rgb++ = static_cast<unsigned char>(b + threshold);
+            if (alpha) {
+                const double corner_x = std::max(0.0, radius - std::min(x + 0.5, size.x - x - 0.5));
+                const double coverage = corner_x > 0.0 && corner_y > 0.0
+                    ? std::clamp(radius + 0.5 - std::hypot(corner_x, corner_y), 0.0, 1.0) : 1.0;
+                *alpha++ = static_cast<unsigned char>(255.0 * coverage + 0.5);
+            }
+        }
+    }
+    return image;
+}
+
+wxBitmap make_settings_gradient_bitmap(const wxSize& size, const wxColour& top, const wxColour& bottom, double radius)
+{
+    const wxImage image = make_settings_gradient_image(size, radius, [&](double t) {
+        return std::array{
+            top.Red() + (int(bottom.Red()) - top.Red()) * t,
+            top.Green() + (int(bottom.Green()) - top.Green()) * t,
+            top.Blue() + (int(bottom.Blue()) - top.Blue()) * t};
+    });
+    return image.IsOk() ? wxBitmap(image, radius > 0.0 ? 32 : 24) : wxNullBitmap;
+}
+
+wxImage make_inset_scope_switch_thumb(const wxSize& size, double scale, bool dark)
+{
+    if (size.x < size.y || size.y <= 0 || scale <= 0.0)
+        return {};
+
+    wxImage image(size.x, size.y, false);
+    if (!image.IsOk())
+        return {};
+    image.InitAlpha();
+    auto* rgb = image.GetData();
+    auto* alpha = image.GetAlpha();
+    const double radius = size.y * 0.5;
+    const double half_straight = size.x * 0.5 - radius;
+    const double border = scale;
+    const double shine_strength = dark ? 0.22 : 0.52;
+
+    using RGB = std::array<double, 3>;
+    constexpr RGB top{141, 245, 182}, middle{31, 202, 99};
+    const auto ramp = [&](double t, const RGB& bottom) {
+        const auto& start = t < 0.5 ? top : middle;
+        const auto& end = t < 0.5 ? middle : bottom;
+        const double blend = 2.0 * t - (t < 0.5 ? 0.0 : 1.0);
+        RGB colour{};
+        for (size_t channel = 0; channel < colour.size(); ++channel)
+            colour[channel] = start[channel] + (end[channel] - start[channel]) * blend;
+        return colour;
+    };
+
+    for (int y = 0; y < size.y; ++y) {
+        const double py = y + 0.5;
+        const double dy = py - radius;
+        const RGB rim = ramp(py / size.y, RGB{86, 220, 238});
+        const RGB fill = ramp(std::clamp((py - border) / std::max(1.0, size.y - 2.0 * border), 0.0, 1.0),
+                              RGB{12, 151, 71});
+        for (int x = 0; x < size.x; ++x) {
+            const double dx = std::max(0.0, std::abs(x + 0.5 - size.x * 0.5) - half_straight);
+            const double distance = std::hypot(dx, dy);
+            const double inset = radius - distance;
+            const double coverage = std::clamp(inset + 0.5, 0.0, 1.0);
+            const double fill_mix = std::clamp(inset - border + 0.5, 0.0, 1.0);
+
+            // Fade by the surface normal around the rounded ends. The highlight
+            // and the rim share the same antialiased silhouette.
+            const double facing_up = std::max(0.0, -dy / std::max(0.5, distance));
+            const double from_highlight = (inset - border) / scale - 0.35;
+            const double shine = shine_strength * facing_up * facing_up * std::exp(-0.65 * from_highlight * from_highlight);
+            const double dither = settings_gradient_dither(x, y);
+            for (size_t channel = 0; channel < fill.size(); ++channel) {
+                const double colour = rim[channel] + (fill[channel] - rim[channel]) * fill_mix;
+                *rgb++ = static_cast<unsigned char>(colour + (255.0 - colour) * shine + dither);
+            }
+            *alpha++ = static_cast<unsigned char>(255.0 * coverage + 0.5);
+        }
+    }
+    return image;
+}
+
+wxImage make_scope_switch_thumb_gradient(const wxSize& size, ScopeSwitchThumbLayer layer, double radius)
+{
+    using RGB = std::array<double, 3>;
+    static constexpr std::array rim{RGB{100, 223, 153}, RGB{51, 210, 118}, RGB{28, 181, 96}, RGB{16, 155, 83}};
+    static constexpr std::array fill{RGB{107, 225, 158}, RGB{56, 219, 110}, RGB{5, 201, 80}, RGB{14, 153, 80}};
+    const auto& colours = layer == ScopeSwitchThumbLayer::Rim ? rim : fill;
+    // Evaluate one continuous curve across the slider, including the transition out of the highlight.
+    return make_settings_gradient_image(size, radius, [&](double t) {
+        const double u = 1.0 - t;
+        RGB colour{};
+        for (size_t channel = 0; channel < colour.size(); ++channel) {
+            colour[channel] = u * u * u * colours[0][channel] + 3.0 * u * u * t * colours[1][channel]
+                + 3.0 * u * t * t * colours[2][channel] + t * t * t * colours[3][channel];
+        }
+        return colour;
+    });
+}
+
+wxColour scope_switch_feedback_colour(bool dark, bool selected, bool pressed)
+{
+    if (selected) {
+        const auto tint = CheckboxStyle::feedback(dark, true, pressed);
+        return wxColour(tint.color.r, tint.color.g, tint.color.b, tint.alpha);
+    }
+    // An unselected segment only brightens its label on hover.
+    return pressed ? toolbar_button_feedback_colour(dark, true) : wxColour(0, 0, 0, 0);
+}
+
+bool paint_settings_panel_background(wxDC& dc, wxWindow& window)
+{
+    const bool dark = wxGetApp().dark_mode();
+    const auto* surface = preset_parameter_surface(&window);
+    enum { ParameterSurface, TitleBar, Footer, Sidebar, PrinterFilters, AreaCount } area = ParameterSurface;
+    if (!dark && !surface) {
+        for (const wxWindow* parent = &window; parent && !parent->IsTopLevel(); parent = parent->GetParent()) {
+            const auto& name = parent->GetName();
+            if (name == "preset_editor_title_bar")
+                area = TitleBar;
+            else if (name == "preset_editor_footer")
+                area = Footer;
+            else if (name == "preset_editor_sidebar")
+                area = Sidebar;
+            else if (name == "preset_editor_printer_filters")
+                area = PrinterFilters;
+            else
+                continue;
+            surface = parent;
+            break;
+        }
+    }
+    if (surface) {
+        const wxSize size = surface->GetClientSize();
+        const wxPoint offset = surface->ScreenToClient(window.ClientToScreen(wxPoint(0, 0)));
+        wxRect visible(wxPoint(0, 0), window.GetClientSize());
+        wxRect clip;
+        if (dc.GetClippingBox(clip))
+            visible.Intersect(clip);
+        visible.Offset(offset);
+        visible.Intersect(wxRect(wxPoint(0, 0), size));
+        if (visible.IsEmpty())
+            return false;
+
+        // Clip children to the viewport and sample the fixed workspace gradient.
+        for (const wxWindow* parent = &window; parent != surface; parent = parent->GetParent()) {
+            if (parent->GetName() == "preset_editor_scroll_surface") {
+                const auto view_origin = surface->ScreenToClient(parent->ClientToScreen(wxPoint(0, 0)));
+                visible.Intersect(wxRect(view_origin, parent->GetClientSize()));
+                break;
+            }
+        }
+        if (visible.IsEmpty())
+            return false;
+
+        if (!dark && area == ParameterSurface) {
+            visible.Offset(-offset.x, -offset.y);
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.SetBrush(*wxWHITE_BRUSH);
+            dc.DrawRectangle(visible);
+            return true;
+        }
+
+        constexpr int tile_width = 32; // Multiple of the 8x8 Bayer dither period.
+        struct PresetGradient {
+            wxBitmap bitmap;
+            wxMemoryDC source;
+            bool dark = false;
+        };
+        static PresetGradient gradients[AreaCount];
+        auto& gradient = gradients[area];
+        if (!gradient.bitmap.IsOk() || gradient.bitmap.GetHeight() != size.y || gradient.dark != dark) {
+            gradient.source.SelectObject(wxNullBitmap);
+            gradient.bitmap = make_settings_gradient_bitmap(wxSize(tile_width, size.y), wxColour(dark ? "#2D323A" : "#FAFAFD"),
+                                                             wxColour(dark ? "#20242A" : "#F0F1F6"));
+            if (!gradient.bitmap.IsOk())
+                return false;
+            gradient.dark = dark;
+            gradient.source.SelectObjectAsSource(gradient.bitmap);
+        }
+
+        int src_x = visible.x;
+        int remaining = visible.width;
+        int dst_x = visible.x - offset.x;
+        const int dst_y = visible.y - offset.y;
+        bool ok = true;
+        while (remaining > 0) {
+            const int tile_x = ((src_x % tile_width) + tile_width) % tile_width;
+            const int chunk = std::min(remaining, tile_width - tile_x);
+            ok &= dc.Blit(dst_x, dst_y, chunk, visible.height, &gradient.source, tile_x, visible.y);
+            src_x += chunk;
+            dst_x += chunk;
+            remaining -= chunk;
+        }
+        return ok;
+    }
+    wxWindow* page = &window;
+    bool process_surface = false;
+    bool material_body = false;
+    bool preset_header = false;
+    while (page && !page->IsTopLevel()) {
+        const wxString& name = page->GetName();
+        process_surface |= name == "right_settings_process_content";
+        material_body |= name == "right_settings_material_body";
+        preset_header |= name == "right_settings_preset_header";
+        if (name == "right_settings_panel")
+            break;
+        page = page->GetParent();
+    }
+    if (!page || page == &window || page->GetName() != "right_settings_panel")
+        return false;
+
+    const bool tinted = material_body || (process_surface && !preset_header);
+    const int margin = page->FromDIP(settings_card_margin);
+    wxSize size = page->GetClientSize();
+    size.y -= 2 * margin;
+    if (size.x <= 0 || size.y <= 0)
+        return false;
+    const wxPoint offset = page->ScreenToClient(window.ClientToScreen(wxPoint(0, 0))) - wxPoint(0, margin);
+    wxRect repaint(wxPoint(0, 0), window.GetClientSize());
+    wxRect clip;
+    if (dc.GetClippingBox(clip))
+        repaint.Intersect(clip);
+    repaint.Offset(offset);
+    const wxRect visible = repaint.Intersect(wxRect(wxPoint(0, 0), size));
+    if (visible.IsEmpty())
+        return false;
+
+    constexpr int tile_width = 32; // Multiple of the 8x8 Bayer dither period.
+    struct RightPanelGradient {
+        wxBitmap bitmap;
+        wxMemoryDC source;
+    };
+    static RightPanelGradient gradients[2][2];
+    auto& gradient = gradients[dark][tinted];
+    if (!gradient.bitmap.IsOk() || gradient.bitmap.GetHeight() != size.y) {
+        gradient.source.SelectObject(wxNullBitmap);
+        const wxColour& top = dark ? settings_dark_top : settings_light_top;
+        const wxColour& bottom = dark ? settings_dark_bottom : settings_light_bottom;
+        gradient.bitmap = make_settings_gradient_bitmap(wxSize(tile_width, size.y),
+            tinted ? settings_overlay_colour(top, dark) : top,
+            tinted ? settings_overlay_colour(bottom, dark) : bottom);
+        if (!gradient.bitmap.IsOk())
+            return false;
+        gradient.source.SelectObjectAsSource(gradient.bitmap);
+    }
+    int src_x = visible.x;
+    int remaining = visible.width;
+    int dst_x = visible.x - offset.x;
+    const int dst_y = visible.y - offset.y;
+    bool ok = true;
+    while (remaining > 0) {
+        const int tile_x = ((src_x % tile_width) + tile_width) % tile_width;
+        const int chunk = std::min(remaining, tile_width - tile_x);
+        ok &= dc.Blit(dst_x, dst_y, chunk, visible.height, &gradient.source, tile_x, visible.y);
+        src_x += chunk;
+        dst_x += chunk;
+        remaining -= chunk;
+    }
+    return ok;
+}
+
+wxColour toolbar_button_feedback_colour(bool dark, bool pressed)
+{
+    const auto tint = CheckboxStyle::feedback(dark, false, pressed);
+    return wxColour(tint.color.r, tint.color.g, tint.color.b, tint.alpha);
+}
+
+void bind_settings_panel_background(wxWindow& window)
+{
+    window.Bind(wxEVT_ERASE_BACKGROUND, [&window](wxEraseEvent& event) {
+        if (!event.GetDC() || !paint_settings_panel_background(*event.GetDC(), window))
+            event.Skip();
+    });
+}
+
+void bind_settings_label_background(wxStaticText& label)
+{
+#ifdef __WXMSW__
+    label.SetBackgroundStyle(wxBG_STYLE_PAINT);
+    label.Bind(wxEVT_PAINT, [&label](wxPaintEvent&) {
+        wxAutoBufferedPaintDC dc(&label);
+        if (!paint_settings_panel_background(dc, label)) {
+            dc.SetBackground(wxBrush(label.GetBackgroundColour()));
+            dc.Clear();
+        }
+        dc.SetFont(label.GetFont());
+        dc.SetTextForeground(label.GetForegroundColour());
+        dc.DrawLabel(label.GetLabelText(), label.GetClientRect(), wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL);
+    });
+    label.Bind(wxEVT_MOVE, [&label](wxMoveEvent& event) {
+        label.Refresh(false);
+        event.Skip();
+    });
+#endif
+}
+
+void paint_parameter_section_divider(wxDC& dc, const wxRect& bounds, bool preset_editor)
+{
+    if (bounds.IsEmpty())
+        return;
+
+    if (wxGetApp().dark_mode()) {
+        dc.GradientFillLinear(bounds, wxColour("#4F5966"), wxColour("#343D49"), wxSOUTH);
+    } else if (preset_editor) {
+        dc.GradientFillLinear(bounds, wxColour("#C5D1DC"), wxColour("#E4EBF2"),
+            bounds.height > bounds.width ? wxSOUTH : wxEAST);
+    } else {
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(wxColour("#DBDDE5")));
+        dc.DrawRectangle(bounds);
+    }
+}
+
+void update_settings_panel_backgrounds(wxWindow* window, bool repaint)
+{
+    if (!window)
+        return;
+    const wxColour colour = settings_panel_background(window, window->GetBackgroundColour());
+    const bool background_changed = colour != window->GetBackgroundColour();
+    if (background_changed) {
+        window->SetBackgroundColour(colour);
+        window->Refresh();
+    } else if (repaint && window->IsShownOnScreen()) {
+        window->Refresh(false);
+    }
+    for (wxWindow* child : window->GetChildren())
+        update_settings_panel_backgrounds(child, repaint);
+}
 
 void disable_screensaver()
 {

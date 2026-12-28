@@ -1,9 +1,29 @@
 #include "Upload3mfToCloud.hpp"
+#include "slic3r/GUI/WebModelLibraryView.hpp"
+#include "slic3r/GUI/Widgets/WebView.hpp"
+#include <boost/filesystem.hpp>
+#include <functional>
+#include <stdexcept>
+#include <wx/display.h>
+#include <wx/filename.h>
+#include <wx/filefn.h>
+#include <wx/weakref.h>
+#include <wx/webview.h>
+#include <wx/uri.h>
+#ifdef __WIN32__
+#include <WebView2.h>
+#include <wrl.h>
+#else
+#include <wx/base64.h>
+#include <wx/file.h>
+#include <wx/timer.h>
+#endif
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "slic3r/GUI/I18N.hpp"
 
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Thread.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/GUI_Preview.hpp"
@@ -42,6 +62,705 @@
 #include "data/DataCenter.hpp"
 #include "libslic3r/common_header/common_header.h"
 namespace Slic3r { namespace GUI {
+
+namespace {
+using json = nlohmann::json;
+
+wxString url_encode_query(const wxString& value)
+{
+    wxScopedCharBuffer utf8 = value.utf8_str();
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(utf8.data());
+    if (!bytes)
+        return wxEmptyString;
+
+    wxString encoded;
+    for (size_t i = 0; bytes[i] != 0; ++i) {
+        const unsigned char ch = bytes[i];
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+            ch == '.' || ch == '~') {
+            encoded.Append(static_cast<char>(ch));
+        } else {
+            encoded.Append(wxString::Format("%%%02X", ch));
+        }
+    }
+    return encoded;
+}
+
+#ifdef __WIN32__
+void call_project_upload_protocol(wxWebView* browser, const wchar_t* method, const json& parameters,
+                                  std::function<void(bool, const json&)> completed)
+{
+    auto* core = browser ? static_cast<ICoreWebView2*>(browser->GetNativeBackend()) : nullptr;
+    if (!core) {
+        completed(false, json::object());
+        return;
+    }
+    const wxString arguments = wxString::FromUTF8(parameters.dump());
+    auto callback = Microsoft::WRL::Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [completed](HRESULT error, LPCWSTR response) -> HRESULT {
+            const std::string text = response ? wxString(response).ToStdString(wxConvUTF8) : std::string();
+            const auto result = json::parse(text, nullptr, false);
+            completed(SUCCEEDED(error) && result.is_object() && !result.contains("error"), result);
+            return S_OK;
+        });
+    const HRESULT result = core->CallDevToolsProtocolMethod(method, arguments.wc_str(), callback.Get());
+    if (FAILED(result))
+        completed(false, json::object());
+}
+#endif
+
+class CurrentProjectUploadDialog final : public DPIWebDialog
+{
+public:
+    CurrentProjectUploadDialog(MainFrame* parent, const wxString& url, const wxString& snapshot, const std::string& user_id);
+    ~CurrentProjectUploadDialog() override;
+    bool HasBrowser() const { return m_browser != nullptr; }
+
+private:
+    void on_dpi_changed(const wxRect& suggested_rect) override;
+    void FitToWorkArea(bool initial);
+    void LoadUploadPage();
+    void OnScriptMessage(wxWebViewEvent& event);
+    bool IsProjectUploadPage() const;
+    void InstallProjectUploadBridge();
+    void AttachCurrentProjectUpload(const std::string& document);
+    void ReportProjectUploadSelection(unsigned int generation, const std::string& document, bool success);
+    void CancelProjectUpload();
+
+    WebModelLibraryView* m_view = nullptr;
+    wxWebView* m_browser = nullptr;
+    wxString m_upload_url;
+    bool m_navigation_started = false;
+    int m_display_index = wxNOT_FOUND;
+    // The upload dialog owns its private snapshot; web messages supply no paths.
+    wxString m_project_upload_file;
+    std::string m_project_upload_user;
+    std::vector<wxString> m_project_upload_snapshots;
+    unsigned int m_project_upload_generation = 1;
+    std::string m_project_upload_document;
+    bool m_project_upload_attaching = false;
+    bool m_project_upload_attached = false;
+#ifndef __WIN32__
+    void SendProjectChunk();
+    void StopProjectTransfer();
+    wxFile m_snapshot;
+    wxFileOffset m_remaining = 0;
+    unsigned int m_chunk_id = 0;
+    wxTimer m_chunk_timeout{this};
+#endif
+};
+
+CurrentProjectUploadDialog::CurrentProjectUploadDialog(MainFrame* parent, const wxString& url,
+                                                       const wxString& snapshot, const std::string& user_id)
+    : DPIWebDialog(parent, wxID_ANY, _L("Upload to CrealityCloud"), wxDefaultPosition, wxDefaultSize,
+                wxSYSTEM_MENU | wxCAPTION | wxCLOSE_BOX | wxRESIZE_BORDER | wxTAB_TRAVERSAL)
+    , m_upload_url(url)
+    , m_project_upload_file(snapshot)
+    , m_project_upload_user(user_id)
+    , m_project_upload_snapshots{snapshot}
+{
+    // Use the same native caption and dark-theme setup as PreferencesDialog.
+    // Do not combine it with a custom title bar or non-client message overrides.
+    SetIcon(parent->GetIcon());
+    wxGetApp().UpdateDlgDarkUI(this);
+    SetBackgroundColour(wxGetApp().dark_mode() ? wxColour(23, 23, 23) : *wxWHITE);
+    FitToWorkArea(true);
+
+    // Reuse only the generic browser setup (UA, cookies and cloud commands).
+    // Upload state, file handoff, page styling and callbacks belong to this dialog.
+    m_view = new WebModelLibraryView(this);
+    m_browser = m_view->GetWebView();
+    auto* sizer = new wxBoxSizer(wxVERTICAL);
+    sizer->Add(m_view, 1, wxEXPAND);
+    SetSizer(sizer);
+    Layout();
+    Bind(wxEVT_MOVE, [this](wxMoveEvent& event) {
+        event.Skip();
+        const int display_index = wxDisplay::GetFromWindow(this);
+        if (display_index != wxNOT_FOUND && display_index != m_display_index) {
+            m_display_index = display_index;
+            CallAfter([this]() { FitToWorkArea(false); });
+        }
+    });
+    Bind(wxEVT_DISPLAY_CHANGED, [this](wxDisplayChangedEvent& event) {
+        event.Skip();
+        CallAfter([this]() { FitToWorkArea(false); });
+    });
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
+        CancelProjectUpload();
+        event.Skip();
+    });
+    if (!m_browser)
+        return;
+
+    m_browser->Bind(wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, &CurrentProjectUploadDialog::OnScriptMessage, this,
+                    m_browser->GetId());
+    auto on_loaded = [this](wxWebViewEvent& event) {
+        InstallProjectUploadBridge();
+        event.Skip();
+    };
+#ifdef __WIN32__
+    m_browser->Bind(wxEVT_WEBVIEW_LOADED, on_loaded);
+    m_browser->Bind(wxEVT_WEBVIEW_CREATED, [this](wxWebViewEvent& event) {
+        // Let WebView2's creation callback return before applying cookies and navigating.
+        CallAfter([this]() { LoadUploadPage(); });
+        event.Skip();
+    });
+#else
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+        ReportProjectUploadSelection(m_project_upload_generation, m_project_upload_document, false);
+    }, m_chunk_timeout.GetId());
+    // Only pass the cloud document to the view's login synchronization.
+    m_browser->Bind(wxEVT_WEBVIEW_LOADED, [this](wxWebViewEvent& event) {
+        if (IsProjectUploadPage())
+            event.Skip();
+    });
+    // WebModelLibraryView consumes the first load while it refreshes cookies.
+    Bind(wxEVT_WEBVIEW_LOADED, on_loaded, m_browser->GetId());
+#endif
+    m_browser->Bind(wxEVT_WEBVIEW_NAVIGATED, [this](wxWebViewEvent& event) {
+#ifndef __WIN32__
+        StopProjectTransfer();
+        m_project_upload_attaching = false;
+#endif
+        if (m_project_upload_attached && event.GetURL() == m_browser->GetCurrentURL() && !IsProjectUploadPage())
+            CancelProjectUpload();
+        event.Skip();
+    });
+    LoadUploadPage();
+}
+
+void CurrentProjectUploadDialog::on_dpi_changed(const wxRect&)
+{
+    // DPIWebDialog handles font/DPI updates; then constrain the native dialog again.
+    CallAfter([this]() { FitToWorkArea(false); });
+}
+
+void CurrentProjectUploadDialog::FitToWorkArea(bool initial)
+{
+    int display_index = wxDisplay::GetFromWindow(initial ? GetParent() : this);
+    m_display_index = display_index;
+    const wxRect work_area = display_index == wxNOT_FOUND ? wxGetClientDisplayRect()
+                                                        : wxDisplay(display_index).GetClientArea();
+    const int margin = FromDIP(20);
+    const wxSize available(std::max(1, work_area.width - 2 * margin),
+                           std::max(1, work_area.height - 2 * margin));
+    const wxSize preferred = initial ? FromDIP(wxSize(930, 772)) : GetSize();
+    const wxSize minimum(std::min(available.x, FromDIP(640)), std::min(available.y, FromDIP(480)));
+    const wxSize size(std::clamp(preferred.x, minimum.x, available.x),
+                      std::clamp(preferred.y, minimum.y, available.y));
+    SetMinSize(wxSize(1, 1));
+    SetMaxSize(available);
+    SetMinSize(minimum);
+    SetSize(size);
+    const wxPoint position = initial ? wxPoint(work_area.x + (work_area.width - size.x) / 2,
+                                               work_area.y + (work_area.height - size.y) / 2) : GetPosition();
+    Move(wxPoint(std::clamp(position.x, work_area.x, work_area.GetRight() + 1 - size.x),
+                 std::clamp(position.y, work_area.y, work_area.GetBottom() + 1 - size.y)));
+    Layout();
+}
+
+CurrentProjectUploadDialog::~CurrentProjectUploadDialog()
+{
+    CancelProjectUpload();
+    m_browser = nullptr;
+    // Destroy the browser before attempting to remove the file it may be reading.
+    DestroyChildren();
+    for (const wxString& snapshot : m_project_upload_snapshots) {
+        if (!wxFileExists(snapshot) || wxRemoveFile(snapshot))
+            wxRmdir(wxFileName(snapshot).GetPath());
+    }
+}
+
+void CurrentProjectUploadDialog::LoadUploadPage()
+{
+    if (m_navigation_started || !m_browser || !m_browser->GetNativeBackend() || m_project_upload_file.IsEmpty())
+        return;
+    m_navigation_started = true;
+    m_view->load_url(m_upload_url);
+}
+
+void CurrentProjectUploadDialog::OnScriptMessage(wxWebViewEvent& event)
+{
+    const auto message = json::parse(into_u8(event.GetString()), nullptr, false);
+    if (!message.is_object() || !message.contains("command") || !message["command"].is_string()) {
+        event.Skip();
+        return;
+    }
+    const std::string command = message["command"].get<std::string>();
+    if (command != "creality_current_project_upload_ready" && command != "creality_current_project_upload_return" &&
+        command != "creality_current_project_upload_chunk") {
+        event.Skip();
+        return;
+    }
+    if (!IsProjectUploadPage() || !message.contains("generation") || message["generation"] != m_project_upload_generation ||
+        !message.contains("document_id") || !message["document_id"].is_string()) return;
+    const std::string document = message["document_id"].get<std::string>();
+    if (document.empty() || document.size() > 80) return;
+    if (command == "creality_current_project_upload_chunk") {
+#ifndef __WIN32__
+        if (!m_project_upload_attaching || document != m_project_upload_document ||
+            !message.contains("id") || message["id"] != m_chunk_id)
+            return;
+        m_chunk_timeout.Stop();
+        const bool success = message.contains("success") && message["success"] == true;
+        if (!success || m_remaining == 0)
+            ReportProjectUploadSelection(m_project_upload_generation, document, success);
+        else
+            SendProjectChunk();
+#endif
+        return;
+    }
+    if (command == "creality_current_project_upload_return") {
+        CancelProjectUpload();
+        if (IsModal())
+            EndModal(wxID_CANCEL);
+        else
+            Close();
+    } else {
+        AttachCurrentProjectUpload(document);
+    }
+    // Consume upload messages; other cloud messages use the shared browser handler.
+}
+
+bool CurrentProjectUploadDialog::IsProjectUploadPage() const
+{
+    if (!m_browser || m_project_upload_file.IsEmpty() || !wxGetApp().is_login() ||
+        wxGetApp().get_user().userId != m_project_upload_user) return false;
+    const wxURI current(m_browser->GetCurrentURL());
+    const wxURI cloud(wxString::FromUTF8(get_cloud_webaddress()));
+    return current.GetScheme() == "https" && current.GetServer().CmpNoCase(cloud.GetServer()) == 0 &&
+           current.GetPort() == cloud.GetPort() && current.GetPath() == "/create-model";
+}
+
+void CurrentProjectUploadDialog::InstallProjectUploadBridge()
+{
+    if (!IsProjectUploadPage()) return;
+    const wxURI current(m_browser->GetCurrentURL());
+    const json metadata = {{"generation", m_project_upload_generation},
+                           {"dark", wxGetApp().dark_mode()},
+                           {"origin", into_u8(current.GetScheme() + "://" + current.GetServer())},
+                           {"name", into_u8(wxFileName(m_project_upload_file).GetFullName())}};
+    const std::string script = std::string(R"UPLOADJS(
+((meta) => {
+    if (window.top !== window || location.origin !== meta.origin || location.pathname !== '/create-model') return;
+    // Limit scrollbar overrides to this upload document and the app's dark theme.
+    document.documentElement.setAttribute('data-creality-project-upload', '');
+    document.documentElement.toggleAttribute('data-creality-upload-dark', meta.dark === true);
+    if (!document.getElementById('creality-project-upload-theme')) {
+        const style = document.createElement('style');
+        style.id = 'creality-project-upload-theme';
+        style.textContent = `
+            html[data-creality-project-upload], html[data-creality-project-upload] body {
+                width: 100%; height: 100%; min-width: 0 !important; margin: 0;
+                overflow: hidden;
+            }
+            html[data-creality-project-upload] #__nuxt,
+            html[data-creality-project-upload] .slice-software-layout { min-width: 0 !important; width: 100%; }
+            html[data-creality-project-upload] .create-model_layout {
+                box-sizing: border-box; display: flex; flex-direction: column;
+                width: 100%; max-width: 1060px; height: 100vh; min-height: 0;
+                margin: 0 auto; padding: 20px clamp(12px, 2vw, 20px) 0;
+                overflow: hidden;
+            }
+            html[data-creality-project-upload] .create-model_layout > .top-nav-content {
+                flex: 0 0 auto; flex-wrap: wrap; margin: 0 0 20px;
+            }
+            html[data-creality-project-upload] #creality-current-project-upload { flex: 0 0 auto; }
+            html[data-creality-project-upload] .create-model_layout > .first-step,
+            html[data-creality-project-upload] .create-model_layout > .second-step {
+                flex: 1 1 0; min-height: 0; min-width: 0;
+                overflow-y: auto; overflow-x: hidden; padding-bottom: 16px;
+            }
+            html[data-creality-project-upload] .create-model_layout .content-box {
+                box-sizing: border-box; min-width: 0; overflow-wrap: anywhere;
+            }
+            html[data-creality-project-upload] .create-model_layout > .bottom-btn-group {
+                position: static !important; flex: 0 0 auto; width: 100% !important;
+                min-width: 0; height: auto !important; margin: 0; box-sizing: border-box;
+            }
+            html[data-creality-project-upload] .bottom-btn-group .center-footer-content {
+                box-sizing: border-box; width: 100%; max-width: 100%; height: auto !important;
+                min-height: 64px; margin: 0; padding: 12px 0;
+                display: flex; flex-wrap: wrap; gap: 8px 12px;
+            }
+            html[data-creality-project-upload] .bottom-btn-group .step-two-btn {
+                min-width: 0; max-width: 100%; flex-wrap: wrap; gap: 8px 12px;
+            }
+            html[data-creality-project-upload] .bottom-btn-group .submit,
+            html[data-creality-project-upload] .bottom-btn-group .save-drafts,
+            html[data-creality-project-upload] .bottom-btn-group .previous-step {
+                flex-shrink: 0; max-width: 100%; margin: 0 !important;
+            }
+            @media (max-width: 700px), (max-height: 540px) {
+                html[data-creality-project-upload] .create-model_layout { padding-top: 12px; }
+                html[data-creality-project-upload] #creality-current-project-upload {
+                    flex-wrap: nowrap !important; padding: 6px 10px !important;
+                    margin: 0 0 8px !important; gap: 6px !important; font-size: 12px !important;
+                }
+                html[data-creality-project-upload] #creality-current-project-upload > span {
+                    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                }
+                html[data-creality-project-upload] #creality-current-project-upload > button {
+                    flex-shrink: 0; padding: 4px 8px !important;
+                }
+                html[data-creality-project-upload] .create-model_layout > .top-nav-content { margin-bottom: 12px; }
+                html[data-creality-project-upload] .create-model_layout .content-box { padding: 12px; }
+                html[data-creality-project-upload] .create-model_layout .file-3mf-header { flex-wrap: wrap; gap: 8px; }
+                html[data-creality-project-upload] .create-model_layout .model-item_name { min-width: 0; max-width: 100%; }
+            }
+            @media (max-height: 420px) {
+                html[data-creality-project-upload] .create-model_layout { padding-top: 8px; }
+                html[data-creality-project-upload] .create-model_layout > .top-nav-content { margin-bottom: 8px; }
+                html[data-creality-project-upload] .bottom-btn-group .center-footer-content {
+                    min-height: 48px; padding: 8px 0; gap: 6px 10px;
+                }
+                html[data-creality-project-upload] .bottom-btn-group .step-two-btn { gap: 6px 10px; }
+                html[data-creality-project-upload] .bottom-btn-group .submit,
+                html[data-creality-project-upload] .bottom-btn-group .save-drafts,
+                html[data-creality-project-upload] .bottom-btn-group .previous-step {
+                    height: 30px !important; line-height: 30px !important; padding: 0 12px !important;
+                }
+                html[data-creality-project-upload] .bottom-btn-group .el-checkbox,
+                html[data-creality-project-upload] .bottom-btn-group .el-checkbox__label {
+                    height: auto; white-space: normal; overflow-wrap: anywhere;
+                }
+            }
+            html[data-creality-upload-dark] { color-scheme: dark !important; }
+            html[data-creality-upload-dark], html[data-creality-upload-dark] * {
+                scrollbar-color: #505052 #171717 !important;
+            }
+            html[data-creality-upload-dark]::-webkit-scrollbar,
+            html[data-creality-upload-dark] *::-webkit-scrollbar {
+                width: 10px;
+                height: 10px;
+                background: #171717;
+            }
+            html[data-creality-upload-dark]::-webkit-scrollbar-track,
+            html[data-creality-upload-dark] *::-webkit-scrollbar-track,
+            html[data-creality-upload-dark]::-webkit-scrollbar-corner,
+            html[data-creality-upload-dark] *::-webkit-scrollbar-corner {
+                background: #171717;
+            }
+            html[data-creality-upload-dark]::-webkit-scrollbar-thumb,
+            html[data-creality-upload-dark] *::-webkit-scrollbar-thumb {
+                background: #505052;
+                border: 2px solid #171717;
+                border-radius: 6px;
+            }
+            html[data-creality-upload-dark]::-webkit-scrollbar-thumb:hover,
+            html[data-creality-upload-dark] *::-webkit-scrollbar-thumb:hover {
+                background: #6b6b6d;
+            }
+        `;
+        (document.head || document.documentElement).append(style);
+    }
+    if (window.__crealityCurrentProjectUpload?.generation === meta.generation) return;
+    window.__crealityCurrentProjectUpload?.observer?.disconnect();
+    document.getElementById('creality-current-project-upload')?.remove();
+    const chinese = /^zh/i.test(document.documentElement.lang);
+    const label = (cn, en) => chinese ? cn : en;
+    const state = window.__crealityCurrentProjectUpload = {
+        generation: meta.generation, documentId: Math.random().toString(36).slice(2), posted: false, failed: false
+    };
+    const send = (command, extra = {}) => {
+        const bridge = window.wx || window.CXSWGroupInterface;
+        if (typeof bridge?.postMessage !== 'function') return false;
+        bridge.postMessage(JSON.stringify({command, generation: meta.generation, document_id: state.documentId, ...extra}));
+        return true;
+    };
+)UPLOADJS"
+#ifndef __WIN32__
+    R"UPLOADJS(
+    // WebKit has no WebView2 file selection API. Keep decoded blocks in this
+    // document only, with one outstanding block at a time.
+    const parts = [];
+    state.clearChunks = () => { parts.length = 0; };
+    state.receive = (id, data, last) => {
+        let success = false;
+        try {
+            const raw = atob(data);
+            const bytes = new Uint8Array(raw.length);
+            for (let i = 0; i < raw.length; ++i) bytes[i] = raw.charCodeAt(i);
+            // File can reference existing Blobs without retaining every JS byte array.
+            parts.push(new Blob([bytes]));
+            if (last) {
+                const input = document.querySelector('.upload-3mf input[type="file"][accept=".3mf"]');
+                if (!input || input.disabled) throw new Error();
+                const transfer = new DataTransfer();
+                transfer.items.add(new File(parts, meta.name, {type:'model/3mf'}));
+                input.files = transfer.files;
+                if (input.files.length !== 1) throw new Error();
+                input.dispatchEvent(new Event('input', {bubbles:true}));
+                input.dispatchEvent(new Event('change', {bubbles:true}));
+            }
+            success = true;
+        } catch (_) {
+            success = false;
+        }
+        if (last || !success) state.clearChunks();
+        send('creality_current_project_upload_chunk', {id, success});
+    };
+    window.addEventListener('pagehide', state.clearChunks, {once:true});
+)UPLOADJS"
+#endif
+    R"UPLOADJS(
+    let message, retry;
+    const scan = () => {
+        const root = document.querySelector('.create-model_layout');
+        if (!root) return;
+        if (!message) {
+            const bar = document.createElement('div');
+            bar.id = 'creality-current-project-upload';
+            bar.style.cssText = 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;margin:12px 0;border:1px solid #1fca63;border-radius:6px;background:rgba(31,202,99,.08);font-size:14px;';
+            message = document.createElement('span');
+            message.style.cssText = 'flex:1;min-width:0;overflow-wrap:anywhere;';
+            message.title = meta.name;
+            message.textContent = label('\u6b63\u5728\u6dfb\u52a0\u5f53\u524d\u5207\u7247\u9879\u76ee\uff1a', 'Adding the current project: ') + meta.name;
+            const button = text => {
+                const element = document.createElement('button');
+                element.type = 'button';
+                element.textContent = text;
+                element.style.cssText = 'cursor:pointer;padding:6px 12px;border:1px solid #1fca63;border-radius:4px;background:transparent;color:inherit;font:inherit;';
+                return element;
+            };
+            retry = button(label('\u91cd\u8bd5', 'Retry'));
+            retry.hidden = true;
+            retry.addEventListener('click', () => { state.failed = false; state.posted = false; scan(); });
+            const back = button(label('\u8fd4\u56de Creality Print', 'Back to Creality Print'));
+            back.addEventListener('click', () => send('creality_current_project_upload_return'));
+            bar.append(message, retry, back);
+            root.prepend(bar);
+        }
+        const input = document.querySelector('.upload-3mf input[type="file"][accept=".3mf"]');
+        if (!state.posted && !state.failed && input && !input.disabled && input.closest('.upload-3mf-container')?.getClientRects().length) {
+            state.posted = send('creality_current_project_upload_ready');
+        }
+    };
+    state.report = result => {
+        if (result.generation !== state.generation || result.document_id !== state.documentId) return;
+        state.clearChunks?.();
+        state.failed = !result.success;
+        if (message) message.textContent = result.success ?
+            label('\u5df2\u5c06\u5f53\u524d\u9879\u76ee\u6dfb\u52a0\u5230\u4e0a\u4f20\u9875\uff0c\u8bf7\u786e\u8ba4\u6587\u4ef6\u89e3\u6790\u7ed3\u679c\uff1a', 'Current project added. Please check the file processing result: ') + meta.name :
+            label('\u672a\u80fd\u81ea\u52a8\u6dfb\u52a0\u5f53\u524d\u9879\u76ee\uff0c\u8bf7\u70b9\u51fb\u91cd\u8bd5\u3002', 'Could not add the current project. Please retry.');
+        if (retry) retry.hidden = result.success;
+        if (result.success) state.observer.disconnect();
+    };
+    state.observer = new MutationObserver(scan);
+    state.observer.observe(document.documentElement, {childList:true,subtree:true,attributes:true,attributeFilter:['disabled','class']});
+    window.addEventListener('pagehide', () => state.observer.disconnect(), {once:true});
+    scan();
+})(
+
+)UPLOADJS") + metadata.dump() + ");";
+    // This can run inside a WebView2 event. Never wait for a script callback here.
+    WebView::RunScript(m_browser, wxString::FromUTF8(script));
+}
+
+void CurrentProjectUploadDialog::ReportProjectUploadSelection(unsigned int generation, const std::string& document, bool success)
+{
+    if (generation != m_project_upload_generation) return;
+    if (document == m_project_upload_document) {
+#ifndef __WIN32__
+        StopProjectTransfer();
+#endif
+        m_project_upload_attaching = false;
+        m_project_upload_attached = success;
+    }
+    if (!IsProjectUploadPage()) return;
+    const json result = {{"generation", generation}, {"document_id", document}, {"success", success}};
+    // Called by the DevTools completion handler. wxWebView::RunScript waits
+    // for another WebView2 callback, which cannot run until this handler returns.
+    // Use the existing fire-and-forget ExecuteScript wrapper instead.
+    WebView::RunScript(m_browser, wxString::FromUTF8("window.__crealityCurrentProjectUpload?.report(" + result.dump() + ");"));
+}
+
+void CurrentProjectUploadDialog::AttachCurrentProjectUpload(const std::string& document)
+{
+    if (!IsProjectUploadPage()) return;
+    if (document == m_project_upload_document && (m_project_upload_attaching || m_project_upload_attached)) return;
+    if (!wxFileExists(m_project_upload_file)) {
+        ReportProjectUploadSelection(m_project_upload_generation, document, false);
+        return;
+    }
+#ifdef __WIN32__
+    const unsigned int generation = m_project_upload_generation;
+    wxWeakRef<CurrentProjectUploadDialog> owner(this);
+    const wxURI current(m_browser->GetCurrentURL());
+    const json origin = into_u8(current.GetScheme() + "://" + current.GetServer());
+    const std::string expression = "(() => { const s = window.__crealityCurrentProjectUpload; return location.origin === " +
+        origin.dump() + " && location.pathname === '/create-model' && s?.generation === " + std::to_string(generation) +
+        " && s.documentId === " + json(document).dump() +
+        " ? document.querySelector('.upload-3mf input[type=\"file\"][accept=\".3mf\"]') : null; })()";
+    call_project_upload_protocol(m_browser, L"Runtime.evaluate", {{"expression", expression}},
+        [owner, generation, document](bool ok, const json& result) {
+            if (!owner || owner->m_project_upload_generation != generation || !owner->IsProjectUploadPage()) return;
+            const auto remote = result.is_object() && result.contains("result") ? result["result"] : json::object();
+            if (!ok || !remote.is_object() || !remote.contains("objectId") || !remote["objectId"].is_string()) {
+                owner->ReportProjectUploadSelection(generation, document, false);
+                return;
+            }
+            const std::string object_id = remote["objectId"].get<std::string>();
+            // Validate the live document before changing native request state.
+            // A late readiness message from an old document cannot displace a new one.
+            if (owner->m_project_upload_document == document &&
+                (owner->m_project_upload_attaching || owner->m_project_upload_attached)) {
+                call_project_upload_protocol(owner->m_browser, L"Runtime.releaseObject", {{"objectId", object_id}},
+                                             [](bool, const json&) {});
+                return;
+            }
+            owner->m_project_upload_document = document;
+            owner->m_project_upload_attaching = true;
+            owner->m_project_upload_attached = false;
+            const json parameters = {{"objectId", object_id}, {"files", json::array({into_u8(owner->m_project_upload_file)})}};
+            call_project_upload_protocol(owner->m_browser, L"DOM.setFileInputFiles", parameters,
+                [owner, generation, document, object_id](bool selected, const json&) {
+                    if (!owner) return;
+                    call_project_upload_protocol(owner->m_browser, L"Runtime.releaseObject", {{"objectId", object_id}},
+                                                 [](bool, const json&) {});
+                    owner->ReportProjectUploadSelection(generation, document, selected);
+                });
+        });
+#else
+    if (m_project_upload_attaching) return;
+    m_project_upload_document = document;
+    m_project_upload_attached = false;
+    m_project_upload_attaching = true;
+    m_remaining = m_snapshot.Open(m_project_upload_file) ? m_snapshot.Length() : 0;
+    if (m_remaining <= 0) {
+        ReportProjectUploadSelection(m_project_upload_generation, document, false);
+        return;
+    }
+    SendProjectChunk();
+#endif
+}
+
+#ifndef __WIN32__
+void CurrentProjectUploadDialog::SendProjectChunk()
+{
+    // Never accept a path or byte offset from the page. Bound both the script
+    // size and the amount read on the UI thread between acknowledgements.
+    constexpr size_t chunk_size = 192 * 1024;
+    const size_t count = size_t(std::min<wxFileOffset>(m_remaining, chunk_size));
+    std::vector<char> data(count);
+    if (m_snapshot.Read(data.data(), count) != static_cast<ssize_t>(count)) {
+        ReportProjectUploadSelection(m_project_upload_generation, m_project_upload_document, false);
+        return;
+    }
+    m_remaining -= count;
+    const wxURI current(m_browser->GetCurrentURL());
+    const json target = {{"origin", into_u8(current.GetScheme() + "://" + current.GetServer())},
+                         {"generation", m_project_upload_generation}, {"document", m_project_upload_document},
+                         {"id", ++m_chunk_id}, {"last", m_remaining == 0}};
+    // Navigation may occur between checking the URL in the host and evaluation.
+    const wxString script = wxString::FromUTF8(R"JS(
+        (target => {
+            if (window !== window.top || location.origin !== target.origin || location.pathname !== '/create-model') return;
+            const state = window.__crealityCurrentProjectUpload;
+            if (state?.generation === target.generation && state.documentId === target.document)
+                state.receive(target.id, ')JS") + wxBase64Encode(data.data(), count) +
+                "', target.last);})(" + wxString::FromUTF8(target.dump()) + ");";
+    m_chunk_timeout.StartOnce(30000);
+    if (!WebView::RunScript(m_browser, script))
+        ReportProjectUploadSelection(m_project_upload_generation, m_project_upload_document, false);
+}
+
+void CurrentProjectUploadDialog::StopProjectTransfer()
+{
+    m_chunk_timeout.Stop();
+    if (m_snapshot.IsOpened())
+        m_snapshot.Close();
+}
+#endif
+
+void CurrentProjectUploadDialog::CancelProjectUpload()
+{
+#ifndef __WIN32__
+    StopProjectTransfer();
+#endif
+    ++m_project_upload_generation;
+    m_project_upload_file.clear();
+    m_project_upload_user.clear();
+    m_project_upload_document.clear();
+    m_project_upload_attaching = false;
+    m_project_upload_attached = false;
+}
+
+} // namespace
+
+void Upload3mfToCloudDialog::OpenCurrentProjectUpload(wxWindow* parent)
+{
+    auto* frame = parent ? dynamic_cast<MainFrame*>(wxGetTopLevelParent(parent)) : nullptr;
+    auto* plater = frame ? frame->plater() : nullptr;
+    if (!plater || plater->model().objects.empty())
+        return;
+    if (!wxGetApp().is_login() || wxGetApp().get_user().userId.empty() || wxGetApp().get_user().token.empty()) {
+        const wxWeakRef<MainFrame> frame_ref(frame);
+        wxGetApp().request_login(true, [frame_ref]() {
+            // Login can outlive its original window. Recheck the frame/project
+            // through the normal entry point after authentication has finished.
+            if (frame_ref && !frame_ref->IsBeingDeleted())
+                Upload3mfToCloudDialog::OpenCurrentProjectUpload(frame_ref.get());
+        });
+        return;
+    }
+    const std::string user_id = wxGetApp().get_user().userId;
+
+    boost::filesystem::path directory, snapshot;
+    try {
+        const auto candidate = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("creality-cloud-%%%%-%%%%-%%%%");
+        if (!wxFileName::Mkdir(from_path(candidate), 0700))
+            throw std::runtime_error("Could not create project upload directory");
+        directory = candidate;
+        wxString name = plater->get_project_name();
+        for (const char* invalid : {"\\", "/", ":", "*", "?", "\"", "<", ">", "|", "\n", "\r", "\t"})
+            name.Replace(invalid, "_");
+        name = name.Left(100);
+        name.Trim(true).Trim(false);
+        if (name.Lower().EndsWith(".3mf"))
+            name = name.Left(name.length() - 4);
+        name.Trim(true);
+        while (name.EndsWith(".")) {
+            name.RemoveLast();
+            name.Trim(true);
+        }
+        if (name.IsEmpty())
+            name = "Current-project";
+        // Preserve project names; escape only Windows reserved device basenames.
+        const wxString stem = name.BeforeFirst('.');
+        wxString device_name = stem.Upper();
+        device_name.Trim(true);
+        if (device_name == "CON" || device_name == "PRN" || device_name == "AUX" || device_name == "NUL" ||
+            (device_name.length() == 4 && (device_name.StartsWith("COM") || device_name.StartsWith("LPT")) &&
+             device_name[3] >= '1' && device_name[3] <= '9'))
+            name = stem + "_" + name.Mid(stem.length());
+        snapshot = directory / into_path(name + ".3mf");
+        const auto strategy = SaveStrategy::Silence | SaveStrategy::WithGcode | SaveStrategy::SplitModel | SaveStrategy::ShareMesh;
+        if (plater->export_3mf(snapshot, strategy) < 0)
+            throw std::runtime_error("Current project export failed");
+    } catch (const std::exception& error) {
+        boost::system::error_code ignored;
+        if (!snapshot.empty()) boost::filesystem::remove(snapshot, ignored);
+        if (!directory.empty()) boost::filesystem::remove(directory, ignored);
+        BOOST_LOG_TRIVIAL(error) << "OpenCurrentProjectUpload: " << error.what();
+        show_dialog_message(_L("Failed to save the project."), _L("Upload"), wxOK | wxICON_ERROR, frame);
+        return;
+    }
+
+    wxString url = wxString::FromUTF8(get_cloud_webaddress()) + "create-model?source=12";
+    const auto source_models = wxGetApp().get_cloud_model_download();
+    if (source_models.size() == 1)
+        url = wxString::FromUTF8(get_cloud_webaddress()) + "create-model?type=addFile3mf&modelId=" +
+              url_encode_query(wxString::FromUTF8(source_models.front())) + "&source=1";
+    CurrentProjectUploadDialog dialog(frame, url, from_path(snapshot), user_id);
+    if (!dialog.HasBrowser()) {
+        show_dialog_message(_L("Failed to initialize web browser component."), _L("Upload"), wxOK | wxICON_ERROR, frame);
+        return;
+    }
+    dialog.ShowModal();
+}
+
 
 #define INITIAL_NUMBER_OF_MACHINES 0
 #define LIST_REFRESH_INTERVAL 200
@@ -428,7 +1147,7 @@ Upload3mfToCloudDialog::Upload3mfToCloudDialog(Plater* plater)
     m_rename_text->SetForegroundColour(*wxBLACK);
     m_rename_text->SetFont(::Label::Body_13);
     m_rename_text->SetMaxSize(wxSize(FromDIP(390), -1));
-    m_rename_button = new Button(m_rename_normal_panel, "", "ams_editable", wxBORDER_NONE, FromDIP(10));
+    m_rename_button = new Button(m_rename_normal_panel, "", "ams_editable", wxBORDER_NONE, bitmap_px_cnt(10, this));
     m_rename_button->SetBackgroundColor(*wxWHITE);
     m_rename_button->SetBackgroundColour(*wxWHITE);
 
@@ -794,7 +1513,8 @@ void Upload3mfToCloudDialog::get_current_plate_color()
             Layout();
         }
 
-        std::vector<int> plate_extruders = plate->get_extruders(true);
+        const std::vector<int> plate_extruders =
+            plate->get_potential_physical_extruders(true);
         if (plate_extruders.size() > 0) {
             for (const auto& extruder : plate_extruders) {
                 if (all_extruder_colors.size() > (extruder - 1) &&
@@ -958,7 +1678,9 @@ std::string Upload3mfToCloudDialog::build_match_color_cmd_info()
     std::vector<std::string> all_extruder_colors = Slic3r::GUI::wxGetApp().plater()->get_extruder_colors_from_plater_config();
 
     nlohmann::json   plate_extruder_colors_json = nlohmann::json::array();
-    std::vector<int> plate_extruders            = plate->get_extruders(true);
+    std::vector<int> plate_extruders            = plate->get_used_extruders();
+    if (plate_extruders.empty())
+        plate_extruders = plate->get_potential_physical_extruders(true);
     if (plate_extruders.size() > 0) {
         for (const auto& extruder : plate_extruders) {
             if (all_extruder_colors.size() > (extruder - 1)) {
@@ -988,8 +1710,6 @@ std::string Upload3mfToCloudDialog::build_print_cmd_info()
     PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_plate(m_print_plate_idx);
     if (!plate)
         return "";
-
-    std::vector<int> plate_extruders = plate->get_extruders(true);
 
     std::vector<RemotePrint::MaterialMapPanel::ColorMatchInfo> colorMatchInfo;
     if (m_materialMapPanel) {
@@ -1055,18 +1775,18 @@ void Upload3mfToCloudDialog::send_gcode(bool start_print)
 {
     wxString cur_combo_selection = m_comboBox_printer->GetValue();
     if (cur_combo_selection.IsEmpty()) {
-        wxMessageBox("Please select a printer.", "Error", wxOK | wxICON_ERROR);
+        show_dialog_message("Please select a printer.", "Error", wxOK | wxICON_ERROR);
         return;
     }
 
     wxString ipAddress = extract_ip_address(cur_combo_selection);
     if (ipAddress.IsEmpty()) {
-        wxMessageBox("Invalid printer selection.", "Error", wxOK | wxICON_ERROR);
+        show_dialog_message("Invalid printer selection.", "Error", wxOK | wxICON_ERROR);
         return;
     }
 
     PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_plate(m_print_plate_idx);
-    if (!plate)
+    if (!plate || plate->has_tower_overlap())
         return;
 
     std::string gcodeFilePath = plate->get_tmp_gcode_path();
@@ -1539,29 +2259,41 @@ void Upload3mfToCloudDialog::on_dpi_changed(const wxRect& suggested_rect)
 
 std::vector<std::string> Upload3mfToCloudDialog::get_all_filament_types()
 {
-    // get filament types
-    std::vector<std::string> filament_presets = wxGetApp().preset_bundle->filament_presets;
+    const PresetBundle& bundle = *wxGetApp().preset_bundle;
+    const size_t num_physical = bundle.filament_presets.size();
+
+    // Keep one entry per physical slot even if its named preset is temporarily
+    // unavailable. Runtime IDs must never shift because a lookup failed.
     std::vector<std::string> all_filament_types;
-    for (const auto& preset_name : filament_presets) {
-        std::string     filament_type;
-        Slic3r::Preset* preset = wxGetApp().preset_bundle->filaments.find_preset(preset_name);
-        if (preset) {
-            preset->get_filament_type(filament_type);
-            all_filament_types.emplace_back(filament_type);
-        }
+    all_filament_types.reserve(num_physical +
+                               bundle.mixed_filaments.virtual_count() +
+                               bundle.texture_mapping.zone_count());
+    for (const std::string& preset_name : bundle.filament_presets) {
+        std::string filament_type = "PLA";
+        if (const Preset* preset = bundle.filaments.find_preset(preset_name))
+            const_cast<Preset&>(*preset).get_filament_type(filament_type);
+        all_filament_types.emplace_back(std::move(filament_type));
     }
 
-    // Append types for mixed (virtual) filaments to stay in sync with
-    // get_extruder_colors_from_plater_config() which includes mixed display colors.
-    const auto& mixed        = wxGetApp().preset_bundle->mixed_filaments.mixed_filaments();
-    size_t      num_physical = all_filament_types.size();
-    for (const auto& mf : mixed) {
-        if (!mf.enabled || mf.deleted)
-            continue;
-        if (mf.component_a >= 1 && mf.component_a <= num_physical)
-            all_filament_types.emplace_back(all_filament_types[mf.component_a - 1]);
-        else
-            all_filament_types.emplace_back("PLA");
+    // Mirror get_extruder_colors_from_plater_config(): N physical entries,
+    // exactly M allocated FullSpectrum slots, then exactly T Texture slots.
+    const VirtualFilamentResolver resolver(num_physical,
+                                           bundle.mixed_filaments,
+                                           bundle.texture_mapping);
+    const size_t runtime_slots = bundle.mixed_filaments.virtual_count() +
+                                 bundle.texture_mapping.zone_count();
+    for (size_t offset = 0; offset < runtime_slots; ++offset) {
+        std::string filament_type = "PLA";
+        const ResolvedVirtualFilament resolved =
+            resolver.resolve_with_physical_candidates(
+                static_cast<unsigned int>(num_physical + offset + 1));
+        if (!resolved.potential_physical_ids_1based.empty()) {
+            const size_t physical_index =
+                resolved.potential_physical_ids_1based.front() - 1;
+            if (physical_index < num_physical)
+                filament_type = all_filament_types[physical_index];
+        }
+        all_filament_types.emplace_back(std::move(filament_type));
     }
 
     return all_filament_types;

@@ -1,4 +1,6 @@
 #include "PrintHostDialogs.hpp"
+#include "Widgets/DialogScroll.hpp"
+#include "Widgets/DialogList.hpp"
 
 #include <algorithm>
 #include <iomanip>
@@ -27,7 +29,6 @@
 #include "MainFrame.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "NotificationManager.hpp"
-#include "ExtraRenderers.hpp"
 #include "format.hpp"
 
 namespace fs = boost::filesystem;
@@ -364,16 +365,9 @@ PrintHostQueueDialog::PrintHostQueueDialog(wxWindow *parent)
             widths.push_back(-1);
     }
 
-    job_list = new wxDataViewListCtrl(this, wxID_ANY);
-
-    // MSW DarkMode: workaround for the selected item in the list
-    auto append_text_column = [this](const wxString& label, int width, wxAlignment align = wxALIGN_LEFT,
-                                     int flags = wxDATAVIEW_COL_RESIZABLE | wxDATAVIEW_COL_SORTABLE) {
-#ifdef _WIN32
-            job_list->AppendColumn(new wxDataViewColumn(label, new TextRenderer(), job_list->GetColumnCount(), width, align, flags));
-#else
-            job_list->AppendTextColumn(label, wxDATAVIEW_CELL_INERT, width, align, flags);
-#endif
+    job_list = DialogStyle::CreateList(this, wxDefaultSize, wxDV_ROW_LINES);
+    const auto append_text_column = [this](const wxString& label, int width) {
+        DialogStyle::AppendTextColumn(*job_list, label, width, wxDATAVIEW_COL_RESIZABLE | wxDATAVIEW_COL_SORTABLE);
     };
 
     // Note: Keep these in sync with Column
@@ -384,7 +378,6 @@ PrintHostQueueDialog::PrintHostQueueDialog(wxWindow *parent)
     append_text_column(_CTX(L_CONTEXT("Size", "OfFile"), "OfFile"), widths[4]);
     append_text_column(_L("Filename"),      widths[5]);
     append_text_column(_L("Message"), widths[6]);
-    //append_text_column(_L("Error Message"), -1, wxALIGN_CENTER, wxDATAVIEW_COL_HIDDEN);
  
     auto *btnsizer = new wxBoxSizer(wxHORIZONTAL);
     btn_cancel = new wxButton(this, wxID_DELETE, _L("Cancel selected"));
@@ -398,7 +391,7 @@ PrintHostQueueDialog::PrintHostQueueDialog(wxWindow *parent)
     btnsizer->AddStretchSpacer();
     btnsizer->Add(btn_close);
 
-    topsizer->Add(job_list, 1, wxEXPAND | wxBOTTOM, SPACING);
+    topsizer->Add(DialogStyle::ScrollArea(*job_list, true), 1, wxEXPAND | wxBOTTOM, SPACING);
     topsizer->Add(btnsizer, 0, wxEXPAND);
     SetSizer(topsizer);
 

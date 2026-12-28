@@ -26,6 +26,7 @@
 #include "calib_dlg.hpp"
 #include "MultiMachinePage.hpp"
 #include "print_manage/App/PrinterMgrView.hpp"
+#include "print_manage/App/FilamentMgrView.hpp"
 
 #define ENABEL_PRINT_ALL 0
 
@@ -136,7 +137,6 @@ class MainFrame : public DPIFrame
     bool can_clone() const;
     bool can_delete() const;
     bool can_delete_all() const;
-    bool can_reslice() const;
     void bind_diff_dialog();
 
     // BBS
@@ -222,6 +222,7 @@ public:
         toDebugTool     = 9,
         tpDeviceMgr     = 10,
         tpAICreation    = 11,
+        tpFilamentMgr   = 12,
     };
 
     //BBS: add slice&&print status update logic
@@ -258,7 +259,10 @@ public:
     };
 
     void init_tabpanel();
+    bool can_reslice() const;
     void slice_plate(SliceSelectType all);
+    bool has_filament_nozzle_error(SliceSelectType type) const;
+    void set_filament_nozzle_errors(bool current_plate, bool all_plates);
     void print_plate(PrintSelectType);
 
     void update_layout();
@@ -382,6 +386,7 @@ public:
     void switch_to_device_page();
 
     PrinterMgrView* get_printer_mgr_view() { return m_printer_mgr_view; }
+    FilamentMgrView* get_filament_mgr_view() { return m_filament_mgr_view; }
     WebModelLibraryView* get_modellibrary_view(){ return m_webmodellibrary_view; }
     WebModelLibraryView* get_ai_creation_view() { return m_ai_creation_view; }
     void update_model_webviews_user_agent();
@@ -404,6 +409,11 @@ public:
     // BBS. Replace title bar and menu bar with top bar.
     BBLTopbar*            m_topbar{ nullptr };
     bool m_minimum_size_update_pending{false};
+    void* m_last_monitor{nullptr};
+    bool m_sidebar_theme_repaint_pending{false};
+    void repaint_sidebar_after_theme_change();
+    bool m_ai_history_close_pending{false};
+    bool m_ai_history_close_ready{false};
     PrintHostQueueDialog* printhost_queue_dlg() { return m_printhost_queue_dlg; }
     Plater*               m_plater { nullptr };
     //BBS: GUI refactor
@@ -417,6 +427,7 @@ public:
     WebViewPanel*         m_webview { nullptr };
     PrinterWebView*       m_printer_view{nullptr};
     PrinterMgrView*       m_printer_mgr_view{nullptr};
+    FilamentMgrView*      m_filament_mgr_view{nullptr};
     WebModelLibraryView*  m_webmodellibrary_view{ nullptr };
     WebModelLibraryView*  m_ai_creation_view{ nullptr };
     wxLogWindow*          m_log_window { nullptr };
@@ -445,8 +456,12 @@ public:
     SideButton* m_print_option_btn{ nullptr };
     mutable bool          m_slice_enable{ true };
     mutable bool          m_print_enable{ true };
-    bool get_enable_slice_status();
+    bool m_current_plate_filament_nozzle_error{ false };
+    bool m_all_plates_filament_nozzle_error{ false };
+    bool get_enable_slice_status(bool check_filament_nozzles = true);
+    void refresh_slice_button();
     bool get_enable_print_status(bool is_all_or_any_of_them = true);
+    bool get_enable_print_status(PrintSelectType action, bool is_all_or_any_of_them);
     void  trackEvent(const std::string& event, const std::string& data);
     //BBS
     void update_side_button_style();

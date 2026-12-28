@@ -3,11 +3,14 @@
 
 #include "libslic3r.h"
 #include "ExPolygon.hpp"
+#include "AABBTreeIndirect.hpp"
+#include "SupportRiskAnalysis.hpp"
 #include "GCodeWriter.hpp"
 #include "Layer.hpp"
 #include "ZAA.hpp"
 #include "Point.hpp"
 #include "PlaceholderParser.hpp"
+#include "Print.hpp"
 #include "PrintConfig.hpp"
 #include "GCode/AvoidCrossingPerimeters.hpp"
 #include "GCode/CoolingBuffer.hpp"
@@ -17,13 +20,17 @@
 #include "GCode/SpiralVase.hpp"
 #include "GCode/ToolOrdering.hpp"
 #include "GCode/WipeTower.hpp"
+#include "GCode/PrintExecutionPlan.hpp"
 #include "GCode/SeamPlacer.hpp"
 #include "GCode/GCodeProcessor.hpp"
+#include "GCode/GCodeExportBuffer.hpp"
 #include "EdgeGrid.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "libslic3r/ObjectID.hpp"
 #include "GCode/ExtrusionProcessor.hpp"
 #include "FDM/NoWipeTowerPrintStart.hpp"
+#include "FDM/TimeFlushChannelTimer.hpp"
+#include "FDM/NoWipeTowerMaterialChange.hpp"
 #include "FDM/WipeTowerIdlePurge.hpp"
 #include "Fill/Tower/FillLayerFilamentWipePacking.hpp"
 
@@ -33,22 +40,39 @@
 #include "GCode/InfillStartSpeed.hpp"
 
 #include <memory>
+#include <optional>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <cfloat>
 #include <functional>
 #include <tuple>
+#include <unordered_set>
+#include <unordered_map>
 
 namespace Slic3r {
 
 // Forward declarations.
 class GCode;
+class IdlePurgeReplay;
 class TimeFlushToolchanges;
 class WipeTowerTiming;
 struct TimeFlushToolchange;
 class Print;
 class PrintObject;
+class PrintRegion;
+class TextureMappingCandidateSetCache;
+class TextureMappingLineWidthWeightField;
+class TextureMappingSurfaceSamplerCache;
+
+namespace FlushReceiver {
+class ExportSession;
+class LayerPlan;
+struct ReceiverReservation;
+struct TransitionPlan;
+}
+namespace MultiDiameter { struct PreparedExecutionInput; }
 
 namespace { struct Item; }
 struct PrintInstance;
@@ -62,10 +86,7 @@ public:
     OozePrevention() : enable(false) {}
     std::string pre_toolchange(GCode &gcodegen);
     std::string post_toolchange(GCode &gcodegen);
-    std::string temperature_wait(const GCode &gcodegen) const;
-
-private:
-    int _get_temp(const GCode& gcodegen) const;
+    int print_temperature(const GCode& gcodegen) const;
 };
 
 enum class SolidSkeletonLayerTaskMode {
@@ -104,7 +125,8 @@ public:
         const std::vector<WipeTower::ToolChangeResult>              &priming,
         const std::vector<std::vector<WipeTower::ToolChangeResult>> &tool_changes,
         const WipeTower::ToolChangeResult                           &final_purge,
-        bool                                                          timelapse_tower_only = false) :
+        bool                                                          timelapse_tower_only = false,
+        bool                                                          time_flush_tower = false) :
         m_left(/*float(print_config.wipe_tower_x.value)*/ 0.f),
         m_right(float(/*print_config.wipe_tower_x.value +*/ print_config.prime_tower_width.value)),
         m_wipe_tower_pos(float(print_config.wipe_tower_x.get_at(plate_idx)), float(print_config.wipe_tower_y.get_at(plate_idx))),
@@ -114,6 +136,7 @@ public:
         m_tool_changes(tool_changes),
         m_final_purge(final_purge),
         m_timelapse_tower_only(timelapse_tower_only),
+        m_time_flush_tower(time_flush_tower),
         m_layer_idx(-1),
         m_tool_change_idx(0),
         m_plate_origin(plate_origin),
@@ -127,11 +150,22 @@ public:
 
     std::string prime(GCode &gcodegen);
     void next_layer() { ++ m_layer_idx; m_tool_change_idx = 0; }
+    void begin_tower_layer(const LayerTools& source);
+    void check_shared_range_complete() const;
     std::string tool_change(GCode &gcodegen, int extruder_id, bool finish_layer);
-    std::string timelapse_tower_layer(GCode &gcodegen);
+    std::string active_tool_tower_layer(GCode &gcodegen);
     bool is_empty_wipe_tower_gcode(GCode &gcodegen, int extruder_id, bool finish_layer);
     std::string finalize(GCode &gcodegen);
     std::vector<float> used_filament_length() const;
+
+    // Current tower surface and the outgoing visit's purge share a coordinate frame; both must already be printed.
+    static std::string wipe_nozzle_on_printed_tower(GCode& gcodegen, const Print& print,
+        const std::vector<const WipeTower::ToolChangeResult*>& printed, const WipeTower::ToolChangeResult* outgoing_purge, double tower_z,
+        const Vec2f& purge_entry, double model_z, const Vec2f& world_origin, float rotation_degrees, const Point& next_target,
+        double minimum_exit_z = 0.);
+    static std::optional<Polyline> tower_wipe_extension(GCode& gcodegen, const Print& print,
+        const WipeTower::ToolChangeResult& tcr, unsigned new_filament, const std::vector<Vec2f>& wipe_path, double tower_z,
+        const Vec2f& world_origin, float rotation_degrees);
 
     bool is_first_print() const { return m_is_first_print;}
     void set_is_first_print(bool is) { m_is_first_print = is; }
@@ -140,13 +174,17 @@ public:
     void set_creality_cfs(bool cfs) { m_isCrealityCFS = cfs; }
 
     bool enable_timelapse_print() const { return m_enable_timelapse_print; }
-    bool tower_only() const { return m_timelapse_tower_only; }
+    bool timelapse_tower() const { return m_timelapse_tower_only; }
+    bool time_flush_tower() const { return m_time_flush_tower; }
+    bool tower_only() const { return timelapse_tower() || time_flush_tower(); }
     void set_wipe_tower_depth(float depth) { m_wipe_tower_depth = depth; }
     void set_wipe_tower_bbx(const BoundingBoxf& bbx) { m_wipe_tower_bbx = bbx; }
 
 private:
     WipeTowerIntegration& operator=(const WipeTowerIntegration&);
-    std::string append_tcr_creality(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, int new_extruder_id, double z = -1.) const;
+    bool shared_record_due(const GCode& gcodegen, int extruder_id, bool finish_layer) const;
+    std::optional<SharedWipeTowerRange> m_shared_range;
+    std::string append_tcr_creality(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, int new_extruder_id, double z = -1.);
     std::string append_tcr_creality_cfs(GCode& gcodegen, const WipeTower::ToolChangeResult& tcr, int new_extruder_id, double z = -1.) const;
     std::string append_tcr(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, int new_extruder_id, double z = -1.) const;
     std::string append_tcr2(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, int new_extruder_id, double z = -1.) const;
@@ -158,7 +196,7 @@ private:
 
     std::string post_process_wipe_tower_moves_wipe_head(const WipeTower::ToolChangeResult& tcr,
                                                         const Vec2f&                       translation,
-                                                        Vec2f&                             end_wipe_pos,
+                                                        std::optional<Vec2d>&              in_tower_entry,
                                                         std::string&                       wipe_head_path,
                                                         int&                               wipe_block_type,
                                                         float                              angle,
@@ -190,6 +228,10 @@ private:
     int                                                          m_layer_idx;
     int                                                          m_tool_change_idx;
     double                                                       m_last_wipe_tower_print_z = 0.f;
+    double                                                       m_printed_tower_z = 0.;
+    double                                                       m_tower_exit_used_filament = 0.;
+    int                                                          m_tower_exit_filament = -1;
+    std::vector<const WipeTower::ToolChangeResult*>               m_printed_tower_results;
 
     // BBS
     Vec3d                                                        m_plate_origin;
@@ -197,12 +239,15 @@ private:
     bool                                                         m_extruder_is_offset;
     bool                                                         m_enable_timelapse_print;
     bool                                                         m_timelapse_tower_only;
+    bool                                                         m_time_flush_tower;
     bool                                                         m_is_first_print;
     bool                                                         m_isCrealityCFS;
 
     Print*                                                       m_print;
     BoundingBoxf                                                 m_wipe_tower_bbx;
     float                                                        m_wipe_tower_depth;
+    unsigned int                                                 m_purge_toolchange_count = 0;
+    const WipeTower::ToolChangeResult*                           m_current_visit_purge = nullptr;
 };
 
 class ColorPrintColors
@@ -233,6 +278,14 @@ struct LayerResult {
     static LayerResult make_nop_layer_result() { return {"", std::numeric_limits<coord_t>::max(), false, false, 0, 0, true}; }
 };
 
+// One ordered export write. Header and tail leave has_layer false.
+struct ExportChunk {
+    std::string gcode;
+    bool        has_layer { false };
+    size_t      layer_id { 0 };
+    size_t move_capacity_hint { 0 }; // Existing cooling records; not an exact output count.
+};
+
 struct FlushConfig
 {
     int box_first_clean_length;
@@ -241,53 +294,25 @@ struct FlushConfig
 } ;
 void cal_flush_list(float src_length, std::vector<float>& cal_length, const FlushConfig& cfg);
 class GCode {
+    friend class IdlePurgeReplay;
+    friend struct IdlePurgeCheckpoint;
+    IdlePurgeReplay* m_idle_replay = nullptr;
 
 public:
-    GCode() :
-    	m_origin(Vec2d::Zero()),
-        m_enable_loop_clipping(true),
-        m_enable_cooling_markers(false),
-        m_enable_extrusion_role_markers(false),
-        m_last_processor_extrusion_role(erNone),
-        m_layer_count(0),
-        m_layer_index(-1),
-        m_layer(nullptr),
-        m_object_layer_over_raft(false),
-        //m_volumetric_speed(0),
-        m_last_pos_defined(false),
-        m_last_extrusion_role(erNone),
-        m_last_width(0.0f), 
-        m_powerPos(Vec2d::Zero()),
-#if ENABLE_GCODE_VIEWER_DATA_CHECKING
-        m_last_mm3_per_mm(0.0),
-#endif // ENABLE_GCODE_VIEWER_DATA_CHECKING
-        m_brim_done(false),
-        m_second_layer_things_done(false),
-        m_silent_time_estimator_enabled(false),
-        m_last_obj_copy(nullptr, Point(std::numeric_limits<coord_t>::max(), std::numeric_limits<coord_t>::max())), 
-        m_belt(false),
-        // BBS
-        m_toolchange_count(0),
-#ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
-        m_toolchange_source_object(nullptr),
-        m_toolchange_target_object(nullptr),
-#endif // SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
-        m_nominal_z(0.),
-        m_smoothSpeedAcc(new SmoothSpeedAcc()),
-        m_smoothTemp(new FlowTempGraph())
-        {}
-    ~GCode() = default;
+    GCode();
+    ~GCode();
 
     // throws std::runtime_exception on error,
     // throws CanceledException through print->throw_if_canceled().
     // A candidate is published only after its timing is verified. False means no file was published.
     bool            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr,
                               ThumbnailsGeneratorCallback thumbnail_cb = nullptr, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb = nullptr,
+                              const MultiDiameter::PreparedExecutionInput* execution_input = nullptr,
                               const std::function<bool(const std::vector<float>&)>& accept_tower_plan = {}, WipeTowerTiming* timing = nullptr);
 
     void analyze_idle_purges(Print* print, const char* path, WipeTowerTiming* timing = nullptr) {
         m_idle_purge_analysis = true;
-        try { do_export(print, path, nullptr, {}, {}, {}, timing); }
+        try { do_export(print, path, nullptr, {}, {}, nullptr, {}, timing); }
         catch (...) { m_idle_purge_analysis = false; throw; }
         m_idle_purge_analysis = false;
     }
@@ -327,13 +352,17 @@ public:
     void            apply_print_config(const PrintConfig &print_config);
 
     std::string     travel_to(const Point& point, ExtrusionRole role, std::string comment, double z = DBL_MAX,
-                              bool exact_target_z = false);
-    bool            needs_retraction(const Polyline& travel, ExtrusionRole role, LiftType& lift_type);
-    std::string     retract(bool toolchange = false, bool is_last_retraction = false, LiftType lift_type = LiftType::NormalLift);
+                              bool exact_target_z = false, bool preserve_retraction = false);
+    bool            needs_retraction(const Polyline& travel, ExtrusionRole role, LiftType& lift_type,
+                                     std::optional<bool>* inside_internal_regions = nullptr);
+    std::string     retract(bool toolchange = false, bool is_last_retraction = false, LiftType lift_type = LiftType::NormalLift,
+                            const Polyline* tower_wipe_path = nullptr, bool* tower_tail_wiped = nullptr);
     std::string     unretract(const double limitSpeed = 0.0f);
-    std::string     unretract(const double limitSpeed, bool model_entry);
+    std::string     unretract(const double limitSpeed, ExtrusionRole role);
     std::string     set_extruder(unsigned int extruder_id, double print_z, bool by_object = false, bool change_tool = true, bool run_change_filament_gcode = true,
-                                 const Vec2f* tool_change_pos_on_plate = nullptr);
+                                 const Vec2f* tool_change_pos_on_plate = nullptr,
+                                 const FlushReceiver::TransitionPlan* receiver_plan = nullptr);
+    enum class TowerWipeState { None, TailWiped, Lifted };
     std::string  set_extruder_new(unsigned int extruder_id,
                                           double       print_z,
                                           float        trc_wipe_volume,
@@ -346,7 +375,12 @@ public:
                                           bool         change_tool = true,
                                           const FilamentChangeTopology* filament_change_topology = nullptr,
                                           float        wipe_tower_tail_flush_length = 0.f,
-                                          const std::vector<std::pair<Vec2f, Vec2f>>& outer_wall_wipe_segments = {});
+                                          const std::vector<std::pair<Vec2f, Vec2f>>& outer_wall_wipe_segments = {},
+                                          const WipeTower::ExecutionTransaction* execution_transaction = nullptr,
+                                          TowerWipeState tower_wipe_state = TowerWipeState::None,
+                                          std::optional<size_t> execution_event_index = std::nullopt,
+                                          std::function<std::string(double)> wipe_before_toolchange = {},
+                                          bool initializing_primed_filament = false);
 #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
     void            set_toolchange_source_object(const PrintObject *print_object);
     void            set_toolchange_target_object(const PrintObject *print_object);
@@ -359,7 +393,6 @@ public:
 
     std::string     finish_pending_skeleton_flush_toolchange(unsigned int extruder_id, double print_z, bool by_object = false, bool change_tool = true);
 
-
     void            set_tower_pos(Vec2d _pos);
     bool is_BBL_Printer();
     bool            is_CX_printer();
@@ -371,7 +404,8 @@ public:
     std::string get_gcode_uuid() { return m_gcode_uuid; }
 
     // append full config to the given string
-    static void append_full_config(const Print& print, std::string& str);
+    static void append_full_config(const Print& print, std::string& str,
+                                   const std::vector<unsigned int>& rendered_extruders = {});
 
     // Serialize one readable property token per physical nozzle, in physical nozzle order.
     // Token format: <diameter in millimeters>-<nozzle volume type name>.
@@ -419,62 +453,120 @@ public:
     };
 
 private:
+    struct IslandHit {
+        unsigned char valid;
+        size_t island_idx;
+    };
+
+    // Cache only geometric classification, never task-dependent tool/override assignments.
+    // Emission may reverse source entities, so their identity and first point are checked
+    // again on each task before a hit is reused. Unreadable points retain the old fallback.
+    struct CachedIslandHits {
+        std::vector<const ExtrusionEntity*> entities;
+        std::vector<Point> points;
+        std::vector<IslandHit> hits;
+    };
+
+    struct IslandSpatialIndex;
+    struct LayerIslandCache {
+        bool test_order_ready = false;
+        bool spatial_index_ready = false;
+        bool time_flush_geometry_ready = false;
+        std::vector<bool> time_flush_wide_islands;
+        std::shared_ptr<const IslandSpatialIndex> spatial_index;
+        std::vector<size_t> slices_test_order;
+        std::map<const ExtrusionEntityCollection*, CachedIslandHits> collection_hits;
+    };
+
+    // Owned by one process_layers invocation; a repeated source layer is erased after
+    // its last scheduled task. No cache is allocated for a source layer used only once.
+    using ProcessLayerIslandCache = std::map<const Layer*, LayerIslandCache>;
+
+    static std::shared_ptr<const IslandSpatialIndex> build_island_spatial_index(
+        const Layer& layer, const std::vector<size_t>& slices_test_order);
+    static bool copy_island_point(const ExtrusionEntity* entity, Point& out);
+    static void refresh_cached_island_hits(
+        const Layer& layer,
+        const std::vector<size_t>& slices_test_order,
+        const ExtrusionEntitiesPtr& entities,
+        CachedIslandHits& cache, const IslandSpatialIndex* spatial_index);
+    static void classify_island_hits(
+        const Layer& layer,
+        const std::vector<size_t>& slices_test_order,
+        const std::vector<Point>& points,
+        const std::vector<size_t>& point_indices,
+        std::vector<IslandHit>& hits, const IslandSpatialIndex* spatial_index);
+
+    // Only Print can supply a plan it has just built and owns for this export.
+    bool do_export_impl(Print* print, const char* path, GCodeProcessorResult* result,
+                        ThumbnailsGeneratorCallback thumbnail_cb, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb,
+                        const MultiDiameter::PreparedExecutionInput* execution_input,
+                        const std::function<bool(const std::vector<float>&)>& accept_tower_plan, WipeTowerTiming* timing,
+                        bool owns_validated_plan, ConflictResultOpt *preview_conflict = nullptr);
+
     class GCodeOutputStream {
     public:
-        GCodeOutputStream(FILE *f, GCodeProcessor &processor, bool buffer_candidate, WipeTowerTiming* timing)
-            : f(f), m_processor(processor), m_buffer_candidate(buffer_candidate), m_timing(timing) {}
-        bool save_candidate(const std::string& path);
+        GCodeOutputStream(GCodeExportBuffer &buffer, GCodeProcessor &processor, WipeTowerTiming* timing, bool probe = false) :
+            m_buffer(buffer), m_processor(processor), m_timing(timing), m_probe_single_color_flush(probe) {}
+        bool periodic_flush_emitted() const { return m_periodic_flush_emitted; }
         ~GCodeOutputStream() { this->close(); }
 
-        bool is_open() const { return f; }
-        bool is_error() const;
-
-        void flush();
         void close();
 
-        // Write a string into a file.
-        void write(const std::string& what) { this->write(what.c_str()); }
+        // Append text to the ordered export buffer.
+        void write(const std::string& what);
+        void write_layer(const std::string& what, size_t layer_id);
+        void write_layer(std::string&& what, size_t layer_id);
+        void write_layer_with_noprocess(const std::string& what, size_t layer_id);
+        void write_layer_with_noprocess(std::string&& what, size_t layer_id);
         void write(const char* what);
         void write_with_noprocess(const std::string& what);
         void process_gcode(const std::string& gcode);
         void write_layer_end_position();
         void configure_time_flush(const DynamicPrintConfig& config, double interval, const std::string& script,
-                                  std::shared_ptr<TimeFlushToolchanges> toolchanges);
+                                  std::shared_ptr<TimeFlushToolchanges> toolchanges, bool four_channels);
         std::string process_and_build_time_flush(const std::string& gcode);
         void set_idle_purge_events(std::vector<float>* events, NoTowerIdlePurgeEvents* no_tower_events) {
             m_idle_purge_events = events;
             m_no_tower_idle_purge_events = no_tower_events;
         }
         bool collecting_idle_purge_events() const { return m_idle_purge_events != nullptr; }
-        bool time_flush_enabled() const { return m_idle_purge_events || m_time_flush_toolchanges || m_time_flush_skip_tower_travel ||
+        bool time_flush_enabled() const { return m_idle_purge_events || m_time_flush_toolchanges || m_time_flush_skip_tower_travel || m_time_flush_channels ||
             (m_time_flush_interval > 0.0 && !m_time_flush_script.empty()); }
-        // Write a string into a file.
+        // Append text to the ordered export buffer.
         // Add a newline, if the string does not end with a newline already.
         // Used to export a custom G-code section processed by the PlaceholderParser.
         void writeln(const std::string& what);
 
-        // Formats and write into a file the given data.
+        // Format and append text through the same ordered output path.
         void write_format(const char* format, ...);
         void write_md5(std::string src_gcode_file);
     private:
+        GCodeExportBuffer &m_buffer;
+        bool m_open = true;
         WipeTowerIdlePurgeClock m_idle_purge_clock;
         size_t m_pending_idle_purge = size_t(-1);
         float m_pending_idle_purge_minimum = 0.f;
         std::vector<float>* m_idle_purge_events = nullptr;
         NoTowerIdlePurgeEvents* m_no_tower_idle_purge_events = nullptr;
         bool m_pending_no_tower_idle_purge = false;
-        FILE *f = nullptr;
         GCodeProcessor &m_processor;
         void write_bytes(const char* data, size_t size);
         void record_tower_change(const std::string& line);
-        bool m_buffer_candidate;
-        size_t m_buffer_size = 0;
-        std::vector<std::string> m_buffer;
+        void record_channel_purge(const std::string& line);
         WipeTowerTiming* m_timing;
+        bool m_probe_single_color_flush;
+        bool m_periodic_flush_emitted = false;
         const DynamicPrintConfig* m_time_flush_config = nullptr;
         std::string m_time_flush_script;
         double m_time_flush_interval = 0.0;
         double m_time_flush_baseline = -1.0;
+        std::optional<TimeFlushChannelTimer> m_time_flush_channels;
+        struct ChannelPurge {
+            size_t first_move;
+            const char* end_tag;
+        };
+        std::optional<ChannelPurge> m_channel_purge;
         double m_time_flush_feedrate = 0.0;
         CustomFanControlTracker m_time_flush_model_fan;
         bool m_time_flush_skip_tower_travel = false;
@@ -482,15 +574,33 @@ private:
         std::shared_ptr<TimeFlushToolchanges> m_time_flush_toolchanges;
     };
     bool m_idle_purge_analysis = false;
+    bool m_probe_single_color_flush = false;
     bool m_track_no_tower_idle_changes = false;
     std::vector<float> m_idle_purge_events;
     NoTowerIdlePurgeEvents m_no_tower_idle_purge_events;
+    // Only populated for an external-only timing candidate. Distinguish repeated
+    // occurrences even though the idle clock takes the maximum per Z/tool pair.
+    struct ExternalPurgeEvidence {
+        double actual_mm3;
+        float filament_area;
+        FlushConfig grouping;
+        std::vector<float> lengths;
+        bool covers_with_same_groups(float volume) const;
+    };
+    using ExternalPurgeKey = std::pair<FillTower::LayerFilamentWipePackingTransition, size_t>;
+    bool m_collect_external_purges = false;
+    std::map<ExternalPurgeKey, ExternalPurgeEvidence> m_external_purges;
+    std::map<std::string, std::string, std::less<>> m_external_audit_replacements;
+    void record_external_purge(const FlushReceiver::TransitionPlan& event, double print_z, ExternalPurgeEvidence proof);
+    bool prepare_external_purge_reuse(const Print& print,
+        const std::map<FillTower::LayerFilamentWipePackingTransition, float>& revised);
+    bool update_external_purge_audits(GCodeExportBuffer& buffer);
     std::optional<FillTower::LayerFilamentWipePackingTransition> m_no_tower_idle_change;
     const Print* m_no_tower_thermal_purge_print = nullptr;
     void            _do_export(Print &print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb, PlateObjectBitmapGeneratorCallback plate_object_bitmap_cb);
 
-    static std::vector<LayerToPrint>        		                   collect_layers_to_print(const PrintObject &object);
-    static std::vector<std::pair<coordf_t, std::vector<LayerToPrint>>> collect_layers_to_print(const Print &print);
+    static std::vector<LayerToPrint>        		                   collect_layers_to_print(const PrintObject &object, PrintStep warning_step);
+    static std::vector<std::pair<coordf_t, std::vector<LayerToPrint>>> collect_layers_to_print(const Print &print, PrintStep warning_step);
 
     std::string generate_skirt(const Print&                     print,
                                const ExtrusionEntityCollection& skirt,
@@ -505,6 +615,23 @@ private:
                                              const LayerTools&  layer_tools,
                                              const Layer&       layer,
                                              unsigned int       extruder_id);
+
+    struct ExportTransactionBinding {
+        const FilamentChangeTopology *topology;
+        const WipeTower::ExecutionTransaction *output = nullptr;
+    };
+    using ExportTransactionIndex = std::unordered_map<MultiDiameter::PlanId, ExportTransactionBinding>;
+
+    LayerResult process_execution_event(const Print& print, size_t event_index, const ExportTransactionIndex& transactions);
+    int filament_print_temperature(unsigned filament, bool bed_contact) const;
+    std::optional<int> last_deposition_temperature(unsigned filament) const;
+    void track_execution_temperature(const std::string& script, unsigned filament, bool selected);
+    std::string execution_toolchange_retract(size_t event_index, std::function<std::string(double)>& wipe_before_toolchange);
+    std::string execution_wipe_nozzle_on_tower(size_t event_index, double minimum_exit_z);
+    std::string begin_execution_object(const PrintObject& object, size_t instance_index);
+    std::string end_execution_object();
+    std::string& object_end_gcode(std::string& gcode);
+    void add_travel_object_labels(std::string& gcode);
 
     LayerResult process_layer(
         const Print                     &print,
@@ -521,7 +648,21 @@ private:
         const bool                       prime_extruder = false,
         const size_t                     layer_extruder_begin = 0,
         const size_t                     layer_extruder_end = size_t(-1),
-        const SolidSkeletonLayerTaskMode solid_skeleton_task_mode = SolidSkeletonLayerTaskMode::Normal);
+        const SolidSkeletonLayerTaskMode solid_skeleton_task_mode = SolidSkeletonLayerTaskMode::Normal,
+        ProcessLayerIslandCache* island_cache = nullptr);
+    // Build an export-local executable view before any original paths are
+    // withheld. Invalid/stale/conditionally skipped candidates return their
+    // credit to external purge; source geometry remains untouched.
+    FlushReceiver::LayerPlan prepare_flush_receiver_plan(
+        const Print& print, const std::vector<LayerToPrint>& layers, const LayerTools& layer_tools,
+        const FlushReceiver::LayerPlan& planned, double print_z);
+    std::string travel_to_internal_flush_receiver(const Print& print, const FlushReceiver::ReceiverReservation& receiver);
+    std::string emit_flush_receivers(const Print& print, const LayerTools& layer_tools,
+        const FlushReceiver::TransitionPlan& transition);
+    std::string tree_protection_output_boundary(const ExtrusionEntity* entity, bool complete);
+    double verify_native_support_motion(std::string_view output, const Vec3d& physical_start,
+        double e_start, double initial_retracted, unsigned int tool);
+
     // ----- Mixed sub-layer extrusion (phase A: minimal port from Bambu) -----
     // Emits the per-sublayer extrusions for the MixedSubLayerGroup structures
     // attached to `layer_tools`.  Called once at layer-level (outside the
@@ -647,13 +788,11 @@ private:
 
     std::string     extrude_perimeters(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool is_first_layer, bool is_infill_first);
     std::string     extrude_skin(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region);
-    struct NoWipeTowerPrintStartOverride {
-        std::unique_ptr<ExtrusionEntity> output;
-        Point original_start = Point::Zero();
-        size_t region_idx = size_t(-1);
-    };
+    using NoWipeTowerPrintStartOverride = Slic3r::NoWipeTowerPrintStartOverride;
     std::string     extrude_infill(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool ironing, double speed = -1., bool use_skeleton_wipe_line_width = false, bool use_skeleton_wipe_speed = false, const NoWipeTowerPrintStartOverride* print_start = nullptr);
-    std::string extrude_support(const ExtrusionEntityCollection& support_fills, const ExtrusionRole support_extrusion_role);
+    using SupportSourceMap = std::map<const ExtrusionEntity*, ExtrusionEntity*>;
+    std::string extrude_support(const ExtrusionEntityCollection& support_fills, const ExtrusionRole support_extrusion_role,
+                               const SupportSourceMap* source_entities = nullptr);
 
     // ----- Mixed sub-layer emission (phase B) -----
     // Emit the per-sublayer G-code for a single mixed-color slot inside
@@ -688,6 +827,12 @@ private:
 
     // BBS
     LiftType to_lift_type(ZHopType z_hop_types);
+    LiftType auto_lift_type(const Point& start, const Point& end);
+    bool retraction_lift_allowed() const;
+    std::string lift_for_retraction(bool toolchange, LiftType lift_type, double limit_speed);
+    std::string leave_wiped_tower(const Print& print, const Point& wipe_start, const Point& forward_limit,
+                                 const Point& next_target, double tower_z, double model_z, const std::optional<Point>& purge_entry,
+                                 double minimum_exit_z = 0.);
 
     // Orca migration: use instance identity for transitional Brim ownership;
     // object-keyed maps remain available to legacy callers.
@@ -706,6 +851,7 @@ private:
     bool                                m_belt;
     Vec2d                               m_powerPos;
     FullPrintConfig                     m_config;
+    std::unique_ptr<FlushReceiver::ExportSession> m_flush_receiver;
     DynamicConfig                       m_calib_config;
     // scaled G-code resolution
     double                              m_scaled_resolution;
@@ -747,12 +893,30 @@ private:
     Wipe                                m_wipe;
     AvoidCrossingPerimeters             m_avoid_crossing_perimeters;
     RetractWhenCrossingPerimeters       m_retract_when_crossing_perimeters;
+
+    // Per-export, per-layer query data; travel and exact clipping stay per call.
+    struct OverhangQueryCache {
+        struct ObjectGeometry {
+            bool ready = false;
+            std::vector<const ExPolygon*> polygons;
+            AABBTreeIndirect::Tree<2, coord_t> tree;
+        };
+        const Layer* layer = nullptr;
+        bool ready = false;
+        std::vector<LayerPtrs> layers;
+        std::vector<BoundingBox> bounds;
+        std::vector<Points> shifts;
+        std::vector<size_t> order;
+        std::vector<ObjectGeometry> geometry;
+    };
+    OverhangQueryCache m_overhang_query;
+
     bool                                m_enable_loop_clipping;
     // If enabled, the G-code generator will put following comments at the ends
     // of the G-code lines: _EXTRUDE_SET_SPEED, _WIPE, _OVERHANG_FAN_START, _OVERHANG_FAN_END
     // Those comments are received and consumed (removed from the G-code) by the CoolingBuffer.pm Perl module.
     bool                                m_enable_cooling_markers;
-    
+
     bool m_enable_exclude_object;
     std::vector<size_t> m_label_objects_ids;
     std::string _encode_label_ids_to_base64(std::vector<size_t> ids);
@@ -776,17 +940,80 @@ private:
     // Current layer processed. In sequential printing mode, only a single copy will be printed.
     // In non-sequential mode, all its copies will be printed.
     const Layer*                        m_layer;
+    const MultiDiameter::PreparedExecutionInput* m_execution_input = nullptr;
+    std::unordered_set<MultiDiameter::PlanId> m_execution_transactions_emitted;
+    // Native writer volume already belongs to total usage; this only classifies tower usage.
+    std::unordered_map<unsigned, double> m_execution_tower_volumes;
+    std::vector<size_t> m_execution_printed_tower_events;
+    std::optional<size_t> m_execution_first_purge_event;
+    size_t m_execution_tower_run_end = 0; // Look ahead once per contiguous run of tower paths.
+    std::optional<bool> m_execution_bed_contact;
+    // Last confirmed print target for the active material only. A return to an idle nozzle must re-establish it.
+    using ExecutionTemperature = std::tuple<unsigned, unsigned, float>; // Filament, physical nozzle, degrees C.
+    std::optional<ExecutionTemperature> m_execution_temperature;
+    // Layer scripts may reset the active target before the outgoing filament is parked.
+    std::optional<ExecutionTemperature> m_last_deposition_temperature;
+    std::optional<double> m_execution_print_z;
+    size_t m_execution_display_layer = 0;
+    // Original live identities match set_object_info(); shadow geometry has no labels.
+    const PrintObject* m_execution_labeled_object = nullptr;
+    size_t m_execution_labeled_instance = 0;
+    // The first travel decides the previous object's final retract, after choosing the seam.
+    std::string m_execution_object_tail;
+    std::unordered_map<unsigned, std::pair<int, double>> m_execution_material_stages;
+    std::map<std::pair<size_t, MultiDiameter::PlanId>, ExtrusionEntitiesPtr> m_execution_perimeter_neighbors;
+    std::map<std::pair<size_t, size_t>, ExPolygons> m_execution_support_footprints; // Object ID and actual floor layer.
+    const Layer *m_execution_avoid_layer = nullptr;
+    std::optional<int> m_execution_material_layer;
+    bool m_execution_force_z_after_macro = false;
+    // Export-local cache. m_layer geometry and risk snapshots are immutable during export.
+    const Layer*                        m_support_risk_mask_layer = nullptr;
+    std::vector<SupportRisk::ProtectionZone> m_support_risk_zones;
+    double                              m_support_risk_departure_factor = 1.;
+    double                              support_risk_factor(const Polyline&, double bead_width_mm = 0.);
     std::shared_ptr<TimeFlushToolchanges> m_time_flush_toolchanges;
     int m_last_time_flush_toolchange = -1;
     std::shared_ptr<TimeFlushToolchange> m_model_time_flush;
     std::string discard_unprinted_model_time_flush();
     std::string record_no_tower_idle_change(unsigned int tool, coordf_t print_z);
     std::string begin_model_time_flush(unsigned int tool, coordf_t print_z);
+    // Set only while an ObjectByExtruder perimeter region is being emitted.
+    // It preserves the virtual Texture Mapping runtime ID in m_config while
+    // generated paths continue to route through their physical tool override.
+    const PrintRegion*                  m_active_print_region { nullptr };
+
+    struct IndexedLayerRegion {
+        const LayerRegion* first { nullptr };
+        bool native_repaired_wall { false };
+    };
+    // Generator-thread lookup, rebuilt on layer changes and reset for every export.
+    const Layer* m_indexed_layer_regions { nullptr };
+    std::unordered_map<const PrintRegion*, IndexedLayerRegion> m_layer_region_index;
+
+    // Line-width Texture Mapping builds one immutable material weight field per
+    // print/object-layer/region/Zone tuple and shares color-solver candidates
+    // across paths. These are execution caches only; they are never persisted.
+    const Print*                        m_texture_mapping_line_width_cache_print { nullptr };
+    const Layer*                        m_texture_mapping_line_width_cache_layer { nullptr };
+    const PrintRegion*                  m_texture_mapping_line_width_cache_region { nullptr };
+    uint64_t                            m_texture_mapping_line_width_cache_zone_stable_id { 0 };
+    double                              m_texture_mapping_line_width_cache_resolution_mm { 0.0 };
+    double                              m_texture_mapping_line_width_cache_line_width_mm { 0.0 };
+    std::shared_ptr<TextureMappingLineWidthWeightField> m_texture_mapping_line_width_sampler;
+    std::shared_ptr<TextureMappingCandidateSetCache> m_texture_mapping_candidate_cache;
+    size_t                              m_texture_mapping_line_width_path_ordinal { 0 };
+    bool                                m_texture_mapping_line_width_geometry_warning_published { false };
+
     bool                                m_time_flush_layer_safe = false;
     bool                                m_time_flush_uses_tower = false;
+    struct TimeFlushInfillIslands {
+        std::vector<size_t> wide;
+        bool pending = false;
+    };
+    std::map<const Layer*, TimeFlushInfillIslands> m_time_flush_infill_islands;
     std::string time_flush_tower_marker(const Vec2d& target) const;
     std::string time_flush_tower_entry(std::string travel, const Vec3d& departure, bool eligible) const;
-    std::string time_flush_infill_marker(ExtrusionRole role) const;
+    std::string time_flush_infill_marker(ExtrusionRole role);
     // m_layer is an object layer and it is being printed over raft surface.
     bool                                m_object_layer_over_raft;
     //double                              m_volumetric_speed;
@@ -806,11 +1033,11 @@ private:
     bool                                m_skeleton_flush_slowdown_speed_active{ false };
     InfillStartSpeed                    m_infill_start_speed;
     void                                reset_infill_start_speed(unsigned int extruder_id);
-   
+
 #if ENABLE_GCODE_VIEWER_DATA_CHECKING
     double                              m_last_mm3_per_mm;
 #endif // ENABLE_GCODE_VIEWER_DATA_CHECKING
-    
+
 #if ORCA_CHECK_GCODE_PLACEHOLDERS
     std::map<std::string, std::vector<std::string>> m_placeholder_error_messages;
 #endif
@@ -854,6 +1081,9 @@ private:
 
     // BBS
     Print* m_curr_print = nullptr;
+    // Actual physical tools, including ImageMap/support/tower rules. Rebuilt
+    // for each export after slicing; only read during G-code generation.
+    std::vector<unsigned int> m_export_extruders;
     unsigned int m_toolchange_count;
     std::vector<size_t> m_remaining_extruder_segment_uses;
 #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
@@ -869,15 +1099,19 @@ private:
     // (non-sublayer) path sees the previous behaviour byte-identically.
     double m_sub_layer_flow_ratio = 1.0;
     double m_sub_layer_height     = 0.0;
+    // A mixed sublayer may be lower than the previously printed island or wipe
+    // tower. Defer its Z move until the first path has reached its own XY.
+    bool   m_mixed_sublayer_travel_pending = false;
+    double m_mixed_sublayer_print_z = 0.0;
     bool m_need_change_layer_lift_z = false;
     int m_start_gcode_filament = -1;
     bool m_solid_skeleton_mode_active = false;
-    bool m_no_wipe_tower_no_purge_mode_active = false;
     size_t m_no_wipe_tower_external_flush_count = 0;
     NoWipeTowerPrintStartHistory m_no_wipe_tower_print_start_history;
     coord_t m_no_wipe_tower_print_start_z = std::numeric_limits<coord_t>::min();
     size_t m_no_wipe_tower_print_start_layer = 0;
     bool m_flush_into_skeleton_packing_mode_active = false;
+    bool m_no_wipe_tower_no_purge_mode_active = false; // trunk legacy policy only
     size_t m_solid_skeleton_start_corner_index = 0;
     std::map<std::tuple<const PrintObject*, unsigned int, unsigned int, coord_t, coord_t>, size_t> m_solid_skeleton_start_corner_indices;
     bool m_solid_skeleton_prime_entrance_trim_pending = false;
@@ -916,8 +1150,13 @@ private:
     int get_bed_temperature(const int extruder_id, const bool is_first_layer, const BedType bed_type,
         const std::vector<unsigned int>* extruder_ids = nullptr) const;
 
+    struct TextureMappingLineWidthPathContext;
     std::string _extrude(const ExtrusionPath &path, std::string description = "", double speed = -1,
+                         const TextureMappingLineWidthPathContext *texture_context = nullptr,
                          const ExtrusionPath *previous_path = nullptr, const ExtrusionPath *next_path = nullptr);
+    void _extrude_to(std::string &gcode, const ExtrusionPath &path, std::string description, double speed,
+                     const TextureMappingLineWidthPathContext *texture_context = nullptr,
+                     const ExtrusionPath *previous_path = nullptr, const ExtrusionPath *next_path = nullptr);
     std::string set_wipe_tower_print_acceleration();
     std::string inject_wipe_tower_print_acceleration(std::string tower_gcode);
     ExtrusionPaths set_speed_transition(ExtrusionPaths& paths);
@@ -927,20 +1166,24 @@ private:
     double get_overhang_degree_corr_speed(float speed, double path_degree);
     double mapping_speed(double dist);
     double get_speed_coor_x(double speed);
-    void print_machine_envelope(GCodeOutputStream &file, Print &print);
+    void print_machine_envelope(GCodeOutputStream &file, Print &print, unsigned int initial_filament);
     void _print_first_layer_bed_temperature(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait);
     void _print_first_layer_extruder_temperatures(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait, bool current_extruder_only = false);
-    // Captures the completed tower toolchange temperature/tool until departure wiping is done.
-    std::string m_pending_temperature_wait_after_tower;
+    // A real toolchange arms one wait at the next non-tower deposition.
+    std::optional<unsigned int> m_pending_print_temperature_tool;
+    bool m_pending_temperature_wait_on_tower = false;
     // Restore the model layer Z after departure retract/wipe from a low tower.
     bool m_pending_low_tower_z_restore = false;
-    std::string take_pending_temperature_wait_after_tower();
-    std::string wait_for_temperature_before_model() const;
+    bool toolchange_temperature_wait_enabled() const;
+    std::string register_toolchange_temperature_waits(std::string& gcode, size_t start, int old_tool, unsigned int new_tool);
+    void mark_temperature_wait_on_tower(const WipeTower::ToolChangeResult& tcr);
+    std::string take_print_temperature_wait(ExtrusionRole role);
+    std::string take_tower_departure_temperature_wait(ExtrusionRole role);
     std::string restore_motion_limits_after_toolchange();
 
     // On the first printing layer. This flag triggers first layer speeds.
     //BBS
-    bool    on_first_layer() const { return m_layer != nullptr && m_layer->id() == 0 && abs(m_layer->bottom_z()) < EPSILON; }
+    bool    on_first_layer() const { return m_execution_bed_contact.value_or(m_layer != nullptr && m_layer->id() == 0 && abs(m_layer->bottom_z()) < EPSILON); }
     int layer_id() const {
         if (m_layer == nullptr)
             return -1;
@@ -961,11 +1204,15 @@ private:
         size_t                                                  num_objects,
         size_t                                                  num_islands);
 
+    friend class OozePrevention;
     friend class Wipe;
     friend class WipeTowerIntegration;
     friend class PressureEqualizer;
     friend class Print;
     friend class SmallAreaInfillFlowCompensator;
+
+    // Immutable source snapshots and triangle Z index belong to one export.
+    std::shared_ptr<TextureMappingSurfaceSamplerCache> m_texture_mapping_surface_sampler_cache;
 };
 
 std::vector<const PrintInstance*> sort_object_instances_by_model_order(const Print& print, bool init_order = false);

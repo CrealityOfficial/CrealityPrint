@@ -144,7 +144,9 @@ private:
         size_t hash;
     };
     struct ClipResult {
-        std::vector<CutIsland> cut_islands;
+        // Keep islands at stable addresses. Sorting must not assign GLModel,
+        // because its render data owns GPU resources.
+        std::vector<std::unique_ptr<CutIsland>> cut_islands;
         Transform3d trafo; // this rotates the cut into world coords
         float height_mesh = 0.f;
     };

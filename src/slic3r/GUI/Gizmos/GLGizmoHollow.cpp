@@ -640,24 +640,10 @@ void GLGizmoHollow::on_render_input_window(float x, float y, float bottom_limit,
     TriangleMesh mesh1;
     
 
-    ImGui::Dummy(ImVec2(0,0));
-    ImVec4 bt_bgc = ImVec4(110 / 255.0, 110 / 255.0, 115 / 255.0, 1.0);
-    ImVec4 bt_bgc_light = ImVec4(255 / 255.0, 2555 / 255.0, 255 / 255.0, 1.0);
-    bool is_dark = wxGetApp().dark_mode();
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGuiWrapper::COL_CREALITY);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGuiWrapper::COL_CREALITY);
-    ImGui::PushStyleColor(ImGuiCol_Button, is_dark ? bt_bgc : bt_bgc_light);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(25, 5));
-    const float h = ImGui::GetFrameHeight();
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, h * 0.5f);
-
-    const char * btn_title = (m_desc.at("Hollowing")).ToUTF8().data();
-    ImVec2 title_size = ImGui::CalcTextSize(btn_title);
-    const float btn_width  = title_size.x + ImGui::GetStyle().FramePadding.x * 2;
-    const float start_x    = (ImGui::GetWindowWidth() - btn_width) / 2;
-
-    ImGui::SetCursorPosX(start_x);
-    if (ImGui::Button(btn_title)) {
+    const auto label = into_u8(m_desc.at("Hollowing"));
+    const ImVec2 button_size = ImGui::CalcToolPopupButtonSize(label.c_str());
+    ImGui::SetCursorPosX(std::max(ImGui::GetStyle().WindowPadding.x, (ImGui::GetWindowWidth() - button_size.x) * 0.5f));
+    if (ImGui::Button(label.c_str(), button_size)) {
 
         wxGetApp().plater()->take_snapshot("Mesh Hollow");
 
@@ -708,8 +694,6 @@ void GLGizmoHollow::on_render_input_window(float x, float y, float bottom_limit,
       is_anime = true;
     }
 
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(3);
 
     ImGui::PopItemWidth();
     GizmoImguiEnd();
@@ -757,72 +741,9 @@ void GLGizmoHollow::on_render_input_window(float x, float y, float bottom_limit,
 
 void GLGizmoHollow::draw_cp_input_double(const std::string& label, double* v, double stride, const Vec2d& size, int disable)
 {
-    bool is_dark = wxGetApp().dark_mode();
-    ImVec4 borderColor_dark = { 110/255.f, 110/255.f, 114/255.f ,1.0f };
-    ImVec4 borderColor_light = { 214 / 255.0f,214 / 255.0f, 220 / 255.0f, 1.0f };
-    ImGui::PushStyleColor(ImGuiCol_Button, {0.25f, 0.25f, 0.25f, 0.0f});
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.4f, 0.4f, 0.4f, 0.0f});
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.4f, 0.4f, 0.4f, 0.0f});
-    ImVec2 bd = ImVec2(0, 0);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, bd);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, bd);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    if (disable) {
-        ImGui::PushStyleColor(ImGuiCol_Text, is_dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.3f) : ImVec4{ 214 / 255.0f, 214 / 255.0f, 220 / 255.0f, 0.3f });
-    }
-
-    {
-        ImDrawList* draw_list = ImGui::GetWindowDrawList();
-        ImVec2      pos       = ImGui::GetCursorScreenPos();
-        ImVec2 pos_max = ImVec2(pos.x + size.x(), pos.y + size.y());
-        draw_list->AddRect(pos, pos_max, ImGui::GetColorU32(is_dark ? borderColor_dark : borderColor_light), 5.0f, ImDrawFlags_RoundCornersAll);
-    }
-    const ImVec2 updown_button_size = ImVec2(15.0f * m_parent.get_scale(), ImGui::GetFrameHeight()/2.0);
-    const char*  text               = "mm";
-    float        text_size          = ImGui::CalcTextSize(text).x;
-    float        space              = 5.0f;
-    ImGui::PushItemWidth(size.x() - updown_button_size.x - text_size - space * 3.0);
-    ImGui::BBLInputDouble(label.c_str(), v, 0.0f, 0.0f, "%.1f", disable);
-    ImGui::SameLine(0, space);
-    ImGui::Text("%s", text);
-    ImGui::SameLine(0, space);
-    {
-        ImGui::BeginGroup();
-
-        ImVec2 pos   = ImGui::GetCursorScreenPos();
-        bool   hover = ImGui::IsMouseHoveringRect(pos, ImVec2(pos.x + updown_button_size.x, pos.y + updown_button_size.y));
-
-        if (hover)
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGuiWrapper::COL_CREALITY);
-
-        if (ImGui::ArrowButtonEX_CP((label + "##up").c_str(), ImGuiDir_Up, updown_button_size, disable)) {
-            *v += stride;
-        }
-        if (hover)
-            ImGui::PopStyleColor();
-
-        pos   = ImGui::GetCursorScreenPos();
-        hover = ImGui::IsMouseHoveringRect(pos, ImVec2(pos.x + updown_button_size.x, pos.y + updown_button_size.y));
-
-        if (hover)
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGuiWrapper::COL_CREALITY);
-
-        if (ImGui::ArrowButtonEX_CP((label + "##down").c_str(), ImGuiDir_Down, updown_button_size, disable)) {
-            *v -= stride;
-        }
-
-        if (hover)
-            ImGui::PopStyleColor();
-
-        
-        ImGui::EndGroup();
-    }
-    if (disable) {
-        ImGui::PopStyleColor();
-    }
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(3);
-
+    m_imgui->disabled_begin(disable != 0);
+    m_parent.draw_input_double(label, v, stride, size, "%.1f", "mm");
+    m_imgui->disabled_end();
 }
 
 

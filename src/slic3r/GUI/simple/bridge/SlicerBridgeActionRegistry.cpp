@@ -388,9 +388,13 @@ void SlicerBridge::RegisterAllActions()
         { ActionID::GET_CONFIG_OPTIONS,
           "\xe8\x8e\xb7\xe5\x8f\x96\xe5\x8f\x82\xe6\x95\xb0\xe5\x85\x83\xe6\x95\xb0\xe6\x8d\xae",  // Get config option metadata (localized Chinese label)
           "Get Config Options",
-          "Return metadata for available print config options: key, label, type, category, unit, min, max, enum_values. Use category param to filter.",
+          "Return config metadata, or read-only dependency applicability for proposed_patch against effective global/object settings. Preflight never implicitly enables prerequisites.",
           false,
-          { {"category", "string", "Filter by category (e.g. 'Quality','Speed','Strength'). Empty = all", false, ""} } },
+          { {"category", "string", "Metadata-only category filter. Empty = all", false, ""},
+            {"proposed_patch", "object", "Optional flat parameter patch. Returns applicability only; no settings are applied.", false, ""},
+            {"scope", "string", "Preflight target: global | object. Default global; object requires object_uid.", false, "global"},
+            {"object_uid", "string", "Stable model object UID for object preflight; never resolves from UI selection.", false, ""},
+            {"instance_index", "number", "Object instance index; required when instances span different plates.", false, ""} } },
         [this](const json& p) { return DoGetConfigOptions(p); });
 
     RegisterAction(

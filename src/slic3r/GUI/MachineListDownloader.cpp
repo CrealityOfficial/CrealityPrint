@@ -1,4 +1,5 @@
 #include "MachineListDownloader.hpp"
+#include "UpdateParams.hpp"
 
 #include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/Http.hpp"
@@ -80,7 +81,7 @@ bool MachineListDownloader::download_official_machine_list(const std::string& ba
         Http              http             = Http::post(base_url + printer_list_url);
 
         json request_body;
-        request_body["engineVersion"] = "3.0.0";
+        request_body["engineVersion"] = official_engine_version;
 
         const boost::filesystem::path target = (boost::filesystem::path(data_dir()) / "system" / "Creality" /
                                                 "machineList.json")
@@ -106,6 +107,7 @@ bool MachineListDownloader::download_official_machine_list(const std::string& ba
                                                       "keeping the file already on disk";
                         return;
                     }
+                    nsUpdateParams::prepareMachineCatalog(printer_list);
                     result = write_machine_list_atomically(printer_list, target);
                 } catch (...) {
                     result = false;

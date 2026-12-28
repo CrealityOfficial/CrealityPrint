@@ -1,6 +1,9 @@
 #include "StaticLine.hpp"
 #include "Label.hpp"
 #include "StateColor.hpp"
+#include "../GUI.hpp"
+#include "../GUI_App.hpp"
+#include "../SidebarLayout.hpp"
 
 #include <wx/dcclient.h>
 #include <wx/dcgraph.h>
@@ -18,6 +21,18 @@ StaticLine::StaticLine(wxWindow *parent, bool vertical, const wxString &label, c
     , vertical(vertical)
 {
     wxWindow::SetBackgroundColour(parent->GetBackgroundColour());
+#ifdef __WXMSW__
+    if (Slic3r::GUI::in_process_parameter_list(this)) {
+        // Keep the title and icon visible through modal transitions.
+        Slic3r::GUI::bind_sidebar_surface_paint(this, [this](wxDC& dc) {
+            if (!Slic3r::GUI::paint_settings_panel_background(dc, *this)) {
+                dc.SetBackground(wxBrush(GetBackgroundColour()));
+                dc.Clear();
+            }
+            render(dc);
+        });
+    }
+#endif
     this->lineColor = wxColour("#EEEEEE");
     DisableFocusFromKeyboard();
     SetFont(Label::Body_13);
@@ -61,6 +76,11 @@ void StaticLine::SetLineColour(wxColour color)
     this->lineColor = color;
 }
 
+int StaticLine::GetTextInset() const
+{
+    return icon.bmp().IsOk() ? icon.GetBmpWidth() + 5 : (show_rule ? 0 : FromDIP(5));
+}
+
 void StaticLine::Rescale()
 {
     if (this->icon.bmp().IsOk())
@@ -70,8 +90,8 @@ void StaticLine::Rescale()
 
 void StaticLine::paintEvent(wxPaintEvent& evt)
 {
-    // depending on your system you may need to look at double-buffered dcs
     wxPaintDC dc(this);
+    Slic3r::GUI::paint_settings_panel_background(dc, *this);
     render(dc);
 }
 
@@ -93,6 +113,8 @@ void StaticLine::messureSize()
         szContent.y += 10;
     else {
         szContent.x += 10;
+        if (!icon.bmp().IsOk())
+            szContent.x += GetTextInset();
         if (!GetLabel().IsEmpty())
             szContent.y += FromDIP(2);
     }
@@ -122,16 +144,22 @@ void StaticLine::render(wxDC& dc)
     int contentWidth = icon.GetBmpWidth() + ((icon.bmp().IsOk() && textSize.GetWidth() > 0) ? 5 : 0) +
                 textSize.GetWidth();
     if (vertical) titleRect.Deflate((size.GetWidth() - contentWidth) / 2, 0);
-    if (icon.bmp().IsOk()) {
+    if (icon.bmp().IsOk())
         dc.DrawBitmap(icon.bmp(), {0, (size.y - icon.GetBmpHeight()) / 2});
-        titleRect.x += icon.GetBmpWidth() + 5;
-    }
+    titleRect.x += GetTextInset();
     if (!label.IsEmpty()) {
-        dc.SetTextForeground(StateColor::darkModeColorFor(GetForegroundColour()));
+        const bool preset_editor = Slic3r::GUI::preset_parameter_surface(this) != nullptr;
+        dc.SetTextForeground(preset_editor && Slic3r::GUI::wxGetApp().dark_mode() ? *wxWHITE :
+            StateColor::darkModeColorFor(GetForegroundColour()));
         dc.DrawText(label, titleRect.x, (size.GetHeight() - textSize.GetHeight()) / 2);
         titleRect.x += textSize.GetWidth() + 5;
     }
-    dc.SetPen(wxPen(StateColor::darkModeColorFor(lineColor)));
+    if (!show_rule)
+        return;
+    const bool dark = Slic3r::GUI::wxGetApp().dark_mode();
+    const bool preset_editor = Slic3r::GUI::preset_parameter_surface(this) != nullptr;
+    dc.SetPen(wxPen(preset_editor ? wxColour(dark ? "#424C59" : "#D4D7E1") :
+        GetName() == "right_settings_separator" && dark ? wxColour("#343538") : StateColor::darkModeColorFor(lineColor)));
     if (vertical) {
         size.x /= 2;
         if (titleRect.y > 0) titleRect.y += 5;

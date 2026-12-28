@@ -4,6 +4,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #include <imgui/imgui_internal.h>
+#include "slic3r/GUI/Widgets/ImGuiDialogStyle.hpp"
 
 namespace Slic3r { namespace GUI {
 
@@ -560,10 +561,12 @@ void DailyTipsWindow::close()
 
 void DailyTipsWindow::render()
 {
-    if (!m_show)
+    const bool open = ImGui::IsPopupOpen("###DailyTips");
+    if (!open && (!m_show || ImGui::GetTopMostPopupModal()))
         return;
-    //if (m_show)
-    //    ImGui::OpenPopup((_u8L("Daily Tips")).c_str());
+    const std::string title = _u8L("Daily Tips") + "###DailyTips";
+    if (!open)
+        ImGui::OpenPopup(title.c_str());
 
     ImGuiWrapper& imgui = *wxGetApp().imgui();
     float scale = imgui.get_font_size() / 15.0f;
@@ -575,10 +578,8 @@ void DailyTipsWindow::render()
     ImVec2 padding = ImVec2(25, 25) * scale;
     imgui.push_menu_style(scale);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.f * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 3) * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 7) * scale);
-    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, m_is_dark ? ImVec4(54 / 255.0f, 54 / 255.0f, 60 / 255.0f, 1.00f) : ImVec4(245 / 255.0f, 245 / 255.0f, 245 / 255.0f, 1.00f));
     ImGui::GetCurrentContext()->DimBgRatio = 1.0f;
     int windows_flag =
         ImGuiWindowFlags_NoCollapse
@@ -586,12 +587,8 @@ void DailyTipsWindow::render()
         | ImGuiWindowFlags_NoResize
         | ImGuiWindowFlags_NoScrollbar
         | ImGuiWindowFlags_NoScrollWithMouse;
-    imgui.push_bold_font();
-    //if (ImGui::BeginPopupModal((_u8L("Daily Tips")).c_str(), NULL, windows_flag))
-    if (ImGui::Begin((_u8L("Daily Tips")).c_str(), &m_show, windows_flag))
+    if (const ImGuiDialogStyle style{scale, title.c_str()}; style.Begin(windows_flag, &m_show))
     {
-        imgui.pop_bold_font();
-
         ImVec2 panel_pos = ImGui::GetWindowPos() + ImGui::GetWindowContentRegionMin();
         ImVec2 panel_size = ImVec2(400.0f, 435.0f) * scale;
         m_panel->set_position(panel_pos);
@@ -602,14 +599,9 @@ void DailyTipsWindow::render()
             m_show = false;
             ImGui::CloseCurrentPopup();
         }
-        ImGui::End();
-        //ImGui::EndPopup();
+        ImGui::EndPopup();
     }
-    else {
-        imgui.pop_bold_font();
-    }
-    ImGui::PopStyleVar(4);
-    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
     imgui.pop_menu_style();
 }
 

@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>AI 智能体</title>
+<style>
+:root{color-scheme:dark;--bg:#222222;--text:#ffffff;--secondary:#aeaeb2;--line:#373739;--accent:#1fca63;--accent-hover:#20d472}
+:root[data-theme=light]{color-scheme:light;--bg:#fff;--text:#252525;--secondary:#747474;--line:#e0e0e0;--accent:#00b96b;--accent-hover:#00d479}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px "Microsoft YaHei","Segoe UI",sans-serif;overflow-wrap:anywhere}
+header{height:35px;padding-inline:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);font-weight:600}
+#panel-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{font:inherit;cursor:pointer}button:focus-visible{outline:2px solid var(--text);outline-offset:3px}
+.close{flex:none;width:20px;height:24px;padding:0;display:grid;place-items:center;border:0;background:transparent}
+:root[data-theme=light] .close svg{filter:brightness(.35)}
+main{padding:clamp(40px,calc(25.18vh - 56.4px),208px) 16px 32px;text-align:center}
+img{display:block;width:160px;max-width:100%;height:auto;aspect-ratio:1;object-fit:contain;margin:auto}
+h1{max-width:288px;margin:16px auto 0;font-size:18px;line-height:26px;font-weight:600}
+p{max-width:288px;margin:16px auto 0;color:var(--secondary);font-size:14px;line-height:22px}
+.retry{display:block;width:148px;max-width:100%;min-height:42px;margin:16px auto 0;padding:10px 16px;border:0;border-radius:4px;background:var(--accent);color:#fff;font-size:14px;line-height:22px}
+.retry:hover:not(:disabled){background:var(--accent-hover)}.retry:disabled{cursor:wait;opacity:.65}
+#retry-status{margin-top:12px;font-size:12px}
+.diagnostics{margin-top:12px;font:12px/20px Consolas,monospace;user-select:text;direction:ltr;unicode-bidi:isolate}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <span id="panel-title">AI 智能体</span>
+  <button class="close" id="close" type="button" aria-label="关闭">
+    <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path d="M15 5L5 15" stroke-width="1.66667" stroke-linecap="round" stroke-linejoin="round" stroke="#DBDBDB"/>
+      <path d="M5 5L15 15" stroke-width="1.66667" stroke-linecap="round" stroke-linejoin="round" stroke="#DBDBDB"/>
+    </svg>
+  </button>
+</header>
+<main aria-labelledby="title" aria-keyshortcuts="F5">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACgCAYAAACLz2ctAAAAAXNSR0IArs4c6QAAIABJREFUeF7tXQdYk9f6/30JWRAgQBgKAipOnHUPICiuuq2r2lpbO2/3bm/bW7vu7f/WTrtrb5dd2tbVOlFCHDjrVlRUVGSPsEfG97/vgcQEEpJAQOT2PA9PQnL298t73n04tFBRqVRSg8EwViQSjQ4IDB6s8PeLEoklIWKxWKrX6fQGoyG/VKvNyM/NOVJRUbFLIBBsUavV2S00nb+6baM7wLl7XvHx8cNknp4PdenWY0qXHj0UoZ0iIJFK7Q5jNBqRlZGB9PPnkHbmtDo/J+c9oVBIYKxy99z+6q/t7YDbADhq1KgeAUrlhwOGDk+I7j+wUdA1tg1pZ07j4O5dqZkZV5ZqNJqf296W/TUjd+5AswGoUqk8BALBkwOHDX996KhYj8aonSsTP3PyOPaod6jzcnIW79mz55Irbf+qe+PsQLMAqFKpFL7+/qvHT5meEBoe4fZVV1dVYcemP/JPHTty286dO7e4fYC/OrzuO9BkAI4YMSK0Y1h44oxbF/b09vFp0YXs36XR79qR+JhGo/moRQf6q/NW34EmAVClUikDAoNSZi1cFOUll7fKpP/clwL1lk1PaTSat1tlwL8GaZUdcBmApF7xDwjcMHPh7QktTfnq78ChlN1Qb908e+fOnb+2yu78NUiL74DLAEwYP/6tObfd8VRwx9AWn5ytAZK3bqo6sGf38F27dh29LhP4a1C37oBLAIyJiYmLTRivHjIqxmoSQoEACrkXxGIP6PUGFJWWQW8wunWips70ej3W/bgy9cql9IF/6QpbZItbtVOnAUhHb4fQsJRbbl88wMPDwzxJD6EQIQEK0Kup1Oj0yMwvbLGFFObnY+XnHy/bsWPH0y02yF8dt8oOOA3A2NjYO2bcuvDrLt16mCdGjUODAqzAZ/oyp1CLyuqaFlvE7h2J+gN7dvXlOM7LYDAMl8lkA4JDQiJFIpFSIBCiqrpKqy0qyijWak/wPH9QKBTuvh4Uc9WqJLlQDoXAA0rTZuiMKNProF0wNT6/xTboBunYaQAuvGPx6Tm3L+5puS5/Hzl8vDxtLrW4rIIdxS1RtIUFOLR3D4w11fo+/fp7dOnaFcrAQAgtqLBp3MKCAqRfvIizZ1LLTp48+UtRQcF7Lc0/rktMftQIfjYH9AGgaGQPqngeaRyHVHDcQQHH7S3gDPvujI//nzFDOgXAmJiYCdPnL9gc1aOXeS8FHIdOwUpwnO0uyioqkV9c6lb8MeCl7EHHDsFQxY+BzNM2+O0NqtPpsHvnTmjUSWtzc3KWtgQQf9mS1NNDyJ1u6sJ5gH61agG4X6oLjb/OnRvfMr/ipk7Qze2cAuCkyZNXL3n48dmWvJ9cJoVSYV8BXVpRiQI3AZAcFg7s2QWZSIhx4ye4DLz6e0ZATNyypSo5acebVVVVb6jVar279vXXbUnDhRyX4o7+CIwCjlsh4ARfTx0T0y6lfocAJOEjuv/AvHFTp1tpnJW+3pB7yuzuc1FJGYrLK5r9HEpLirEvOQkJ48YhsnPnZvdn2cG5s2ex6ofvN+fl5c1Rq9VuoTRLk5I8Bhi4DQAmAiBgZ4BHPjhoUUvdpDwg53goeQ5hHOCsJn+tUCBc2t6A6BCA8fHxYyfOmJXYI7qv1cPvEOAHiVhkFxBZ+UWo1umaBZjC/DwcP7gfc+fNazbVszcR4hE//fijXbnZ2ZPcBUIaa9UfSSGnPJG/ND6+Ueq6ZlNSpNBD2N8o4IeD5xMADG6cZ+RW6IqMz7eXo9khAGNjY1+457EnX/f28bXal45Kf4hF19Qxll/qDQZk5BY0G3wnDu3HrQtvg0hkH+jNGqSuMYHws48/UufUgvC6CgAEXIlEMI8HvxjAAFvr44EMgUBw//QxsX+4Y/3Xsw+HAJwybdrqux95Ynb9SZLuTyoW25x7YXEpSioqm7yuEm0RCHxz5s1vcfCZJpmTnY333162YuPGjfc0eeJubljHTz4LYIatrjmee6/Qw/j8jSw1OwTgoruWHJ+14HZSJ1gVeyoYnV6PzLxC8E18GGTpSNr0O2677TbzsVtVXYPSyirwPA8fTxmkEtvAb+KQ5mb7UlKw8puv25ytec3WpAGcgPvCzvGcyEF62/SE4TnNXf/1aO8QgH975NGs8dNmhtSfHFk+QgP9rdQwBoMRWQWFzTLDHdyzC0MHD0J4RK1/oba0HNqycqvhHfGfzdnIFZ99mnHi2LG+arWahIZmFRJI+tQgSigShgoNkPMcL+d4rswgRJlBZ7hqLEaGK7zc2sTk+wD+PRJk6k0sXcSJVJPHjrrhHHcdAvChx57QJUyZZpPZ85RI4O8rB9mCK6qqUVhSBoOx6Tbg3Oxs5F65iCnTprP9LS2vREFJQ12iTCJGsH9j+t2m44aO4v/71z+X7khMfKXpvQBfJSVJ/QxMHWOTj6vrW8/zSOU47AW4RL7UuGXmzPhGgU9CCyfifgQwvD2A0CEAH3v6WV41YVJznoXTbZM2/8GOXhI6iJpm5ObbPMpp0uEhgXaV4E4PaKfiDyu/0+5PSencHCr4W2LSFAGYOsaVQgLQWk4g+HD6mNjd9hoycOsF74Lj77/RQegQgA8/8ZRu7M1TGlBAD6GAUaH/6qZQWFKKssrmCY9E/SqK8qAaM5btqSM9YniwEgKBwJWH63TdC2lpeO/tZXdrNJovnW5Ur2JzLSL/FTyOcALBQ40Bcd325Jf/yxcvtRqaR2pNET/ElaO9qWt0RzuHALzvwYfzJs28xWxINw3q6+UJP59aHapOb8DVvOapXbZtWIfFdy42S71XcvIbPc7DgwMhEDicfpP36J+vvrJ31c8/j2hyBwDWJSYv5MGTBKsFz+VzArBfKW9ECDie+Go6niMdjPFTTTX/+NzJ8TZjpm2BkAd+n5mgmtqcubdWW4dP8M577zs+fe6tDaRgL6kEgX61usHyymrkaYubPGcKPjpz5BCmzZzJ+nDkzkV2aDqCW7KsW/ObPikxsYNarW5Rj5UfNiQpvWSCCUbw8zmAFNG2gqizOYHgbnt6vzXbk1/jeP5Fy/3gwT01MyGuzYcvOATgrFtuWbPogYdt6qFIGCABpJxUJM1Aw8mjhxHdoxsiO3epA3QV8rQldntsSSHENOjpkyfx8fIPWlUlQ0pokVTwIMfzT9kEIse9OGNs3Bu2NmZtonpNPX1hlVAgHN7WTXcOARgbG/vaA08996Krnieu4HH7xg1YsmSJuYkjT5oAX294N2KHdmVse3XLysrw96efel2j0bzkjv5c6YOAKJZwr/3Xjnx3g3Yct2zG2LgGjrjkdyj24w6DQ5RFm71HhHyMI3OgK3Nzd12HAIyPj58w+Za5m6N6XnPFcvckUnZsZSY3UyGKao8CEsUNCwpoMQnYcm2v/eOltb/++mstX3Adyrodmsm80bgCgLUe1g4I1+7YOQxGwy4AZqGRB3f3zIS4JgtTLb1shwCk4POBw4bnxY2baNvw28wZlmi1yL18EQkTJph7akyoceSF08zpWDX/8L1396744otmCSLNnQ/T+3lw2+pRNtjj8dZuT34LtUe4qWTzpXwvR/rF5s6zqe0dApA6vmXOnA233/fglKYO0li79PNp8Pf2RL/+1vra7IIiVNVYe9P4eMng7+PdEtOw2eeKzz5N/fCDD5pN+hllMhgXg+NrBQyeyyYvaKPOmDxzUny6owWxI1nMJYGDpUe6nhMIVPXVNGvWJCk4b+YQe41qctxzM8bG/Z+jca7H904BMDY2duGcRXeu7BTpXn88WvCJw4fQL7q32fRm2gTyqMktLEaNXg+Sen3lXvCVu+YB3dwN/fbrr9LfeeutZi2aAAFv7kojfn8HOXArC4XGzxpzKqjjC8myYlbbkFcMSvm+9anbusTkO3jwX1usP/2IkO/WFnlBpwCoUqnkvfsPuDJ+6gy327/+3LcXqphR8A8IsIkXsoiQvs+e639zQdZY+y8+/STto+XLuzVnDBcU0tkQco/NiI+zmxHsty1JfQRC7oClhEweMdPHxT1uOcc6p9hzlmDlwN02PSHu++aspSXaOgVAGnjMmDEvL7r/oaUKf3+3ziMlOQkTxiVYAZB4wNwiLXgeCFT4NOr46tbJ1Ovs/Xfe3vvVl182mwdcm6hO+m+ch8rJuf5UJOTvtEcN6xwSPrXoS1+j53vNnRifZtn/2u3Jz4Ln37T4bPOMBFXr2FSdXChVcxqAJIz07j/gorupoC0KmFdUgvKqWtNea+j87O3Xyy++8Mu6NWvmuLCfNqvW2m6FcQJAagA8OGYF4UfzwBQ7R7O6ppCfas+ctiZRvZMDRlsM9vWMBNWdloPX8YJ5FhKxvqKS79DWQkGdBiAtLjY29sl5i5csc2cqtmOHDmBA3z5WPKC2tAzastp4ktYWPEwPsU4P+KZGo3m+uQC0156A6W8Q3MeDf66BqgVILBLyU21RwvU7NHFGo1FtSQV5Hd+tvkCzJlG9gQPMwmNbVMm4BEBKRhkUHLJz9h13DRfb8YZ29WHZkoLJ8ZScG+iVFM7Xg/8jS8jnn3w8OykpqcUTIdUJGN+h1hR3rfDcshnjGiqdqUKDY92GpNtAGGnEkuLqc3NXfZcASIOqVKqoXv36H54wbaaz0VyNzpX0gFnpaZgw6WZ3rckt/fyxfj22bdkc2NK2YNNk6/wHyc/P0uyph0A4esaYmH31F7Vum2Yyzxl/N3/O48iMcaqBDY5hOZdC6hsmMev4GGfUPm7ZQCc7cRmA1G9MTMzkmLHj1g4dHesW5XR9S4iTc2/Rau+/887er75c0WwBxJVJ1oGQBBZLZ1P1jARVfP1+6iRd4vFMmonsGQmqDvXrUZ++NYg6JkbqDauGsbWJsbGxj6omTHrvpmHNf0ZJm/7AojsW2Uyt4coDdFfdjIwr+Pcbb1yXZJh1apvjluY0vZEfMnt8/MH661ubmPwgwC+jujy4524E75f6a2gSBTR1QiAcPSZhWXMpIXnD9Irqii5RlnZ0d8HJ9X7W/vprlXrH9k6tdfw2BJb6KwAUlskKB27x9IS4b2ythKRdnQ76G8UB1a0ANB3H0QMG/pIweZrUMnWHK4+d/AGPH0jB7LnzXGnWInVLSorxxtKlH27ZsuXhFhnAiU5XbU6KEnlwh+tUNOk11fwIew6pTnTXpqs0iwKaVqZSqSL9/AN+HDN5yvBOEU2zXCVt3oj58+a2WAYEZ59CHfXrpVarHdpone2T0pu4GvDOfAPF6IkyHGmrjgTOrr+xem4BIA1AKhqj0bikZ5++SwePHB0SFNKAH250vtrCQmScP2OOiHPH4lztg3i/D999d9nmzZtdTnypUqnCOI6LMBgMZKuNMvh6RFV1FEcZ5MIogc4o9zpcNuOvqyYaPhG3AdCCGkqNRuN9EZ273N+9T9+elNDSmUz6lRUV2LzuNyxYsADBIQ3CkF3Fksv1KWPWJx99mH7h3Dmifk5HWFHa4rKB8s1VoRKpTukBnb8HapQiGGXWAVMB27RVARsL/wJhvSfjdgBa9q9SqYYbjcYJwR06jPZXBg3w9vFRSj09WTRbn4GDYFJml5aU4D/L3yUp77kuXbt+/bdHHg2zlWzSZVS50GD92jVVSYmJqqSkpAY6t8a6GTFr7JqLT4fO4EWOt/IvELYCBWzsYZE9mfRWYonk3fuffHaGZVjl+lU/ai+cPRNoMBiGjZ90s3rq9Olu0TE6g8GU3bvx48rv7tdoNJ85U9+S981L8DmXP9HP6bn+BULrHXb8s3XliThZd/5tt++cv3iJpTEdGZcuYtU3Xy3WaDTfxMbG3nfrbbd9OmKUVRUne3et2pHDf2Ll118vTWxCJoSYiaq3zj8T9pTB51qCdmdGV27V6v03Fc7/674TF7xhnNlYZ+ssXHRHXp+BNynLSkpQXKytqqqozCguKkjPycrabLoJKSEh4eVpM2ctjVU568Xk7OjX6u3Ytg0bf9/wYmJios1IMwfUXFo8wDMr87bAJvlI/gXC2t1tdQpI0jIAUvhRIp18kpw1Go1NqZMy8ydMmPDppMlTpO7MEVhRUYG1v/5SlrJ79+KmUqHY2NgHLz3a8cOqCInryK9rUQdC1c6dO+2m4Why5zdIw1YHYP19iYuL+yI5OdluTr7Ro0cP6hoVtXLOrbf2DAvr1OxtPfLnn/h93dpd+fn5d6rVaisnTlc6H7Jk/OHLD3RoLPGQw+44HY+IDzLV+35MbGDrddi4nVS47gCMjY39RKPRPODouCPVzsBBg5aOmzhR4SoQDQYDjh87in17UtJOnjhOF2E3yzU9JiZmbPZtQYklg5rvEOR7oAzBP+QSFUxuJ5hyaRnXHYCOKKDlasgV7KbBg48vuvMuc/oK0t/ZOp6LiopwKf0izqae0Z85fXpzYWHBpzzPb3FHRnxXVC8On4aBR+R7/7tU8IYC4Pjx43988ZVX5vtY5Kt+7eV/ZHOAWublFSIWiaHX66rycnPzy8rKUoVC4UGe5+mGJLdkwCcwkdnRVdWLIxD+L1PB6w7A2NjY5QKB4GlH1ofRo0cPi+7bd++s2XOsLCXL331H/eWKFa3GQzVV9dIoCP+HqWBbAOCTAoGAjsYTjiiFSqXqaTQaJwcGBT3Ws1dvZa/oaOmWTRvV333zTasAkJwKmqN6aWx9/6tU8LoDMD4+frper9fv3LnT6SsHiG/kOO5xjuPiyPiv0Wg+cgRed3zvDtWL3Xn8j1LB6w5AlUo1wGg0xmk0mvedAYlKpepTV79VQGc5J5PqJVoWjqHybugsDUYnsRKdJUGIlARjwbm3sacs1Zll2KxTRwUn/i95zbQFAJL3zLuOVDGmJ0ZUSCAQJDtzZDcZCTYamlQv1YP9cKDvMgSJrC/uoSbbtEdw+3lKYt/EYuARsTzryP6V26yCi5rY2w3R7LoDkHYpLi7uq+TkZKvAanu7Vye0PO4OdYorT8ikepkQOAhfd33EqmlxcTHkcjl4ATD65PNIr851pWuruvITFej4ZTa5ba1rcic3UMMbDoAqleoTtVrdqOLa3ftvqXpZ1e1pSFPL8eGHH4KARwHspOh+5ZVX6IeET3I24ZUMu+ldnJpa+AdZqV6Xa+iuErfd4unUwNehUpsAIGVhFQgEXzrjBu+M5cTd+2hSvUQFhyO59xt4/vnnkZJifSPrgAED8N5776FYX4EhJ55CiaHpN4V6pVYi7PNs5hnk7rW0tf7aBADrJGEPR44B5E9oNBqfbM20uZaql1fDFmAa3w/z58+3+Ry//fZbhIeH44n0/+CHAk2znnXYipw079Qq8s5u11SwTQBQpVKFGI3GRx3lYanTA45tLbULIcikeuEj5TjW7338/J+V+OGHH2yCa/LkyXj66adxsSoHI07SHYNNL55pVej0cVa7p4JtAoB1gsh3ycnJtzf2yFQqFd2lG61Wq1vtaDKpXuYFjMZbHRcx6ldYWGhzmiSI/PTTT0wgmXP239hZeqrpCATwv0AF2xIASbn8cGMmOZWKeadGtBYALb1e/ujxEiqPZOHFF62u42gAsAceeADz5s3DjuLjWJDWvGs6/heoYJsBoEqlWgigQK1Wb7ZHNlqbAppUL/18O2NLr6V45plnsH///kapWmhoKIgXdIdKhgZq71SwLQHQIR/YmlYQS9XL2xF3Yqy+h13hoz4i//Wvf2HEiBH4Ji8Jz15uHrfQ3qlgmwFgHR/4Y3Jy8q2NUECSgp91JKw0i/Gqa2xSvXj5eTPh46vPVuDnn53T77lTJWNBBUkv6HS8sjv2oDX6aFMApAysAoFgu1qtPmJv8WQJ0Wg0LZq3xVL1ck/QeLwUPBtz5sxhimdny/fffw86jl/J+Amf5NjlKpzqTnqpGhHvZz7mrL3cqU7bSKU2BUA69sj1vjEK54oHdVP32NLrJbHXq8jQnMKbb1rm+3bc87Rp0/DEE08wlQyZ5wxo+kXeNFrH7/KyfY9W0B3G7YoKtikA1h3DX3Ecd489BWxsbOy/BALB2y2ZOs2keiGPl/U9XsDf/vY3nDrlmkrFUiVze9q72FZ81DFqG6khuVqDyLevPqfRaNrkhTNNXVybAyBdisPzvNaefyCpYoxGY0RLmaksVS9fdHkQvQr8cPfdDe8MdGbDiQISJdxTmopZZ12joLb67/BDvlbxZ3mzbnJ3Zt6tWafNAZDihnmep1BNm94xdVm4yH2rRfhAk+pFKVMwt6sVH3+GX375pUnPhHhA4gWpDD/xTLO8ZKgPUb4OXf6duVSzQ/1KkybUBhu1OQDSHlHmVZ7nj9gLVYyNjX1BIBD83Jy4XlvPwlL18lDIZDwTOB2zZs1iHi9NLW+//TYGDRqE7/OT8eQlSnzavBKyqkDrt7+s3VDBNglAkkJ5nv+kESpI6piXNRqN1RVVrjxacmwQCoV3dAwLn60I8A8r0WozLlw+rz3/97AplOvlQJ9lOJl00GXho/4cSB9IesFyQxUGHn+iWV4y7ZEKtkkA0kZTJn6O45T2eD2iggaDYe3u3btPugK8ur5v6T946HuDR4wKM109ptfr8fb2j3Bhng/iffrix25P4r777sOZM2dc7d6qPqWZI8sIHcevX12ND7OdDn2xO257ooJtFoB1R/FyvV7/3p49e87XfxomKtmYxGyjjUdAQMC7cl/FQ+OnzYCX/NrVr8cPH8KKLgdAuV6+i3oM4dkyBkAqPXr0wLhx47Br1y4cOWJXRYnevXvTnXpITk7G8eOU6L62kG2YbMTuUsm0J16wTQOQbukkgaQOZA0YMYoVFggEEzUajUOmnAArFArXvPvuuxM7d+6MH378ERk5eeg/ZBgoufqKTV/iwK0CFmSU0uf/8MG772P9+vUIDAzEvffeywBIwPrkk0+QnZ3dgDoRhVu8eDGrt2PHDlYvL4+u8QDzjjF5ydx34ROsK3IpB6ZNStheqGCbBiDtPAkGPM+/RmGYtnR/ZD3hef5EY5FkJDkHKAPXTJhxy5TL58+hY5ASS+66C1/+5z/QC8UQeojwnm4dKNfLC6FzcKc8jgkfNTU1GD16NF5//XUzCB577DGbVNBRPfITJH9Bd6lk2gsVbPMAtADhWzqd7qk9e/ZQWjerQtYRnU73pq2jmiqOnqj6l7Bf0HNTOsWhW69oUErg4wf3wcfPn6UK/m3TKmydXcZSBpPqRbNuG4v5oEIU7YUXXjCPZ08pPXHiRDz3HN05WFtId5iWdi35FnlKEy9IZcLppTha4VoSfs9zlehzxBNyXopUzxxkTfBGh1X5+b6HK+g+kxvWOnJDALAOhEwyNhqNK3fu3LndEoEW/OBLarU6w/I7EmayFgX/XjrQC96HyxFzoSPGDEmAt48Pq0ZgXHb6a2RP8MZExU0s4s0SPI6AZRrLZHoz/b9o0SJcvnzZ6odCMSPkqPBz/i48emmFzaPV1ofyUxW45Xw0RsbUJuuk+/W+2fMjzo8AwpdnPdSaHuJOT9rJijcMAE3roSOXbgyvM8eZf/kqlUpZxy9S3j+tqT5ZNgom+v1eOEYhpUTilJOvw5ZSTBQPwqCbhmPPHjV+UqWDVC8U8abM4JjpzVRmz56Nhx56yPw/eUTb4gFNgoapoq16FDVH0XN63oDeRx92SiUjKtRjemIHjBtvvnWVDZGTeRUf5P4KaVrFDR07csMBkDY/JiZmlEAgeOi/qpOlu3fvNutJLPjFBywzYk2dNu07fQ+f246P49k1ClQkWTXovhOoNNYgbb4cPWShLOKNnA42b77mvXL77bdjyZIlZgCSV4xJuLD8kZMAQn+mMn369AbeM6SSIctISEgIlmWuxbKstQ7pRJ8fqvDA+HuYoFS//LF5DRJvykKnT2/cCLobEoCmI9loNL4GQGtJDesLLQnjx782c/7CF4M7hmKHZgu2dr4IOo6p+O4rRXWImKleKOJtgddIs/BhetgEPgKhqUyZMsWmZcTkim+qN2nSJFRWVjYAjQnQV6rzmXmuMS8ZClJ/oHwMonr0sgnUC+fO4COvRCj2lN6wVPCGBaDpiVBuGZ7nXzYajV+bsgnUgfBdnud3de8dvaxzt+7oEd2XUZFzp07i53MbkT1VAeVWLbLmKyHhRMzpdNvajWbhw9Q/qVdIuOjbty/eeustRh0pEL1+saxXn4pa1iWVzLp169jNoA9e/Ay/FlrHF1vWHfK9EXdPvkZ96bsta3+FMiAAlTod/AKU+KloB8r6eN6wEXQ3PABNDyw2NnYex3GzDQbD67t27TpK7vvePr7HZy9ajJqqahw5sA/9hwwFXSFGINywZpU+e67So3iIHBTx9n7k3bAlOFD/ZMslgG3bts0mVTPNwVSPQEoqHHuFAE3Czb6ys5h+5p82q5ET6r3pwxDd3zpNzOE9O7H0pRdZ/6Ts/sfP7+LQPA8SRo4c+GbrDZdTpt0A0OJYJvNFT7+AAOXcO5bM3rVjG3r3HwC6RHHX9tr3Vy9f0m/eubHs/N/DFCSYUMQbzmjx5JMk37R8IcvKZ5/V3olzc+pr+LO8gaEHHX8vwfNDHzDfJmWa1cHdOyEWCuDr440+0dHYkLINP07Mgs+hMoSszL3hMmu1KwBaHMshoeERWf5KJXr26YdL59MQ1LEj6N667Rs34NzpU79fHS1JyJ/kJ+3vGcki3ijckkxtrVUcqWSi3yvEgNA+CAgKgjIwGH5KpRUYyXadk5mJ3bt2YPvfeOAGzS/YrgAYHx8/SK/X062VA6bMmb+0S7fuOHboAHKyMpnujHjBspKSqsMnDvx0/tmwxaR6oYi3SYK+LOKtsWPT3cA0KbhJJTPk+FPI0hWZhxDn6kDRcCWDvEDvJdk6yLL06FjpjU5cIEJ8CZRB8FMG4lDKbvw4r9Y0eCNmWW0XACRFdGTXqE0Dhg5X+QcooS0sYKCjGzglUim7HFHo4YFTR48gLyf7RMkAr5DM2wOVPkJPJnz89tNqfP755+7GWKP9kRBC9mGyNddXyfhpSlDeQ4aaYJHfWa3eAAAgAElEQVTNPkg3KL1SDVGRHj6HypH+ZMfaejcgFWwXAJw1e/a78++69zHT7Zu2nlpudhayr2bg3OnTSC+8jDyVN+bMuAWvdl7IqJ8t5XJLI9KkO6SMWr2PPmRWyVB2LFLB6H2FKO8uQ02ICEaJ9fWvprkF/1aAnFkB5qkq9pYi6Oe80TfK7UvtAoBPv/hS1ijVWJuXDKefP4eM9HR0DA9HaKcIRhGJf9r2+zrkXs1gAeR//NF8H72mgNXX1xe//fYbU8k8mr4CPxdc40HJYjP+exl6dY1GTk4msgXFyIEWhYJy1HgLYPASQK/wYMJH1sJA8/DUrvNbV9em/LZ9ZlPm1Npt2gUA//HGv/ibho2w2jsC2b6dyegUGYnwzl1t7iupZjSJW2HQX78MaOToQPzg0fKLmJB6zauM+LmHRVPZ/C2L0WjEZ4lf4vQoIzxKDdB7C1EdKraqo9yiReC24m7uDlloCXC2CwA+v/SVymGj48y3J5EwQcx5v0FDHN7WTjbV339ZhZJis/nY7j6TEpncrig7lqMcMc4+LFJwL1++nFWfdeZNluScqFj08iL0C+0NnsyGUimi+w+Aj8IP1VVVeO3Qx8ib7Gd3CEGlEV3+ffXr3Rt2OJX22Nm5tkS9dgHAx55+9oBqwiRK3caOV6J8Q0bFNNCh2dtAAuzW9WtIPWOzCimhyduF/PkIhFSIZySHVVI620vX5uwDI50g6QZ/KdiDh9I/R/D2MjwcOhuBIR1YF+Sxk3r8KMrLyhAaHo5PfdUo6+3ZaPd0E2fg1mJKcNnkCxmdnX9z6rULAJIQctu9f3uMpN0/9+1F1x494atw/RrfLevW4NSxay735Do1dIYKezrl4IIuF1P9BuMW/5FWGfIJvEQNyX+QQCn39gHpHxV+/pB6ekLmWWt3JjMg/Tgqykpx5uQJBIaEgI7TzCuXEa9SMXMfqWRUWx/H0F3eiFONb/BcSZW06sevcegJb7tCianRjUIF2wUAyeVqwZJ7E8mzuSA3B7369Tc/PDqyCvPz0MGJq14JIKu/+Q8MuhqWald2bz98VZZs5TAghAAjvXtitv9IjPHsg11bkrD3wEHIFX6I6NrNKeATJUtJTsJNw4azY1W9ZSNunz+P+Qo+99KLGDVmgk3vF5rf+zs+w9m5jVM/0+IDNxbplTtKKITTykeyORTL3W3bBQDJ5X7A0GGnJRJp1Ii4a7d20QO7cPIY4kaPwja1Bn0GDbG7f0TJiB/My8nGZUUhTp84hdJwDxSMs01JxTk65szAeYkQg16IiU2wCRp7A9Lckjb/geGx8cw5dk/SdpRpC1Gl04N0mWERkQjv0pXpME3l5NHD+DI4BeU9ZU7hQFhiQNTrGe9pdqibHL7q1EDNqNQuAEjrHzt27IMxCeM/HDBkmHk7Du/djccfehCk7rh48SJ+WrsevftZ3zFNSuudqXuQIr+Iik61il/fQ+WAkdh/IHuu0twfxWGI8/VM8uzwUz6Kh8mhHeYNj2I9YrfKMXvifCvAOHouRJ3JVj325qmsKglO9EOgMIHsq1dw4dxZsx2bAPtx4hc4Od8saznqnn3f1oOX2g0AyRoyYOiwc6rxk8Jo48+dPomE0SPZsUaF4nvXbtqCnn1rj2fiv/YfScF6+VEUDJLC82I1gq4I4K2XIj8vB9XBYsguVzNlcJS0A/p7d0bfiJ7MK4bAvEOzk0nZ649swvG5YmYyuz21HwYPG+kUMCypmo+vAp0iO7OP8rKzcfr4UQbkgcOGM36RfV6Uhw3jc8wOtc4O0taDl9oNAOuo4MJbl9y7UuEfgPzLF3HfPbVJhciD+ZMv/4P+Q4az/4nKrN79K1JiSsEZgZv2eWFc+Ch27F26kIYTfx7C7ohMeJ+owLO3PICZMxvqdMk161xGFuPhPvzzG6TPkCP81xI8Nuwuq3hjR0ChHwI5SIybMt2qKvGJdCx3690bRw7thya22Omjt/6YbZkKtisA0sbfec99G/redNOUm+PjmGqDyhv/ehM9bxpilkS/S/kZ+8dXwTu1GnPyBmDI4GtUK/vCOQZc8rV74uknoejRAU/Mvx8yWS3fRa+kdlmzfgOGqcayPk8cPoQvO+2HTiHEgpTu5uAhR+Azfb87aTujpqZAKct2W9avQWJ0BgsZbWppy1Sw3QFQpVKFdeoUfvzbb79h0gO5WKVeyjDr1FYn/owdU8vgf7gK93iMR2RUN/NzJcp45thh3HnbQhaEvmbNGmR00sGYWwGDlxAe5QZEGJToEBqGUWPHmfWMRMXeT/wUqXNl6LmqEo8m3O8SL5iVkYHCgrwGzqc0MW1hIf7v8rcoVDW8HNEVQHb8Pq9NhnC2OwDSQ4mJiZnw5ptv/j5y5EiPN5e9jV4DmY4aR48dxIqefzKh4eHiBHSJ6m5+hufPnEaQrzdycvOQnKzGG6+9xtzwqVB2LDrG6ZUoIL1f98dGjIhPMLdP3rEVP026AgqhfFJ2C0I61nmoOIESArAmcQtU4yfZrP2S+m3kzvB3oif7VerS/La5EM52CUB6DJMmTfrk2WefvT/l8FH06tufWRHePPcV8kZ7YcbWDpg4yvphHzuwFy89V3u7EcV+UCim6di19Vjf/+ADREZf0zdevXIZ7+rXo6K7FLcndoWlOogk7fTzaSguLAQn4NhxS3yqZdFs24rYcQ2Vz0QB38z4DkWxtXHMzSlt8cqHdgvAIXeMP6zr6jngvvBbmBJ638Hd+HpUKjrsr8HT3e6AzPOaMpfUIbuTErFw7hwMHToUV69eNV/HFRUVxSgh5ZMhrxUKSKJjff2mLYgdN8GMB1KTvLZnObKnKZCwyhNzxs8zf7dvxzbcf9+9TLlNx/zf/7EUMRZtqSLpBOMnTm6Ar6Qdm7E6IYPFLTe3tMUrH9olAOPj40ddneu/iwKOev6hw13Rc7Du3DbsHleO+N9kmD/m2mWDuZRoqKIUCQlj8c4777DsVqRmIbCZnA6K/AyQG8XoKPZnn3WMiMTkWXMa4GF54uc4MVuEfr8Z8OCYa2l9Lxw/jMcfe8xc/+VXX8NNo2Kt2idv3YS4ekfw1SuX8FnueuSMbboAUn+SbY0KtksAmtLsUsAReQn33KyHoJrHqVlidH4/G3dPugvKoGD2bE4fP4bb58xi+j0C1wvLXsXIXoPMscBE8SjFBl3RQN7LVO+bb79FNecBijW2LN9sX4k9t+gQ+Wspnh977VLrM4cP4JmnnjJXXfra6xg4MsaqbX0KmJ+bg28PrsaZeZ6A0H2Pqa1RQfetrLnng5vakxScN9bnHAUcWXbpv6MYOqUHeAGHsCNGTO2WwPiwsrwcyD1lVtkPiAck3R8dv7YKCSOv/PNNjB47zurrldu/x85bahCytgivqJ4wf+cMAHds/gNj6o5gCjj/8cpmXJnqDfYjcnNpSyGc7l+dmzfL1e4oE9aFZ8Kes8Uz0VUHnuerIKg2okYpgrTQgDGCXrh7wnyWco1AR+5Whw4dYjwgAZBywxDlMxUC36rVq1FcrWNRdpbl821f4dAcIPy3Erww5lHzV2ePHMTTFiGfz734kpUETXzh3uQkjIwfy6LcNilPo2h084UOe3vXlkI42xUA2Q1H/T2vUMCRs8ClAJ/bT/bAU4seZIklTZFx5KZP3soERjqaKd6EvqPXs+cvQjWpocDwr6TlSJ8pR/RaPR5R3cOmQCqWK6kn8MjDtUn9KV3Hy6//E6PGXFPhEMUjX8RzolycGcuhJsh2MJKza3JYrw0FL7UrAMbGxt5x+eEOX1d2ds1gT14jnY9xGCnvCU+RFBdKrmI/n47IjRW4e8kSlsWAKCNRP7KQfLdyJeKnzLByeL1y6SKWV21A8TBvxP8iw/yEWkEnPzcX/lIPszmP2m9KSmapQgicZ04eh+bCXpwdpGcpNlqrtJUQznYFQMoJU9pHtjPj9sCwpjDu5MSp2FeKsJMiBAuU0NVUwy+oIy6dOYbAkI6ortFB7uOH6spyKHxkTAjhjUZkXc3A8csncf7pDhCWG3FHSk/mkU3lwO6deGDJnUx4ofLJp59C5yFB+sU0HKw5i4zBQlREufaDcQtIDTy6LMtMTFmdaM3IuqVz5ztpVwCkZVNOmMKh8pScuQHO6S6MPOSplQg4UoOI/AAEhoRDKqv1Yr6SdhKdoqKRc+U8FMoQSOo+p+/0eh2OXk5Bfk8BxMVG5Ku82dEZurYYTw5eYnZI+HNXMh64717GYx49cwLrLu5EQXcPlPbzglFmO9TS+cfX9JrMMvJJ9ouaRPUbTe+l+S3bHQBpS8gUVzjJ//f88YqGSfXq9owM9Io/K9DpvAwdpB3hGxAEjrMGxOVzJxDerQ8DW+bFM+y9ZamuqsDp/GPIjDaiuqOYCTgjLndESFgYtIVFKC8vR2lpGaRePoya5noWI7uLjh21Lc7nNYINCnqKfCdzrzRPH2PvTr7mQ8u5HtoVAOnyGbpknMy3RqNxevatge+RMtpcjDx8Dpcj+JgRncoD4R8cConUPt9lAiC1z8m4AA+RBAHB1ro/+q6qogyV5aXgOI4lPBdJpJBIZQ0ATXUJtNq8LOQJipAdUY2SnhJURkgAQes9iqDfCqoC9pTR/cPXPWCp9Vbt3A+i0Vp0bQOAKIPBEMpxHCnpIpWBwZFyb3mk3Mc30svbW0FBQAa9jgUAZedlYedoLQviVhwsR8QVXwT7hcFbYW2HtTfopTNHEdHjmr2XQCbzuna3SHOXRJS1OD8bhdUFuBpciuJoCcq7yVpE92eaK1HpTh9l3a/RaGrTc13n0qYASGoUApXBYIjgOI4isiN9FH5RCj+/MC+5d5S3j4+SHEB9FAqQFzG92kpdS3tKzge//fgjBGIRJBIvRu08PFxTb1w+exzh3Ws9Ylq6GI0GlGoLUKTNQWZAKQp7CFDWW8bcwNxV6o5e9d7VidcCZ9zVeRP7aVUAUvAQgYrjuFCDwcAomNTTM1KpDIqS+/qEeXp6hRGoyELh7e0NX/8Ap2N766+fYmk3bfgDIeG2rRnO7NfF04fh5eWJGp0BIrEEYqknpJ5ySD29bB6vzvTpbJ2ykiIUF+Qiy7sIeREGlPbzhE7p2g+o/lh1Ry/FCrt2R4Szk25CvVYBIOnn/vvQlhoNhjC9rsbDV+HH4mJDQsOYFzAdmxKJhD1Y8lJpLMmQs2skD5c1q39Fx8hrPn/OtiVqlH3pHHzkUvQfPIwFg1NMbn5eLkq0RSgqKEBVVTUqyitRrdMxYEpkFAMsZ+/dVXjeCF11FUqK8pF16RzKFUYmwDC+0UVdp9epCvRaXZXOG6EuKy2m2wXo5in6o5QQ7D3P82VCobDc4jOqp7VM+O6utZn6aS0AvtZ3xNgXTQy/waCHXlcDo8HAXumP8W30Xq+D0aCHRCwBxwFisYh5pojEIngIhQyg9CcSi9mrRCKtBbCUGH+p+UgmHvDn71YyNYorpaa6EvkZFzB24gRwAiEyLl2EZaRd/b5oHPL3I1ASOLVFWmRdzURY974QCJw7PmntxF+SfrGqspypMGUyKTxlMvgofOGvDGT5oOl0oDw2aWdO42zmOZySZKGgtwgVXaWN8o3CcgNUaz0xd/IC8/TJqqOroX3Xo6qqCjXVVYxvph+u6TOS3KkO1TUY9GU6nU6rr6mp0ut0ZTq9Xqurrimrqq4qqygrrdLr9QRk+mOgpVe6eNzDwyMjKSnpkL1n0FoAXD5g9ISHPETWSXRcAQbVJYpAm0QPjILHCayWQKbPCbRCgYABsbyiAhHd+zk9DPFgxuoSjJ8yjYHZXsBQYx2y4PaV3yO0a+9Gx81KPwOJWASZTAK5tzcDGWVToKwKNLYzhcbKuJSOM+dP44TxEnK68ijt49lAv9h5dSkeHLbYZsyJM+PYqkN7Q2xO7Y+ukDnbFmuLmGLeUyaFv38AFH5+2LLxj7WbNm2ym6mrVQAYFxf31U1xkxeTmqI1i0mR7MyYuRkX2FHn7eMLiUTMAExU9+qldHTr1ZuBgiiuVCqFVObJ1CymzywFIQoev5CeCV//ILvD0o9GzFc08KZxZp6N1aHYkrS0VJyovIjLHcqZspsUzvdUxDHTn6uFBDliPbRFRN21qCgvB3gjpFIJJCIRfHx8oQwMhH9AAHPYsHTyNY314nPPrv19w4brC8AxY8auGRAzcYarG9Dc+mRCi+jhmAISz5dx/nQDRTONT/o/qac3409rWQViH6rrXmtZB6LMJpahrKQYnaNrY1DsFW1+Nnr16MpCLluqEGDIzlxVU40Yi9gVy/HouCWqRZnByPW/vLSUrUsqFUMk9IDcW85SAQf4+zOQEUVztbQJAE6YOHlb9DDVNfcPB6vw9ZGja2QnlFdUorKqGqVl5ex9TY3O4foJDOUlWtBxn3s13Sao6neiq6lCXuZlmwILHfNXL6Qiwgl1TEVZMVOlBId1aXSeGedPQSD0YIAmHpfOBROvK5aIGQtRK5QRpZUyqkt8LlFeE+/rjKBGRzQBsaS4iAGM3hP/LRaJIPIQQiaVMoARuPwD/NmxSfy2O0ubAODEm6em9B4SWxsV7kR55O4FiAhrGFWm0+vNYCRA0l9JWTkq6t5funwFJw7vR3T//iBKdPrESQRH9jBbOwgcJUV5TPghtQoppL18/FBTVYGi/BwEh9VmJ6hfyCIS3KlLo1YTakNHfofI7g71jc7oF02CmiXVNQttdYKaWCSGUChg4PXwEMJDRGDmIZVImMBGr0S16JgMCAhgryJR81Q5Tjw+qyptAoBTps863X3AiJ7OTv6VZx5kXsquFHKdf+kfL2Pg6DizGocowMY1v8JDpkBa2TlcGcKz7AKk3CUXLPnpCkTuFyJMHs4sYT4BNrP8MmHnUupRBIV1tmtFoaM4wwlKSfVIpRLmQEhxZe2mumXFhRjUNwrDhltni21KX+5q0yYAOG3W3ItRfYdY55q1s0KBgMNb/3D9whgKIs/S1iZwtCyXL5zH10d/QeZtgUxVQdnliTHnJQKUd5MyMIZ9m4fXpj3C/P7ouK+sqkJZRSWKS8rYe0ZpS0qZtKfjBSgtq2CfU11jXRIj4hXlvv7w8m48L2FxYS6TFMm7xt2luCAH8aOHoE9dPLO7+29Kf20CgDPnLCjq3HugUxkj6Sh5/bmHIbJxO6S9DSCP5Tf+vcwqTNJUd8UfX+Lg3Frpu9PqYvQqC2dA4XkeeXlXcLpPMQpGyzFivRA/Lf3UZSW4CaDPPv8CFB0a5/1oDlcvnEZwp66MR3V3KcjJwLRJY9HVTiyLu8dzpr82AcBZ8xbykT2t06I1NnkSQOjPW+7JGGVvuZf5vZenjDHpluWLFSvgFRjSICkQZchfLtnKrAch67UYVTmAmdIsC1GN3V3Os6N5flIoHn30UbPzqDMbTHXI1++9T79CQEgnh01qtFl4Zek/6ihtrYBF1NbExxJPm1+oRV5+ocO+6lcgoWvhvJno4EJWBpcHcbHBdQcgebAEhkaWumqRaGydnp4yxiMSGOVyLxw9sAeqiQ3TWuzYuhGrZmazXH8jPxUgsou1P59pjPMXj2LvgwL0XFHKcr989P475lzQzuz3y0uXosQoc2j5IMGiS5CXOT7EXt8GoxEfrPgeGZk55irduoRj1s0JIA1BatpFrNm4nbECloV4y/vuvqNJ6hJn1tmUOm0BgCEhEd2ymmKTdXbBVcVZzHpRv6zZ/is231ICioaL3xhol0IV5mQgaVwOfE5WYlRxX6iG9AHdgO5MoeP/kaeeR3D4tSRH9tqRFD5/2jgW/O6ofL7yF5xJq/UZ8FP44NmH7rJiS46eOoNvV22w6obUO08+/rDTlhRHc3DH920BgFGhXXufs6fiaO4imV6Lr8Co+LENulq75RdsmlfKkkeq1vgjsGOEzeHoGE4afhmyS9UYWz4U2ZfOou/gkYzCmv6IDTC9J+pLVJg+2/j7Buw/QcpqxxEAmeln8cFbb1iFedpb//srvsfljCz29YjB/TF7inXoBlHJZ159x6r5lXPH8cILzzV3S93avi0AMNJDLFkulXophCKPEA8PsZwTcCFCkZh5GJMZi96L2P9i5lHsCoNOSmS52IhhMXENNo7y7n0//iIMUgGGfKRD98432dxcOro0t5XDf1cpxhpGIu9qOhSBHRzq/UjpffboPgSFdGRHIylxSWKu1gN+gbVXLFiW4uyLeGfZv+Ejr405aawsXfax+Yjt1b0L7l4wy6q6tqQUr71j7VOad+UcnnzyWgoQR2O0xvfXHYD2FqlSqSh2lyRjJcdxvjzPs/+NRiPpJ5QSqadCKBIrRSKxwkMkUgqEQqXQQyQ3AZQuHzQBWCyoMWcVsByPrjN9u+QXFA/3ht+uEoxM6wpFQG1KDlMh75f9uj9x6VZfRH9ZiQFBQ5jbfFFupkNfwryrFzBw0IAGAepkAjt3PgM+ftfCkwmsZO4z8cImAYuoKoGXhC16T1Q1MzsX+/48bp4jqaaWLJiFnlG1inKift+uWo8TqdYe9UWZ5/HoY9dSgrQGwGyNQTrZkpIS5Ofl4T+ff3b9nRGasxF1XtImN/w+HMcNFoklA8RSWU/yvRNLZagqLcZNw4aiW6/oBjcj/fTH90ieXcXu1QjaUoK+aUHwD+rIqG55cSHO1JzD+QVyxieOTgoyH9OO7MgEvviEscx7xVbZvG4tpIpaXd/ZrGPQ63ToIO3glKRsqz9ST/WI6gx/hS/OpF1Erg0pubIgA/c9QPd1t3zR6XTQaouQn5uHnJwcFBUW6LVabXaxVpuWlZmZVllZmSYUCtN4nj/aWOxJ67qn2NiXOoCFWbjhR0kk0jCRzCtKIpFEiiSyELFECrGMfP5qHT8t/eyIfwvtEMBuRCc/uaqKCghFHvD0kqOirAzZWdm44FuI9AW+TBFNQPM6V8nidykYqKyXjL3v8001oiMGmz2dr15MZe/JZGdJbYk9qKwoQ/eo8EY9TMj2mrhlG8pFNdg/u4rlou77sxG9wmyzAe6ATI02E3ffW5uRwR2FnBXy8vNQWFCA3OwcFBQUVJWUFGcU5Oen5eblpepratLrQHYJQJparSZfQJdKqwCQjluO46INBgOL8/DwEEXJvLzDRBJpVC3AJB4Uc0vUjKias7Eb5DBpqCxsIAGTr1pG+kVoktTo1K0PqqsqcUx7GJcneza42I+yRXXfzKN7h74Qia/54ZHEWl6qZUc22WPZWHodc9z0lAgxbe61FG/2dnzfTg02Cg8j++baPC9dvypG58oQpohuiSKsKsDCRYtc6pqyPeTkZDOQ0ZFZVFhYpi0qSsvJyUkvKixMFQgEaRzHpfM8fx5AhrvDOFsFgLGxsS/cNGzE6yRw0CXSRnCoqa6GTqdnFokanY6ZtExCSC3FIZ+8WoFEICRDu7hBHMbVC6cw7ZZZDRTQZANev+pn+IfSRS+13h3kcpWXeQk5XAGKA3QsbZtfoRgdRCEsYKl+TDDxbFfOnWwQlFSUl4WRI4eYc0439rRpHu+kfIHzU6XwPFuJsXs7o7KsmIVxkrc1+Nq7SMiLliitaa30Q6C9YvvBHA7shjdbDS/WaTF/4UKrz4gfKywsQGFBIQNZXl4uCguLUFFZTRQNVZWVdV7oBi3PGw8a9foMvV5ndtO3cNcn72Zy2yeXfZM7P3Ppbw4oWwuAby155ImnGru/jagWgZPIfmVFOaqrq9lxSu7g9D99Rw+UQGsw1NYNjwy3SoVr2vk/96Ugt7AcnvLmJfa25dBaXpiJSdOtr1RoDITJ6q34YWoGAreXYGzFMJQW5TMq7ym/lv2KeXqbfQ2vhSgQ1SVHCPLRo3tDeKOBDUU/Kvrh0g/TJJRxAgG8RTyiuncnKoai4mKUlJajsrKagZjURHTC0EnjCNA0HwIu83U0GtkrPR/miV73nsImTHUMBr2e3O8NOl1ZZXlpWQ39wq7Fmag1Gs379vaoVQAYFxf3xd+efu5u8iJ2V9m1fRsGj4phvnL1y+qVKxEcYZ06rSnjknomKDSSPWQqdCRHdgpiOaedLXR54hexJxG5oRIjZMOYvyAVZ2OTGxvH0mWLAEyFsTISqUOrjLPzr1+PtAY1VZVMU1BdWQFer4O3txxyTyl8fX3gqyAv6SAE1PkXvvHqK9ffIzouLu67x1965bamLrp+O6KEBEDVhIbmN1K97Nm9t8nSpuVYdNxCVw6xRIKqyirkZGUiPDICvn7+5msYiEIQdQgICmLXN9RPPk5Xx/7n5vPo+4MB/RQD3ApAd+2nZT9E4Sg4ivhmetXXVEPu5QlPmYSpiMiv0NfPD4GBSubA6uPb+CnTJvSAk26+ecN9TzwzxV0bRk4GxDN26dYw5JKyURVX8hBLmk5t6QgqzM1ETXkJxk6ayNL57ty+jd3jYUvtQgCkGzkJoCT9EmXq1rM3S46eqN6E1TOycdPnevTqMAAktROwKcOCicerz+s6G03XlP0kXpgol4mCkTOup1TC4p+9PCmYyA+K/97+ZHJiJbapOV7SbQKAM2fPSbrj/gdVzmyYwluOoAB/VFHYoE6P6poa9p6oXo1Oz7rQbNuC4XHxNl2nNq9bA09/dl2cy6W8pAglhbnw9/NBj+g+7Oou4r0I8DR+VI9eTvVJdanN+TOpuGoswL7FQgz4xoho/34gl6mRI4cxey1RGUpYSXyvmfel99XV7K5EComs5XkNtYkzOYGZ5yNBjfF/dYKaiRekH4/piGSvLMyTg7e3FzsmKeDfXxmAQGVtMBH9taSXdJsA4LwFCw7fete9TvljjR0x1K43tJEk5hodXn39dXZNlq2ybtUq+HWw7Vpvqz7xdZSfhawR4Z0jGcjqh0XSdVkTptkN7GoUlJ+v/BCHHvJC1KpKDJMNYd7Qt8yf47SqybJzAjYJXwRMS0GtgoQ2CjAqKoQAPLr36GHFh9mKVnPql+SGSm0CgLffede5WxYucipHxpT4mAb+flY8isGAp194EXHjJtrcngAlbwYAAAbNSURBVNXff4/g8MazIRDoSgpyEBEagojISIRHdYNQJDKrgyw7JuW2RCJDp0inHLqt5nQlPR1J27bh0HwDvC5UI6FgMEryMzFjbsMrHtzwrFmMsKeHADcNbjwqzx1jOdtHmwDg3fc/kDVl9jyHPujEa0xRjW50bXRlwitv/BM9+/ZjgdyU5sOSYlE2hA6R1hIwHUslhXlMB9c1IhQjhw/D6NGjbfr8UeATZUIl3ST9ffTxJ0zabkrZvukPcBIFtssPoHiwF3p9oEVMjIrdlNQShfJMhwUHole0a9kgWmIupj7bBAAfeOTR0gnTZjr0VyIATood2SgFJO/j+TtfYwkeRUV6kCXjnui5CA2vdbVatXIlQiJ6gNQFBDohr0OfXt0xdMgQdguSM+GMps2jG5GOnbvYIM7E2Qf2648/ITCsKzKvpoGjTKzefogMD7F5KaGzfTZW79TRw+jdoxsiOzsODXDHeM700SYA+NDjT/IJk2tvBXdUyFVJ4eMNqVjM4lcp5JC9ikTss+JiLcZ9di/yJilYUkdKOTZmlRRjhiSwGyf3JicjsnNn9O3dEyNGjDBf2epoXFvfv/rGP9F/+KimNGXp4Tb9vonpEU2FVBwj+0dh6tRpIEpLwhWjtDU6JmzRe3LPzy8iQ4Tr5WDKbsTFjEJgoP2sDK732rwW1x2AlLV08IhRRfUvdWnOssjdidJQVHI1kHESiDxEzMkzMiIC/fr1ha+PjxmwLGa2CcHWdCPm5998hz4DByE3OwsFebkI79y1gbeNvXVkpKfj6PFUK4UzAXD0gG7s7pHGiubAnygqKbWqEuivQJ9uUSxtSEGRFkdOn2UgtiwpyUmYPGmiQ91cc/be1bZtAYCRI+LiL9pyGHV1MU2tT6qUWgpaR03rUVWRyAMSsZj9UTQeJQ2i++JWrv4V4Z27YPmp75E3SMJyQIcWy9Fd3wGRyk4Ii+hsF5B0HGbkFJsTntPciS2YOPomTJ7c8I4Ry7XtOnQEBdpi80cUYJ4wcqgVa5KRk4tDJ05bbcmOTX/gjjsWNUtv19Q9tteuLQCw54Chw073GTDIZjIfdy/YHf1REiUC7J8H9mHfn3twdLYQVZ0kVl2bbl3qVOKDHvoQ9O3ez+ruuP27d6Jc52Fld6XA8cVzpzLWoLGyPWU/O4pNJTK0A/r3tJbsSSW1YYfGqhv1lo1YvHixO7bAbX20BQCS1zPda0rezszrWebpqZR7eytlXl5KsUislMq85AKhIMSU+4+kWi+5nKk/KD9KbW4U9yV+dGV3SfdGR/7hkjM47Z2L0m6SBi5d1N/A9Rzuj7328Ok41AmuyV2k5PaRAC88/xyL5KsfWmqaE3k7b921l/GDphISGIBh/awj+ihnztbde/8CoCsP01FdG276IUajkbnt05+PQqGQyWQEXIVUIlWKJBKlRCKVm9Kk1b56MWdUW6nTHI3v6HtS9tLF05fyLiPNIwdX5aWoChKiOkQMz3OV+HvgQrMteOf2RPBiX+Y9kp91CdF9eqN3v2tODHTU1wpXda/iOiGrrAy5BUVWUyGKPKx/HwQH1N6aTtTv8KlUZGTnWtXTbN2ERXfc4WgZLfZ9RUUFcnOy2Y3y5PqlLdJWHdi3d0ViYmLtPWU2Sqt4w7TYimsvpiF3GMv4kgCe503UVimRSJRePj5KmUxGGfSVUoo18RAqpTKZhwmkjPLKvFymtmQeK8jNZQJKbl42PARCCIW1iYIyMzJQYwAClX4YEatqNgUnPrZjkBIyiQTZ+QUoLbeOCaY93rVtM25z0SHV1WdTVFTEHFfpj0BWXFKsLdFqU69evZpWrNWmCwQCiiUl51XykM5w1P8ND0BHC7T3vaOgKF+FQi6VyUKI2opEEqVUJlWKxGK5jOWCrk2bZi+3NR3bFA7gKZfbzeLf1Hk31m5v0jbMX2DtkOrqOCYHVor1IEpGebFLy8oyigoKTLEeliBLVavVTdMZ1U3sfxaArj4Yql+X5Z8sOsTchXAcZ0ltFURt5b6+CqlUGiKVeRJ7oPAQeSilUpkH8bJmHtcirzV9RtTNHWV/8nbMnX+rw67qx3rk5+fpS0tL08kVPys7O01fU0MBRSY3/CbFejicxF8AdHaLml+v7oIdxsfWgdYUgso+81UoFFJPTyUJZ0RtxRIWjionQcwRtTXNjlzC/tylxux5tbEqFOtB1KuWitXGepSWlKYVFOSnZ2dlWcZ6UEBRenPc6puzQ39RwObsXgu2raO2lrxtsAVvq/Dw8FD6+vsrxCKR0lPuHSIQChXFBflSbx+f1JysrLSysrI0CigCYAKYQ36sBZdjt+v/B7I3oHJM3s8AAAAAAElFTkSuQmCC" alt="" width="160" height="160">
+<h1 id="title">AI 页面暂时无法加载</h1>
+<p id="description">请重新加载；若仍无法打开，请检查网络连接。</p>
+<p class="diagnostics"><span id="error-code"></span><br><span id="page-host" hidden></span></p>
+<button class="retry" id="retry" type="button">重新加载</button>
+<p id="retry-status" role="status" aria-live="polite" hidden></p>
+</main>
+<script>
+(() => {
+  const nativeOptions = /*CP_AI_OPTIONS*/ {};
+  // Generated from AIChatPage/src/i18n/aiFailureMessages.js; no runtime fetch.
+  /*AI_FAILURE_MESSAGES_START*/
+  const messages = {
+  "en-US": {
+    "panelTitle": "AI Agent",
+    "title": "Unable to load the AI page",
+    "description": "Please reload the page. If the problem continues, check your connection.",
+    "collapse": "Collapse AI panel",
+    "close": "Close",
+    "refreshHint": "Press F5 to reload",
+    "timeoutTitle": "AI page loading timed out",
+    "startupTitle": "The AI page could not start",
+    "retry": "Reload",
+    "retrying": "Reloading…"
+  },
+  "zh-CN": {
+    "panelTitle": "AI 智能体",
+    "title": "AI 页面暂时无法加载",
+    "description": "请重新加载；若仍无法打开，请检查网络连接。",
+    "collapse": "收起 AI 面板",
+    "close": "关闭",
+    "refreshHint": "按 F5 刷新加载",
+    "timeoutTitle": "AI 页面加载超时",
+    "startupTitle": "AI 页面未能启动",
+    "retry": "重新加载",
+    "retrying": "正在重新加载…"
+  },
+  "zh-TW": {
+    "panelTitle": "AI 智慧體",
+    "title": "AI 頁面暫時無法載入",
+    "description": "請重新載入；若仍無法開啟，請檢查網路連線。",
+    "collapse": "收起 AI 面板",
+    "close": "關閉",
+    "refreshHint": "按 F5 重新載入",
+    "timeoutTitle": "AI 頁面載入逾時",
+    "startupTitle": "AI 頁面未能啟動",
+    "retry": "重新載入",
+    "retrying": "正在重新載入…"
+  },
+  "fr-FR": {
+    "panelTitle": "Agent IA",
+    "title": "Impossible de charger la page IA",
+    "description": "Rechargez la page. Si le problème persiste, vérifiez votre connexion.",
+    "collapse": "Réduire le panneau IA",
+    "close": "Fermer",
+    "refreshHint": "Appuyez sur F5 pour recharger",
+    "timeoutTitle": "Le chargement de la page IA a expiré",
+    "startupTitle": "La page IA n’a pas pu démarrer",
+    "retry": "Recharger",
+    "retrying": "Rechargement…"
+  },
+  "es-ES": {
+    "panelTitle": "Agente de IA",
+    "title": "No se puede cargar la página de IA",
+    "description": "Vuelve a cargar la página. Si el problema persiste, comprueba tu conexión.",
+    "collapse": "Contraer el panel de IA",
+    "close": "Cerrar",
+    "refreshHint": "Pulsa F5 para volver a cargar",
+    "timeoutTitle": "Se agotó el tiempo de carga de la página de IA",
+    "startupTitle": "La página de IA no pudo iniciarse",
+    "retry": "Volver a cargar",
+    "retrying": "Cargando de nuevo…"
+  },
+  "de-DE": {
+    "panelTitle": "KI-Agent",
+    "title": "Die KI-Seite konnte nicht geladen werden",
+    "description": "Laden Sie die Seite neu. Falls das Problem weiterhin besteht, prüfen Sie Ihre Verbindung.",
+    "collapse": "KI-Bereich einklappen",
+    "close": "Schließen",
+    "refreshHint": "Zum Neuladen F5 drücken",
+    "timeoutTitle": "Zeitüberschreitung beim Laden der KI-Seite",
+    "startupTitle": "Die KI-Seite konnte nicht gestartet werden",
+    "retry": "Neu laden",
+    "retrying": "Wird neu geladen…"
+  },
+  "it-IT": {
+    "panelTitle": "Agente IA",
+    "title": "Impossibile caricare la pagina AI",
+    "description": "Ricarica la pagina. Se il problema persiste, controlla la connessione.",
+    "collapse": "Comprimi il pannello IA",
+    "close": "Chiudi",
+    "refreshHint": "Premi F5 per ricaricare",
+    "timeoutTitle": "Tempo scaduto per il caricamento della pagina AI",
+    "startupTitle": "Impossibile avviare la pagina AI",
+    "retry": "Ricarica",
+    "retrying": "Ricaricamento…"
+  },
+  "pt-BR": {
+    "panelTitle": "Agente de IA",
+    "title": "Não foi possível carregar a página de IA",
+    "description": "Recarregue a página. Se o problema persistir, verifique sua conexão.",
+    "collapse": "Recolher painel de IA",
+    "close": "Fechar",
+    "refreshHint": "Pressione F5 para recarregar",
+    "timeoutTitle": "O carregamento da página de IA excedeu o tempo limite",
+    "startupTitle": "Não foi possível iniciar a página de IA",
+    "retry": "Recarregar",
+    "retrying": "Recarregando…"
+  },
+  "ru-RU": {
+    "panelTitle": "ИИ-агент",
+    "title": "Не удалось загрузить страницу ИИ",
+    "description": "Перезагрузите страницу. Если проблема сохраняется, проверьте подключение.",
+    "collapse": "Свернуть панель ИИ",
+    "close": "Закрыть",
+    "refreshHint": "Нажмите F5 для перезагрузки",
+    "timeoutTitle": "Время загрузки страницы ИИ истекло",
+    "startupTitle": "Не удалось запустить страницу ИИ",
+    "retry": "Перезагрузить",
+    "retrying": "Перезагрузка…"
+  },
+  "ja-JP": {
+    "panelTitle": "AI エージェント",
+    "title": "AI ページを読み込めません",
+    "description": "再読み込みしてください。問題が続く場合は、ネットワーク接続を確認してください。",
+    "collapse": "AI パネルを折りたたむ",
+    "close": "閉じる",
+    "refreshHint": "F5 キーで再読み込み",
+    "timeoutTitle": "AI ページの読み込みがタイムアウトしました",
+    "startupTitle": "AI ページを起動できませんでした",
+    "retry": "再読み込み",
+    "retrying": "再読み込み中…"
+  },
+  "ko-KR": {
+    "panelTitle": "AI 에이전트",
+    "title": "AI 페이지를 불러올 수 없습니다",
+    "description": "페이지를 새로고침하세요. 문제가 계속되면 네트워크 연결을 확인하세요.",
+    "collapse": "AI 패널 접기",
+    "close": "닫기",
+    "refreshHint": "F5 키를 눌러 새로고침",
+    "timeoutTitle": "AI 페이지 로딩 시간이 초과되었습니다",
+    "startupTitle": "AI 페이지를 시작하지 못했습니다",
+    "retry": "새로고침",
+    "retrying": "새로고침 중…"
+  },
+  "tr-TR": {
+    "panelTitle": "Yapay Zekâ Asistanı",
+    "title": "AI sayfası yüklenemedi",
+    "description": "Sayfayı yeniden yükleyin. Sorun devam ederse bağlantınızı kontrol edin.",
+    "collapse": "Yapay zekâ panelini daralt",
+    "close": "Kapat",
+    "refreshHint": "Yeniden yüklemek için F5 tuşuna basın",
+    "timeoutTitle": "AI sayfasını yükleme süresi doldu",
+    "startupTitle": "AI sayfası başlatılamadı",
+    "retry": "Yeniden yükle",
+    "retrying": "Yeniden yükleniyor…"
+  },
+  "pl-PL": {
+    "panelTitle": "Agent AI",
+    "title": "Nie można załadować strony AI",
+    "description": "Załaduj stronę ponownie. Jeśli problem się powtarza, sprawdź połączenie.",
+    "collapse": "Zwiń panel AI",
+    "close": "Zamknij",
+    "refreshHint": "Naciśnij F5, aby odświeżyć",
+    "timeoutTitle": "Upłynął limit czasu ładowania strony AI",
+    "startupTitle": "Nie udało się uruchomić strony AI",
+    "retry": "Załaduj ponownie",
+    "retrying": "Ponowne ładowanie…"
+  },
+  "nl-NL": {
+    "panelTitle": "AI-agent",
+    "title": "De AI-pagina kan niet worden geladen",
+    "description": "Laad de pagina opnieuw. Controleer uw verbinding als het probleem aanhoudt.",
+    "collapse": "AI-paneel inklappen",
+    "close": "Sluiten",
+    "refreshHint": "Druk op F5 om opnieuw te laden",
+    "timeoutTitle": "Het laden van de AI-pagina duurde te lang",
+    "startupTitle": "De AI-pagina kon niet worden gestart",
+    "retry": "Opnieuw laden",
+    "retrying": "Opnieuw laden…"
+  },
+  "ar-SA": {
+    "panelTitle": "وكيل الذكاء الاصطناعي",
+    "title": "تعذّر تحميل صفحة الذكاء الاصطناعي",
+    "description": "أعِد تحميل الصفحة. إذا استمرت المشكلة، فتحقق من اتصالك بالشبكة.",
+    "collapse": "طي لوحة الذكاء الاصطناعي",
+    "close": "إغلاق",
+    "refreshHint": "اضغط على F5 لإعادة التحميل",
+    "timeoutTitle": "انتهت مهلة تحميل صفحة الذكاء الاصطناعي",
+    "startupTitle": "تعذّر بدء صفحة الذكاء الاصطناعي",
+    "retry": "إعادة التحميل",
+    "retrying": "جارٍ إعادة التحميل…"
+  },
+  "th-TH": {
+    "panelTitle": "ผู้ช่วย AI",
+    "title": "ไม่สามารถโหลดหน้า AI ได้",
+    "description": "โปรดโหลดหน้าใหม่ หากปัญหายังคงอยู่ ให้ตรวจสอบการเชื่อมต่อเครือข่าย",
+    "collapse": "ยุบแผง AI",
+    "close": "ปิด",
+    "refreshHint": "กด F5 เพื่อโหลดใหม่",
+    "timeoutTitle": "หมดเวลาโหลดหน้า AI",
+    "startupTitle": "ไม่สามารถเริ่มหน้า AI ได้",
+    "retry": "โหลดใหม่",
+    "retrying": "กำลังโหลดใหม่…"
+  },
+  "vi-VN": {
+    "panelTitle": "Trợ lý AI",
+    "title": "Không thể tải trang AI",
+    "description": "Hãy tải lại trang. Nếu sự cố vẫn tiếp diễn, hãy kiểm tra kết nối mạng.",
+    "collapse": "Thu gọn bảng AI",
+    "close": "Đóng",
+    "refreshHint": "Nhấn F5 để tải lại",
+    "timeoutTitle": "Đã hết thời gian tải trang AI",
+    "startupTitle": "Không thể khởi động trang AI",
+    "retry": "Tải lại",
+    "retrying": "Đang tải lại…"
+  },
+  "id-ID": {
+    "panelTitle": "Agen AI",
+    "title": "Halaman AI tidak dapat dimuat",
+    "description": "Muat ulang halaman. Jika masalah berlanjut, periksa koneksi jaringan Anda.",
+    "collapse": "Ciutkan panel AI",
+    "close": "Tutup",
+    "refreshHint": "Tekan F5 untuk memuat ulang",
+    "timeoutTitle": "Waktu pemuatan halaman AI habis",
+    "startupTitle": "Halaman AI tidak dapat dimulai",
+    "retry": "Muat ulang",
+    "retrying": "Memuat ulang…"
+  },
+  "uk-UA": {
+    "panelTitle": "ШІ-агент",
+    "title": "Не вдалося завантажити сторінку ШІ",
+    "description": "Перезавантажте сторінку. Якщо проблема не зникає, перевірте підключення.",
+    "collapse": "Згорнути панель ШІ",
+    "close": "Закрити",
+    "refreshHint": "Натисніть F5 для перезавантаження",
+    "timeoutTitle": "Час завантаження сторінки ШІ вичерпано",
+    "startupTitle": "Не вдалося запустити сторінку ШІ",
+    "retry": "Перезавантажити",
+    "retrying": "Перезавантаження…"
+  },
+  "ca-ES": {
+    "panelTitle": "Agent d’IA",
+    "title": "No es pot carregar la pàgina d’IA",
+    "description": "Torneu a carregar la pàgina. Si el problema persisteix, comproveu la connexió.",
+    "collapse": "Replega el tauler d’IA",
+    "close": "Tanca",
+    "refreshHint": "Premeu F5 per tornar a carregar",
+    "timeoutTitle": "S’ha esgotat el temps de càrrega de la pàgina d’IA",
+    "startupTitle": "No s’ha pogut iniciar la pàgina d’IA",
+    "retry": "Torna a carregar",
+    "retrying": "S’està tornant a carregar…"
+  },
+  "cs-CZ": {
+    "panelTitle": "AI asistent",
+    "title": "Stránku AI nelze načíst",
+    "description": "Načtěte stránku znovu. Pokud problém přetrvává, zkontrolujte připojení.",
+    "collapse": "Sbalit panel AI",
+    "close": "Zavřít",
+    "refreshHint": "Stisknutím F5 načtete stránku znovu",
+    "timeoutTitle": "Vypršel časový limit načítání stránky AI",
+    "startupTitle": "Stránku AI se nepodařilo spustit",
+    "retry": "Načíst znovu",
+    "retrying": "Opětovné načítání…"
+  },
+  "hu-HU": {
+    "panelTitle": "AI-asszisztens",
+    "title": "Az AI-oldal nem tölthető be",
+    "description": "Töltse be újra az oldalt. Ha a probléma továbbra is fennáll, ellenőrizze a kapcsolatot.",
+    "collapse": "AI-panel összecsukása",
+    "close": "Bezárás",
+    "refreshHint": "Újratöltés az F5 billentyűvel",
+    "timeoutTitle": "Az AI-oldal betöltése túllépte az időkorlátot",
+    "startupTitle": "Az AI-oldal nem tudott elindulni",
+    "retry": "Újratöltés",
+    "retrying": "Újratöltés…"
+  },
+  "sv-SE": {
+    "panelTitle": "AI-assistent",
+    "title": "Det går inte att läsa in AI-sidan",
+    "description": "Läs in sidan igen. Kontrollera anslutningen om problemet kvarstår.",
+    "collapse": "Fäll ihop AI-panelen",
+    "close": "Stäng",
+    "refreshHint": "Tryck på F5 för att ladda om",
+    "timeoutTitle": "Tidsgränsen för att läsa in AI-sidan överskreds",
+    "startupTitle": "AI-sidan kunde inte startas",
+    "retry": "Läs in igen",
+    "retrying": "Läser in igen…"
+  }
+};
+  /*AI_FAILURE_MESSAGES_END*/
+  const preview = new URLSearchParams(location.search);
+  const options = {theme: 'dark', lang: 'en-US', parameterDiff: false, ...nativeOptions};
+  if (preview.has('theme')) options.theme = preview.get('theme');
+  if (preview.has('lang')) options.lang = preview.get('lang');
+  const raw = String(options.lang).trim().replace(/_/g, '-').toLowerCase();
+  const aliases = {sk: 'cs-CZ'};
+  const locale = raw.startsWith('zh')
+    ? (/^zh-(tw|hk|mo|hant)(-|$)/.test(raw) ? 'zh-TW' : 'zh-CN')
+    : Object.keys(messages).find(key => key.toLowerCase() === raw)
+      || aliases[raw.split('-')[0]]
+      || Object.keys(messages).find(key => key.split('-')[0] === raw.split('-')[0])
+      || 'en-US';
+  const text = messages[locale];
+  window.applyThemeFromCpp = theme => { document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark'; };
+  window.applyThemeFromCpp(options.theme);
+  document.documentElement.lang = locale;
+  document.documentElement.dir = locale.startsWith('ar') ? 'rtl' : 'ltr';
+  document.title = text.panelTitle;
+  document.getElementById('panel-title').textContent = text.panelTitle;
+  document.getElementById('title').textContent = options.reason === 'timeout' ? text.timeoutTitle : options.reason === 'startup' ? text.startupTitle : text.title;
+  document.getElementById('description').textContent = text.description;
+  // Display stable categories and host only, without URL queries or raw errors.
+  const defaultCode = options.reason === 'timeout' ? 'AI_PAGE_LOAD_TIMEOUT'
+    : options.reason === 'startup' ? 'AI_PAGE_STARTUP_TIMEOUT' : 'AI_PAGE_NAVIGATION_FAILED';
+  const errorCode = typeof options.errorCode === 'string' && /^AI_PAGE_[A-Z_]+$/.test(options.errorCode)
+    ? options.errorCode : defaultCode;
+  document.getElementById('error-code').textContent = 'error_code: ' + errorCode;
+  const pageHost = document.getElementById('page-host');
+  if (typeof options.pageHost === 'string' && options.pageHost) {
+    pageHost.textContent = options.pageHost;
+    pageHost.hidden = false;
+  }
+  const content = document.querySelector('main');
+  content.setAttribute('aria-description', text.refreshHint);
+  const retry = document.getElementById('retry');
+  const retryStatus = document.getElementById('retry-status');
+  retry.textContent = text.retry;
+  retry.title = text.refreshHint;
+  if (options.autoRetry) {
+    retryStatus.hidden = false;
+    retryStatus.textContent = text.retrying;
+    content.setAttribute('aria-busy', 'true');
+  }
+  const close = document.getElementById('close');
+  close.setAttribute('aria-label', text.close);
+  close.title = text.close;
+  function send(command) {
+    const message = JSON.stringify({command, data: {}});
+    if (typeof window.wx?.postMessage === 'function') { window.wx.postMessage(message); return true; }
+    if (typeof window.chrome?.webview?.postMessage === 'function') { window.chrome.webview.postMessage(message); return true; }
+    return false;
+  }
+  let refreshing = false;
+  // The visible page is local about:blank. Both controls retry the actual AI URL.
+  function reload() {
+    if (refreshing) return;
+    refreshing = send('retry_ai_page');
+    if (!refreshing) return;
+    retry.disabled = true;
+    retryStatus.hidden = false;
+    retryStatus.textContent = text.retrying;
+    content.setAttribute('aria-busy', 'true');
+  }
+  retry.addEventListener('click', reload);
+  window.addEventListener('keydown', event => {
+    if (event.key !== 'F5' || event.altKey || event.metaKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) reload();
+  }, true);
+  close.addEventListener('click', () => send(options.parameterDiff ? 'close_parameter_diff' : 'collapse_ai_panel'));
+})();
+</script>
+</body>
+</html>

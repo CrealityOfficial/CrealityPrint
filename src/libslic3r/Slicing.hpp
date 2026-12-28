@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <map>
+#include <memory>
 #include <set>
 #include <type_traits>
 #include <vector>
@@ -15,11 +16,26 @@
 namespace Slic3r
 {
 
+class ExPolygon;
 class PrintConfig;
 class PrintObjectConfig;
 class ModelConfig;
 class ModelObject;
 class DynamicPrintConfig;
+
+// Physical filament IDs are zero-based. Every candidate is mapped to its
+// physical nozzle; support geometry requires one common nozzle diameter.
+coordf_t common_support_nozzle_diameter(
+    const PrintConfig &print_config,
+    const std::vector<unsigned int> &physical_filaments_0based);
+
+struct ModelContactExclusion
+{
+    std::vector<ExPolygon> area;
+    // Zero preserves the exact cut used by the original rephased schedules.
+    double edge_resolution_mm = 0.;
+    std::vector<ExPolygon> clip(const ExPolygon &source) const;
+};
 
 struct PreparedLayerInterval
 {
@@ -27,9 +43,16 @@ struct PreparedLayerInterval
     coordf_t object_z_lower_mm{0.0};
     coordf_t object_z_upper_mm{0.0};
     coordf_t outer_wall_width_mm{0.0};
+    // Lower-object XY claimed by a facing model floor in this physical band.
+    std::shared_ptr<const ModelContactExclusion> model_contact_exclusion;
 };
 
 using PreparedLayerSchedule = std::vector<PreparedLayerInterval>;
+
+// Bands may be shared by physical nozzles of the same diameter.
+double nozzle_layer_band_max_height(const PrintConfig &config, double diameter);
+// Number of fine-grid steps that fit one extrusion of the selected actual nozzle.
+int nozzle_layer_band_size(const PrintConfig &config, double diameter, double grid_height);
 
 // Parameters to guide object slicing and support generation.
 // The slicing parameters account for a raft and whether the 1st object layer is printed with a normal or a bridging flow
@@ -43,7 +66,12 @@ struct SlicingParameters
                                                 const PrintObjectConfig&         object_config,
                                                 coordf_t                         object_height,
                                                 const std::vector<unsigned int>& object_extruders,
-                                                const Vec3d&                     object_shrinkage_compensation);
+                                                const std::vector<unsigned int>& support_material_extruders,
+                                                const std::vector<unsigned int>& support_interface_extruders,
+                                                const Vec3d&                     object_shrinkage_compensation,
+                                                int                              grid_subdivision = 1,
+                                                int                              grid_multiplier = 1,
+                                                double                           single_diameter_layering_nozzle = 0.);
 
     // Has any raft layers?
     bool        has_raft() const { return raft_layers() > 0; }
@@ -70,6 +98,13 @@ struct SlicingParameters
 	// The regular layer height, applied for all but the first layer, if not overridden by layer ranges
 	// or by the variable layer thickness table.
     coordf_t    layer_height { 0 };
+    // Authored heights stay in the preset. Direct single-diameter slicing stacks
+    // the nozzle band before slicing instead of rebuilding it from the fine grid.
+    int         layer_grid_subdivision { 1 };
+    int         layer_grid_multiplier { 1 };
+    bool        single_diameter_layering { false };
+    coordf_t    to_layer_height(coordf_t authored_height) const
+        { return authored_height * coordf_t(layer_grid_multiplier) / coordf_t(layer_grid_subdivision); }
     // Minimum / maximum layer height, to be used for the automatic adaptive layer height algorithm,
     // or by an interactive layer height editor.
     coordf_t    min_layer_height { 0 };
@@ -132,6 +167,9 @@ inline bool equal_layering(const SlicingParameters &sp1, const SlicingParameters
             sp1.interface_raft_layer_height         == sp2.interface_raft_layer_height          &&
             sp1.contact_raft_layer_height           == sp2.contact_raft_layer_height            &&
             sp1.layer_height                        == sp2.layer_height                         &&
+            sp1.layer_grid_subdivision               == sp2.layer_grid_subdivision               &&
+            sp1.layer_grid_multiplier                == sp2.layer_grid_multiplier                &&
+            sp1.single_diameter_layering             == sp2.single_diameter_layering             &&
             // Nozzle capability ranges need not match when actual tower layering does.
             (!compare_layer_height_limits ||
              (sp1.min_layer_height == sp2.min_layer_height && sp1.max_layer_height == sp2.max_layer_height)) &&

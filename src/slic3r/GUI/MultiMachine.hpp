@@ -61,6 +61,17 @@ public:
     void unselected();
     bool is_blocking_printing(MachineObject* obj_);
     void update_item(const DeviceItem* item);
+
+protected:
+    void bind_selection_box(int left_dip, std::function<bool()> selectable, std::function<void()> toggle);
+    void draw_selection_box(wxDC& dc) const;
+
+private:
+    wxRect selection_rect() const;
+    bool selection_enabled() const;
+    int m_selection_left = 0;
+    bool m_selection_hovered = false;
+    std::function<bool()> m_selectable;
 };
 
 std::vector<DeviceItem*> selected_machines(const std::vector<DeviceItem*>& dev_item_list, std::string search_text);

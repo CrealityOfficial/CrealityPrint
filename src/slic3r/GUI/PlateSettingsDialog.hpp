@@ -4,6 +4,7 @@
 #include "Plater.hpp"
 #include "PartPlate.hpp"
 #include "Widgets/Button.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "Widgets/RadioBox.hpp"
 #include "Widgets/ComboBox.hpp"
 #include "DragCanvas.hpp"
@@ -80,7 +81,7 @@ private:
     std::vector<LayerSeqInfo> m_layer_seq_infos;
 };
 
-class PlateSettingsDialog : public DPIDialog
+class PlateSettingsDialog : public StyledDialog
 {
 public:
     enum ButtonStyle {
@@ -178,7 +179,7 @@ protected:
     TextInput *m_ti_plate_name;
 };
 
-class PlateNameEditDialog : public DPIDialog
+class PlateNameEditDialog : public StyledDialog
 {
 public:
     enum ButtonStyle { ONLY_CONFIRM = 0, CONFIRM_AND_CANCEL = 1, MAX_STYLE_NUM = 2 };

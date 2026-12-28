@@ -1,0 +1,150 @@
+辅助能力：GUI 资源统计使用说明
+
+测试框架以性能回归和模块回归为核心；G-code 对比、稳定性分析、多核分析、资源统计为辅助能力。框架与案例包分离；本资源入口仍保留 --input、--manifest、--baseline-dir，与核心回归的 --case-pack 接口不同。资源基线只比较资源使用情况，不替代核心性能或模块基线。
+
+所有采样输出与临时资源基线示例统一放在 E:\CodexTemp\2026-12-10\resource-statistics\ 下，请将日期替换为运行当天的 Asia/Shanghai 日期，每次任务使用独立目录。E:\TestAssets 与 E:\TestBuilds 仅为模型、已有程序的位置示例，不在主仓库安装实验依赖。
+
+一、准备
+
+仅关闭上次资源测试启动的 CrealityPrint 窗口，不关闭用户其他后台窗口。在 PowerShell 中进入项目目录：
+cd F:\dev\C3DSlicer_update
+
+命令中的 E:\TestAssets\models、E:\TestBuilds\reference、E:\TestBuilds\candidate都是示例，换成实际路径。
+--slicer 填安装目录中的 CrealityPrint.exe，不是安装包。脚本会自动启动程序。
+使用独立工具时，将 tests/engine_test/main.py 换成实际入口，例如 tests/main.py。
+python 不可用时，换成本机Python路径，例如 & 'C:\Program Files\Python311\python.exe'。
+
+二、配置
+
+原JSON清单：tests\engine_test\develop-case-packs\manifest.json
+name：案例名。
+input：模型路径，相对于JSON所在目录。
+plate=0：多盘；plate=1或不填：默认盘1。
+轮数由命令中的 --count 指定，不写进JSON。每轮重新加载同一项目。
+直接跑文件或目录时默认盘1；按JSON跑时沿用JSON配置。
+
+三、无基线运行：先解释命令，再选一种方式
+
+各段含义：
+python tests/engine_test/main.py：运行测试脚本。
+resource-test --collect-only：只统计本次CPU、内存、GPU，不使用基线。
+--input "路径"：指定一个模型文件或模型目录。
+--manifest "路径"：指定原JSON清单，代替 --input；两者不能同时填写。
+--slicer "路径"：本次要测试的 CrealityPrint.exe，换成实际程序路径。
+--count 3：每个模型跑3轮；改为 --count 5 就跑5轮。
+--work-dir 路径：本次结果保存目录，Excel在这里。
+
+以下三种方式任选一种，完整命令整行复制执行。
+
+1. 跑一个模型
+替换位置："E:\TestAssets\models\测试.3mf" 换成模型文件；"E:\TestBuilds\candidate\CrealityPrint.exe" 换成待测程序。
+
+python tests/engine_test/main.py resource-test --collect-only --input "E:\TestAssets\models\测试.3mf" --slicer "E:\TestBuilds\candidate\CrealityPrint.exe" --count 3 --work-dir E:\CodexTemp\2026-12-10\resource-statistics\file-001
+
+结果：E:\CodexTemp\2026-12-10\resource-statistics\file-001\summary.xlsx
+
+2. 跑一个目录
+替换位置："E:\TestAssets\models" 换成模型目录；"E:\TestBuilds\candidate\CrealityPrint.exe" 换成待测程序。
+读取目录中的全部 .3mf，不递归子目录。
+
+python tests/engine_test/main.py resource-test --collect-only --input "E:\TestAssets\models" --slicer "E:\TestBuilds\candidate\CrealityPrint.exe" --count 3 --work-dir E:\CodexTemp\2026-12-10\resource-statistics\folder-001
+
+结果：E:\CodexTemp\2026-12-10\resource-statistics\folder-001\summary.xlsx
+
+3. 跑原JSON清单
+替换位置：--manifest 后面填实际JSON路径；"E:\TestBuilds\candidate\CrealityPrint.exe" 换成待测程序。
+按JSON里的模型和切片配置执行。
+
+python tests/engine_test/main.py resource-test --collect-only --manifest "tests/engine_test/develop-case-packs/manifest.json" --slicer "E:\TestBuilds\candidate\CrealityPrint.exe" --count 3 --work-dir E:\CodexTemp\2026-12-10\resource-statistics\json-001
+
+结果：E:\CodexTemp\2026-12-10\resource-statistics\json-001\summary.xlsx
+
+四、基线对比
+
+执行次序：
+1. 先执行第一节的cd命令，进入项目目录，关闭已有测试窗口。
+2. 在下面选一种方式：文件、目录或JSON；不需要三种都执行。
+3. 修改这一组两条命令中的模型/JSON路径及旧版、新版程序路径。
+4. 复制“第1步：记录旧版基线”下面的整条命令，粘贴到PowerShell，按回车。
+5. 等命令结束、终端重新出现输入提示符；确认基线目录已生成对应的.resource-baseline.json。未生成基线的案例先处理失败原因，不能直接比较。
+6. 关闭本次打开的旧版CrealityPrint窗口。
+7. 复制同一组“第2步：比较新版”下面的整条命令，粘贴到PowerShell，按回车。不要再次执行resource-record。
+8. 等命令结束，用Excel打开这一组的“对比结果”。
+
+完整命令示例：
+python tests/engine_test/main.py resource-record --input "E:\TestAssets\models\测试.3mf" --slicer "E:\TestBuilds\reference\CrealityPrint.exe" --count 3 --baseline-dir "E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines" --work-dir E:\CodexTemp\2026-12-10\resource-statistics\baseline-file
+
+这条命令逐段解释：
+python tests/engine_test/main.py：启动测试脚本。
+resource-record：记录基线；换成resource-test就是读取基线进行比较。
+--input "E:\TestAssets\models\测试.3mf"：要测的模型，也可以填写模型目录。
+--slicer "E:\TestBuilds\reference\CrealityPrint.exe"：本次启动的程序，换成实际程序路径。
+--count 3：每个模型测3轮。
+--baseline-dir "E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines"：基线存放目录，记录时写入，比较时读取。
+--work-dir E:\CodexTemp\2026-12-10\resource-statistics\baseline-file：本次结果目录，Excel保存在这里。
+按JSON测试时，用--manifest指定清单，替换整段--input及其路径，见方式3。
+
+两次使用同一机器、同一套脚本、相同模型配置、轮数和基线目录。不要加--collect-only。
+
+1. 跑一个模型
+替换："E:\TestAssets\models\测试.3mf"换成模型文件；旧版、新版的exe路径分别换成实际程序路径。
+
+第1步：记录旧版基线
+python tests/engine_test/main.py resource-record --input "E:\TestAssets\models\测试.3mf" --slicer "E:\TestBuilds\reference\CrealityPrint.exe" --count 3 --baseline-dir "E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines" --work-dir E:\CodexTemp\2026-12-10\resource-statistics\baseline-file
+
+等第1步结束并关闭旧版窗口后，再执行第2步。
+第2步：比较新版
+python tests/engine_test/main.py resource-test --input "E:\TestAssets\models\测试.3mf" --slicer "E:\TestBuilds\candidate\CrealityPrint.exe" --count 3 --baseline-dir "E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines" --work-dir E:\CodexTemp\2026-12-10\resource-statistics\compare-file
+
+旧版结果：E:\CodexTemp\2026-12-10\resource-statistics\baseline-file\summary.xlsx
+对比结果：E:\CodexTemp\2026-12-10\resource-statistics\compare-file\summary.xlsx
+
+2. 跑一个目录
+替换："E:\TestAssets\models"换成模型目录；旧版、新版的exe路径分别换成实际程序路径。
+
+第1步：记录旧版基线
+python tests/engine_test/main.py resource-record --input "E:\TestAssets\models" --slicer "E:\TestBuilds\reference\CrealityPrint.exe" --count 3 --baseline-dir "E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines" --work-dir E:\CodexTemp\2026-12-10\resource-statistics\baseline-folder
+
+等第1步结束并关闭旧版窗口后，再执行第2步。
+第2步：比较新版
+python tests/engine_test/main.py resource-test --input "E:\TestAssets\models" --slicer "E:\TestBuilds\candidate\CrealityPrint.exe" --count 3 --baseline-dir "E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines" --work-dir E:\CodexTemp\2026-12-10\resource-statistics\compare-folder
+
+旧版结果：E:\CodexTemp\2026-12-10\resource-statistics\baseline-folder\summary.xlsx
+对比结果：E:\CodexTemp\2026-12-10\resource-statistics\compare-folder\summary.xlsx
+
+3. 跑原JSON清单
+替换：--manifest后面换成实际JSON路径；旧版、新版的exe路径分别换成实际程序路径。
+--manifest按清单里的模型和切盘配置执行，不与--input同时使用。
+
+第1步：记录旧版基线
+python tests/engine_test/main.py resource-record --manifest "tests/engine_test/develop-case-packs/manifest.json" --slicer "E:\TestBuilds\reference\CrealityPrint.exe" --count 3 --baseline-dir "E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines" --work-dir E:\CodexTemp\2026-12-10\resource-statistics\baseline-json
+
+等第1步结束并关闭旧版窗口后，再执行第2步。
+第2步：比较新版
+python tests/engine_test/main.py resource-test --manifest "tests/engine_test/develop-case-packs/manifest.json" --slicer "E:\TestBuilds\candidate\CrealityPrint.exe" --count 3 --baseline-dir "E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines" --work-dir E:\CodexTemp\2026-12-10\resource-statistics\compare-json
+
+旧版结果：E:\CodexTemp\2026-12-10\resource-statistics\baseline-json\summary.xlsx
+对比结果：E:\CodexTemp\2026-12-10\resource-statistics\compare-json\summary.xlsx
+
+以上基线均保存在：E:\CodexTemp\2026-12-10\resource-statistics\resource-baselines\<案例名>.resource-baseline.json
+resource-record会更新成功模型的同名基线；resource-test只读基线，不覆盖。
+
+五、结果怎么看
+
+用Excel打开 summary.xlsx。一张表，每个模型一行：
+项目名称、盘、次序；CPU、内存、GPU各为最大、最小、均值、基线均值、结论。
+次序3/3表示要求3轮、完成3轮；1/3表示只完成1轮。
+CPU/GPU单位为%，内存单位为GiB；GPU是使用率，不是显存。
+无基线运行：只有本次统计，基线均值和结论为空。
+基线对比：只比较均值；绿色“通过”，红色“超限”。最大、最小仅展示。
+默认允许增加：CPU/GPU为基线均值的5%；内存为64 MiB与基线均值5%中的较大值。
+空白数据不等于0；“未比较”表示没有形成有效比较。
+
+六、运行问题
+
+结果目录重名或Excel被占用：工具自动另存，以控制台最后打印的位置为准。
+端口被占用：关闭上次测试打开的程序。
+模型或程序找不到：检查 --input、JSON里的input、--slicer。
+基线缺失或格式不匹配：用当前脚本对参考版本执行resource-record，再比较。
+模型失败会记录并继续其他可测模型，失败模型不更新基线。
+测试期间不要操作测试窗口，需要停止时按Ctrl+C。

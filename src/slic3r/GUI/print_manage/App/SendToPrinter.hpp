@@ -34,7 +34,7 @@ struct SendToPrinterUiGate;
 class Plater;
 class PartPlate;
 
-class CxSentToPrinterDialog : public DPIDialog
+class CxSentToPrinterDialog : public DPIWebDialog
 {
 public:
     enum SendType

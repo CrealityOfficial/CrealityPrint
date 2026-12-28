@@ -4,17 +4,51 @@ list(APPEND lisbslic3r_sources
         FDM/MachineVender.cpp
         FDM/Filament.hpp
         FDM/Filament.cpp
+        FDM/WipeTowerBrim.hpp
+        FDM/WipeTowerCone.hpp
+        FDM/WipeTowerStart.hpp
+        FDM/WipeTowerPurge.hpp
         FDM/WipeTowerCreality.hpp
         FDM/WipeTowerCreality.cpp
+        FDM/WipeTowerMultiDiameter.hpp
+        FDM/WipeTowerMultiDiameter.cpp
+        FDM/WipeTowerMultiDiameterGeometry.cpp
+        FDM/WipeTowerMultiDiameterValidation.cpp
+        GCode/PrintExecutionTower.hpp
+        GCode/PrintExecutionTower.cpp
+        GCode/PrintExecutionTowerBudget.cpp
         FDM/WipeTowerTiming.cpp
         FDM/WipeTowerTiming.hpp
+        FDM/TimeFlushChannelTimer.cpp
+        FDM/TimeFlushChannelTimer.hpp
         FDM/Serialization.hpp
         FDM/Serialization.cpp
         FDM/PolysUlities.hpp
         FDM/PolysUlities.cpp
+        FDM/FlushReceiver/Motion.cpp
+        FDM/FlushReceiver/Motion.hpp
+        FDM/FlushReceiver/Plan.cpp
+        FDM/FlushReceiver/Plan.hpp
+        FDM/FlushReceiver/Diagnostics.hpp
+        FDM/FlushReceiver/Execution.cpp
+        FDM/FlushReceiver/Execution.hpp
+        FDM/FlushReceiver/ExportSession.cpp
+        FDM/FlushReceiver/ExportSession.hpp
+        FDM/FlushReceiver/ExportSessionInternal.hpp
+        FDM/FlushReceiver/GCodeState.cpp
+        FDM/FlushReceiver/GCodeState.hpp
+        GCode/CustomGCodeParsingInternal.hpp
+        FDM/FlushReceiver/Planner.cpp
+        FDM/FlushReceiver/Support.hpp
+        FDM/FlushReceiver/Support.cpp
+        FDM/FlushReceiver/Program.hpp
+        FDM/FlushReceiver/Program.cpp
+        FDM/FlushReceiver/ProgramInternal.hpp
+        support_new/SupportReceiverMetadata.hpp
         FDM/NoWipeTowerMaterialChange.hpp
         FDM/NoWipeTowerMaterialChange.cpp
         FDM/NoWipeTowerPrintStart.hpp
+        FDM/NoWipeTowerPrintStartInternal.hpp
         FDM/NoWipeTowerPrintStart.cpp
         Fill/Tower/FillLayerFilamentWipePacking.hpp
         Fill/Tower/FillLayerFilamentWipePacking.cpp

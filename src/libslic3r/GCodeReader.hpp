@@ -3,6 +3,7 @@
 
 #include "libslic3r.h"
 #include <cmath>
+#include <cstring>
 #include <cstdlib>
 #include <functional>
 #include <string>
@@ -78,6 +79,18 @@ public:
             size_t len = strlen(cmd_test); 
             return strncmp(cmd, cmd_test, len) == 0 && GCodeReader::is_end_of_word(cmd[len]);
         }
+        static bool cmd_is(std::string_view gcode_line, const char *cmd_test) {
+            size_t index = 0;
+            while (index < gcode_line.size() && GCodeReader::is_whitespace(gcode_line[index]))
+                ++index;
+            const size_t len = std::strlen(cmd_test);
+            if (gcode_line.size() < index + len ||
+                std::memcmp(gcode_line.data() + index, cmd_test, len) != 0)
+                return false;
+            if (index + len == gcode_line.size())
+                return true;
+            return GCodeReader::is_end_of_word(gcode_line[index + len]);
+        }
 
         static bool cmd_starts_with(const std::string& gcode_line, const char* cmd_test)
         {
@@ -110,11 +123,17 @@ public:
     template<typename Callback>
     void parse_buffer(const std::string &buffer, Callback callback)
     {
-        const char *ptr = buffer.c_str();
-        const char *end = ptr + buffer.size();
+        this->parse_buffer(buffer.c_str(), buffer.c_str() + buffer.size(), callback);
+    }
+
+    // Borrowed complete lines from a NUL-terminated source; end must follow a
+    // newline or point to the source terminator. Processor entry points validate this.
+    template<typename Callback>
+    void parse_buffer(const char *ptr, const char *end, Callback callback)
+    {
         GCodeLine gline;
         m_parsing = true;
-        while (m_parsing && *ptr != 0) {
+        while (m_parsing && ptr < end && *ptr != 0) {
             gline.reset();
             ptr = this->parse_line(ptr, end, gline, callback);
         }
@@ -145,6 +164,11 @@ public:
     // Just read the G-code file line by line, calls callback (const char *begin, const char *end). Returns false if reading the file failed.
     bool parse_file_raw(const std::string &file, raw_line_callback_t callback);
 
+    // File-import semantics over owned export text, including N prefixes and LF offsets.
+    bool parse_export_text(const std::string &text, callback_t callback, std::vector<size_t> &lines_ends);
+    bool parse_export_text_raw(const std::string &text, raw_line_callback_t callback);
+
+
     // To be called by the callback to stop parsing.
     void quit_parsing() { m_parsing = false; }
 
@@ -165,6 +189,9 @@ public:
     float  j() const { return m_position[J]; }
 
 private:
+    template<typename ParseLineCallback, typename LineEndCallback>
+    bool parse_export_text_raw_internal(const std::string &text, ParseLineCallback callback, LineEndCallback line_end_callback);
+
     template<typename ParseLineCallback, typename LineEndCallback>
     bool        parse_file_raw_internal(const std::string &filename, ParseLineCallback parse_line_callback, LineEndCallback line_end_callback);
     template<typename ParseLineCallback, typename LineEndCallback>

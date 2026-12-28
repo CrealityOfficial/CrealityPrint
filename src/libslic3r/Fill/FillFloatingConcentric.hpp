@@ -1,6 +1,8 @@
 #ifndef slic3r_FillFloatingConcentric_hpp_
 #define slic3r_FillFloatingConcentric_hpp_
 
+#include <memory>
+
 #include "FillConcentric.hpp"
 #include "../Arachne/WallToolPaths.hpp"
 
@@ -26,9 +28,19 @@ struct FloatingThickPolyline : public ThickPolyline
     FloatingThicklines floating_thicklines() const;
     // Local to narrow floating infill; resolution is in mm.
     ExtrusionPaths to_extrusion_paths(ExtrusionRole role, const Flow& flow, double resolution) const;
+    ExtrusionPaths to_extrusion_paths(ExtrusionRole role, const Flow& flow, double resolution,
+        const PrintRegionConfig* config) const;
     void clip_end(double distance);
 };
 using FloatingThickPolylines = std::vector<FloatingThickPolyline>;
+
+// Prepared once per make_fills call and read by every floating group on that layer.
+struct FloatingShellSupport
+{
+    ExPolygons  unsupported_areas;
+    BoundingBox unsupported_bounds;
+    Polygons    sparse_footprints;
+};
 
 class FillFloatingConcentric : public FillConcentric
 {
@@ -37,8 +49,7 @@ public:
 
     // Sparse/void areas determine the slowdown marker. Actual lower sparse beads
     // are used separately to choose a supported start on a closed path.
-    ExPolygons lower_layer_unsupport_areas;
-    Polygons lower_sparse_polys;
+    std::shared_ptr<const FloatingShellSupport> lower_support;
 
     void fill_surface_extrusion(const Surface* surface, const FillParams& params, ExtrusionEntitiesPtr& out) override;
 
@@ -52,7 +63,7 @@ protected:
         const std::pair<float, Point>& direction, ExPolygon expolygon, FloatingThickPolylines& thick_polylines_out);
     FloatingThickPolylines fill_surface_arachne_floating(const Surface* surface, const FillParams& params);
     FloatingThickPolylines resplit_order_loops(Point curr_point, const std::vector<const Arachne::ExtrusionLine*>& all_extrusions,
-        const ExPolygons& floating_areas, const Polygons& sparse_polys, coord_t default_width);
+        const FloatingShellSupport& support, coord_t default_width);
 };
 
 } // namespace Slic3r

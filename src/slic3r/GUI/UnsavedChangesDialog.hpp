@@ -2,6 +2,7 @@
 #define slic3r_UnsavedChangesDialog_hpp_
 
 #include <algorithm>
+#include "Widgets/StyledDialog.hpp"
 #include <wx/dataview.h>
 #include <map>
 #include <vector>
@@ -202,6 +203,7 @@ class DiffViewCtrl : public wxDataViewCtrl
         wxString        new_val;
         Preset::Type    type;
         bool            is_long{ false };
+        bool            preserve_option_index{ false };
     };
 
     // tree items related to the options
@@ -218,7 +220,8 @@ public:
     void    AppendToggleColumn_(const wxString& label, unsigned model_column, int width);
     void    Rescale(int em = 0);
     void    Append(const std::string& opt_key, Preset::Type type, wxString category_name, wxString group_name, wxString option_name,
-                   wxString old_value, wxString new_value, const std::string category_icon_name);
+                   wxString old_value, wxString new_value, const std::string category_icon_name,
+                   bool preserve_option_index = false);
     void    Clear();
 
     wxString    get_short_string(wxString full_string);
@@ -265,32 +268,16 @@ struct PresetItem
 };
 
 
-class UnsavedChangesDialog : public DPIDialog
+class UnsavedChangesDialog : public StyledDialog
 {
 protected:
-    wxPanel *     m_top_line;
-    wxPanel *     m_panel_tab;
-    wxPanel *     m_table_top;
-    wxPanel *     title_block_middle;
-    wxPanel *     title_block_right;
-    wxStaticText *static_temp_title;
-    wxStaticText *static_oldv_title;
-    wxStaticText *static_newv_title;
-    wxBoxSizer *  m_sizer_bottom;
-
-    //DiffViewCtrl*           m_tree          { nullptr };
-    Button*                 m_save_btn      { nullptr };
-    Button*                 m_transfer_btn  { nullptr };
-    Button*                 m_discard_btn   { nullptr };
-    Button*                 m_cancel_btn    { nullptr };
-    wxStaticText*           m_action_line   { nullptr };
-    wxStaticText*           m_info_line     { nullptr };
-    wxScrolledWindow*       m_scrolledWindow{ nullptr };
-
-    bool                    m_has_long_strings  { false };
-    int                     m_save_btn_id       { wxID_ANY };
-    int                     m_move_btn_id       { wxID_ANY };
-    int                     m_continue_btn_id   { wxID_ANY };
+    Button* m_save_btn = nullptr;
+    Button* m_transfer_btn = nullptr;
+    Button* m_discard_btn = nullptr;
+    wxStaticText* m_action_line = nullptr;
+    SettingsScrolledWindow* m_scrolledWindow = nullptr;
+    wxString m_action_message;
+    ::CheckBox* m_remember_choice = nullptr;
 
     std::string             m_app_config_key;
     bool                    m_warn_process_transfer_to_single_extruder {false};
@@ -339,9 +326,8 @@ public:
     void        build(Preset::Type type, PresetCollection *dependent_presets, const std::string &new_selected_preset, const wxString &header = "");
     void update(Preset::Type type, PresetCollection* dependent_presets, const std::string& new_selected_preset, const wxString& header);
     void update_list();
-    std::string subreplace(std::string resource_str, std::string sub_str, std::string new_str);
     void        update_tree(Preset::Type type, PresetCollection *presets);
-    void show_info_line(Action action, std::string preset_name = "");
+    void fit_content();
     void update_config(Action action);
     void close(Action action);
     void OnClose(wxCloseEvent& event);
@@ -397,10 +383,10 @@ protected:
 //------------------------------------------
 //          FullCompareDialog
 //------------------------------------------
-class FullCompareDialog : public wxDialog
+class FullCompareDialog : public DialogWindow
 {
 public:
-    FullCompareDialog(const wxString& option_name, const wxString& old_value, const wxString& new_value,
+    FullCompareDialog(wxWindow* parent, const wxString& option_name, const wxString& old_value, const wxString& new_value,
                       const wxString& old_value_header, const wxString& new_value_header);
     ~FullCompareDialog() override = default;
 };
@@ -409,15 +395,14 @@ public:
 //------------------------------------------
 //          DiffPresetDialog
 //------------------------------------------
-class DiffPresetDialog : public DPIDialog
+class DiffPresetDialog : public StyledDialog
 {
     DiffViewCtrl*           m_tree              { nullptr };
     wxBoxSizer*             m_presets_sizer     { nullptr };
     wxStaticText*           m_top_info_line     { nullptr };
     wxStaticText*           m_bottom_info_line  { nullptr };
     ::CheckBox*             m_show_all_presets{nullptr};
-    wxStaticText*           m_show_all_presets_text{nullptr};
-    wxCheckBox*             m_use_for_transfer  { nullptr };
+    ::CheckBox*             m_use_for_transfer  { nullptr };
     Button*                 m_transfer_btn      { nullptr };
     Button*                 m_cancel_btn        { nullptr };
     wxBoxSizer*             m_buttons           { nullptr };
@@ -435,6 +420,7 @@ class DiffPresetDialog : public DPIDialog
     void create_info_lines();
     void create_tree();
     void create_show_all_presets_chb();
+    void update_appearance();
 
     void update_bottom_info(wxString bottom_info = "");
     void update_tree();
@@ -465,6 +451,8 @@ public:
 
     std::string get_left_preset_name(Preset::Type type);
     std::string get_right_preset_name(Preset::Type type);
+    const DynamicPrintConfig& get_source_printer_config() const { return m_preset_bundle_left->printers.get_edited_preset().config; }
+    const DynamicPrintConfig& get_target_printer_config() const { return m_preset_bundle_right->printers.get_edited_preset().config; }
 
     std::vector<std::string> get_selected_options(Preset::Type type) const { return std::move(m_tree->options(type, true)); }
 

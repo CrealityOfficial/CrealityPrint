@@ -3,15 +3,143 @@
 #include "slic3r/GUI/PartPlate.hpp"
 #include "GUI_App.hpp"
 #include "NotificationManager.hpp"
+#include <algorithm>
+#include <cmath>
+#include <wx/dcbuffer.h>
+#include <wx/glcanvas.h>
+#include <wx/popupwin.h>
+#include <wx/timer.h>
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
 #ifndef IMGUI_DEFINE_MATH_OPERATORS
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #include <imgui/imgui_internal.h>
+#include "slic3r/GUI/Widgets/ImGuiDialogStyle.hpp"
 #include "../Config/DispConfig.h"
 
 namespace Slic3r {
 
 namespace GUI {
+
+namespace {
+bool begin_change_filament_menu(bool can_change_color)
+{
+    // Changing m_can_change_color would also clear existing tool changes on load.
+    const bool enabled = can_change_color && !multi_nozzle_diameter_mode_enabled(wxGetApp().preset_bundle->project_config);
+    return begin_menu(_u8L("Change Filament").c_str(), enabled);
+}
+
+bool vertical_track_contains(const ImRect& track, const ImVec2& point)
+{
+    if (!track.Contains(point))
+        return false;
+    const float radius = track.GetWidth() * 0.5f;
+    const float y = std::clamp(point.y, track.Min.y + radius, track.Max.y - radius);
+    const float dx = point.x - track.GetCenter().x;
+    const float dy = point.y - y;
+    return dx * dx + dy * dy <= radius * radius;
+}
+
+bool slider_help_canvas_is_active(wxWindow& canvas)
+{
+    if (!canvas.IsShownOnScreen())
+        return false;
+#ifdef __WXMSW__
+    const HWND foreground = ::GetForegroundWindow();
+    return foreground && foreground == ::GetAncestor(canvas.GetHandle(), GA_ROOT);
+#else
+    return wxGetApp().IsActive();
+#endif
+}
+
+// A GL tooltip cannot overlap the native process toolbar or the canvas cutout.
+// Use a non-activating popup without mouse capture so right-click still reaches
+// the slider. Its timer also dismisses it when GL rendering is idle.
+class SliderHelpTooltip final : public wxPopupWindow
+{
+public:
+    explicit SliderHelpTooltip(wxWindow* parent)
+        : wxPopupWindow(parent, wxBORDER_NONE), m_timer(this)
+    {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetFont(parent->GetFont());
+#ifdef __WXMSW__
+        const HWND hwnd = reinterpret_cast<HWND>(GetHandle());
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE,
+            GetWindowLongPtr(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+#endif
+        Bind(wxEVT_PAINT, [this](wxPaintEvent&) {
+            wxAutoBufferedPaintDC dc(this);
+            const bool dark = wxGetApp().dark_mode();
+            dc.SetBackground(wxBrush(dark ? wxColour(34, 34, 34) : wxColour(247, 248, 250)));
+            dc.Clear();
+            dc.SetTextForeground(dark ? wxColour(225, 228, 233) : wxColour(52, 59, 69));
+            dc.SetFont(GetFont());
+            dc.DrawText(m_text, FromDIP(6), FromDIP(3));
+        });
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+            const wxMouseState mouse = wxGetMouseState();
+            if (!slider_help_canvas_is_active(*GetParent()) ||
+                GetParent()->GetScreenPosition() != m_parent_position ||
+                !m_anchor.Contains(mouse.GetPosition()) || mouse.LeftIsDown() ||
+                mouse.RightIsDown() || mouse.MiddleIsDown())
+                dismiss();
+        });
+    }
+
+    ~SliderHelpTooltip() override { m_timer.Stop(); }
+
+#ifdef __WXMSW__
+    bool Show(bool show = true) override
+    {
+        // wxPopupWindow::Show() explicitly activates its HWND on Windows.
+        // This is a tooltip: only change visibility and z-order, never focus.
+        if (!wxWindowBase::Show(show))
+            return false;
+        const HWND hwnd = reinterpret_cast<HWND>(GetHandle());
+        if (show)
+            SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        else
+            ShowWindow(hwnd, SW_HIDE);
+        return true;
+    }
+#endif
+
+    void show(const wxRect& anchor, const wxRect& canvas_bounds, const wxString& text)
+    {
+        if (IsShown() && m_anchor == anchor && m_canvas_bounds == canvas_bounds)
+            return;
+        m_anchor = anchor;
+        m_canvas_bounds = canvas_bounds;
+        m_text = text;
+        m_parent_position = GetParent()->GetScreenPosition();
+        SetClientSize(GetTextExtent(text) + wxSize(FromDIP(12), FromDIP(6)));
+        const int width = GetSize().x;
+        const int centered_x = anchor.x + (anchor.width - width) / 2;
+        const int max_x = std::max(canvas_bounds.x, canvas_bounds.x + canvas_bounds.width - width);
+        const int x = std::clamp(centered_x, canvas_bounds.x, max_x);
+        Position(wxPoint(x, anchor.GetBottom() + FromDIP(8)), wxSize(0, 0));
+        Show();
+        m_timer.Start(30);
+    }
+
+    void dismiss()
+    {
+        m_timer.Stop();
+        Hide();
+    }
+
+private:
+    wxTimer m_timer;
+    wxRect m_anchor;
+    wxRect m_canvas_bounds;
+    wxPoint m_parent_position;
+    wxString m_text;
+};
+} // namespace
 
 // equal to 25 mm2
 inline double min_delta_area() { return scale_(scale_(25)); }
@@ -143,6 +271,45 @@ IMSlider::IMSlider(int lowerValue, int higherValue, int minValue, int maxValue, 
     m_ticks.set_extruder_colors(&m_extruder_colors);
 }
 
+IMSlider::~IMSlider()
+{
+    if (m_help_tooltip) {
+        static_cast<SliderHelpTooltip*>(m_help_tooltip.get())->dismiss();
+        m_help_tooltip->Destroy();
+    }
+}
+
+void IMSlider::show_help_tooltip(const ImRect& anchor)
+{
+    auto* canvas3d = wxGetApp().plater()->get_current_canvas3D();
+    auto* canvas = canvas3d->get_wxglcanvas();
+    if (!canvas || !slider_help_canvas_is_active(*canvas)) {
+        if (m_help_tooltip)
+            static_cast<SliderHelpTooltip*>(m_help_tooltip.get())->dismiss();
+        return;
+    }
+
+    // The native canvas extends under the right sidebar, while ImGui uses
+    // the visible viewport. Convert with the framebuffer scale directly.
+    const Size canvas_size = canvas3d->get_canvas_size();
+    if (canvas_size.get_width() == 0 || canvas_size.get_height() == 0)
+        return;
+
+    const double scale = canvas_size.get_scale_factor();
+    const wxPoint canvas_origin = canvas->ClientToScreen(wxPoint(0, 0));
+    const wxRect canvas_bounds(canvas_origin, wxSize(
+        int(canvas_size.get_width() / scale), int(canvas_size.get_height() / scale)));
+    const wxPoint top_left = canvas_origin + wxPoint(
+        int(std::floor(anchor.Min.x / scale)), int(std::floor(anchor.Min.y / scale)));
+    const wxRect bounds(top_left, wxSize(
+        std::max(1, int(std::ceil(anchor.GetWidth() / scale))),
+        std::max(1, int(std::ceil(anchor.GetHeight() / scale)))));
+    if (!m_help_tooltip)
+        m_help_tooltip = new SliderHelpTooltip(canvas);
+    static_cast<SliderHelpTooltip*>(m_help_tooltip.get())->show(
+        bounds, canvas_bounds, _L("Right click to show more operation"));
+}
+
 bool IMSlider::init_texture(bool onelayer)
 {
     bool result = true;
@@ -245,6 +412,15 @@ void IMSlider::SetSelectionSpan(const int lower_val, const int higher_val)
     set_as_dirty();
 }
 
+void IMSlider::reset_selection()
+{
+    set_animating(false);
+    m_is_one_layer = false;
+    m_selection = ssHigher;
+    m_higher_handle_selected = true;
+    SetSelectionSpan(m_min_value, m_max_value);
+}
+
 void IMSlider::SetMaxValue(const int max_value)
 {
     m_max_value = max_value;
@@ -256,14 +432,14 @@ void IMSlider::SetKoefForLabels(const double koef)
     m_label_koef = koef;
 }
 
-void IMSlider::SetSliderValues(const std::vector<double> &values)
+void IMSlider::SetSliderValues(std::vector<double> values)
 {
-    m_values = values;
+    m_values = std::move(values);
 }
 
-void IMSlider::SetSliderAlternateValues(const std::vector<double>& values)
+void IMSlider::SetSliderAlternateValues(std::vector<double> values)
 {
-    m_alternate_values = values;
+    m_alternate_values = std::move(values);
 }
 
 Info IMSlider::GetTicksValues() const
@@ -278,6 +454,37 @@ Info IMSlider::GetTicksValues() const
                 break;
             values.emplace_back(CustomGCode::Item{ m_values[tick.tick], tick.type, tick.extruder, tick.color, tick.extra });
         }
+
+    // A K3 tick can represent several source pauses, and a pause above the
+    // stack has no tick. Editing another tick must not move or drop either.
+    auto *plater = wxGetApp().plater();
+    const Print &print = plater->fff_print();
+    if (print.is_step_done(psGCodeExport) && print.uses_multi_diameter_execution()) {
+        auto original = plater->model().get_curr_plate_custom_gcodes().gcodes;
+        const auto *result = plater->get_partplate_list().get_current_slice_result();
+        if (result && !original.empty() && !result->moves.empty() &&
+            std::all_of(original.begin(), original.end(), [](const auto &item) { return item.type == PausePrint; })) {
+            // Nearest-layer matching preserves height order. Only the suffix
+            // above the last printable layer can be absent from the export.
+            std::stable_sort(original.begin(), original.end());
+            std::vector<double> targets;
+            for (const auto &item : result->custom_gcode_per_print_z)
+                if (item.type == PausePrint) targets.push_back(item.print_z);
+            if (targets.size() <= original.size()) {
+                std::vector<CustomGCode::Item> edited;
+                for (const auto &item : values) {
+                    const auto first = std::lower_bound(targets.begin(), targets.end(), item.print_z - epsilon());
+                    const auto last = std::upper_bound(first, targets.end(), item.print_z + epsilon());
+                    if (item.type == PausePrint && first != last)
+                        edited.insert(edited.end(), original.begin() + (first - targets.begin()), original.begin() + (last - targets.begin()));
+                    else
+                        edited.push_back(item);
+                }
+                edited.insert(edited.end(), original.begin() + targets.size(), original.end());
+                values.swap(edited);
+            }
+        }
+    }
 
     if (m_force_mode_apply)
         custom_gcode_per_print_z.mode = m_mode;
@@ -956,9 +1163,6 @@ bool IMSlider::vertical_slider(const char* str_id, int* higher_value, int* lower
 
     const float  text_dummy_height   = 35.0f * scale * m_scale;
     const float  handle_radius       = 14.0f * m_scale;
-    const float  handle_border       = 2.0f * m_scale;
-    const float  line_width          = 1.0f * m_scale;
-    const float  line_length         = 12.0f * m_scale;
     const float  one_handle_offset   = 26.0f * m_scale;
     const float  bar_width           = 28.0f * m_scale;
 
@@ -973,46 +1177,53 @@ bool IMSlider::vertical_slider(const char* str_id, int* higher_value, int* lower
 
     auto config = DispConfig();
 
-    // set mouse active region.
-    ImRect active_region = draw_region;
+    ImRect track_column = draw_region;
     if (view_type == GLCanvas3D::CanvasPreview) {
-        active_region.Min = draw_region.Max - config.getWindowSize(DispConfig::e_wt_slider, scale);
+        track_column.Min.x = draw_region.Max.x - config.getWindowSize(DispConfig::e_wt_slider, scale).x;
     }
 
-    const ImU32 white_bg = m_is_dark ? BACKGROUND_COLOR_DARK : BACKGROUND_COLOR_LIGHT;
     const ImU32 handle_clr = config.getColorImU32(DispConfig::e_ct_sliderSel);
-    const ImU32 handle_border_clr = config.getColorImU32(DispConfig::e_ct_slider_hand);
     const ImU32 tip_bg = config.getColorImU32(DispConfig::e_ct_sliderTip);
+    const ImU32 green = IM_COL32(31, 202, 99, 255);
+    const auto draw_handle = [&](const ImVec2& center, bool show_add_marker) {
+        auto* draw = window->DrawList;
+        const float radius = 7.0f * scale;
+        draw->AddCircleFilled(center, radius, green, 32);
+        if (show_add_marker) {
+            const ImU32 marker_color = IM_COL32(6, 24, 14, 255);
+            const float arm = 4.5f * scale;
+            const float thickness = std::max(1.8f, 2.0f * scale);
+            draw->AddLine(center - ImVec2(arm, 0.0f), center + ImVec2(arm, 0.0f), marker_color, thickness);
+            draw->AddLine(center - ImVec2(0.0f, arm), center + ImVec2(0.0f, arm), marker_color, thickness);
+        }
+    };
     // calculate slider groove size
     const ImVec2 groove_size  = ImVec2(GROOVE_WIDTH * m_scale, size.y - 2.0 * text_dummy_height);
-    const ImVec2 groove_start = ImVec2(active_region.GetCenter().x - groove_size.x * 0.5f,
+    const ImVec2 groove_start = ImVec2(track_column.GetCenter().x - groove_size.x * 0.5f,
                                        pos.y + text_dummy_height);
     const ImRect groove = ImRect(groove_start, groove_start + groove_size);
     const ImRect bg_rect = ImRect(groove.Min - ImVec2(6.0f, 6.0f) * m_scale, groove.Max + ImVec2(6.0f, 6.0f) * m_scale);
     const float mid_x = groove.GetCenter().x;
 
-    bool hovered = ImGui::ItemHoverable(active_region, id) && !ImGui::ItemHoverable(m_tick_rect, id);
+    const ImRect region(bg_rect.Min + ImVec2(0.0f, handle_radius), bg_rect.Max - ImVec2(0.0f, handle_radius));
+    if (region.GetHeight() <= (one_layer_flag ? 0.0f : handle_radius))
+        return false;
 
-    if (hovered) {
-        ImGui::RenderFrame(active_region.Min, active_region.Max, IM_COL32(75, 75, 77, 125), false, 0.5 * bg_rect.GetWidth()); 
-    }
-
-    if (hovered && context.IO.MouseDown[0]) {
-        ImGui::SetActiveID(id, window);
-        ImGui::SetFocusID(id, window);
-        ImGui::FocusWindow(window);
-    }
-
-    // draw background
-    draw_background_and_groove(bg_rect, groove);
-
-    
-    // Processing interacting
-    // set scrollable region
-    const ImRect region = ImRect(bg_rect.Min + ImVec2(0.0f, handle_radius), bg_rect.Max - ImVec2(0.0f, handle_radius));
-    const ImRect higher_slideable_region = ImRect(region.Min, region.Max - ImVec2(0, handle_radius));
-    const ImRect lower_slideable_region = ImRect(region.Min + ImVec2(0, handle_radius), region.Max);
+    const ImRect higher_slideable_region(region.Min, region.Max - ImVec2(0, handle_radius));
+    const ImRect lower_slideable_region(region.Min + ImVec2(0, handle_radius), region.Max);
     const ImRect one_slideable_region = region;
+    const float track_radius = 13.0f * scale;
+    const ImRect track(ImVec2(mid_x - track_radius, region.Min.y - track_radius),
+                       ImVec2(mid_x + track_radius, region.Max.y + track_radius));
+    m_vertical_track_bounds = ImVec4(track.Min.x, track.Min.y, track.Max.x, track.Max.y);
+
+    const bool hovered = vertical_track_contains(track, context.IO.MousePos) &&
+                         ImGui::ItemHoverable(track, id) && !ImGui::ItemHoverable(m_tick_rect, id);
+    if (hovered || (context.ActiveId == id && context.IO.MouseDown[0])) {
+        const ImU32 track_background = m_is_dark ? IM_COL32(255, 255, 255, 26) : IM_COL32(0, 0, 0, 26);
+        window->DrawList->AddRectFilled(track.Min, track.Max, track_background, track_radius);
+    }
+    draw_background_and_groove(bg_rect, groove);
 
     // initialize the handles.
     float higher_handle_pos = get_pos_from_value(v_min, v_max, *higher_value, higher_slideable_region);
@@ -1022,20 +1233,23 @@ bool IMSlider::vertical_slider(const char* str_id, int* higher_value, int* lower
     ImRect lower_handle = ImRect(mid_x - handle_radius, lower_handle_pos - handle_radius, mid_x + handle_radius, lower_handle_pos + handle_radius);
 
     ImRect one_handle = ImRect(higher_handle.Min - ImVec2(one_handle_offset, 0), higher_handle.Max - ImVec2(one_handle_offset, 0));
+    const bool track_clicked = hovered && context.IO.MouseClicked[0];
+    if (track_clicked || (one_layer_flag && context.IO.MouseClicked[0] && ImGui::ItemHoverable(one_handle, id))) {
+        ImGui::SetActiveID(id, window);
+        ImGui::SetFocusID(id, window);
+        ImGui::FocusWindow(window);
+    }
 
     bool value_changed = false;
     if (!one_layer_flag){
         bool& h_selected = m_higher_handle_selected;
         // Track clicks reuse this slider's last selected handle (initially the upper one).
-        if (hovered && context.IO.MouseClicked[0])
+        if (track_clicked) {
+            if (lower_handle.Contains(context.IO.MousePos))
+                h_selected = false;
+            else if (higher_handle.Contains(context.IO.MousePos))
+                h_selected = true;
             selection = h_selected ? ssHigher : ssLower;
-        if (ImGui::ItemHoverable(higher_handle, id) && context.IO.MouseClicked[0]) {
-            selection = ssHigher; 
-            h_selected = true;
-        }
-        if (ImGui::ItemHoverable(lower_handle, id) && context.IO.MouseClicked[0]) {
-            selection = ssLower; 
-            h_selected = false;
         }
 
         // update handle position and value
@@ -1086,24 +1300,19 @@ bool IMSlider::vertical_slider(const char* str_id, int* higher_value, int* lower
         if (!m_ticks.has_tick_with_code(ToolChange)) {
             // draw scroll line
             ImRect scroll_line = ImRect(ImVec2(groove.Min.x, higher_handle_center.y), ImVec2(groove.Max.x, lower_handle_center.y));
-            window->DrawList->AddRectFilled(scroll_line.Min, scroll_line.Max, handle_clr);
+            if (scroll_line.Max.y > scroll_line.Min.y) {
+                const float half_width = 1.8f * scale;
+                const ImVec2 top(mid_x - half_width, scroll_line.Min.y);
+                const ImVec2 bottom(mid_x + half_width, scroll_line.Max.y);
+                window->DrawList->AddRectFilled(top, bottom, green);
+            } else {
+                window->DrawList->AddRectFilled(scroll_line.Min, scroll_line.Max, handle_clr);
+            }
         }
 
-        // draw handles
-        window->DrawList->AddCircleFilled(higher_handle_center, handle_radius, handle_border_clr);
-        window->DrawList->AddCircleFilled(higher_handle_center, handle_radius - handle_border, handle_clr);
-        window->DrawList->AddCircleFilled(lower_handle_center, handle_radius, handle_border_clr);
-        window->DrawList->AddCircleFilled(lower_handle_center, handle_radius - handle_border, handle_clr);
-        if (h_selected && view_type == GLCanvas3D::CanvasPreview) {
-            window->DrawList->AddCircleFilled(higher_handle_center, handle_radius, handle_border_clr);
-            window->DrawList->AddCircleFilled(higher_handle_center, handle_radius - handle_border, handle_clr);
-            window->DrawList->AddLine(higher_handle_center + ImVec2(-0.5f * line_length, 0.0f), higher_handle_center + ImVec2(0.5f * line_length, 0.0f), white_bg, line_width);
-            window->DrawList->AddLine(higher_handle_center + ImVec2(0.0f, -0.5f * line_length), higher_handle_center + ImVec2(0.0f, 0.5f * line_length), white_bg, line_width);
-        }
-        if (!h_selected && view_type == GLCanvas3D::CanvasPreview) {
-            window->DrawList->AddLine(lower_handle_center + ImVec2(-0.5f * line_length, 0.0f), lower_handle_center + ImVec2(0.5f * line_length, 0.0f), white_bg, line_width);
-            window->DrawList->AddLine(lower_handle_center + ImVec2(0.0f, -0.5f * line_length), lower_handle_center + ImVec2(0.0f, 0.5f * line_length), white_bg, line_width);
-        }
+        // Keep the active marker visible when both handles are close together.
+        draw_handle(h_selected ? lower_handle_center : higher_handle_center, false);
+        draw_handle(h_selected ? higher_handle_center : lower_handle_center, view_type == GLCanvas3D::CanvasPreview);
 
         int tick = get_tick_near_point(m_min_value, m_max_value, ImGui::GetMousePos()
             , h_selected ? higher_slideable_region : lower_slideable_region);
@@ -1227,13 +1436,8 @@ bool IMSlider::vertical_slider(const char* str_id, int* higher_value, int* lower
 
         // draw handle
         window->DrawList->AddLine(ImVec2(mid_x - 0.5 * bar_width, handle_center.y)
-            , ImVec2(mid_x + 0.5 * bar_width, handle_center.y), handle_clr, 2 * line_width);
-        window->DrawList->AddCircleFilled(handle_center, handle_radius, handle_border_clr);
-        window->DrawList->AddCircleFilled(handle_center, handle_radius - handle_border, handle_clr);
-        window->DrawList->AddLine(handle_center + ImVec2(-0.5f * line_length, 0.0f)
-            , handle_center + ImVec2(0.5f * line_length, 0.0f), white_bg, line_width);
-        window->DrawList->AddLine(handle_center + ImVec2(0.0f, -0.5f * line_length)
-            , handle_center + ImVec2(0.0f, 0.5f * line_length), white_bg, line_width);
+            , ImVec2(mid_x + 0.5 * bar_width, handle_center.y), handle_clr, 2.0f * m_scale);
+        draw_handle(handle_center, true);
 
         // draw label
         auto text_utf8 = into_u8(higher_label);
@@ -1253,6 +1457,7 @@ bool IMSlider::vertical_slider(const char* str_id, int* higher_value, int* lower
 
 bool IMSlider::render(int canvas_width, int canvas_height)
 {
+    m_vertical_track_bounds = {};
     auto config = DispConfig();
     bool result = false;
     ImGuiWrapper &imgui = *wxGetApp().imgui();
@@ -1310,9 +1515,10 @@ bool IMSlider::render(int canvas_width, int canvas_height)
         int flag = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
         
+        const bool glass = wxGetApp().imgui()->prepare_glass_window("moves_slider");
         if (ImGui::Begin("moves_slider", nullptr, flag)) {
 
-            {
+            if (!glass) {
                 ImVec2 win_pos = ImGui::GetWindowPos();
                 ImVec2 win_sz  = ImGui::GetWindowSize();
                 ImDrawList* bg = ImGui::GetBackgroundDrawList();
@@ -1395,7 +1601,7 @@ bool IMSlider::render(int canvas_width, int canvas_height)
             int value = GetHigherValue();
             int min   = GetMinValue();
             int max   = GetMaxValue();
-            if (ImGui::BBLSliderScalar("##steps_slider", ImGuiDataType_S32, &value, &min, &max, nullptr, ImGuiSliderFlags_NoInput)) {
+            if (ImGui::BBLSliderScalar("##steps_slider", ImGuiDataType_S32, &value, &min, &max, nullptr, ImGuiSliderFlags_NoInput, /*progress_gradient=*/true)) {
                 SetHigherValue(value);
             }
             
@@ -1567,6 +1773,9 @@ bool IMSlider::render(int canvas_width, int canvas_height)
         ImVec2 slider_size = config.getWindowSize(tp, scale);
         
         const float remain_h = canvas_height - slider_pos.y - 115 * scale;
+        const float min_prepare_height = (70.0f * scale + 30.0f) * m_scale;
+        if (view_type == GLCanvas3D::CanvasView3D && remain_h <= min_prepare_height)
+            return ret;
         if (remain_h < slider_size.y) {
             slider_size.y = remain_h;
         }
@@ -1643,10 +1852,8 @@ void IMSlider::render_input_custom_gcode(std::string custom_gcode)
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     imgui.push_menu_style(m_scale);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20, 10) * m_scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.f * m_scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 3) * m_scale);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 7) * m_scale);
-    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, m_is_dark ? ImVec4(54 / 255.0f, 54 / 255.0f, 60 / 255.0f, 1.00f) : ImVec4(245 / 255.0f, 245 / 255.0f, 245 / 255.0f, 1.00f));
     ImGui::GetCurrentContext()->DimBgRatio = 1.0f;
     int windows_flag =
         ImGuiWindowFlags_NoCollapse
@@ -1654,7 +1861,9 @@ void IMSlider::render_input_custom_gcode(std::string custom_gcode)
         | ImGuiWindowFlags_NoResize
         | ImGuiWindowFlags_NoScrollbar
         | ImGuiWindowFlags_NoScrollWithMouse;
-    if (ImGui::BeginPopupModal((_u8L("Custom G-code")).c_str(), NULL, windows_flag))
+    const auto popup_title = _u8L("Custom G-code");
+    if (const ImGuiDialogStyle style{m_scale, popup_title.c_str()};
+        style.Begin(windows_flag))
     {
         imgui.text(_u8L("Enter Custom G-code used on current layer:"));
         if (ImGui::IsMouseClicked(0)) {
@@ -1703,8 +1912,7 @@ void IMSlider::render_input_custom_gcode(std::string custom_gcode)
 
         ImGui::EndPopup();
     }
-    ImGui::PopStyleVar(4);
-    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
     imgui.pop_menu_style();
 }
 
@@ -1725,10 +1933,8 @@ void IMSlider::render_go_to_layer_dialog()
 
     imgui.push_menu_style(m_scale);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20, 10) * m_scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.f * m_scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 3) * m_scale);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 7) * m_scale);
-    ImGui::PushStyleColor(ImGuiCol_TitleBgActive, m_is_dark ? ImVec4(54 / 255.0f, 54 / 255.0f, 60 / 255.0f, 1.00f) : ImVec4(245 / 255.0f, 245 / 255.0f, 245 / 255.0f, 1.00f));
     ImGui::GetCurrentContext()->DimBgRatio = 1.0f;
     int windows_flag =
         ImGuiWindowFlags_NoCollapse
@@ -1736,7 +1942,9 @@ void IMSlider::render_go_to_layer_dialog()
         | ImGuiWindowFlags_NoResize
         | ImGuiWindowFlags_NoScrollbar
         | ImGuiWindowFlags_NoScrollWithMouse;
-    if (ImGui::BeginPopupModal((_u8L("Jump to Layer")).c_str(), NULL, windows_flag))
+    const auto popup_title = _u8L("Jump to Layer");
+    if (const ImGuiDialogStyle style{m_scale, popup_title.c_str()};
+        style.Begin(windows_flag))
     {
         imgui.text(_u8L("Please enter the layer number") + " (" + std::to_string(m_min_value + 1) + " - " + std::to_string(m_max_value + 1) + "):");
         if (ImGui::IsMouseClicked(0)) {
@@ -1788,8 +1996,7 @@ void IMSlider::render_go_to_layer_dialog()
 
         ImGui::EndPopup();
     }
-    ImGui::PopStyleVar(4);
-    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
     imgui.pop_menu_style();
 }
 
@@ -1855,10 +2062,7 @@ void IMSlider::render_add_menu()
 
         //BBS render this menu item only when extruder_num > 1
         if (extruder_num > 1) {
-            if (!m_can_change_color) {
-                begin_menu(_u8L("Change Filament").c_str(), false);
-            }
-            else if (begin_menu(_u8L("Change Filament").c_str())) {
+            if (begin_change_filament_menu(m_can_change_color)) {
                 for (int i = 0; i < extruder_num; i++) {
                     ColorRGBA rgba     = decode_color_to_float_array(m_extruder_colors[i]);
                     ImU32                icon_clr = ImGuiWrapper::to_ImU32(rgba);
@@ -1905,10 +2109,7 @@ void IMSlider::render_edit_menu(const TickCode& tick)
         case CustomGCode::ToolChange: {
             int extruder_num = m_extruder_colors.size();
             if (extruder_num > 1) {
-                if (!m_can_change_color) {
-                    begin_menu(_u8L("Change Filament").c_str(), false);
-                }
-                else if (begin_menu(_u8L("Change Filament").c_str())) {
+                if (begin_change_filament_menu(m_can_change_color)) {
                     for (int i = 0; i < extruder_num; i++) {
                         ColorRGBA rgba = decode_color_to_float_array(m_extruder_colors[i]);
                         ImU32     icon_clr = ImGuiWrapper::to_ImU32(rgba);
@@ -1974,11 +2175,11 @@ void IMSlider::on_mouse_wheel(wxMouseEvent& evt) {
             set_as_dirty();
         }
     }
-    else if(layers_slider_window){
-        if (evt.GetPosition().x > layers_slider_window->Pos.x &&
-            evt.GetPosition().x < layers_slider_window->Pos.x + layers_slider_window->Size.x &&
-            evt.GetPosition().y > layers_slider_window->Pos.y &&
-            evt.GetPosition().y < layers_slider_window->Pos.y + layers_slider_window->Size.y) {
+    else if (!is_horizontal() && layers_slider_window && (layers_slider_window->Active || layers_slider_window->WasActive)) {
+        const ImVec4& bounds = m_vertical_track_bounds;
+        const ImRect track(bounds.x, bounds.y, bounds.z, bounds.w);
+        const wxPoint point = evt.GetPosition();
+        if (vertical_track_contains(track, ImVec2(float(point.x), float(point.y)))) {
             if (is_one_layer()) {
                 const int new_pos = GetHigherValue() + wheel;
                 SetHigherValue(new_pos);
@@ -2232,7 +2433,9 @@ ImVec2 IMSlider::draw_circle_frame(const char* label, const ImVec2& size_arg)
     ImGui::RenderText(text_pos, label);
 
     if (hovered) {
-        show_tooltip(_u8L("Right click to show more operation"));
+        show_help_tooltip(bb);
+    } else if (m_help_tooltip) {
+        static_cast<SliderHelpTooltip*>(m_help_tooltip.get())->dismiss();
     }
 
     ImGui::PopStyleVar();

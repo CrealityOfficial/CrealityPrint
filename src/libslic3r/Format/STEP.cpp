@@ -11,9 +11,12 @@
 #include "STEP.hpp"
 
 #include <string>
+#include <algorithm>
+#include <map>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/nowide/iostream.hpp>
 #include <boost/nowide/fstream.hpp>
+#include <boost/log/trivial.hpp>
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -31,10 +34,12 @@
 #include "XCAFDoc_ShapeTool.hxx"
 #include "XCAFApp_Application.hxx"
 #include "TopoDS_Solid.hxx"
+#include "TopoDS_Shell.hxx"
 #include "TopoDS_Compound.hxx"
 #include "TopoDS_Builder.hxx"
 #include "TopoDS.hxx"
 #include "TDataStd_Name.hxx"
+#include "TCollection_AsciiString.hxx"
 #include "BRepBuilderAPI_Transform.hxx"
 #include "TopExp_Explorer.hxx"
 #include "TopExp_Explorer.hxx"
@@ -44,6 +49,144 @@
 
 
 namespace Slic3r {
+
+namespace {
+constexpr size_t MaxStepAssemblyNodes = 100000u;
+constexpr size_t MaxStepAssemblyDepth = 256u;
+constexpr size_t MaxStepNamedSolids   = 100000u;
+
+struct StepTraversalState
+{
+    size_t visited_nodes{0};
+    bool   limit_reached{false};
+    bool   cancelled{false};
+};
+
+static bool step_traversal_enter(StepTraversalState &state, size_t depth,
+                                 const std::atomic<bool> *cancel_requested)
+{
+    if (cancel_requested != nullptr && cancel_requested->load()) {
+        state.cancelled = true;
+        return false;
+    }
+    if (depth > MaxStepAssemblyDepth || state.visited_nodes >= MaxStepAssemblyNodes) {
+        state.limit_reached = true;
+        return false;
+    }
+    ++state.visited_nodes;
+    return true;
+}
+} // namespace
+
+static const char* step_shape_type_to_string(TopAbs_ShapeEnum type)
+{
+    switch (type) {
+    case TopAbs_COMPOUND:  return "COMPOUND";
+    case TopAbs_COMPSOLID: return "COMPSOLID";
+    case TopAbs_SOLID:     return "SOLID";
+    case TopAbs_SHELL:     return "SHELL";
+    case TopAbs_FACE:      return "FACE";
+    case TopAbs_WIRE:      return "WIRE";
+    case TopAbs_EDGE:      return "EDGE";
+    case TopAbs_VERTEX:    return "VERTEX";
+    case TopAbs_SHAPE:     return "SHAPE";
+    default:               return "UNKNOWN";
+    }
+}
+
+static std::string step_label_import_name(const TDF_Label& label,
+                                          const TDF_Label& referred_label,
+                                          unsigned int& fallback_id)
+{
+    std::string name;
+    Handle(TDataStd_Name) shape_name;
+    if (referred_label.FindAttribute(TDataStd_Name::GetID(), shape_name) ||
+        label.FindAttribute(TDataStd_Name::GetID(), shape_name)) {
+        name = TCollection_AsciiString(shape_name->Get()).ToCString();
+    }
+    if (name.empty() || !StepPreProcessor::isUtf8(name))
+        name = std::to_string(fallback_id++);
+    return name;
+}
+
+static void collect_step_import_tree_recursive(const Handle(XCAFDoc_ShapeTool)& shape_tool,
+                                               const TDF_Label& label,
+                                               size_t parent_id,
+                                               const std::string& object_name,
+                                               const std::string& object_key,
+                                               unsigned int& fallback_id,
+                                               unsigned int& object_id,
+                                               std::vector<StepImportTreeNode>& nodes,
+                                               StepTraversalState& traversal,
+                                               size_t depth,
+                                               const std::atomic<bool>* cancel_requested)
+{
+    if (!step_traversal_enter(traversal, depth, cancel_requested))
+        return;
+
+    TDF_Label referred_label{label};
+    const bool is_reference = shape_tool->IsReference(label);
+    if (is_reference)
+        shape_tool->GetReferredShape(label, referred_label);
+
+    TDF_LabelSequence components;
+    const bool has_components = shape_tool->GetComponents(referred_label, components);
+    TopoDS_Shape shape;
+    const bool has_shape = shape_tool->GetShape(referred_label, shape) && !shape.IsNull();
+    const std::string name = step_label_import_name(label, referred_label, fallback_id);
+
+    StepImportTreeNode node;
+    node.id = nodes.size() + 1;
+    node.parent_id = parent_id;
+    node.name = name;
+    node.shape_type = has_shape ? step_shape_type_to_string(shape.ShapeType()) : "NO_SHAPE";
+    node.is_reference = is_reference;
+    node.has_shape = has_shape;
+    node.component_count = has_components ? components.Length() : 0;
+    if (has_components) {
+        node.object_name = name;
+        node.object_key = (object_key.empty() ? name : object_key + "/" + name) + "@" + std::to_string(object_id++);
+    } else {
+        node.object_name = object_name.empty() ? name : object_name;
+        node.object_key = object_key.empty() ? node.object_name : object_key;
+    }
+
+    nodes.emplace_back(std::move(node));
+    if (parent_id > 0 && parent_id <= nodes.size())
+        nodes[parent_id - 1].children.push_back(nodes.back().id);
+    if (!has_components)
+        return;
+
+    const size_t current_id = nodes.back().id;
+    const std::string current_key = nodes.back().object_key;
+    for (Standard_Integer component_idx = 1; component_idx <= components.Length(); ++component_idx) {
+        collect_step_import_tree_recursive(shape_tool, components.Value(component_idx), current_id,
+                                           name, current_key, fallback_id, object_id, nodes,
+                                           traversal, depth + 1u, cancel_requested);
+        if (traversal.limit_reached || traversal.cancelled)
+            break;
+    }
+}
+
+static std::vector<StepImportTreeNode> collect_step_import_tree(const Handle(XCAFDoc_ShapeTool)& shape_tool,
+                                                                StepTraversalState& traversal,
+                                                                const std::atomic<bool>* cancel_requested)
+{
+    std::vector<StepImportTreeNode> nodes;
+    if (shape_tool.IsNull())
+        return nodes;
+    TDF_LabelSequence top_level_shapes;
+    shape_tool->GetFreeShapes(top_level_shapes);
+    unsigned int fallback_id{1};
+    unsigned int object_id{1};
+    for (Standard_Integer label_idx = 1; label_idx <= top_level_shapes.Length(); ++label_idx) {
+        collect_step_import_tree_recursive(shape_tool, top_level_shapes.Value(label_idx), 0, "", "",
+                                           fallback_id, object_id, nodes, traversal, 1u, cancel_requested);
+        if (traversal.limit_reached || traversal.cancelled)
+            break;
+    }
+    return nodes;
+}
 
 bool StepPreProcessor::preprocess(const char* path, std::string &output_path)
 {
@@ -172,13 +315,23 @@ int StepPreProcessor::preNum(const unsigned char byte) {
 }
 
 static void getNamedSolids(const TopLoc_Location& location,
-                           const std::string& prefix,
+                           const std::string& object_name,
+                           const std::string& object_key,
                            unsigned int& id,
+                           unsigned int& object_id,
+                           size_t& tree_node_id,
                            const Handle(XCAFDoc_ShapeTool) shapeTool,
                            const TDF_Label label,
                            std::vector<NamedSolid>& namedSolids,
-                           bool isSplitCompound = false) {
+                           bool isSplitCompound,
+                           StepTraversalState& traversal,
+                           size_t depth,
+                           const std::atomic<bool>* cancel_requested) {
+    if (!step_traversal_enter(traversal, depth, cancel_requested))
+        return;
+
     TDF_Label referredLabel{label};
+    const size_t current_tree_node_id = tree_node_id++;
     if (shapeTool->IsReference(label))
         shapeTool->GetReferredShape(label, referredLabel);
 
@@ -191,14 +344,25 @@ static void getNamedSolids(const TopLoc_Location& location,
     if (name == "" || !StepPreProcessor::isUtf8(name))
         name = std::to_string(id++);
     std::string fullName{name};
+    const std::string solid_object_name = object_name.empty() ? fullName : object_name;
+    const std::string solid_object_key = object_key.empty() ? solid_object_name : object_key;
 
     TopLoc_Location localLocation = location * shapeTool->GetLocation(label);
     TDF_LabelSequence components;
     if (shapeTool->GetComponents(referredLabel, components)) {
+        const std::string current_object_key = (object_key.empty() ? fullName : object_key + "/" + fullName) + "@" + std::to_string(object_id++);
         for (Standard_Integer compIndex = 1; compIndex <= components.Length(); ++compIndex) {
-            getNamedSolids(localLocation, fullName, id, shapeTool, components.Value(compIndex), namedSolids, isSplitCompound);
+            getNamedSolids(localLocation, fullName, current_object_key, id, object_id, tree_node_id,
+                           shapeTool, components.Value(compIndex), namedSolids, isSplitCompound,
+                           traversal, depth + 1u, cancel_requested);
+            if (traversal.limit_reached || traversal.cancelled)
+                break;
         }
     } else {
+        if (namedSolids.size() >= MaxStepNamedSolids) {
+            traversal.limit_reached = true;
+            return;
+        }
         TopoDS_Shape shape;
         TopExp_Explorer explorer;
         shapeTool->GetShape(referredLabel, shape);
@@ -208,25 +372,38 @@ static void getNamedSolids(const TopLoc_Location& location,
         switch (shape_type) {
         case TopAbs_COMPOUND:
             if (!isSplitCompound) {
-                namedSolids.emplace_back(TopoDS::Compound(transform.Shape()), fullName);
+                namedSolids.emplace_back(TopoDS::Compound(transform.Shape()), fullName,
+                                         solid_object_name, solid_object_key, current_tree_node_id);
                 break;
             }
         case TopAbs_COMPSOLID:
             if (!isSplitCompound) {
-                namedSolids.emplace_back(TopoDS::CompSolid(transform.Shape()), fullName);
+                namedSolids.emplace_back(TopoDS::CompSolid(transform.Shape()), fullName,
+                                         solid_object_name, solid_object_key, current_tree_node_id);
             } else {
                 for (explorer.Init(transform.Shape(), TopAbs_SOLID); explorer.More(); explorer.Next()) {
+                    if (cancel_requested != nullptr && cancel_requested->load()) {
+                        traversal.cancelled = true;
+                        break;
+                    }
+                    if (namedSolids.size() >= MaxStepNamedSolids) {
+                        traversal.limit_reached = true;
+                        break;
+                    }
                     i++;
                     const TopoDS_Shape& currentShape = explorer.Current();
-                    namedSolids.emplace_back(TopoDS::Solid(currentShape), fullName + "-SOLID-" + std::to_string(i));
+                    namedSolids.emplace_back(TopoDS::Solid(currentShape), fullName + "-SOLID-" + std::to_string(i),
+                                             solid_object_name, solid_object_key, current_tree_node_id);
                 }
             }
             break;
         case TopAbs_SOLID:
-            namedSolids.emplace_back(TopoDS::Solid(transform.Shape()), fullName);
+            namedSolids.emplace_back(TopoDS::Solid(transform.Shape()), fullName,
+                                     solid_object_name, solid_object_key, current_tree_node_id);
             break;
         case TopAbs_SHELL:
-            namedSolids.emplace_back(TopoDS::Shell(transform.Shape()), fullName);
+            namedSolids.emplace_back(TopoDS::Shell(transform.Shape()), fullName,
+                                     solid_object_name, solid_object_key, current_tree_node_id);
             break;
         default:
             break;
@@ -453,6 +630,7 @@ Step::Step_Status Step::load()
         return Step_Status::LOAD_ERROR;
     }
     std::atomic<bool> stop_load_flag = false;
+    std::atomic<bool> cancel_requested{false};
     Handle(StepProgressIncdicator) incdicator = new StepProgressIncdicator(stop_load_flag);
     bool task_result = false;
     bool cb_cancel = false;
@@ -463,24 +641,42 @@ Step::Step_Status Step::load()
         STEPCAFControl_Reader reader;
         reader.SetNameMode(true);
         IFSelect_ReturnStatus stat = reader.ReadFile(m_path.c_str());
-        if (cb_cancel) return;
+        if (cancel_requested.load()) return;
         progress = 3;
         if (stat != IFSelect_RetDone || !reader.Transfer(m_doc, incdicator->Start())) {
             load_result = false;
             task_result = true;
             return;
         }
-        if (cb_cancel) return;
+        if (cancel_requested.load()) return;
         progress = 6;
         m_shape_tool = XCAFDoc_DocumentTool::ShapeTool(m_doc->Main());
         TDF_LabelSequence topLevelShapes;
         m_shape_tool->GetFreeShapes(topLevelShapes);
-        unsigned int id{ 1 };
+        unsigned int id{1};
+        unsigned int object_id{1};
+        size_t tree_node_id{1};
+        StepTraversalState traversal;
+        m_name_solids.clear();
         Standard_Integer topShapeLength = topLevelShapes.Length() + 1;
         for (Standard_Integer iLabel = 1; iLabel < topShapeLength; ++iLabel) {
-            if (cb_cancel) return;
-            getNamedSolids(TopLoc_Location{}, "", id, m_shape_tool, topLevelShapes.Value(iLabel), m_name_solids);
+            if (cancel_requested.load()) return;
+            getNamedSolids(TopLoc_Location{}, "", "", id, object_id, tree_node_id,
+                           m_shape_tool, topLevelShapes.Value(iLabel), m_name_solids, false,
+                           traversal, 1u, &cancel_requested);
+            if (traversal.limit_reached || traversal.cancelled)
+                break;
         }
+        if (traversal.limit_reached) {
+            BOOST_LOG_TRIVIAL(error) << "STEP import rejected: XCAF traversal exceeds "
+                                     << MaxStepAssemblyNodes << " nodes or "
+                                     << MaxStepAssemblyDepth << " levels";
+            load_result = false;
+            task_result = true;
+            return;
+        }
+        if (traversal.cancelled)
+            return;
         progress = 10;
         load_result = true;
         task_result = true;
@@ -489,6 +685,7 @@ Step::Step_Status Step::load()
         boost::this_thread::sleep_for(boost::chrono::milliseconds(200));
         update_process(LOAD_STEP_STAGE_READ_FILE, progress, 10, cb_cancel);
         if (cb_cancel) {
+            cancel_requested.store(true);
             stop_load_flag.store(true);
             if (task) {
                 if (task->joinable()) {
@@ -520,35 +717,69 @@ Step::Step_Status Step::mesh(Model* model,
                              double angle_defletion/*= 0.5*/)
 
 {
+    is_cancel = false;
     bool task_result = false;
     bool cb_cancel = false;
+    std::atomic<bool> cancel_requested{false};
+    std::atomic<bool> traversal_failed{false};
     float progress = .0;
     std::atomic<int> meshed_solid_num = 0;
     std::vector<NamedSolid> namedSolids;
     float progress_2 = .0;
-    ModelObject* new_object = model->add_object();
     const char* last_slash = strrchr(m_path.c_str(), DIR_SEPARATOR);
-    new_object->name.assign((last_slash == nullptr) ? m_path.c_str() : last_slash + 1);
-    new_object->input_file = m_path.c_str();
+    const std::string fallback_object_name = (last_slash == nullptr) ? m_path.c_str() : last_slash + 1;
+    std::vector<ModelObject*> created_objects;
+    std::vector<StepImportTreeNode> step_import_tree_nodes;
 
     auto task = new boost::thread(Slic3r::create_thread([&]() -> void {
         TDF_LabelSequence topLevelShapes;
         m_shape_tool->GetFreeShapes(topLevelShapes);
+        StepTraversalState tree_traversal;
+        step_import_tree_nodes = collect_step_import_tree(m_shape_tool, tree_traversal, &cancel_requested);
+        if (tree_traversal.limit_reached) {
+            BOOST_LOG_TRIVIAL(error) << "STEP import rejected: assembly tree exceeds "
+                                     << MaxStepAssemblyNodes << " nodes or "
+                                     << MaxStepAssemblyDepth << " levels";
+            traversal_failed.store(true);
+            task_result = true;
+            return;
+        }
+        if (tree_traversal.cancelled)
+            return;
         unsigned int id{ 1 };
+        unsigned int object_id{1};
+        size_t tree_node_id{1};
+        StepTraversalState solid_traversal;
         Standard_Integer topShapeLength = topLevelShapes.Length() + 1;
         
         for (Standard_Integer iLabel = 1; iLabel < topShapeLength; ++iLabel) {
             progress = static_cast<double>(iLabel) / (topShapeLength-1);
-            if (cb_cancel) {
+            if (cancel_requested.load())
                 return;
-            }
-            getNamedSolids(TopLoc_Location{}, "", id, m_shape_tool, topLevelShapes.Value(iLabel), namedSolids, isSplitCompound);
+            getNamedSolids(TopLoc_Location{}, "", "", id, object_id, tree_node_id,
+                           m_shape_tool, topLevelShapes.Value(iLabel), namedSolids, isSplitCompound,
+                           solid_traversal, 1u, &cancel_requested);
+            if (solid_traversal.limit_reached || solid_traversal.cancelled)
+                break;
         }
+        if (solid_traversal.limit_reached) {
+            BOOST_LOG_TRIVIAL(error) << "STEP import rejected: solid traversal exceeds "
+                                     << MaxStepAssemblyNodes << " nodes, "
+                                     << MaxStepAssemblyDepth << " levels, or "
+                                     << MaxStepNamedSolids << " solids";
+            traversal_failed.store(true);
+            task_result = true;
+            return;
+        }
+        if (solid_traversal.cancelled)
+            return;
 
         std::vector<stl_file> stl;
         stl.resize(namedSolids.size());
         tbb::parallel_for(tbb::blocked_range<size_t>(0, namedSolids.size()), [&](const tbb::blocked_range<size_t>& range) {
             for (size_t i = range.begin(); i < range.end(); i++) {
+                if (cancel_requested.load())
+                    return;
                 BRepMesh_IncrementalMesh mesh(namedSolids[i].solid, linear_defletion, false, angle_defletion, true);
                 // BBS: calculate total number of the nodes and triangles
                 int aNbNodes = 0;
@@ -622,23 +853,68 @@ Step::Step_Status Step::mesh(Model* model,
                 meshed_solid_num.fetch_add(1, std::memory_order_relaxed);
             }
         });
+        if (cancel_requested.load())
+            return;
 
-
+        std::map<std::string, std::vector<size_t>> object_to_solid_indices;
+        std::map<std::string, std::string> object_key_to_name;
+        std::map<std::string, int> object_key_to_model_idx;
+        std::vector<std::string> object_order;
         for (size_t i = 0; i < stl.size(); i++) {
             progress_2 = static_cast<float>(i) / stl.size();
-            if (cb_cancel)
+            if (cancel_requested.load())
                 return;
 
-            //BBS: maybe mesh is empty from step file. Don't add
             if (stl[i].stats.number_of_facets > 0) {
-                TriangleMesh triangle_mesh;
-                triangle_mesh.from_stl(stl[i]);
-                ModelVolume* new_volume = new_object->add_volume(std::move(triangle_mesh));
-                new_volume->name = namedSolids[i].name;
-                new_volume->source.input_file = m_path.c_str();
-                new_volume->source.object_idx = (int)model->objects.size() - 1;
-                new_volume->source.volume_idx = (int)new_object->volumes.size() - 1;
+                const std::string object_name_value = namedSolids[i].object_name.empty() ? fallback_object_name : namedSolids[i].object_name;
+                const std::string key = namedSolids[i].object_key.empty() ? object_name_value : namedSolids[i].object_key;
+                if (object_to_solid_indices.find(key) == object_to_solid_indices.end()) {
+                    object_order.push_back(key);
+                    object_key_to_name[key] = object_name_value;
+                }
+                object_to_solid_indices[key].push_back(i);
             }
+        }
+
+        for (const std::string& key : object_order) {
+            if (cancel_requested.load())
+                return;
+            ModelObject *new_object = model->add_object();
+            created_objects.push_back(new_object);
+            new_object->name = object_key_to_name[key];
+            new_object->input_file = m_path.c_str();
+            const int object_idx = int(model->objects.size()) - 1;
+            object_key_to_model_idx[key] = object_idx;
+
+            for (size_t solid_idx : object_to_solid_indices[key]) {
+                TriangleMesh triangle_mesh;
+                triangle_mesh.from_stl(stl[solid_idx]);
+                ModelVolume* new_volume = new_object->add_volume(std::move(triangle_mesh));
+                new_volume->name = namedSolids[solid_idx].name;
+                new_volume->source.input_file = m_path.c_str();
+                new_volume->source.object_idx = object_idx;
+                new_volume->source.volume_idx = (int)new_object->volumes.size() - 1;
+                const std::string guid = new_volume->ensure_part_guid();
+                const size_t node_id = namedSolids[solid_idx].tree_node_id;
+                if (node_id > 0 && node_id <= step_import_tree_nodes.size()) {
+                    StepImportTreeNode& node = step_import_tree_nodes[node_id - 1];
+                    node.model_object_idx = object_idx;
+                    node.model_volume_indices.push_back(new_volume->source.volume_idx);
+                    node.part_guids.push_back(guid);
+                }
+            }
+        }
+
+        for (StepImportTreeNode& node : step_import_tree_nodes) {
+            auto object_idx = object_key_to_model_idx.find(node.object_key);
+            if (object_idx != object_key_to_model_idx.end())
+                node.model_object_idx = object_idx->second;
+        }
+        if (!created_objects.empty()) {
+            model->step_import_path = m_path;
+            model->step_import_tree_nodes = std::move(step_import_tree_nodes);
+            BOOST_LOG_TRIVIAL(info) << "STEP import tree: nodes=" << model->step_import_tree_nodes.size()
+                                    << ", objects=" << created_objects.size();
         }
         task_result = true;
     }));
@@ -663,12 +939,16 @@ Step::Step_Status Step::mesh(Model* model,
         
         
         if (cb_cancel) {
+            cancel_requested.store(true);
             if (task) {
                 if (task->joinable()) {
                     task->join();
                     delete task;
                 }
             }
+            for (ModelObject *object : created_objects)
+                model->delete_object(object);
+            is_cancel = true;
             return Step_Status::CANCEL;
         }
     }
@@ -679,11 +959,12 @@ Step::Step_Status Step::mesh(Model* model,
         }
     }
 
-    //BBS: no valid shape from the step, delete the new object as well
-    if (new_object->volumes.size() == 0) {
-        model->delete_object(new_object);
+    if (traversal_failed.load())
         return Step_Status::MESH_ERROR;
-    }
+
+    //BBS: no valid shape from the step, delete the new object as well
+    if (created_objects.empty())
+        return Step_Status::MESH_ERROR;
     return Step_Status::MESH_SUCCESS;
 }
 

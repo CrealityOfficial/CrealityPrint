@@ -1,9 +1,12 @@
 #include "ExtraRenderers.hpp"
 #include "wxExtensions.hpp"
 #include "GUI.hpp"
+#include "GUI_App.hpp"
+#include "FilamentSelection.hpp"
 #include "BitmapComboBox.hpp"
 #include "Plater.hpp"
 #include "Widgets/ComboBox.hpp"
+#include "Widgets/DialogWindow.hpp"
 
 #include <wx/dc.h>
 #ifdef wxHAS_GENERIC_DATAVIEWCTRL
@@ -119,6 +122,12 @@ wxString BitmapTextRenderer::GetAccessibleDescription() const
 
 bool BitmapTextRenderer::Render(wxRect rect, wxDC *dc, int state)
 {
+#ifdef __WXMSW__
+    // The system highlight text can be white even on a light selection.
+    wxDCTextColourChanger ink(*dc);
+    if ((state & wxDATAVIEW_CELL_SELECTED) && Slic3r::GUI::DialogStyle::IsStyled(GetView()))
+        ink.Set(Slic3r::GUI::DialogStyle::Text());
+#endif
     int xoffset = 0;
 
     const wxBitmap& icon = m_value.GetBitmap();
@@ -317,16 +326,26 @@ wxWindow* BitmapChoiceRenderer::CreateEditorCtrl(wxWindow* parent, wxRect labelR
         0, nullptr, wxCB_READONLY | CB_NO_DROP_ICON | CB_NO_TEXT);
     c_editor->GetDropDown().SetUseContentWidth(true);
 
-    if (has_default_extruder && has_default_extruder())
-        c_editor->Append(_L("default"), *get_default_extruder_color_icon());
+    const int current_filament = atoi(data.GetText().c_str());
+    int selected_row = wxNOT_FOUND;
+    if (has_default_extruder && has_default_extruder()) {
+        const int row = c_editor->Append(_L("default"), *get_default_extruder_color_icon());
+        if (current_filament == 0)
+            selected_row = row;
+    }
 
-    for (size_t i = 0; i < icons.size(); i++)
-        c_editor->Append(wxString::Format("%d", i+1), *icons[i]);
-
-    if (has_default_extruder && has_default_extruder())
-        c_editor->SetSelection(atoi(data.GetText().c_str()));
-    else
-        c_editor->SetSelection(atoi(data.GetText().c_str()) - 1);
+    const auto* bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+    if (bundle != nullptr) {
+        for (unsigned int filament_id : Slic3r::GUI::user_visible_filament_ids(
+                 bundle->filament_presets.size(), bundle->mixed_filaments)) {
+            if (filament_id > icons.size())
+                continue;
+            const int row = c_editor->Append(wxString::Format("%u", filament_id), *icons[filament_id - 1]);
+            if (current_filament == int(filament_id))
+                selected_row = row;
+        }
+    }
+    c_editor->SetSelection(selected_row);
 
     c_editor->Bind(wxEVT_SET_FOCUS, [c_editor](wxFocusEvent& evt) {
 #ifdef __WXGTK__
@@ -389,6 +408,12 @@ bool TextRenderer::GetValue(wxVariant& value) const
 
 bool TextRenderer::Render(wxRect rect, wxDC* dc, int state)
 {
+#ifdef __WXMSW__
+    // The native selection ink assumes the system highlight background.
+    wxDCTextColourChanger ink(*dc);
+    if ((state & wxDATAVIEW_CELL_SELECTED) && Slic3r::GUI::DialogStyle::IsStyled(GetView()))
+        ink.Set(Slic3r::GUI::DialogStyle::Text());
+#endif
 #ifdef _WIN32
     // workaround for Windows DarkMode : Don't respect to the state & wxDATAVIEW_CELL_SELECTED to avoid update of the text color
     RenderText(m_value, 0, rect, dc, state & wxDATAVIEW_CELL_SELECTED ? 0 : state);

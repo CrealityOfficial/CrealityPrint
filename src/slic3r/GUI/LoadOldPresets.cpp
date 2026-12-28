@@ -180,10 +180,15 @@ void LoadOldPresets::getSubFileName(const std::string& zipFileName, std::vector<
         mz_zip_archive_file_stat file_stat;
         status = mz_zip_reader_file_stat(&zip_archive, i, &file_stat);
         if (status) {
-            //std::string file_name = into_u8(file_stat.m_filename);
-            std::string file_name = file_stat.m_filename;
-
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Form zip file: " << zipFileName << ". Read file name: " << file_stat.m_filename;
+            // Legacy presets need the original .def.json stem and materials/processes
+            // directories. Filter entries before converting ZIP names to filesystem paths.
+            const std::string file_name = file_stat.m_filename;
+            if (!file_stat.m_is_directory && !boost::iends_with(file_name, ".json"))
+                continue;
+            if (wxString::FromUTF8(file_name.c_str(), file_name.size()).empty()) {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Skipping invalid UTF-8 entry " << i << " in " << zipFileName;
+                continue;
+            }
             if (file_stat.m_is_directory) {
                 boost::system::error_code ec;
                 fs::create_directory(m_temp_folder / file_name, ec);
@@ -196,7 +201,7 @@ void LoadOldPresets::getSubFileName(const std::string& zipFileName, std::vector<
                     fs::path target_file_path = boost::filesystem::path(m_temp_folder / file_name).make_preferred();
                    std::string targetFileName   = target_file_path.string();
 
-                    status = mz_zip_reader_extract_to_file(&zip_archive, i, encode_path(targetFileName.c_str()).c_str(),
+                    status = mz_zip_reader_extract_to_file(&zip_archive, i, targetFileName.c_str(),
                                                            MZ_ZIP_FLAG_CASE_SENSITIVE);
                     // target file is opened
                     if (MZ_FALSE == status) {

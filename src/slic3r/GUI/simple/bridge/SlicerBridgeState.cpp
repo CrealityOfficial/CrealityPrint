@@ -1,4 +1,5 @@
 #include "SlicerBridge.hpp"
+#include "SlicerBridgeObjectTarget.hpp"
 #include "SlicerBridgeDiagnostics.hpp"
 #include "slic3r/GUI/simple/toolcalls/MCPToolCallsCommon.hpp"
 
@@ -442,8 +443,179 @@ void AppendCurrentPlateValidationIssues(json& warnings, json& precheck_issues, c
 }
 } // namespace
 
+json SlicerBridge::DoCaptureA2ARecommendationInput(const json& params)
+{
+    auto* plater = wxGetApp().plater();
+    auto* bundle = wxGetApp().preset_bundle;
+    if (!plater || !bundle)
+        return {{"success", false}, {"message", "The project configuration is unavailable"}};
+    auto& model = plater->model();
+    auto& plates = plater->get_partplate_list();
+    const bool single = params.value("scope", std::string("global")) == "object";
+    const bool images = params.value("include_images", true);
+    const bool estimate = params.value("protocol", std::string()) == "token_estimate";
+    int target = -1, target_instance = -1, plate_index = plates.get_curr_plate_index();
+    json error;
+    if (single) {
+        if (!ObjectTarget::ResolveUID(model, params, target, error) ||
+            !ObjectTarget::ResolveInstance(*plater, target, params, target_instance, plate_index, error))
+            return error;
+    } else if (params.contains("plate_index")) {
+        if (!params["plate_index"].is_number_integer())
+            return {{"success", false}, {"message", "Invalid plate index"}};
+        plate_index = params["plate_index"].get<int>();
+    }
+    auto* plate = plate_index >= 0 ? plates.get_plate(plate_index) : nullptr;
+    if (!plate) return {{"success", false}, {"message", "The target plate is unavailable"}};
+    static const std::vector<std::string> keys = {
+        "enable_support", "support_type", "support_style", "support_threshold_angle",
+        "support_top_z_distance", "support_object_xy_distance", "support_speed", "wall_loops",
+        "wall_sequence", "wall_generator", "sparse_infill_density", "sparse_infill_pattern",
+        "seam_position", "brim_type", "brim_width", "brim_object_gap", "raft_layers",
+        "prime_tower_enhance_type", "detect_thin_wall", "top_shell_layers", "bottom_shell_layers",
+        "outer_wall_speed", "inner_wall_speed", "top_surface_speed", "sparse_infill_speed"
+    };
+    DynamicPrintConfig inherited = bundle->full_config_secure();
+    json globals = json::object();
+    for (const auto& key : keys)
+        globals[key] = ObjectTarget::SerializeEffectiveValue(inherited.option(key));
+    json snapshot = {
+        {"project_id", std::to_string(model.id().id)}, {"plate_index", plate_index},
+        {"current_plate_index", plates.get_curr_plate_index()},
+        {"global_parameters", globals}, {"objects", json::object()},
+        {"context", {
+            {"printer", ObjectTarget::SerializeEffectiveValue(inherited.option("printer_model"))},
+            {"material", ObjectTarget::SerializeEffectiveValue(inherited.option("filament_type"))},
+            {"nozzle_mm", ObjectTarget::SerializeEffectiveValue(inherited.option("nozzle_diameter"))},
+            {"layer_height_mm", ObjectTarget::SerializeEffectiveValue(inherited.option("layer_height"))}
+        }}
+    };
+    json object_images = json::object();
+    std::set<std::pair<int, int>> members;
+    std::vector<std::string> views = {"iso_front_right", "front", "rear", "left", "right", "top", "bottom"};
+    if (estimate) views.push_back("iso_rear_right");
+    size_t instance_count = 0;
+    for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+        const auto* object = model.objects[oi];
+        if (!object || (single && static_cast<int>(oi) != target)) continue;
+        for (size_t ii = 0; ii < object->instances.size(); ++ii)
+            if (object->instances[ii]->printable && (!single || static_cast<int>(ii) == target_instance) &&
+                plates.find_instance(static_cast<int>(oi), static_cast<int>(ii)) == plate_index) ++instance_count;
+    }
+    if (instance_count == 0 || instance_count > 32)
+        return {{"success", false}, {"message", "A2A requires 1 to 32 printable instances"}};
+    const size_t view_count = estimate ? views.size() : std::min(views.size(), (64 - (single ? 0 : views.size())) / instance_count);
+    const std::vector<std::string> object_views(views.begin(), views.begin() + view_count);
+    for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+        const auto* object = model.objects[oi];
+        if (!object || (single && static_cast<int>(oi) != target)) continue;
+        bool on_target_plate = false;
+        for (size_t ii = 0; ii < object->instances.size(); ++ii)
+            if (object->instances[ii]->printable && (!single || static_cast<int>(ii) == target_instance) &&
+                plates.find_instance(static_cast<int>(oi), static_cast<int>(ii)) == plate_index) on_target_plate = true;
+        if (!on_target_plate) continue;
+        const TriangleMesh mesh = object->raw_mesh();
+        // Include actual mesh contents, so edits with unchanged bounds/counts invalidate a proposal.
+        uint64_t mesh_hash = 14695981039346656037ULL;
+        const auto hash_bytes = [&](const void* data, size_t count) {
+            const auto* bytes = static_cast<const unsigned char*>(data);
+            for (size_t n = 0; n < count; ++n) { mesh_hash ^= bytes[n]; mesh_hash *= 1099511628211ULL; }
+        };
+        for (const auto& vertex : mesh.its.vertices) hash_bytes(vertex.data(), 3 * sizeof(float));
+        for (const auto& face : mesh.its.indices) hash_bytes(face.data(), 3 * sizeof(int));
+        for (size_t ii = 0; ii < object->instances.size(); ++ii) {
+            const auto* instance = object->instances[ii];
+            if (plates.find_instance(static_cast<int>(oi), static_cast<int>(ii)) != plate_index ||
+                (single && static_cast<int>(ii) != target_instance) || !instance->printable)
+                continue;
+            if (snapshot["objects"].size() >= 32)
+                return {{"success", false}, {"message", "A2A supports at most 32 printable instances per plate"}};
+            const std::string uid = std::to_string(object->id().id);
+            const std::string identity = "object-" + uid + "-instance-" + std::to_string(instance->id().id);
+            json args = {{"scope", "object"}, {"object_uid", uid}, {"instance_index", ii}};
+            // A full baseline for single-object cards retains their existing apply-time checks.
+            if (!single) args["keys"] = keys;
+            json config = DoGetEditedConfig(args);
+            if (!config.value("success", false)) return config;
+            const auto size = object->instance_bounding_box(ii).size();
+            if (!size.allFinite() || size.minCoeff() <= 0)
+                return {{"success", false}, {"message", "Invalid model instance dimensions"}};
+            json transform = json::array();
+            const auto matrix = instance->get_matrix();
+            for (int row = 0; row < 4; ++row)
+                for (int col = 0; col < 4; ++col) transform.push_back(matrix.matrix()(row, col));
+            snapshot["objects"][identity] = {
+                {"object_uid", uid}, {"instance_uid", std::to_string(instance->id().id)}, {"instance_index", ii}, {"name", object->name},
+                {"dimensions_mm", {size.x(), size.y(), size.z()}}, {"triangle_count", mesh.its.indices.size()},
+                {"mesh_revision", std::to_string(mesh_hash)}, {"transform", transform}, {"baseline", config}
+            };
+            members.insert({static_cast<int>(oi), static_cast<int>(ii)});
+            if (images) {
+                args["views"] = object_views; args["width"] = 256; args["height"] = 256;
+                json captured = DoCaptureModelViews(args);
+                if (!captured.value("success", false)) return captured;
+                if (estimate) {
+                    // Existing capture summary provides volume and vertex count; only surface area is missing.
+                    auto& geometry = snapshot["objects"][identity]["geometry"];
+                    geometry = captured.at("summary").at("geometry");
+                    double area = 0.0;
+                    const Matrix3d linear = matrix.linear();
+                    for (const auto& face : mesh.its.indices) {
+                        if (face.minCoeff() < 0 || static_cast<size_t>(face.maxCoeff()) >= mesh.its.vertices.size())
+                            return {{"success", false}, {"message", "The model has invalid mesh indices"}};
+                        const Vec3d a = mesh.its.vertices[face[0]].cast<double>();
+                        const Vec3d ab = linear * (mesh.its.vertices[face[1]].cast<double>() - a);
+                        const Vec3d ac = linear * (mesh.its.vertices[face[2]].cast<double>() - a);
+                        area += 0.5 * ab.cross(ac).norm();
+                    }
+                    geometry["surface_area_mm2"] = area;
+                }
+                object_images[identity] = json::object();
+                for (const auto& view : captured["views"])
+                    object_images[identity][view["view"].get<std::string>()] = view["data_url"];
+            }
+        }
+    }
+    if (snapshot["objects"].empty())
+        return {{"success", false}, {"message", "No printable instance is available on the target plate"}};
+    json global_images = json::object();
+    if (images && (!single || estimate)) {
+        auto* canvas = plater->get_view3D_canvas3D();
+        if (!canvas || !canvas->make_current_for_postinit())
+            return {{"success", false}, {"message", "The 3D canvas is unavailable"}};
+        auto& volumes = const_cast<GLVolumeCollection&>(canvas->get_volumes());
+        std::vector<bool> original;
+        for (const auto* volume : volumes.volumes) original.push_back(volume->printable);
+        struct Restore {
+            GLVolumeCollection& volumes; const std::vector<bool>& original;
+            ~Restore() { for (size_t i = 0; i < original.size() && i < volumes.volumes.size(); ++i)
+                volumes.volumes[i]->printable = original[i]; }
+        } restore{volumes, original};
+        for (size_t i = 0; i < volumes.volumes.size(); ++i) {
+            auto* volume = volumes.volumes[i];
+            const bool on_plate = estimate && volume->object_idx() >= 0 && volume->instance_idx() >= 0 &&
+                !volume->is_modifier && !volume->is_wipe_tower &&
+                plates.find_instance(volume->object_idx(), volume->instance_idx()) == plate_index;
+            volume->printable = original[i] && (estimate ? on_plate : members.count({volume->object_idx(), volume->instance_idx()}));
+        }
+        for (const auto& view : views) {
+            ThumbnailData thumbnail;
+            const ThumbnailsParams options = {{}, true, true, false, true, -1};
+            canvas->render_thumbnail(thumbnail, 256, 256, options, Camera::EType::Ortho, false, false, false, view);
+            if (!thumbnail.is_valid() || !HasRenderedModelPixels(thumbnail))
+                return {{"success", false}, {"message", "Failed to capture the complete target plate"}};
+            global_images[view] = ThumbnailToDataUrl(thumbnail);
+        }
+    }
+    return {{"success", true}, {"a2a_snapshot", snapshot},
+            {"a2a_object_images", object_images}, {"a2a_global_images", global_images}};
+}
+
 json SlicerBridge::DoCaptureModelViews(const json& params)
 {
+    const auto protocol = params.value("protocol", std::string());
+    if (protocol == "a2a" || protocol == "token_estimate")
+        return DoCaptureA2ARecommendationInput(params);
     if (params.value("scope", std::string()) == "global")
         return DoCaptureGlobalRecommendationInput(params);
     auto* plater = wxGetApp().plater();
@@ -461,7 +633,13 @@ json SlicerBridge::DoCaptureModelViews(const json& params)
         return {{"success", false}, {"message", "No model loaded"}};
 
     int object_idx = -1;
-    if (params.contains("object_index")) {
+    const bool explicit_uid = params.contains("object_uid");
+    if (explicit_uid) {
+        json error;
+        if (!ObjectTarget::ResolveUID(model, params, object_idx, error))
+            return error;
+    }
+    if (!explicit_uid && params.contains("object_index")) {
         if (params["object_index"].is_number_integer()) {
             object_idx = params["object_index"].get<int>();
         } else if (params["object_index"].is_string()) {
@@ -469,7 +647,7 @@ json SlicerBridge::DoCaptureModelViews(const json& params)
         }
     }
 
-    if (object_idx < 0)
+    if (!explicit_uid && object_idx < 0)
         object_idx = canvas->get_selection().get_object_idx();
 
     if (object_idx < 0) {
@@ -488,10 +666,18 @@ json SlicerBridge::DoCaptureModelViews(const json& params)
         return {{"success", false}, {"message", "Invalid or missing target model object"}};
 
     const ModelObject* object = model.objects[object_idx];
-    int instance_idx = canvas->get_selection().get_object_idx() == object_idx
-        ? canvas->get_selection().get_instance_idx() : 0;
-    if (instance_idx < 0)
-        instance_idx = 0;
+    int instance_idx = 0;
+    if (explicit_uid) {
+        int plate_index = -1;
+        json error;
+        if (!ObjectTarget::ResolveInstance(*plater, object_idx, params, instance_idx, plate_index, error))
+            return error;
+    } else {
+        instance_idx = canvas->get_selection().get_object_idx() == object_idx
+            ? canvas->get_selection().get_instance_idx() : 0;
+        if (instance_idx < 0)
+            instance_idx = 0;
+    }
     if (instance_idx >= (int)object->instances.size())
         return {{"success", false}, {"message", "Target model has no renderable instance"}};
 
@@ -588,6 +774,7 @@ json SlicerBridge::DoCaptureModelViews(const json& params)
         {"success", true},
         {"message", "Captured model views"},
         {"object_index", object_idx},
+        {"object_uid", std::to_string(object->id().id)},
         {"instance_index", instance_idx},
         {"object_name", model.objects[object_idx]->name},
         {"views", std::move(captured_views)}
@@ -935,6 +1122,13 @@ json SlicerBridge::DoGetSlicerState(const json& /*params*/)
     state["project_saved"] = !project_dirty;
     state["project_path"] = project_path;
     state["project_file_path"] = project_path;
+    const auto& ai_import = plater->get_ai_import_context();
+    state["ai_import_context"] = {
+        {"kind", ai_import.kind == Plater::AIImportContext::Kind::Project ? "project" :
+                 ai_import.kind == Plater::AIImportContext::Kind::Model ? "model" : "none"},
+        {"revision", ai_import.revision},
+        {"object_uids", ai_import.object_uids}
+    };
 
     const Model& model = plater->model();
     state["has_model"]   = !model.objects.empty();
@@ -989,6 +1183,7 @@ json SlicerBridge::DoGetSlicerState(const json& /*params*/)
 
         current_plate_state["index"] = current_plate->get_index();
         current_plate_state["name"] = current_plate->get_plate_name();
+        current_plate_state["print_sequence"] = current_plate->get_real_print_seq() == PrintSequence::ByObject ? "by object" : "by layer";
         current_plate_state["printable"] = current_plate->is_printable();
         current_plate_state["empty"] = current_plate->empty();
         current_plate_state["has_printable_instances"] = current_plate->has_printable_instances();
@@ -1046,6 +1241,7 @@ json SlicerBridge::DoGetSlicerState(const json& /*params*/)
         json p;
         p["index"] = plate->get_index();
         p["name"] = plate->get_plate_name();
+        p["print_sequence"] = plate->get_real_print_seq() == PrintSequence::ByObject ? "by object" : "by layer";
         p["locked"] = plate->is_locked();
         p["empty"] = plate->empty();
         p["printable_instance_count"] = plate->printable_instance_size();
@@ -1376,6 +1572,7 @@ json SlicerBridge::DoGetSlicerState(const json& /*params*/)
 
             json selected_item;
             selected_item["object_index"] = selected_obj_idx;
+            selected_item["object_uid"] = std::to_string(selected_obj->id().id);
             selected_item["object_name"] = selected_obj->name;
 
             json selected_instance_indices = json::array();
@@ -1397,6 +1594,7 @@ json SlicerBridge::DoGetSlicerState(const json& /*params*/)
         const int active_object_idx = selection.get_object_idx();
         if (active_object_idx >= 0 && active_object_idx < (int)model.objects.size() && model.objects[active_object_idx]) {
             selection_info["active_object_index"] = active_object_idx;
+            selection_info["active_object_uid"] = std::to_string(model.objects[active_object_idx]->id().id);
             selection_info["active_object_name"] = model.objects[active_object_idx]->name;
         }
 
@@ -1448,6 +1646,12 @@ json SlicerBridge::DoGetSlicerState(const json& /*params*/)
         state["settings"]["layer_height"]      = get_opt(print_cfg, "layer_height");
         state["settings"]["infill_density"]    = get_opt(print_cfg, "sparse_infill_density");
         state["settings"]["prime_tower"]       = get_opt(print_cfg, "enable_prime_tower");
+        for (const auto* key : {"print_sequence", "brim_type", "brim_width", "skirt_distance", "internal_bridge_speed"})
+            state["settings"][key] = get_opt(print_cfg, key);
+        const auto& filament_cfg = bundle->filaments.get_edited_preset().config;
+        state["settings"]["chamber_temperature"] = get_opt(filament_cfg, "chamber_temperature");
+        if (current_plate)
+            state["settings"]["bed_temperature"] = get_opt(filament_cfg, get_bed_temp_key(current_plate->get_bed_type(true)));
     }
 
     // --- Active UI notifications (warnings/errors from NotificationManager) ---
@@ -1459,7 +1663,7 @@ json SlicerBridge::DoGetSlicerState(const json& /*params*/)
     // --- Auto-generated and normalized warnings ---
     json warnings = json::array();
     const size_t current_plate_used_filament_count =
-        current_plate != nullptr ? current_plate->get_extruders(true).size() : 0;
+        current_plate != nullptr ? current_plate->get_potential_physical_extruders(true).size() : 0;
     if (current_plate_used_filament_count > 1) {
         std::string pt_str = get_opt(print_cfg, "enable_prime_tower");
         if (pt_str != "1") {

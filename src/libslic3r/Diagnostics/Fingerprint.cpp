@@ -4,10 +4,9 @@
 
 #include "Report.hpp"
 #include "Hasher.hpp"
-#include "../ClipperUtils.hpp"
 #include "../ExtrusionEntityCollection.hpp"
 #include "../Print.hpp"
-#include "../support_new/TreeSupport.hpp"
+#include "../Layer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,69 +17,6 @@
 #include <vector>
 
 namespace Slic3r::Diagnostics {
-namespace {
-
-std::string calculate_fingerprint(const ConstLayerPtrsAdaptor &layers)
-{
-    Hasher hasher;
-    hasher.add_unsigned(layers.size());
-    for (const Layer *layer : layers) {
-        hasher.add_unsigned(layer->id());
-        hasher.add_floating_point(layer->print_z);
-
-        std::vector<std::string> overhangs;
-        overhangs.reserve(layer->loverhangs_with_type.size());
-        for (const auto &[expolygon, type] : layer->loverhangs_with_type) {
-            Hasher geometry;
-            geometry.add_expolygon(expolygon);
-            Hasher item;
-            item.add_integer(type);
-            item.add_string(geometry.digest());
-            overhangs.emplace_back(item.digest());
-        }
-        std::sort(overhangs.begin(), overhangs.end());
-        hasher.add_unsigned(overhangs.size());
-        for (const std::string &overhang : overhangs)
-            hasher.add_string(overhang);
-    }
-    return hasher.digest();
-}
-
-void record_error(const Detail::Target &target,
-                  std::string_view group_path,
-                  std::string message) noexcept
-{
-    try {
-        target.fingerprint_report->record_error(
-            target.scope, std::string(group_path), std::move(message));
-    } catch (...) {
-        // Diagnostics must never change the slicing result.
-    }
-}
-
-} // namespace
-
-void fingerprint(std::string_view group_path,
-                 const PrintObject &object,
-                 const ConstLayerPtrsAdaptor &layers) noexcept
-{
-    if (!Detail::fingerprint_collection_enabled())
-        return;
-
-    const Detail::Target target = Detail::find_target(object);
-    if (!target.fingerprint_enabled())
-        return;
-
-    try {
-        target.fingerprint_report->record(
-            target.scope, std::string(group_path), calculate_fingerprint(layers));
-    } catch (const std::exception &exception) {
-        record_error(target, group_path, exception.what());
-    } catch (...) {
-        record_error(target, group_path, "unknown fingerprint error");
-    }
-}
-
 namespace {
 
 void add_extrusion_path(Hasher &hasher, const ExtrusionPath &path)
@@ -634,72 +570,6 @@ std::string calculate_fingerprint(const SupportModuleInput &input)
     return hasher.digest();
 }
 
-std::string fingerprint_parent(const SupportNode &node)
-{
-    Hasher hasher;
-    hasher.add_integer(node.obj_layer_nr);
-    hasher.add_point(node.position);
-    hasher.add_integer(node.distance_to_top);
-    hasher.add_floating_point(node.print_z);
-    return hasher.digest();
-}
-
-std::string fingerprint_node(const SupportNode &node)
-{
-    Hasher hasher;
-    hasher.add_integer(node.obj_layer_nr);
-    hasher.add_point(node.position);
-    hasher.add_integer(node.distance_to_top);
-    hasher.add_floating_point(node.dist_mm_to_top);
-    hasher.add_floating_point(node.radius);
-    hasher.add_floating_point(node.max_move_dist);
-    hasher.add_unsigned(static_cast<unsigned int>(node.type));
-    hasher.add_boolean(node.is_corner);
-    hasher.add_boolean(node.is_processed);
-    hasher.add_boolean(node.need_extra_wall);
-    hasher.add_boolean(node.is_sharp_tail);
-    hasher.add_boolean(node.is_manual_enforcer);
-    hasher.add_boolean(node.valid);
-    hasher.add_boolean(node.fading);
-    hasher.add_boolean(node.to_buildplate);
-    hasher.add_integer(node.support_roof_layers_below);
-    hasher.add_floating_point(node.overhang_degree);
-    hasher.add_floating_point(node.print_z);
-    hasher.add_floating_point(node.height);
-    hasher.add_point(node.movement);
-    hasher.add_point(node.skin_direction);
-    hasher.add_expolygon(node.overhang);
-    hasher.add_floating_point(node.origin_area);
-
-    hasher.add_boolean(node.parent != nullptr);
-    if (node.parent != nullptr)
-        hasher.add_string(fingerprint_parent(*node.parent));
-    hasher.add_boolean(node.child != nullptr);
-    if (node.child != nullptr)
-        hasher.add_string(fingerprint_parent(*node.child));
-
-    std::vector<std::string> parents;
-    parents.reserve(node.parents.size());
-    for (const SupportNode *parent : node.parents)
-        if (parent != nullptr)
-            parents.emplace_back(fingerprint_parent(*parent));
-    std::sort(parents.begin(), parents.end());
-    hasher.add_unsigned(parents.size());
-    for (const std::string &parent : parents)
-        hasher.add_string(parent);
-
-    std::vector<std::string> merged_neighbours;
-    merged_neighbours.reserve(node.merged_neighbours.size());
-    for (const SupportNode *neighbour : node.merged_neighbours)
-        if (neighbour != nullptr)
-            merged_neighbours.emplace_back(fingerprint_parent(*neighbour));
-    std::sort(merged_neighbours.begin(), merged_neighbours.end());
-    hasher.add_unsigned(merged_neighbours.size());
-    for (const std::string &neighbour : merged_neighbours)
-        hasher.add_string(neighbour);
-    return hasher.digest();
-}
-
 std::string calculate_fingerprint(const ConstSupportLayerPtrsAdaptor &layers)
 {
     Hasher hasher;
@@ -712,110 +582,12 @@ std::string calculate_fingerprint(const ConstSupportLayerPtrsAdaptor &layers)
         hasher.add_floating_point(layer->height);
         hasher.add_unsigned(static_cast<unsigned int>(layer->support_type));
         hasher.add_expolygons(layer->support_islands);
-        hasher.add_expolygons(layer->base_areas);
-        hasher.add_expolygons(layer->overhang_areas);
+        hasher.add_expolygons(layer->no_retract_areas);
+        // Preserve the retired overhang_areas field boundary so existing module
+        // baselines still validate the unchanged final support output.
+        hasher.add_unsigned(0);
         hasher.add_expolygons(layer->lslices);
         add_extrusion_entity(hasher, layer->support_fills);
-    }
-    return hasher.digest();
-}
-
-std::string calculate_fingerprint(const std::vector<std::vector<SupportNode *>> &nodes)
-{
-    Hasher hasher;
-    hasher.add_unsigned(nodes.size());
-    for (std::size_t layer_id = 0; layer_id < nodes.size(); ++layer_id) {
-        std::vector<std::string> layer_nodes;
-        layer_nodes.reserve(nodes[layer_id].size());
-        for (const SupportNode *node : nodes[layer_id])
-            if (node != nullptr)
-                layer_nodes.emplace_back(fingerprint_node(*node));
-        std::sort(layer_nodes.begin(), layer_nodes.end());
-
-        hasher.add_unsigned(layer_id);
-        hasher.add_unsigned(layer_nodes.size());
-        for (const std::string &node : layer_nodes)
-            hasher.add_string(node);
-    }
-    return hasher.digest();
-}
-
-std::string calculate_fingerprint(const std::vector<TreeSupport3D::SupportElements> &layers)
-{
-    Hasher hasher;
-    hasher.add_unsigned(layers.size());
-    for (std::size_t layer_id = 0; layer_id < layers.size(); ++layer_id) {
-        std::vector<std::string> elements;
-        elements.reserve(layers[layer_id].size());
-        for (const TreeSupport3D::SupportElement &element : layers[layer_id]) {
-            const TreeSupport3D::SupportElementState &state = element.state;
-            Hasher item;
-            item.add_integer(state.target_height);
-            item.add_point(state.target_position);
-            item.add_point(state.next_position);
-            item.add_integer(state.layer_idx);
-            item.add_unsigned(state.effective_radius_height);
-            item.add_unsigned(state.distance_to_top);
-            item.add_boolean(state.result_on_layer_is_set());
-            if (state.result_on_layer_is_set())
-                item.add_point(state.result_on_layer);
-            item.add_integer(state.increased_to_model_radius);
-            item.add_floating_point(state.elephant_foot_increases);
-            item.add_unsigned(state.dont_move_until);
-            item.add_unsigned(state.missing_roof_layers);
-            item.add_boolean(state.to_buildplate);
-            item.add_boolean(state.to_model_gracious);
-            item.add_boolean(state.non_gracious_model_landing_confirmed);
-            item.add_boolean(state.use_min_xy_dist);
-            item.add_boolean(state.supports_roof);
-            item.add_boolean(state.can_use_safe_radius);
-            item.add_boolean(state.skip_ovalisation);
-
-            std::vector<std::string> parents;
-            parents.reserve(element.parents.size());
-            if (layer_id + 1 < layers.size()) {
-                for (int32_t parent_id : element.parents) {
-                    if (parent_id < 0 || static_cast<std::size_t>(parent_id) >= layers[layer_id + 1].size())
-                        continue;
-                    const TreeSupport3D::SupportElementState &parent = layers[layer_id + 1][parent_id].state;
-                    Hasher parent_hasher;
-                    parent_hasher.add_integer(parent.type);
-                    parent_hasher.add_integer(parent.target_height);
-                    parent_hasher.add_point(parent.target_position);
-                    parent_hasher.add_point(parent.next_position);
-                    parent_hasher.add_integer(parent.layer_idx);
-                    parent_hasher.add_unsigned(parent.distance_to_top);
-                    parent_hasher.add_boolean(parent.result_on_layer_is_set());
-                    if (parent.result_on_layer_is_set())
-                        parent_hasher.add_point(parent.result_on_layer);
-                    parents.emplace_back(parent_hasher.digest());
-                }
-            }
-            std::sort(parents.begin(), parents.end());
-            item.add_unsigned(parents.size());
-            for (const std::string &parent : parents)
-                item.add_string(parent);
-
-            item.add_expolygons(union_ex(element.influence_area));
-
-            std::vector<std::pair<coord_t, coord_t>> cores;
-            cores.reserve(element.multi_core.core_positions.size());
-            for (const Point &core : element.multi_core.core_positions)
-                cores.emplace_back(core.x(), core.y());
-            std::sort(cores.begin(), cores.end());
-            item.add_boolean(element.multi_core.is_multi_core);
-            item.add_unsigned(cores.size());
-            for (const auto &[x, y] : cores) {
-                item.add_integer(x);
-                item.add_integer(y);
-            }
-            elements.emplace_back(item.digest());
-        }
-        std::sort(elements.begin(), elements.end());
-        hasher.add_unsigned(layer_id);
-        hasher.add_unsigned(elements.size());
-        for (const std::string &element : elements)
-            hasher.add_string(element);
     }
     return hasher.digest();
 }
@@ -868,21 +640,8 @@ void fingerprint(std::string_view group_path,
                        [&layers] { return calculate_fingerprint(layers); });
 }
 
-void fingerprint(std::string_view group_path,
-                 const PrintObject &object,
-                 const std::vector<std::vector<SupportNode *>> &nodes) noexcept
-{
-    record_fingerprint(group_path, object,
-                       [&nodes] { return calculate_fingerprint(nodes); });
-}
 
-void fingerprint(std::string_view group_path,
-                 const PrintObject &object,
-                 const std::vector<TreeSupport3D::SupportElements> &elements) noexcept
-{
-    record_fingerprint(group_path, object,
-                       [&elements] { return calculate_fingerprint(elements); });
-}
+
 
 } // namespace Slic3r::Diagnostics
 

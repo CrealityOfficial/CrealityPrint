@@ -1,55 +1,36 @@
-# FillTensor static libraries
+# FillTensor and K-M recipe static libraries
 
-Source: [CR_Close_library build #6](http://172.20.180.14:8081/job/CR_Close_library/6/artifact/artifacts/).
-Jenkins result: `SUCCESS`; source revision: `a2b46ff4278bca9f6eb1c0862ac48cf5d1775a2a`; configuration: `Release`.
+[CR_Close_library build #18](http://172.20.180.14:8081/job/CR_Close_library/18/artifact/artifacts/)
+built revision `3a768c39b8305f073668c816843b7f3e7be6b690` on `master`.
+All five platforms use the matching FillTensor and K-M archives and public headers.
+The K-M library includes measured-recipe prediction, official pure-color fitting,
+and Hyper PLA skin recommendations with CIEDE2000 color evaluation.
 
-The four exported headers have identical contents after normalizing line endings.
-The public API is unchanged from the feature branch; the header additionally supports
-`CR_FILLTENSOR_STATIC_DEFINE`. All consumers must use that definition when linking these
-archives. `libslic3r` publishes the definition and link dependency through CMake.
-No FillTensor DLL is required.
+The slicer's
+`resources/filament_mixing/base_color_spectra.json` keeps the four Hyper PLA
+Translucent CMYW bases in `entries` so double-wall mixing can read their
+measured Lab values and transmission distances. Their catalog metadata comes
+from the matching Jenkins records in `additional_materials`.
 
-| Jenkins platform | Repository library path under `cr_FillTensor/lib/` | SHA-256 |
-| --- | --- | --- |
-| windows-x64 | `win64/cr_FillTensor_library.lib` | `823249dfde71dc1e2e4759f8472c1ef6d9e3d6a5058b068ea94424a2e18095ec` |
-| linux-x86_64 | `linux/x86_64/libcr_FillTensor_library.a` | `9b2afd15dedde11baa29f91d3b9a1a36e2496e928fcb7cbc3ca9f17a4cf99b1b` |
-| macos-arm64 | `mac/arm64/libcr_FillTensor_library.a` | `a109f89772754488397729fb3a5bf9cfdddcad36cbb320bda4bd21d9e5ce74af` |
-| macos-x86_64 | `mac/x86_64/libcr_FillTensor_library.a` | `3db9477a73b323100bc488338cb34b9b4fbb5020afbd1b6f51dc26b215c0ebfd` |
+Both macOS architectures target macOS 11.3. The K-M recipe library reads
+base colors without importing the libc++ basic_filebuf constructor.
 
-The `linux/x86_64` archive was recompiled from the same source revision with
-`-fPIC` (CMake `CMAKE_POSITION_INDEPENDENT_CODE=ON`). The artifact published by
-build #6 was compiled without position-independent code, so ld rejected it when
-linking `liborcaservice.so`: `relocation R_X86_64_PC32 against symbol
-'_ZSt7nothrow@@GLIBCXX_3.4' can not be used when making a shared object;
-recompile with -fPIC`. The Jenkinsfile should pass
-`-DCMAKE_POSITION_INDEPENDENT_CODE=ON` for the Linux and macOS targets so future
-artifacts stay usable from shared libraries.
+The Linux libraries use position-independent code for `liborcaservice.so`.
+Both Linux x86_64 archives were rebuilt from the same revision as build #18
+on Ubuntu 20.04 with Clang 10 in Release mode. Link the tests with
+`-DCMAKE_EXE_LINKER_FLAGS=-pthread`. All ten tests passed. Whole-archive
+shared-library probes with `-Wl,-z,defs` required at most GLIBC_2.29 and
+GLIBCXX_3.4.26 across the two libraries.
 
-Build `dep_CR_FILLTENSOR` to install the header and archive into the dependency prefix,
-then regenerate the application build. An old Windows import library with the same name
-must be replaced by this static archive. The copy rule tracks both source files through
-`DEPENDS` so updates are installed on subsequent builds.
+| Platform | Directory under each library's `lib/` | FillTensor SHA-256 | K-M recipe SHA-256 |
+| --- | --- | --- | --- |
+| windows-x64 | `win64` | `186d5f4c02ce505cd8f951fb7b54f01341e53fcadae38a0f81eda7a7411baa5e` | `b96705b5ff12addf743bb5eceb082b7c1c6b69e338c5c8437d6b26cdf5e272e5` |
+| linux-x86_64 | `linux/x86_64` | `49ccfda7865f0ba5ffe8f97bcbeeaf2528fed2d0c07dfd92b324abdb1167f55f` | `71388375147532e1b0633eb83e5670aa1e3f3147f89a09c52a057aea80399cb1` |
+| linux-arm64 | `linux/arm64` | `2abcd90227d9f66ce9bf2f9351eab5a1db9462053ec3e03295ea18eb4ce7650f` | `8c5f422860c3a8bf53edd9d111abd5b2a37161f82f8fb19524fba603611d328b` |
+| macos-arm64 | `mac/arm64` | `015869e58df0cf7a448b322f62568a777fed8258583efeb509289e07a50ad7cd` | `ffbc1da1569f034759949dc7c88314c032f46e2dccee7b7cbf638ca6f5d1607d` |
+| macos-x86_64 | `mac/x86_64` | `0eecdd64751407807ae3b38d8ee867ba33515ec46f5a462f9d9287416820783e` | `30e0f5ff9b16096cb165d1351e54f784332b1aa9ba6843d0f92f014c3574c0ed` |
 
-The macOS selector uses `CMAKE_OSX_ARCHITECTURES` when set, to support separate target builds
-from a different host architecture. Build arm64 and x86_64 dependencies separately; this
-build #6 artifact set does not contain a universal archive or Windows ARM64 libraries.
-
-Linux ARM64 was added from [CR_Close_library build #9](http://172.20.180.14:8081/job/CR_Close_library/9/artifact/artifacts/linux-arm64/cr_close_library/)
-(`SUCCESS`, source revision `5218a346d1aad579a087da5a15e4a93f330750e6`).
-Both exported headers match the repository headers after normalizing line endings.
-The Linux selectors accept `arm64` and `aarch64` and install the following archives:
-
-| Repository library path | SHA-256 |
-| --- | --- |
-| `deps/CR_CLOSED/CR_FILLTENSOR/cr_FillTensor/lib/linux/arm64/libcr_FillTensor_library.a` | `fdaf3624d43eb19c0ecfb93cfcb7efbef1f46edf1fcc05220f0b3c2e9969689d` |
-| `deps/CR_KM_RECIPE/cr_km_recipe/lib/linux/arm64/libcr_km_recipe.a` | `b666fb71edab2e2915207429f5eb9738eec4ec808799c6d2f77a3c720b48b51a` |
-
-The ARM64 archives were checked for AArch64 ELF objects. CMake selection and copy
-rules were checked for both Linux architecture names, including installed SHA-256
-identity. Native Linux ARM64 application linking and execution remain unverified.
-
-Validation performed on Windows: archive machine formats, all four platform selection/copy
-rules, SHA-256 identity after installation, and native Windows static linking and execution.
-The execution check covered all three cell types, 125 query points each, single/batch query
-agreement, and 16 concurrent queries per cell type. These checks do not replace native
-macOS/Linux application builds or full slicing regression tests.
+Build `dep_CR_FILLTENSOR` and `dep_CR_KM_RECIPE` to install the headers and archives
+into the dependency prefix. Windows static consumers use `CR_FILLTENSOR_STATIC_DEFINE`
+and `CR_CLOSE_STATIC_DEFINE`, respectively. On macOS, build the dependencies separately
+for each target in `CMAKE_OSX_ARCHITECTURES`.

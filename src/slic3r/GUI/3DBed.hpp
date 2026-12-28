@@ -109,6 +109,7 @@ private:
     // temporary texture shown until the main texture has still no levels compressed
     //GLTexture m_temp_texture;
     GLModel m_model;
+    double m_model_right_edge_top{ 0.0 };
     Vec3d m_model_offset{ Vec3d::Zero() };
     Vec3d m_bed_model_scale{ Vec3d::Ones() };
     Axes m_axes;
@@ -155,8 +156,12 @@ public:
 
     // Bounding box around the print bed, axes and model, for rendering.
     const BoundingBoxf3& extended_bounding_box() const { return m_extended_bounding_box; }
+    Transform3d plate_action_transform(bool backplate = false) const;
+    Transform3d plate_name_edit_transform() const;
 
     void render(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, float scale_factor, bool show_axes);
+
+    void render_shadow(const GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix);
 
     void on_change_color_mode(bool is_dark);
 
@@ -174,7 +179,9 @@ private:
     void render_axes();
     void render_system(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom);
     //void render_texture(bool bottom, GLCanvas3D& canvas);
-    void render_model(const Transform3d& view_matrix, const Transform3d& projection_matrix);
+    void render_model(const GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix);
+    bool ensure_model_loaded();
+    bool uses_frame_for_plate_actions() const;
     void render_custom(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom);
     void render_default(bool bottom, const Transform3d& view_matrix, const Transform3d& projection_matrix);
     

@@ -4,6 +4,7 @@
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/LoginDialog.hpp"
 #include "slic3r/GUI/SystemId/SystemId.hpp"
+#include "slic3r/GUI/CommunicateWithCXCloud.hpp"
 
 using namespace Slic3r::GUI;
 
@@ -53,6 +54,48 @@ namespace DM{
             });
 
         //
+
+        // Preset downloads, compatibility and translated labels remain native-owned.
+        // Use Community's formatter for the new WebView, including cached reads
+        // while automatic synchronization is disabled.
+        this->Handler({"get_user_preset_params"}, [](wxWebView* browse, const std::string&, nlohmann::json& request, const std::string& cmd) {
+            const auto user = wxGetApp().get_user();
+            nlohmann::json response = {{"command", cmd}, {"data", "W10="}};
+            if (user.bLogin) {
+                CommunicateWithFrontPage formatter;
+                std::string payload;
+                formatter.getUserPresetParams(CXCloudDataCenter::getInstance().getUserCloudPresets(), payload);
+                response = nlohmann::json::parse(payload);
+            }
+            response["sequence_id"] = request.value("sequence_id", nlohmann::json(""));
+            response["userId"] = user.userId;
+            AppUtils::PostMsg(browse, response);
+            return true;
+        });
+
+        this->Handler({"get_user_preset_status", "set_user_preset_status"}, [](wxWebView* browse, const std::string&, nlohmann::json& request, const std::string& cmd) {
+            const auto user = wxGetApp().get_user();
+            if (cmd == "set_user_preset_status" && user.bLogin) {
+                if (!request.contains("data") || !request["data"].is_object() ||
+                    !request["data"].contains("status") || !request["data"]["status"].is_boolean())
+                    return false;
+                const bool enabled = request["data"]["status"].get<bool>();
+                wxGetApp().app_config->set_bool("sync_user_preset", enabled);
+                if (enabled)
+                    wxGetApp().start_sync_user_preset();
+                else
+                    wxGetApp().stop_sync_user_preset();
+            }
+            nlohmann::json response = {
+                {"command", cmd},
+                {"sequence_id", request.value("sequence_id", nlohmann::json(""))},
+                {"userId", user.userId},
+                {"data", {{"status", user.bLogin && wxGetApp().app_config->get("sync_user_preset") == "true"}}}
+            };
+            AppUtils::PostMsg(browse, response);
+            return true;
+        });
+
         this->Handler({ "common_openurl" }, [](wxWebView* browse, const std::string& data, nlohmann::json& json_data, const std::string cmd) {
             wxLaunchDefaultBrowser(json_data["url"]);
 

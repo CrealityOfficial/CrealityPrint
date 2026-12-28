@@ -124,7 +124,7 @@ public:
     void do_render_scale_input_window(ImGuiWrapper* imgui_wrapper, std::string window_name, float x, float y, float bottom_limit, bool force_update = false);
     float get_last_input_window_height() const { return m_last_input_window_height; }
     float max_unit_size(int number, Vec3d &vec1, Vec3d &vec2,std::string str);
-    bool reset_button(ImGuiWrapper *imgui_wrapper, float caption_max, float unit_size, float space_size, float end_text_size);
+    bool reset_button();
     void reset_move_analytics_state();
     void on_move_operation_performed();
     void reset_rotate_analytics_state();

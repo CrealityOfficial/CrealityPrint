@@ -8,6 +8,7 @@
 #import <Cocoa/Cocoa.h>
 #import <Foundation/Foundation.h>
 #import <AppKit/NSScreen.h>
+#import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
 
 #include <objc/runtime.h>
@@ -30,18 +31,116 @@ bool mac_dark_mode()
 
 }
 
+void set_native_dialog_appearance(void* view, bool is_dark)
+{
+    if (@available(macOS 10.14, *)) {
+        NSWindow* window = [(NSView*)view window];
+        window.appearance = [NSAppearance appearanceNamed:is_dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    }
+}
+
 double mac_max_scaling_factor()
 {
-    double scaling = 1.;
-    if ([NSScreen screens] == nil) {
-        scaling = [[NSScreen mainScreen] backingScaleFactor];
-    } else {
-	    for (int i = 0; i < [[NSScreen screens] count]; ++ i)
-	    	scaling = std::max<double>(scaling, [[[NSScreen screens] objectAtIndex:0] backingScaleFactor]);
-	}
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if ([screens count] == 0)
+        return std::max<double>(1.0, [[NSScreen mainScreen] backingScaleFactor]);
+
+    double scaling = 1.0;
+    for (NSScreen *screen in screens)
+        scaling = std::max<double>(scaling, [screen backingScaleFactor]);
     return scaling;
 }
+
+void set_rounded_view_mask(void * native_view, double inset, double radius)
+{
+    NSView *view = static_cast<NSView *>(native_view);
+    const CGRect bounds = view.bounds;
+    if (CGRectGetWidth(bounds) <= 2 * inset || CGRectGetHeight(bounds) <= 2 * inset)
+        return;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [view setWantsLayer:YES];
+    CALayer *layer = view.layer;
+    CAShapeLayer *mask = static_cast<CAShapeLayer *>(layer.mask);
+    if (mask == nil) {
+        mask = [CAShapeLayer layer];
+        layer.mask = mask;
+    }
+    mask.frame = layer.bounds;
+    mask.contentsScale = layer.contentsScale;
+    const CGRect card = CGRectInset(CGRectMake(0, 0, CGRectGetWidth(bounds), CGRectGetHeight(bounds)), inset, inset);
+    CGPathRef path = CGPathCreateWithRoundedRect(card, radius, radius, nullptr);
+    mask.path = path;
+    CGPathRelease(path);
+    [CATransaction commit];
+}
+
+void set_rounded_dialog_window(void * native_view, double radius)
+{
+    NSView *view = static_cast<NSView *>(native_view);
+    NSWindow *window = view.window;
+    // Titled dialogs already get a rounded frame from AppKit. Clip custom
+    // frames and their child controls so the corners are transparent to the compositor.
+    if (!(window.styleMask & NSWindowStyleMaskTitled)) {
+        window.opaque = NO;
+        window.backgroundColor = NSColor.clearColor;
+        [view setWantsLayer:YES];
+        view.layer.cornerRadius = radius;
+        view.layer.masksToBounds = YES;
+    }
+    window.hasShadow = YES;
+    [window invalidateShadow];
+}
     
+void set_panel_key_only_if_needed(void * native_view)
+{
+    NSWindow *window = [(NSView *)native_view window];
+    if ([window isKindOfClass:[NSPanel class]])
+        [(NSPanel *)window setBecomesKeyOnlyIfNeeded:YES];
+}
+
+bool text_input_has_marked_text(void * native_view)
+{
+    NSResponder *editor = [(NSView *)native_view window].firstResponder;
+    return [editor conformsToProtocol:@protocol(NSTextInputClient)] &&
+           [(id<NSTextInputClient>)editor hasMarkedText];
+}
+
+static NSScrollView *text_scroll_view(void * native_view)
+{
+    NSScrollView *scroll_view = static_cast<NSScrollView *>(native_view);
+    return [scroll_view isKindOfClass:[NSScrollView class]] ? scroll_view : nil;
+}
+
+void use_overlay_text_scrollers(void * native_view)
+{
+    // Keep the themed editor background visible across the full width.
+    NSScrollView *scroll_view = text_scroll_view(native_view);
+    scroll_view.scrollerStyle = NSScrollerStyleOverlay;
+    scroll_view.autohidesScrollers = YES;
+}
+
+int text_view_content_height(void * native_view)
+{
+    NSView *document = text_scroll_view(native_view).documentView;
+    if (![document isKindOfClass:[NSTextView class]])
+        return 0;
+    NSTextView *editor = (NSTextView *)document;
+    NSLayoutManager *layout = editor.layoutManager;
+    [layout ensureLayoutForTextContainer:editor.textContainer];
+    // The extra fragment holds the caret in an empty editor or after a final newline.
+    const NSRect used = [layout usedRectForTextContainer:editor.textContainer];
+    return (int)ceil(std::max(NSMaxY(used), NSMaxY(layout.extraLineFragmentRect)) +
+                     2 * editor.textContainerInset.height);
+}
+
+bool text_view_has_vertical_overflow(void * native_view)
+{
+    NSScrollView *scroll_view = text_scroll_view(native_view);
+    return scroll_view && NSHeight(scroll_view.documentView.frame) > scroll_view.contentSize.height;
+}
+
 void set_miniaturizable(void * window)
 {
     CGFloat rFloat = 34/255.0;

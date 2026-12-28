@@ -39,6 +39,7 @@
 #include <cerrno>
 
 #include "libslic3r/Model.hpp"
+#include "libslic3r/PaintReproject.hpp"
 #include "libslic3r/ModelVolume.hpp"
 #include "libslic3r/ModelObject.hpp"
 #include "libslic3r/ModelInstance.hpp"
@@ -1006,6 +1007,13 @@ public:
 // fix_result containes a message if fixing failed
 bool fix_model_by_win10_sdk_gui(ModelObject &model_object, int volume_idx, GUI::ProgressDialog& progress_dialog, const wxString& msg_header, std::string& fix_result)
 {
+    return fix_model_by_win10_sdk_gui(model_object, volume_idx, progress_dialog, msg_header, fix_result,
+                                      PaintReprojectRefinement::LegacyAdaptive);
+}
+
+bool fix_model_by_win10_sdk_gui(ModelObject &model_object, int volume_idx, GUI::ProgressDialog& progress_dialog,
+                                const wxString& msg_header, std::string& fix_result, PaintReprojectRefinement refinement)
+{
     const uint64_t trace_id = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
     
     std::mutex mtx;
@@ -1041,7 +1049,7 @@ bool fix_model_by_win10_sdk_gui(ModelObject &model_object, int volume_idx, GUI::
 		progress.updated = true;
 	    condition.notify_all();
 	};
-auto worker_thread = boost::thread([&model_object, &volumes, &ivolume, &phase, on_progress, &success, &canceled, &finished, &trace_id]() {
+auto worker_thread = boost::thread([&model_object, &volumes, &ivolume, &phase, on_progress, &success, &canceled, &finished, &trace_id, refinement]() {
 		try {
 			std::vector<TriangleMesh> meshes_repaired;
 			meshes_repaired.reserve(volumes.size());
@@ -1100,7 +1108,7 @@ auto worker_thread = boost::thread([&model_object, &volumes, &ivolume, &phase, o
 						[&on_progress](int percent, const char *message) {
 							on_progress(message, unsigned(percent));
 						},
-						[&canceled]() { return canceled.load(); }))
+						[&canceled]() { return canceled.load(); }, refinement))
 					throw RepairCanceledException();
 				volumes[i]->calculate_convex_hull();
 				volumes[i]->invalidate_convex_hull_2d();

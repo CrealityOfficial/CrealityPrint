@@ -1,4 +1,6 @@
 #include "GCodeWriter.hpp"
+#include "Polygon.hpp"
+#include "BoundingBox.hpp"
 #include "RetractConfigTrace.hpp"
 #include "CustomGCode.hpp"
 #include "I18N.hpp"
@@ -6,6 +8,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <limits>
 #include <assert.h>
 #include <GCode/GCodeProcessor.hpp>
 
@@ -45,6 +48,8 @@ void GCodeWriter::apply_print_config(const PrintConfig &print_config)
     this->config.apply(print_config, true);
     trace.config("AFTER", config);
     m_single_extruder_multi_material = print_config.single_extruder_multi_material.value;
+    if (has_nozzle_type_parameters(config))
+        m_nozzle_machine_limits.apply(print_config, true);
     bool use_mach_limits = print_config.gcode_flavor.value == gcfMarlinLegacy || print_config.gcode_flavor.value == gcfMarlinFirmware ||
                            print_config.gcode_flavor.value == gcfKlipper || print_config.gcode_flavor.value == gcfRepRapFirmware;
     m_max_acceleration = std::lrint(use_mach_limits ? print_config.machine_max_acceleration_extruding.values.front() : 0);
@@ -56,6 +61,7 @@ void GCodeWriter::apply_print_config(const PrintConfig &print_config)
         use_mach_limits ? std::min(print_config.machine_max_jerk_x.values.front(), print_config.machine_max_jerk_y.values.front()) : 0);
     m_max_jerk_z = print_config.machine_max_jerk_z.values.front();
     m_max_jerk_e = print_config.machine_max_jerk_e.values.front();
+    update_nozzle_machine_limits();
 
   
     const ConfigOptionFloat* z_offset = print_config.option<ConfigOptionFloat>("z_offset");
@@ -64,11 +70,41 @@ void GCodeWriter::apply_print_config(const PrintConfig &print_config)
     }
 }
 
+void GCodeWriter::invalidate_motion_cache()
+{
+    m_last_acceleration = std::numeric_limits<unsigned int>::max();
+    m_last_travel_acceleration = std::numeric_limits<unsigned int>::max();
+    m_last_jerk = -1.;
+    m_last_dec = std::numeric_limits<unsigned int>::max();
+}
+
+void GCodeWriter::update_nozzle_machine_limits()
+{
+    if (!has_nozzle_type_parameters(config))
+        return;
+    const size_t nozzle = get_physical_nozzle_index(config, m_extruder ? m_extruder->id() : 0);
+    const size_t index = nozzle_machine_limit_index(config, nozzle);
+    const auto &limits = m_nozzle_machine_limits;
+    const bool use_limits = FLAVOR_IS(gcfMarlinLegacy) || FLAVOR_IS(gcfMarlinFirmware) ||
+                            FLAVOR_IS(gcfKlipper) || FLAVOR_IS(gcfRepRapFirmware);
+    m_max_acceleration = std::lrint(use_limits ? limits.machine_max_acceleration_extruding.values.at(index) : 0);
+    m_max_travel_acceleration = static_cast<unsigned int>(std::round(
+        use_limits && supports_separate_travel_acceleration(config.gcode_flavor.value)
+            ? limits.machine_max_acceleration_travel.values.at(index) : 0));
+    m_max_jerk = std::lrint(use_limits ? std::min(limits.machine_max_jerk_x.values.at(index),
+                                               limits.machine_max_jerk_y.values.at(index)) : 0);
+    m_max_jerk_z = limits.machine_max_jerk_z.values.at(index);
+    m_max_jerk_e = limits.machine_max_jerk_e.values.at(index);
+    invalidate_motion_cache();
+}
+
 void GCodeWriter::set_extruders(std::vector<unsigned int> extruder_ids)
 {
     RetractConfigTrace trace("Writer.set_extruders", this);
     trace.note("STATE", " config=", &config, " old_active=", m_extruder, " old_count=", m_extruders.size(), " new_count=", extruder_ids.size());
     std::sort(extruder_ids.begin(), extruder_ids.end());
+    if (has_nozzle_type_parameters(config))
+        m_extruder = nullptr; // A rebuilt tool list must select and refresh its physical limits again.
     m_extruders.clear();
     m_extruders.reserve(extruder_ids.size());
     for (unsigned int extruder_id : extruder_ids) {
@@ -382,12 +418,18 @@ std::string GCodeWriter::set_acceleration_internal(Acceleration type, unsigned i
     bool separate_travel = (type == Acceleration::Travel && supports_separate_travel_acceleration(this->config.gcode_flavor));
 
     auto& last_value = separate_travel ? m_last_travel_acceleration : m_last_acceleration ;
-    if ((acceleration == 0 || acceleration == last_value) && m_last_dec == this->config.accel_to_decel_factor && !m_is_first_layer)
-        return std::string();
-
-    if (acceleration == m_last_acceleration)
-        return std::string();
-    m_last_acceleration = acceleration;
+    if (has_nozzle_type_parameters(config)) {
+        // M204 P and T are independent. Updating travel must not make a later
+        // print acceleration look already applied after an envelope refresh.
+        if (acceleration == 0 || (acceleration == last_value && m_last_dec == this->config.accel_to_decel_factor))
+            return std::string();
+    } else {
+        if ((acceleration == 0 || acceleration == last_value) && m_last_dec == this->config.accel_to_decel_factor && !m_is_first_layer)
+            return std::string();
+        if (acceleration == m_last_acceleration)
+            return std::string();
+        m_last_acceleration = acceleration;
+    }
 
     last_value = acceleration;
     m_last_dec = this->config.accel_to_decel_factor;
@@ -582,6 +624,7 @@ std::string GCodeWriter::toolchange(unsigned int extruder_id, bool change_tool)
 	auto it_extruder = Slic3r::lower_bound_by_predicate(m_extruders.begin(), m_extruders.end(), [extruder_id](const Extruder &e) { return e.id() < extruder_id; });
     assert(it_extruder != m_extruders.end() && it_extruder->id() == extruder_id);
     m_extruder = &*it_extruder;
+    update_nozzle_machine_limits();
 
     trace_retraction_state();
 
@@ -611,6 +654,7 @@ void GCodeWriter::init_extruder(unsigned int extruder_id)
     auto it_extruder = Slic3r::lower_bound_by_predicate(m_extruders.begin(), m_extruders.end(), [extruder_id](const Extruder &e) { return e.id() < extruder_id; });
     assert(it_extruder != m_extruders.end() && it_extruder->id() == extruder_id);
     m_extruder = &*it_extruder;
+    update_nozzle_machine_limits();
     trace_retraction_state();
 }
 
@@ -628,6 +672,47 @@ std::string GCodeWriter::set_speed(double F, const std::string &comment, const s
     return w.string();
 }
 
+double GCodeWriter::layer_travel_speed(double limit_speed) const
+{
+    const size_t nozzle = get_physical_nozzle_index(config, m_extruder ? m_extruder->id() : 0);
+    const double travel = config.travel_speed.get_at(nozzle);
+    const double speed = m_is_first_layer ? config.initial_layer_travel_speed.get_abs_value(travel) : travel;
+    return limit_speed > 0. ? std::min(speed, limit_speed) : speed;
+}
+
+double GCodeWriter::z_travel_speed(double limit_speed) const
+{
+    const size_t nozzle = get_physical_nozzle_index(config, m_extruder ? m_extruder->id() : 0);
+    const double speed = config.travel_speed_z.get_at(nozzle);
+    if (speed == 0.)
+        return layer_travel_speed(limit_speed);
+    return limit_speed > 0. ? std::min(speed, limit_speed) : speed;
+}
+
+static Vec2d spiral_lift_offset(const Vec2d& delta_xy, double radius)
+{
+    const Vec2d radial = radius * delta_xy.normalized();
+    return {-radial.y(), radial.x()};
+}
+
+// A short ramp reaches full height only at the destination, with no intermediate point.
+static std::optional<Vec3d> slope_lift_top(const Vec3d& source, const Vec2d& delta_xy, double rise, double slope)
+{
+    if (!(atan2(rise, delta_xy.norm()) < slope))
+        return std::nullopt;
+    const Vec2d run = delta_xy.normalized() * rise / tan(slope);
+    return Vec3d(run.x(), run.y(), rise) + source;
+}
+
+static std::string format_slope_lift(const Vec3d& top, double speed, const std::string& comment)
+{
+    GCodeG1Formatter w;
+    w.emit_xyz(top);
+    w.emit_f(speed * 60.);
+    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
+    return w.string();
+}
+
 std::string GCodeWriter::travel_to_xy(const Vec2d &point, const std::string &comment,const double limitSpeed)
 {
     m_pos(0) = point(0);
@@ -639,36 +724,32 @@ std::string GCodeWriter::travel_to_xy(const Vec2d &point, const std::string &com
     
     GCodeG1Formatter w;
     w.emit_xy(point_on_plate);
-    const size_t nozzle_idx = get_physical_nozzle_index(this->config, m_extruder ? m_extruder->id() : 0);
-    const double configured_travel_speed = this->config.travel_speed.get_at(nozzle_idx);
-    double speed = m_is_first_layer ? this->config.initial_layer_travel_speed.get_abs_value(configured_travel_speed)
-                                    : configured_travel_speed;
-    if (limitSpeed > 0.0f)
-    {
-        speed = std::min(speed, limitSpeed);
-    }
-    w.emit_f(speed * 60.0);
+    w.emit_f(layer_travel_speed(limitSpeed) * 60.);
     //BBS
     w.emit_comment(GCodeWriter::full_gcode_comment, comment);
     return set_travel_acceleration() + w.string();
 }
 
-std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &comment,const double limitSpeed)
+std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &comment,const double limitSpeed, size_t *lift_end)
 {
-    return this->_travel_to_xyz(point, comment, limitSpeed, true);
+    return this->_travel_to_xyz(point, comment, limitSpeed, true, lift_end);
 }
 
-std::string GCodeWriter::travel_to_xyz_exact(const Vec3d &point, const std::string &comment,const double limitSpeed)
+std::string GCodeWriter::travel_to_xyz_exact(const Vec3d &point, const std::string &comment,const double limitSpeed, size_t *lift_end)
 {
-    return this->_travel_to_xyz(point, comment, limitSpeed, false);
+    return this->_travel_to_xyz(point, comment, limitSpeed, false, lift_end);
 }
 
 std::string GCodeWriter::_travel_to_xyz(
     const Vec3d &point,
     const std::string &comment,
     double limitSpeed,
-    bool apply_legacy_zero_z_guard)
+    bool apply_legacy_zero_z_guard,
+    size_t *lift_end)
 {
+    if (lift_end)
+        *lift_end = 0;
+
     // FIXME: This function was not being used when travel_speed_z was separated (bd6badf).
     // Calculation of feedrate was not updated accordingly. If you want to use
     // this function, fix it first.
@@ -716,26 +797,12 @@ std::string GCodeWriter::_travel_to_xyz(
             //BBS: SpiralLift
             if (m_to_lift_type == LiftType::SpiralLift && this->is_current_position_clear()) {
                 //BBS: todo: check the arc move all in bed area, if not, then use lazy lift
-                double radius = delta(2) / (2 * PI * atan(this->extruder()->travel_slope()));
-                Vec2d ij_offset = radius * delta_no_z.normalized();
-                ij_offset = { -ij_offset(1), ij_offset(0) };
+                const Vec2d ij_offset = spiral_lift_offset(delta_no_z, spiral_lift_radius(delta(2)));
                 slop_move = this->_spiral_travel_to_z(target(2), ij_offset, "spiral lift Z", limitSpeed);
             }
-            //BBS: LazyLift
-            else if (m_to_lift_type == LiftType::LazyLift &&
-                this->is_current_position_clear() && 
-                atan2(delta(2), delta_no_z.norm()) < this->extruder()->travel_slope()) {
-                //BBS: check whether we can make a travel like
-                //   _____
-                //  /       to make the z list early to avoid to hit some warping place when travel is long.
-                Vec2d temp = delta_no_z.normalized() * delta(2) / tan(this->extruder()->travel_slope());
-                Vec3d slope_top_point = Vec3d(temp(0), temp(1), delta(2)) + source;
-                GCodeG1Formatter w0;
-                w0.emit_xyz(slope_top_point);
-                w0.emit_f(travel_speed * 60.0);
-                //BBS
-                w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
-                slop_move = w0.string();
+            else if (m_to_lift_type == LiftType::LazyLift && this->is_current_position_clear()) {
+                if (const auto top = slope_lift_top(source, delta_no_z, delta.z(), m_extruder->travel_slope()))
+                    slop_move = format_slope_lift(*top, travel_speed, comment);
             }
             else if (m_to_lift_type == LiftType::NormalLift) {
                 slop_move = _travel_to_z(target.z(), "normal lift Z", limitSpeed);
@@ -766,7 +833,12 @@ std::string GCodeWriter::_travel_to_xyz(
         }
         m_pos = dest_point;
         this->set_current_position_clear(true);
-        return set_travel_acceleration() + slop_move + xy_z_move;
+        std::string travel = set_travel_acceleration() + slop_move + xy_z_move;
+        if (lift_end && delta.z() > 0.) {
+            // A short ramp can reach lift height only at the end of the combined XYZ move.
+            *lift_end = slop_move.empty() ? travel.size() : travel.size() - xy_z_move.size();
+        }
+        return travel;
     }
     else if (!this->will_move_z(point(2))) {
         double nominal_z = m_pos(2) - m_lifted;
@@ -833,10 +905,10 @@ std::string GCodeWriter::travel_to_z(double z, const std::string &comment,const 
     return set_travel_acceleration() + this->_travel_to_z(z, comment, limitSpeed);
 }
 
-std::string GCodeWriter::travel_to_z_exact(double z, const std::string &comment, const double limitSpeed)
+std::string GCodeWriter::travel_to_z_exact(double z, const std::string &comment, const double limitSpeed, bool force)
 {
     // ZAA calls this after unretract; compare the coordinates at emitted precision.
-    const bool emit_z = GCodeFormatter::quantize_xyzf(m_pos(2)) != GCodeFormatter::quantize_xyzf(z);
+    const bool emit_z = force || GCodeFormatter::quantize_xyzf(m_pos(2)) != GCodeFormatter::quantize_xyzf(z);
     m_pos(2) = z;
     if (!emit_z)
         return "";
@@ -845,58 +917,40 @@ std::string GCodeWriter::travel_to_z_exact(double z, const std::string &comment,
     return set_travel_acceleration() + this->_travel_to_z(z, comment, limitSpeed, true);
 }
 
-std::string GCodeWriter::_travel_to_z(double z, const std::string &comment,const double limitSpeed, bool force_emit_z)
+static std::string format_vertical_lift(double z, bool emit_z, double speed, const std::string& comment)
 {
-    // Only emit Z if it actually changes. Prevents writing Z0 when current Z is already correct.
-    const bool emit_z = force_emit_z || (std::abs(m_pos(2) - z) >= EPSILON);
-    m_pos(2) = z;
-
-    const size_t nozzle_idx = get_physical_nozzle_index(this->config, m_extruder ? m_extruder->id() : 0);
-    const double configured_travel_speed = this->config.travel_speed.get_at(nozzle_idx);
-    double speed = this->config.travel_speed_z.get_at(nozzle_idx);
-    if (speed == 0.) {
-        speed = m_is_first_layer ? this->config.initial_layer_travel_speed.get_abs_value(configured_travel_speed)
-                                 : configured_travel_speed;
-    }
-    if (limitSpeed > 0.0f)
-    {
-        speed = std::min(speed, limitSpeed);
-    }
     GCodeG1Formatter w;
     if (emit_z)
         w.emit_z(z);
-    w.emit_f(speed * 60.0);
-    //BBS
+    w.emit_f(speed * 60.);
     w.emit_comment(GCodeWriter::full_gcode_comment, comment);
-    return set_travel_acceleration() + w.string();
+    return w.string();
+}
+
+static std::string format_spiral_lift(double z, bool emit_z, const Vec2d& ij_offset, double speed, const std::string& comment)
+{
+    GCodeG2G3Formatter w(true);
+    if (emit_z)
+        w.emit_z(z);
+    w.emit_ij(ij_offset);
+    w.emit_string(" P1 ");
+    w.emit_f(speed * 60.);
+    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
+    return "G17\n" + w.string();
+}
+
+std::string GCodeWriter::_travel_to_z(double z, const std::string &comment,const double limitSpeed, bool force_emit_z)
+{
+    const bool emit_z = force_emit_z || (std::abs(m_pos(2) - z) >= EPSILON);
+    m_pos(2) = z;
+    return set_travel_acceleration() + format_vertical_lift(z, emit_z, z_travel_speed(limitSpeed), comment);
 }
 
 std::string GCodeWriter::_spiral_travel_to_z(double z, const Vec2d &ij_offset, const std::string &comment, const double limitSpeed)
 {
     const bool emit_z = (std::abs(m_pos(2) - z) >= EPSILON);
     m_pos(2) = z;
-
-    const size_t nozzle_idx = get_physical_nozzle_index(this->config, m_extruder ? m_extruder->id() : 0);
-    const double configured_travel_speed = this->config.travel_speed.get_at(nozzle_idx);
-    double speed = this->config.travel_speed_z.get_at(nozzle_idx);
-    if (speed == 0.) {
-        speed = m_is_first_layer ? this->config.initial_layer_travel_speed.get_abs_value(configured_travel_speed)
-                                 : configured_travel_speed;
-    }
-    
-    std::string output = "G17\n";
-    GCodeG2G3Formatter w(true);
-    if (limitSpeed > 0.0f)
-    {
-        speed = std::min(speed, limitSpeed);
-    }
-    if (emit_z)
-        w.emit_z(z);
-    w.emit_ij(ij_offset);
-    w.emit_string(" P1 ");
-    w.emit_f(speed * 60.0);
-    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
-    return output + w.string();
+    return format_spiral_lift(z, emit_z, ij_offset, z_travel_speed(limitSpeed), comment);
 }
 
 bool GCodeWriter::will_move_z(double z) const
@@ -1075,11 +1129,16 @@ std::string GCodeWriter::retract_for_toolchange(bool before_wipe, double retract
     trace_retraction_state();
     double factor = before_wipe ? m_extruder->retract_before_wipe() : 1.;
     assert(factor >= 0. && factor <= 1. + EPSILON);
-    return this->_retract(
-        retract_length > EPSILON ? retract_length : factor * m_extruder->retract_length_toolchange(),
-        factor * m_extruder->retract_restart_extra_toolchange(),
-        "retract for toolchange"
-    );
+    double length = retract_length > EPSILON ? retract_length : factor * m_extruder->retract_length_toolchange();
+    const double extra = factor * m_extruder->retract_restart_extra_toolchange();
+    // A travel retract or wipe may already have reached the toolchange target.
+    // Only the final equal request replaces the pending extra without moving E.
+    if (!before_wipe && !config.use_firmware_retraction && length > EPSILON &&
+        std::abs(length - m_extruder->retracted()) <= EPSILON) {
+        length = m_extruder->retracted();
+        m_extruder->set_restart_extra(extra);
+    }
+    return this->_retract(length, extra, "retract for toolchange");
 }
 
 std::string GCodeWriter::_retract(double length, double restart_extra, const std::string &comment)
@@ -1139,22 +1198,86 @@ std::string GCodeWriter::unretract()
     return gcode;
 }
 
+double GCodeWriter::retraction_lift_height(double z) const
+{
+    const unsigned tool = m_extruder->id();
+    const double above = std::min<double>(m_z_offset, config.retract_lift_above.get_at(tool));
+    const double below = config.retract_lift_below.get_at(tool);
+    return z >= above && (below == 0. || z <= below) ? config.z_hop.get_at(tool) : 0.;
+}
+
+double GCodeWriter::spiral_lift_radius(double rise) const
+{
+    return rise / (2 * PI * atan(m_extruder->travel_slope()));
+}
+
+static bool spiral_fits_plate(const Vec3d& source, const Vec2d& offset, const Pointfs& printable_area)
+{
+    if (printable_area.size() < 3 || !offset.allFinite() ||
+        !std::all_of(printable_area.begin(), printable_area.end(), [](const Vec2d& p) { return p.allFinite(); }))
+        return false;
+
+    // Check the full circle the firmware will see, including I/J rounding and the closing bed edge.
+    const Vec2d ij(GCodeFormatter::quantize_xyzf(offset.x()), GCodeFormatter::quantize_xyzf(offset.y()));
+    const Vec2d center = source.head<2>() + ij;
+    if (ij.isZero() || !BoundingBoxf(printable_area).contains(center))
+        return false;
+    const Polygon bed = Polygon::new_scale(printable_area);
+    const Point center_scaled = Point::new_scale(center);
+    return bed.contains(center_scaled) && !bed.on_boundary(center_scaled, scale_(ij.norm() + GCodeFormatter::XYZ_EPSILON));
+}
+
+std::string GCodeWriter::preview_lift_to(const Vec3d& from_on_plate, const Vec3d& target_at_clearance_on_plate,
+                                         LiftType type, double limit_speed, const Pointfs& printable_area) const
+{
+    const double top_z = target_at_clearance_on_plate.z();
+    if (GCodeFormatter::quantize_xyzf(top_z) <= GCodeFormatter::quantize_xyzf(from_on_plate.z()))
+        return {};
+
+    const Vec3d delta = target_at_clearance_on_plate - from_on_plate;
+    const Vec2d delta_xy = delta.head<2>();
+    // At 90 degrees both the ramp and the spiral reduce to a vertical lift.
+    const double slope = m_extruder ? m_extruder->travel_slope() : PI / 2.;
+    if (slope < PI / 2. && delta.allFinite() && delta_xy.norm() >= GCodeFormatter::XYZ_EPSILON) {
+        if (type == LiftType::SpiralLift) {
+            const Vec2d ij = spiral_lift_offset(delta_xy, spiral_lift_radius(delta.z()));
+            if (spiral_fits_plate(from_on_plate, ij, printable_area))
+                return format_spiral_lift(top_z, true, ij, z_travel_speed(limit_speed), "spiral lift Z");
+        } else if (type == LiftType::LazyLift) {
+            const auto top = slope_lift_top(from_on_plate, delta_xy, delta.z(), slope);
+            return format_slope_lift(top.value_or(target_at_clearance_on_plate), layer_travel_speed(limit_speed), "slope lift Z");
+        }
+    }
+    return format_vertical_lift(top_z, true, z_travel_speed(limit_speed), "normal lift Z");
+}
+
+// Emit only the ascent. The next travel belongs to the toolchange.
+std::string GCodeWriter::travel_to_lift_top(const Vec3d& target, const Vec2d& spiral_offset,
+                                           const std::string& comment, double limit_speed)
+{
+    sync_lifted_to_nominal_z(m_pos.z());
+    if (spiral_offset.squaredNorm() > 0.) {
+        std::string gcode = set_travel_acceleration();
+        return gcode + _spiral_travel_to_z(target.z(), spiral_offset, comment, limit_speed);
+    }
+    if (target.x() == m_pos.x() && target.y() == m_pos.y())
+        return travel_to_z_exact(target.z(), comment, limit_speed);
+
+    // The caller has already limited this straight ramp to the configured slope and the printed span.
+    m_pos = target;
+    GCodeG1Formatter w;
+    w.emit_xyz(get_position_on_plate());
+    w.emit_f(layer_travel_speed(limit_speed) * 60.);
+    w.emit_comment(full_gcode_comment, comment);
+    return set_travel_acceleration() + w.string();
+}
+
 /*  If this method is called more than once before calling unlift(),
     it will not perform subsequent lifts, even if Z was raised manually
     (i.e. with travel_to_z()) and thus _lifted was reduced. */
 std::string GCodeWriter::lift(LiftType lift_type, bool spiral_vase,const double limitSpeed)
 {
-    // check whether the above/below conditions are met
-    double target_lift = 0;
-    {
-        double above = this->config.retract_lift_above.get_at(m_extruder->id());
-        float                    c_z_offset = 0;
-        
-        above        = std::min(m_z_offset, above);
-        double below = this->config.retract_lift_below.get_at(m_extruder->id());
-        if (m_pos(2) >= above && (below == 0 || m_pos(2) <= below))
-            target_lift = this->config.z_hop.get_at(m_extruder->id());
-    }
+    const double target_lift = retraction_lift_height(m_pos.z());
     // BBS
     if (m_lifted == 0 && m_to_lift == 0 && target_lift > 0) {
         if (spiral_vase) {

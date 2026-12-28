@@ -14,9 +14,7 @@
     #include <wx/rawbmp.h>
 #endif /* __WXGTK2__ */
 
-#define NANOSVG_IMPLEMENTATION
 #include "nanosvg/nanosvg.h"
-#define NANOSVGRAST_IMPLEMENTATION
 #include "nanosvg/nanosvgrast.h"
 
 namespace Slic3r { namespace GUI {
@@ -337,6 +335,8 @@ wxBitmap* BitmapCache::load_svg(const std::string &bitmap_name, unsigned target_
         replaces["\"#009688\""] = "\"#00675b\"";
         replaces["#DBDBDB"] = "#4A4A51"; // ORCA border color
         replaces["#F0F0F1"] = "#404040"; // ORCA disabled background color
+        if (bitmap_name == "settings_dropdown_arrow_light_disabled" || bitmap_name == "drop_down_settings_disabled")
+            replaces["#C5D1DC"] = "#424C59";
         replaces["#262E30"] = "#EFEFF0"; // ORCA
     } else {
         replaces["#EDEDED"] = "#7C8282"; // ORCA replace icon line color for light theme

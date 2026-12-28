@@ -1,0 +1,13 @@
+{
+    "alias": "Generic BVOH",
+    "compatible_printers": [
+        "Creality K3 0.8 nozzle"
+    ],
+    "filament_id": "00010",
+    "from": "system",
+    "inherits": "fdm_filament_bvoh_k3",
+    "instantiation": "true",
+    "name": "Generic BVOH @Creality K3 0.8 nozzle",
+    "setting_id": "CPF-5382bca90c691e93da672068134624e3",
+    "type": "filament"
+}

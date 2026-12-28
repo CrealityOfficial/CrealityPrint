@@ -390,7 +390,7 @@ void ErrorReportDialog::sendEmail(wxString zipFilePath)
         BOOST_LOG_TRIVIAL(warning) << "Temp directory: " << wxFileName::GetTempDir().ToStdString();
         mz_zip_archive archive;
         mz_zip_zero_struct(&archive);
-        mz_bool status = mz_zip_writer_init_file(&archive, zipFilePath.mb_str(), 0);
+        mz_bool status = mz_zip_writer_init_file(&archive, zipFilePath.utf8_str(), 0);
         if (!status) {
             BOOST_LOG_TRIVIAL(error) << "Failed to create zip file: " << zipFilePath.ToStdString();
             std::cerr << "Failed to create zip file!" << std::endl;
@@ -401,7 +401,7 @@ void ErrorReportDialog::sendEmail(wxString zipFilePath)
         wxFileName fileName(m_dumpFilePath);
         wxString nameWithExt = fileName.GetFullName();
         BOOST_LOG_TRIVIAL(warning) << "Adding dump file: " << m_dumpFilePath.ToStdString() << " as " << nameWithExt.ToStdString();
-        status = mz_zip_writer_add_file(&archive, nameWithExt.mb_str(), m_dumpFilePath.mb_str(), "", 0, MZ_BEST_COMPRESSION);
+        status = mz_zip_writer_add_file(&archive, nameWithExt.utf8_str(), m_dumpFilePath.utf8_str(), "", 0, MZ_BEST_COMPRESSION);
         if (!status) {
             BOOST_LOG_TRIVIAL(error) << "Failed to add dump file to zip: " << m_dumpFilePath.ToStdString();
             std::cerr << "Failed to add file to zip!" << std::endl;
@@ -411,7 +411,7 @@ void ErrorReportDialog::sendEmail(wxString zipFilePath)
         BOOST_LOG_TRIVIAL(warning) << "Dump file added successfully";
         
         BOOST_LOG_TRIVIAL(warning) << "Adding system info file: " << m_systemInfoFilePath.ToStdString();
-         status = mz_zip_writer_add_file(&archive, "system_info.json", m_systemInfoFilePath.mb_str(), "", 0, MZ_BEST_COMPRESSION);
+         status = mz_zip_writer_add_file(&archive, "system_info.json", m_systemInfoFilePath.utf8_str(), "", 0, MZ_BEST_COMPRESSION);
         if (!status) {
             BOOST_LOG_TRIVIAL(error) << "Failed to add system info file to zip: " << m_systemInfoFilePath.ToStdString();
             std::cerr << "Failed to add file to zip!" << std::endl;
@@ -664,7 +664,7 @@ bool ErrorReportDialog::compressLogFiles(const std::vector<std::filesystem::path
     // 创建子压缩包
     mz_zip_archive log_archive;
     mz_zip_zero_struct(&log_archive);
-    mz_bool status = mz_zip_writer_init_file(&log_archive, logZipPath.mb_str(), 0);
+    mz_bool status = mz_zip_writer_init_file(&log_archive, logZipPath.utf8_str(), 0);
     if (!status) {
         BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " Failed to create log zip file!";
         return false;
@@ -703,7 +703,7 @@ bool ErrorReportDialog::compressLogFiles(const std::vector<std::filesystem::path
 
 bool ErrorReportDialog::tryAddLogFileToArchive(const std::filesystem::path& log_file, mz_zip_archive& archive)
 {
-    std::string filename = log_file.filename().string();
+    const std::string filename = log_file.filename().u8string();
 
     // 尝试直接复制添加文件
     if (tryCopyAndAddFile(log_file, archive, filename.c_str())) {
@@ -721,14 +721,14 @@ bool ErrorReportDialog::tryCopyAndAddFile(const std::filesystem::path& srcPath, 
         wxString tempFile = wxFileName::CreateTempFileName("log_copy_");
 
         // 尝试复制文件
-        if (!wxCopyFile(srcPath.string(), tempFile)) {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " Failed to copy log file: " << srcPath.string();
+        if (!wxCopyFile(wxString::FromUTF8(srcPath.u8string()), tempFile)) {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " Failed to copy log file: " << srcPath.u8string();
             wxRemoveFile(tempFile);
             return false;
         }
 
         // 添加到压缩包
-        mz_bool result = mz_zip_writer_add_file(&zip, entryName, tempFile.mb_str(), "", 0, MZ_BEST_COMPRESSION);
+        mz_bool result = mz_zip_writer_add_file(&zip, entryName, tempFile.utf8_str(), "", 0, MZ_BEST_COMPRESSION);
 
         // 删除临时文件
         wxRemoveFile(tempFile);
@@ -750,7 +750,7 @@ bool ErrorReportDialog::addLogZipToMainArchive(mz_zip_archive& archive, const wx
     wxFileName zipFile(logZipPath);
     wxString   logZipName = zipFile.GetFullName();
 
-    mz_bool status = mz_zip_writer_add_file(&archive, logZipName.mb_str(), logZipPath.mb_str(), "", 0,
+    mz_bool status = mz_zip_writer_add_file(&archive, logZipName.utf8_str(), logZipPath.utf8_str(), "", 0,
                                             MZ_NO_COMPRESSION); // 已经压缩过，不需要再次压缩
 
     if (!status) {

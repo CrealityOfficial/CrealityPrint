@@ -2,6 +2,7 @@
 #define slic3r_GLGizmoSlaSupports_hpp_
 
 #include "GLGizmoBase.hpp"
+#include "slic3r/GUI/Widgets/DialogWindow.hpp"
 #include "slic3r/GUI/GLSelectionRectangle.hpp"
 
 #include "libslic3r/SLA/SupportPoint.hpp"
@@ -147,7 +148,7 @@ protected:
 };
 
 
-class SlaGizmoHelpDialog : public wxDialog
+class SlaGizmoHelpDialog : public DialogWindow
 {
 public:
     SlaGizmoHelpDialog();

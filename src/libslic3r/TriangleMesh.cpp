@@ -1,5 +1,6 @@
 #include "Exception.hpp"
 #include "TriangleMesh.hpp"
+#include "TriangleSelectorPreparation.hpp"
 #include "TriangleMeshSlicer.hpp"
 #include "MeshSplitImpl.hpp"
 #include "ClipperUtils.hpp"
@@ -1548,23 +1549,29 @@ void VertexFaceIndex::create(const indexed_triangle_set &its)
     m_vertex_to_face_start.assign(its.vertices.size() + 1, 0);
     // 1) Calculate vertex incidence by scatter.
     for (auto &face : its.indices) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
         ++ m_vertex_to_face_start[face(0) + 1];
         ++ m_vertex_to_face_start[face(1) + 1];
         ++ m_vertex_to_face_start[face(2) + 1];
     }
     // 2) Prefix sum to calculate offsets to m_vertex_faces_all.
-    for (size_t i = 2; i < m_vertex_to_face_start.size(); ++ i)
+    for (size_t i = 2; i < m_vertex_to_face_start.size(); ++ i) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
         m_vertex_to_face_start[i] += m_vertex_to_face_start[i - 1];
+    }
     // 3) Scatter indices of faces incident to a vertex into m_vertex_faces_all.
     m_vertex_faces_all.assign(m_vertex_to_face_start.back(), 0);
     for (size_t face_idx = 0; face_idx < its.indices.size(); ++ face_idx) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
         auto &face = its.indices[face_idx];
         for (int i = 0; i < 3; ++ i)
             m_vertex_faces_all[m_vertex_to_face_start[face(i)] ++] = face_idx;
     }
     // 4) The previous loop modified m_vertex_to_face_start. Revert the change.
-    for (auto i = int(m_vertex_to_face_start.size()) - 1; i > 0; -- i)
+    for (auto i = int(m_vertex_to_face_start.size()) - 1; i > 0; -- i) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
         m_vertex_to_face_start[i] = m_vertex_to_face_start[i - 1];
+    }
     m_vertex_to_face_start.front() = 0;
 }
 
@@ -1582,8 +1589,10 @@ std::vector<Vec3f> its_face_normals(const indexed_triangle_set &its)
 {
     std::vector<Vec3f> normals;
     normals.reserve(its.indices.size());
-    for (stl_triangle_vertex_indices face : its.indices)
+    for (stl_triangle_vertex_indices face : its.indices) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
         normals.push_back(its_face_normal(its, face));
+    }
     return normals;
 }
 

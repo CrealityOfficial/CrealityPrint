@@ -5,6 +5,15 @@ endif()
 
 set(patch_command git init && ${PATCH_CMD} ${CMAKE_CURRENT_LIST_DIR}/0001-add-CMakeLists.patch)
 
+# GCC treats narrowing conversions as hard errors and names the flag
+# -Wno-narrowing; the clang spelling -Wno-c++11-narrowing (added by the
+# patched-in CMakeLists below) is not recognized by GCC and vice versa.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(_imatistl_narrowing_flag -Wno-narrowing)
+else ()
+    set(_imatistl_narrowing_flag -Wno-c++11-narrowing)
+endif ()
+
 set(_imatistl_library "${DESTDIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}ImatiSTL${CMAKE_STATIC_LIBRARY_SUFFIX}")
 set(_imatistl_include_stamp "${DESTDIR}/include/ImatiSTL/imatistl.h")
 
@@ -23,6 +32,7 @@ ExternalProject_Add(dep_ImatiSTL
         -DCMAKE_CXX_COMPILER:STRING=${CMAKE_CXX_COMPILER}
         -DCMAKE_TOOLCHAIN_FILE:STRING=${CMAKE_TOOLCHAIN_FILE}
         -DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON
+        -DCMAKE_CXX_FLAGS:STRING=${_imatistl_narrowing_flag}
         -DBUILD_SHARED_LIBS:BOOL=OFF
         ${_cmake_osx_arch}
         ${DEP_CMAKE_OPTS}

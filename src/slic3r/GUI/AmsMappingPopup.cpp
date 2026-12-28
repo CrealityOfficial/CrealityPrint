@@ -1,4 +1,5 @@
 #include "AmsMappingPopup.hpp"
+#include "Widgets/ControlAppearance.hpp"
 #include "I18N.hpp"
 
 #include "libslic3r/Utils.hpp"
@@ -31,9 +32,9 @@ wxDEFINE_EVENT(EVT_SET_FINISH_MAPPING, wxCommandEvent);
  MaterialItem::MaterialItem(wxWindow *parent, wxColour mcolour, wxString mname) 
  : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize)
  {
-    m_arraw_bitmap_gray =  ScalableBitmap(this, "drop_down", FromDIP(12));
-    m_arraw_bitmap_white =  ScalableBitmap(this, "topbar_dropdown", FromDIP(12));
-    m_transparent_mitem = ScalableBitmap(this, "transparent_material_item", FromDIP(32));
+    m_arraw_bitmap_gray =  ScalableBitmap(this, "drop_down", bitmap_px_cnt(12, this));
+    m_arraw_bitmap_white =  ScalableBitmap(this, "topbar_dropdown", bitmap_px_cnt(12, this));
+    m_transparent_mitem = ScalableBitmap(this, "transparent_material_item", bitmap_px_cnt(32, this));
 
     m_material_coloul = mcolour;
     m_material_name = mname;
@@ -55,9 +56,9 @@ wxDEFINE_EVENT(EVT_SET_FINISH_MAPPING, wxCommandEvent);
  MaterialItem::~MaterialItem() {}
 
 void MaterialItem::msw_rescale() {
-    m_arraw_bitmap_gray  = ScalableBitmap(this, "drop_down", FromDIP(12));
-    m_arraw_bitmap_white = ScalableBitmap(this, "topbar_dropdown", FromDIP(12));
-    m_transparent_mitem  = ScalableBitmap(this, "transparent_material_item", FromDIP(32));
+    m_arraw_bitmap_gray  = ScalableBitmap(this, "drop_down", bitmap_px_cnt(12, this));
+    m_arraw_bitmap_white = ScalableBitmap(this, "topbar_dropdown", bitmap_px_cnt(12, this));
+    m_transparent_mitem  = ScalableBitmap(this, "transparent_material_item", bitmap_px_cnt(32, this));
 }
 
 void MaterialItem::set_ams_info(wxColour col, wxString txt, int ctype, std::vector<wxColour> cols)
@@ -145,7 +146,7 @@ void MaterialItem::render(wxDC &dc)
     auto mcolor = m_material_coloul;
     auto acolor = m_ams_coloul;
     change_the_opacity(acolor);
-    if (!IsEnabled()) {
+    if (!Slic3r::GUI::enabled_for_paint(*this)) {
         mcolor = wxColour(0x90, 0x90, 0x90);
         acolor = wxColour(0x90, 0x90, 0x90);
     }
@@ -193,7 +194,7 @@ void MaterialItem::doRender(wxDC &dc)
         dc.DrawBitmap(m_transparent_mitem.bmp(), FromDIP(1), FromDIP(1));
     }
 
-    if (!IsEnabled()) {
+    if (!Slic3r::GUI::enabled_for_paint(*this)) {
         mcolor = wxColour(0x90, 0x90, 0x90);
         acolor = wxColour(0x90, 0x90, 0x90);
     }
@@ -661,7 +662,7 @@ void AmsMapingPopup::paintEvent(wxPaintEvent &evt)
     SetDoubleBuffered(true);
 #endif //__WINDOWS__
 
-    m_transparent_mapping_item = ScalableBitmap(this, "transparent_mapping_item", FromDIP(44));
+    m_transparent_mapping_item = ScalableBitmap(this, "transparent_mapping_item", bitmap_px_cnt(44, this));
     SetBackgroundColour(StateColor::darkModeColorFor(*wxWHITE));
     Bind(wxEVT_PAINT, &MappingItem::paintEvent, this);
 }
@@ -1144,8 +1145,8 @@ AmsIntroducePopup::AmsIntroducePopup(wxWindow* parent)
     wxBoxSizer* bSizer5;
     bSizer5 = new wxBoxSizer(wxHORIZONTAL);
 
-    m_img_enable_ams = new wxStaticBitmap(this, wxID_ANY, create_scaled_bitmap("monitor_upgrade_ams", this, FromDIP(140)), wxDefaultPosition, wxDefaultSize, 0);
-    m_img_disable_ams = new wxStaticBitmap(this, wxID_ANY, create_scaled_bitmap("disable_ams_demo_icon", this, FromDIP(110)), wxDefaultPosition, wxDefaultSize, 0);
+    m_img_enable_ams = new wxStaticBitmap(this, wxID_ANY, create_scaled_bitmap("monitor_upgrade_ams", this, bitmap_px_cnt(140, this)), wxDefaultPosition, wxDefaultSize, 0);
+    m_img_disable_ams = new wxStaticBitmap(this, wxID_ANY, create_scaled_bitmap("disable_ams_demo_icon", this, bitmap_px_cnt(110, this)), wxDefaultPosition, wxDefaultSize, 0);
 
     m_img_enable_ams->SetMinSize(wxSize(FromDIP(96), FromDIP(110)));
     m_img_disable_ams->SetMinSize(wxSize(FromDIP(96), FromDIP(110)));

@@ -8,11 +8,13 @@
 #include <wx/timer.h>
 #include <wx/weakref.h>
 #include <string>
+#include <vector>
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
 #include <memory>
 #include <atomic>
+#include <chrono>
 
 #include "nlohmann/json.hpp"
 #include "slic3r/GUI/GUI_Utils.hpp"
@@ -26,6 +28,7 @@ namespace Slic3r {
 namespace GUI {
 
 class AISendWorkflowService;
+namespace ParameterRecommendation { class RecommendationComputeService; }
 
 struct WorkflowToolbarState
 {
@@ -47,6 +50,10 @@ public:
     void SendAgentEvent(const std::string& event_name, const nlohmann::json& data);
     void NotifyModelImported(const nlohmann::json& data);
     void ReloadChat();
+    void NotifyRegionChanged();
+    void RequestConversationFlushForClose(std::function<void(bool)> completion);
+    void CancelConversationClose();
+    void AskAboutDiagnostic(const nlohmann::json& diagnostic);
     void SetCxAgentApiBaseAndReload(const std::string& api_base);
     void NotifySceneChanged();
     void NotifyCxAgentStatus();
@@ -69,10 +76,14 @@ public:
                                       const nlohmann::json& details = nlohmann::json::object());
     void OpenParameterDiffPanel(const nlohmann::json& data);
     void NotifyParameterDiffClosed();
+    bool IsSupportRecommendationSelected(const char* scope) const { return m_support_recommendation_scope == scope; }
 
 private:
     void InitWebView();
-    void LoadChatPage();
+    void LoadChatPage(bool automatic_retry = false);
+    void BeginChatPageLoad(const wxString& url);
+    void ShowChatPageLoadFailure(const char* reason, bool retryable, int navigation_error = -1);
+    void MarkChatPageReady();
 
     void OnScriptMessage(wxWebViewEvent& evt);
     void OnNavigationRequest(wxWebViewEvent& evt);
@@ -84,6 +95,12 @@ private:
 
     using CommandHandler = std::function<void(const nlohmann::json&)>;
     void RegisterHandler(const std::string& command, CommandHandler handler);
+    void FlushPendingDiagnostics();
+    std::string CurrentAIConversationScope();
+    void HandleAIConversationStore(const nlohmann::json& data);
+    void RequestConversationFlushAndReload();
+    void HandleConversationFlushResult(const nlohmann::json& data);
+    void FinishConversationFlush(bool success, const std::string& error_code);
     void RegisterAllHandlers();
 
     void ExecuteBridgeAction(const std::string& action_id, const nlohmann::json& data);
@@ -188,12 +205,33 @@ private:
     wxWebView*    m_browser      = nullptr;
     bool          m_parameter_diff_only = false;
     bool          m_has_pending_parameter_diff = false;
+    std::string   m_support_recommendation_scope;
+    bool          m_process_parameter_ready = false;
     nlohmann::json m_pending_parameter_diff = nlohmann::json::object();
+    wxTimer       m_page_load_timer;
+    std::chrono::steady_clock::time_point m_page_load_deadline;
+    wxTimer       m_conversation_flush_timer;
+    std::string   m_conversation_scope;
+    unsigned long m_conversation_scope_generation = 0;
+    bool          m_conversation_store_available = false;
+    bool          m_conversation_close_locked = false;
+    std::string   m_conversation_flush_request;
+    std::function<void(bool)> m_conversation_close_completion;
+    wxString      m_chat_page_url;
+    unsigned long m_page_load_generation = 0;
+    bool          m_showing_load_failure = false;
+    bool          m_load_failure_page_ready = false;
+    bool          m_page_load_auto_retry_used = false;
+    bool          m_page_load_retry_pending = false;
     wxTimer       m_scene_update_timer;
     wxTimer       m_scheduled_refresh_timer;
     bool          m_page_loaded  = false;
     bool          m_js_ready     = false;
+    bool          m_diagnostic_ready = false;
+    std::vector<nlohmann::json> m_pending_diagnostics;
+    unsigned long m_diagnostic_sequence = 0;
     std::atomic<bool> m_shutting_down { false };
+    std::unique_ptr<ParameterRecommendation::RecommendationComputeService> m_recommendation_compute;
     std::shared_ptr<int> m_async_lifetime = std::make_shared<int>(0);
     // The exporting Plater can be destroyed before this panel during GUI recreation.
     wxWeakRef<wxEvtHandler> m_export_event_source;
@@ -205,6 +243,7 @@ private:
     std::string m_gateway_user_id;
     std::string m_gateway_user_token;
     std::string m_cxagent_api_base;
+    std::string m_cxagent_region;
     std::string m_cxagent_client_id;
     std::string m_cxagent_session_id;
     wxString    m_chat_page_origin;  // Initial page origin used to detect external links
@@ -262,6 +301,7 @@ public:
     static void Hide();
     static void DestroyForGUIRecreate();
     static void NotifyThemeChanged();
+    static void NotifyRegionChanged();
 private:
     MCPParameterDiffWindow(wxWindow* anchor);
     ~MCPParameterDiffWindow() override { if (s_instance == this) s_instance = nullptr; }
@@ -306,6 +346,10 @@ void RegisterEmbeddedAIChatPanel(MCPChatPanel* panel);
 void UnregisterEmbeddedAIChatPanel(MCPChatPanel* panel);
 MCPChatPanel* GetEmbeddedAIChatPanel();
 MCPChatPanel* GetActiveAIChatPanel();
+void FlushAIChatHistoryForClose(std::function<void(bool)> completion);
+void CancelAIChatHistoryClose();
+// Opens a separate AI conversation for an actual host diagnostic.
+bool AskAIAboutDiagnostic(const nlohmann::json& diagnostic);
 bool OpenActiveAIParameterDiffPanel(wxWindow* anchor, const nlohmann::json& data);
 bool OpenActiveAISendWorkflowCardFromScene();
 bool OpenActiveAISliceWorkflowFromScene();
@@ -316,6 +360,7 @@ void SetAIWorkflowToolbarState(const WorkflowToolbarState& state);
 void NotifyAIChatSceneChanged();
 void NotifyAIChatModelImported(const nlohmann::json& data);
 void NotifyAIChatLoginStatusChanged(bool send_empty_user = false);
+void NotifyAIChatRegionChanged();
 void NotifyAIChatThemeChanged();
 void NotifyAIChatEditionChanged();
 void NotifyAIChatDeviceStatusChanged();

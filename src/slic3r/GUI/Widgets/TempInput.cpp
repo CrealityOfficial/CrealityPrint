@@ -1,4 +1,5 @@
 #include "TempInput.hpp"
+#include "ControlAppearance.hpp"
 #include "Label.hpp"
 #include "PopupWindow.hpp"
 #include "../I18N.hpp"
@@ -399,7 +400,7 @@ void TempInput::render(wxDC &dc)
     dc.SetFont(::Label::Head_14);
     labelSize = dc.GetMultiLineTextExtent(wxWindow::GetLabel());
     
-    if (!IsEnabled()) {
+    if (!Slic3r::GUI::enabled_for_paint(*this)) {
         dc.SetTextForeground(wxColour(0xAC, 0xAC, 0xAC));
         dc.SetTextBackground(background_color.colorForStates((int) StateColor::Disabled));
     } 

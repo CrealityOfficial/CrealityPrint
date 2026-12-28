@@ -5,6 +5,8 @@
 
 #include "FillBase.hpp"
 
+#include <optional>
+
 namespace Slic3r {
 
 class PrintRegionConfig;
@@ -16,6 +18,16 @@ public:
     Fill* clone() const override { return new FillRectilinear(*this); }
     ~FillRectilinear() override = default;
     Polylines fill_surface(const Surface *surface, const FillParams &params) override;
+    // An engaged zero means the grid already crosses the chosen core.
+    std::optional<coord_t> centered_bridge_shift(const Surface &surface, const FillParams &params) const;
+    coord_t centered_bridge_phase(const Surface &surface, const FillParams &params) const
+    {
+        return centered_bridge_shift(surface, params).value_or(0);
+    }
+    static bool supports_centered_bridge(InfillPattern pattern)
+    {
+        return pattern == ipRectilinear || pattern == ipMonotonic;
+    }
     bool is_self_crossing() override { return false; }
 
 protected:
@@ -172,21 +184,18 @@ public:
     bool no_sort() const override { return true; }
 };
 
-//Orca: Replaced with FillMonotonicLines, inheriting from FillRectilinear
-/*class FillMonotonicLineWGapFill : public Fill
+// Bambu's monotonic top-surface generator for a detached multi-diameter region.
+class FillMonotonicLineWGapFill final : public Fill
 {
 public:
-    ~FillMonotonicLineWGapFill() override = default;
-    void fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) override;
+    Fill *clone() const override { return new FillMonotonicLineWGapFill(*this); }
     bool is_self_crossing() override { return false; }
-
-protected:
-    Fill* clone() const override { return new FillMonotonicLineWGapFill(*this); };
     bool no_sort() const override { return true; }
+    void fill_surface_extrusion(const Surface *surface, const FillParams &params, ExtrusionEntitiesPtr &out) override;
 
 private:
-    void fill_surface_by_lines(const Surface* surface, const FillParams& params, Polylines& polylines_out);
-};*/
+    void fill_surface_by_lines(const Surface *surface, const FillParams &params, Polylines &out);
+};
 
 class FillZigZag : public FillRectilinear
 {

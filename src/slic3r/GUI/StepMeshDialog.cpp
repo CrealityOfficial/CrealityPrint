@@ -24,7 +24,7 @@ static int _ITEM_WIDTH() { return _scale(30); }
 #define SLIDER_WIDTH            FromDIP(320)
 #define SLIDER_HEIGHT           FromDIP(25)
 #define TEXT_CTRL_WIDTH         FromDIP(70)
-#define BUTTON_SIZE             wxSize(FromDIP(104), FromDIP(32))
+#define BUTTON_SIZE             wxSize(FromDIP(72), FromDIP(26))
 #define BUTTON_BORDER           FromDIP(8)
 #define SLIDER_SCALE(val)       ((val) / 0.001)
 #define SLIDER_UNSCALE(val)     ((val) * 0.001)
@@ -322,7 +322,6 @@ StepMeshDialog::StepMeshDialog(wxWindow* parent, Slic3r::Step& file, double line
     m_button_cancel->SetFont(Label::Body_13);
     m_button_cancel->SetSize(BUTTON_SIZE);
     m_button_cancel->SetMinSize(BUTTON_SIZE);
-    m_button_cancel->SetMaxSize(BUTTON_SIZE);
     m_button_cancel->SetCornerRadius(FromDIP(4)); 
     bSizer_button->Add(m_button_cancel, 0, wxALIGN_RIGHT | wxRIGHT, BUTTON_BORDER);
     bSizer_button->Add(m_button_ok, 0, wxALIGN_RIGHT | wxLEFT, BUTTON_BORDER);

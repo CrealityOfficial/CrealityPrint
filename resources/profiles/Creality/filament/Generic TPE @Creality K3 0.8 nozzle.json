@@ -1,0 +1,13 @@
+{
+    "alias": "Generic TPE",
+    "compatible_printers": [
+        "Creality K3 0.8 nozzle"
+    ],
+    "filament_id": "00047",
+    "from": "system",
+    "inherits": "fdm_filament_tpe_k3",
+    "instantiation": "true",
+    "name": "Generic TPE @Creality K3 0.8 nozzle",
+    "setting_id": "CPF-69b7e4ee61a3cc3cd9fbd6de7a89833b",
+    "type": "filament"
+}

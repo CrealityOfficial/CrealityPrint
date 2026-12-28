@@ -12,6 +12,10 @@ class TriangleMesh;
 class Model;
 class ModelObject;
 typedef std::function<void(std::vector<RGBA> &input_colors, bool is_single_color, std::vector<unsigned char> &filament_ids, unsigned char &first_extruder_id)> ObjImportColorFn;
+// Sandboxed builds (Mac App Store) can read sibling .mtl/.png files only after the user
+// granted the containing folder; the GUI supplies this powerbox prompt. Return true when
+// access may have been granted and the read should be retried.
+typedef std::function<bool(const std::string &obj_dir)> ObjSiblingGrantFn;
 // Load an OBJ file into a provided model.
 struct ObjInfo {
     std::vector<RGBA> vertex_colors;
@@ -28,8 +32,8 @@ struct ObjInfo {
     bool              has_uv_png{false};
 
 };
-extern bool load_obj(const char *path, TriangleMesh *mesh, ObjInfo &vertex_colors, std::string &message, ObjParser::MtlData *out_mtl = nullptr);
-extern bool load_obj(const char *path, Model *model, ObjInfo &vertex_colors, std::string &message, const char *object_name = nullptr, ObjParser::MtlData *out_mtl = nullptr);
+extern bool load_obj(const char *path, TriangleMesh *mesh, ObjInfo &vertex_colors, std::string &message, ObjParser::MtlData *out_mtl = nullptr, ObjSiblingGrantFn grant_fn = nullptr);
+extern bool load_obj(const char *path, Model *model, ObjInfo &vertex_colors, std::string &message, const char *object_name = nullptr, ObjParser::MtlData *out_mtl = nullptr, ObjSiblingGrantFn grant_fn = nullptr);
 
 struct TexturedMesh;
 extern bool obj_to_textured_mesh(

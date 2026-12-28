@@ -152,6 +152,7 @@ private:
     void        append_menu_item_replace_with_stl(wxMenu* menu);
     void        append_menu_item_change_extruder(wxMenu* menu);
     void        append_menu_item_set_visible(wxMenu* menu);
+    void        append_menu_items_assembly_steps(wxMenu* menu);
     void        append_menu_item_delete(wxMenu* menu);
     void        append_menu_item_copy(wxMenu* menu);
     void        append_menu_item_paste(wxMenu* menu);

@@ -1,4 +1,5 @@
 #include "StepCtrl.hpp"
+#include "ControlAppearance.hpp"
 #include "Label.hpp"
 
 #include <wx/dc.h>
@@ -288,7 +289,7 @@ void StepIndicator::doRender(wxDC &dc)
     wxSize size   = GetSize();
 
     int    states = state_handler.states();
-    if (!IsEnabled()) { 
+    if (!Slic3r::GUI::enabled_for_paint(*this)) {
         states = clr_step.Disabled;
     } 
     

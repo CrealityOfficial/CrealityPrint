@@ -13,12 +13,12 @@ Examples:
 Environment overrides:
   LIMA_VM_NAME        Lima VM name. Default: flatpak-arm
   LIMA_TEMPLATE       Lima template used when the VM does not exist. Default: template:ubuntu-24.04
-  LIMA_CPUS           VM CPU count. Default: all host CPUs
-  LIMA_MEMORY_GIB     VM memory in GiB. Default: host memory minus 2GiB
-  LIMA_DISK_GIB       VM disk size in GiB. Default: 250
-  HOST_RESERVED_GIB   Host memory kept outside the VM. Default: 2
-  BUILD_JOBS          Build parallelism inside the VM. Default: VM CPU count
-  FLATPAK_STATE_DIR   Persistent flatpak-builder state dir in the VM. Default: /var/tmp/C3DSlicer-flatpak-builder-state
+  LIMA_CPUS           VM CPU count. Default: 4
+  LIMA_MEMORY_GIB     VM memory in GiB. Default: 10 (subject to host reserve)
+  LIMA_DISK_GIB       VM disk size in GiB. Default: 100 (new VMs only)
+  HOST_RESERVED_GIB   Host memory kept outside the VM. Default: 6
+  BUILD_JOBS          Build parallelism inside the VM. Default: 3
+  FLATPAK_STATE_DIR   Optional persistent guest cache. Default: temporary per build
   KEEP_LIMA_RUNNING   Set to 1 to keep the VM running after the build. Default: 0
 EOF
 }
@@ -34,7 +34,7 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-    die "this script must run on the M2 macOS host, not inside Linux or Windows"
+    die "this script must run on the Apple Silicon macOS host, not inside Linux or Windows"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,8 +56,8 @@ fi
 
 VM_NAME="${LIMA_VM_NAME:-flatpak-arm}"
 LIMA_TEMPLATE="${LIMA_TEMPLATE:-template:ubuntu-24.04}"
-LIMA_DISK_GIB="${LIMA_DISK_GIB:-250}"
-HOST_RESERVED_GIB="${HOST_RESERVED_GIB:-2}"
+LIMA_DISK_GIB="${LIMA_DISK_GIB:-100}"
+HOST_RESERVED_GIB="${HOST_RESERVED_GIB:-6}"
 
 if command -v limactl >/dev/null 2>&1; then
     LIMACTL="$(command -v limactl)"
@@ -67,98 +67,56 @@ else
     die "limactl not found. Install Lima first or add limactl to PATH"
 fi
 
-HOST_CPUS="$(sysctl -n hw.ncpu)"
-HOST_MEM_BYTES="$(sysctl -n hw.memsize)"
-HOST_MEM_GIB="$((HOST_MEM_BYTES / 1024 / 1024 / 1024))"
-
-VM_CPUS="${LIMA_CPUS:-${HOST_CPUS}}"
-VM_MEMORY_GIB="${LIMA_MEMORY_GIB:-$((HOST_MEM_GIB - HOST_RESERVED_GIB))}"
-if (( VM_MEMORY_GIB < 2 )); then
-    VM_MEMORY_GIB=2
+HOST_MEM_GIB=$(($(sysctl -n hw.memsize) / 1024 / 1024 / 1024))
+VM_CPUS="${LIMA_CPUS:-4}"
+VM_MEMORY_GIB="${LIMA_MEMORY_GIB:-10}"
+if (( VM_MEMORY_GIB > HOST_MEM_GIB - HOST_RESERVED_GIB )); then
+    VM_MEMORY_GIB=$((HOST_MEM_GIB - HOST_RESERVED_GIB))
 fi
-BUILD_JOBS="${BUILD_JOBS:-${VM_CPUS}}"
+(( VM_MEMORY_GIB >= 2 )) || die "Insufficient memory for Lima"
+BUILD_JOBS="${BUILD_JOBS:-3}"
 BUNDLE_NAME="${APP_NAME}-V${VERSION}-linux-aarch64-${RTYPE}.flatpak"
-GUEST_ROOT="${GUEST_ROOT:-/var/tmp/C3DSlicer-flatpak-src}"
-FLATPAK_STATE_DIR="${FLATPAK_STATE_DIR:-/var/tmp/C3DSlicer-flatpak-builder-state}"
-
-VM_DIR="${HOME}/.lima/${VM_NAME}"
-VM_YAML="${VM_DIR}/lima.yaml"
-
-update_lima_yaml() {
-    local yaml="$1"
-    python3 - "$yaml" "$VM_CPUS" "$VM_MEMORY_GIB" "$LIMA_DISK_GIB" <<'PY'
-from pathlib import Path
-import re
-import sys
-
-path = Path(sys.argv[1])
-cpus = sys.argv[2]
-memory = f"{sys.argv[3]}GiB"
-disk = f"{sys.argv[4]}GiB"
-text = path.read_text()
-
-def set_key(src, key, value):
-    pattern = rf"(?m)^{key}:\s*.*$"
-    replacement = f"{key}: {value}"
-    if re.search(pattern, src):
-        return re.sub(pattern, replacement, src, count=1)
-    return src.rstrip() + f"\n{replacement}\n"
-
-def ensure_home_mount_writable(src):
-    lines = src.splitlines()
-    out = []
-    i = 0
-    changed = False
-    while i < len(lines):
-        line = lines[i]
-        out.append(line)
-        if re.match(r"\s*-\s+location:\s*['\"]?~['\"]?\s*$", line):
-            i += 1
-            while i < len(lines) and (not lines[i].strip() or re.match(r"\s+writable:\s*", lines[i])):
-                i += 1
-            out.append("  writable: true")
-            changed = True
-            continue
-        i += 1
-    if not changed:
-        out.extend(["mounts:", '- location: "~"', "  writable: true"])
-    return "\n".join(out) + "\n"
-
-text = set_key(text, "cpus", cpus)
-text = set_key(text, "memory", memory)
-text = set_key(text, "disk", disk)
-text = ensure_home_mount_writable(text)
-path.write_text(text)
-PY
-}
-
+[[ "$BUNDLE_NAME" != */* ]] || die "Invalid bundle name"
+FLATPAK_STATE_DIR="${FLATPAK_STATE_DIR:-}"
+GUEST_ROOT=""
 stop_vm() {
+    local result=$?
+    if [[ "$GUEST_ROOT" =~ ^/var/tmp/creality-flatpak\.[a-zA-Z0-9]+$ ]]; then
+        "$LIMACTL" shell "$VM_NAME" rm -rf -- "$GUEST_ROOT" || result=1
+    fi
     if [[ "${KEEP_LIMA_RUNNING:-0}" == "1" ]]; then
         echo "KEEP_LIMA_RUNNING=1, leave Lima VM '${VM_NAME}' running."
-        return
+        return "$result"
     fi
     echo "Stopping Lima VM '${VM_NAME}'..."
-    "${LIMACTL}" stop "${VM_NAME}" >/dev/null 2>&1 || true
+    "$LIMACTL" stop "$VM_NAME" || result=1
+    exit "$result"
 }
 
+status=$("$LIMACTL" list --format '{{.Name}} {{.Status}}' | awk -v vm="$VM_NAME" '$1 == vm {print $2}')
+[[ -z "$status" || "$status" == Stopped ]] || die "$VM_NAME is $status, refusing to interrupt it"
 trap stop_vm EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-if ! "${LIMACTL}" list "${VM_NAME}" >/dev/null 2>&1; then
+if [[ -z "$status" ]]; then
     echo "Creating Lima VM '${VM_NAME}' with ${VM_CPUS} CPUs, ${VM_MEMORY_GIB}GiB memory, ${LIMA_DISK_GIB}GiB disk..."
-    "${LIMACTL}" start -y \
+    "${LIMACTL}" start --tty=false \
         --name "${VM_NAME}" \
         --arch aarch64 \
         --cpus "${VM_CPUS}" \
         --memory "${VM_MEMORY_GIB}" \
         --disk "${LIMA_DISK_GIB}" \
-        --mount-writable \
+        --set '.containerd.user = false' \
         "${LIMA_TEMPLATE}"
 else
-    echo "Preparing Lima VM '${VM_NAME}' with ${VM_CPUS} CPUs and ${VM_MEMORY_GIB}GiB memory..."
-    "${LIMACTL}" stop "${VM_NAME}" >/dev/null 2>&1 || true
-    update_lima_yaml "${VM_YAML}"
-    "${LIMACTL}" start "${VM_NAME}"
+    "$LIMACTL" edit --tty=false --cpus "$VM_CPUS" --memory "$VM_MEMORY_GIB" --set '.containerd.user = false' "$VM_NAME"
+    "$LIMACTL" start --tty=false "$VM_NAME"
 fi
+
+GUEST_ROOT=$("$LIMACTL" shell "$VM_NAME" mktemp -d /var/tmp/creality-flatpak.XXXXXXXX)
+[[ "$GUEST_ROOT" =~ ^/var/tmp/creality-flatpak\.[a-zA-Z0-9]+$ ]] || die "Invalid guest workspace"
+FLATPAK_STATE_DIR="${FLATPAK_STATE_DIR:-$GUEST_ROOT/build/state}"
 
 echo "Build settings:"
 echo "  VM:       ${VM_NAME}"
@@ -171,7 +129,7 @@ echo "  RTYPE:    ${RTYPE}"
 echo
 
 "${LIMACTL}" shell "${VM_NAME}" bash -s -- \
-    "${ROOT_DIR}" "${VERSION}" "${APP_NAME}" "${RTYPE}" "${BUILD_JOBS}" "${GUEST_ROOT}" "${BUNDLE_NAME}" "${FLATPAK_STATE_DIR}" <<'GUEST_SCRIPT'
+    "${ROOT_DIR}" "${VERSION}" "${APP_NAME}" "${RTYPE}" "${BUILD_JOBS}" "${GUEST_ROOT}" "${FLATPAK_STATE_DIR}" <<'GUEST_SCRIPT'
 set -euo pipefail
 
 HOST_ROOT="$1"
@@ -180,8 +138,7 @@ APP_NAME="$3"
 RTYPE="$4"
 BUILD_JOBS="$5"
 GUEST_ROOT="$6"
-BUNDLE_NAME="$7"
-FLATPAK_STATE_DIR="$8"
+FLATPAK_STATE_DIR="$7"
 
 if [[ "$(uname -m)" != "aarch64" ]]; then
     echo "ERROR: guest architecture must be aarch64, got $(uname -m)" >&2
@@ -222,8 +179,11 @@ if ! flatpak list --runtime --columns=application,branch,arch | grep -q $'org.gn
 fi
 
 echo "Syncing source into guest disk..."
-mkdir -p "$(dirname "${GUEST_ROOT}")"
+# The manifest imports ../ twice. Keep the builder, repo and cache outside that tree.
+mkdir -p "${GUEST_ROOT}/src"
 rsync -a --delete \
+    --exclude='/Community/' \
+    --exclude='/output/' \
     --exclude='.git/' \
     --exclude='.flatpak-builder/' \
     --exclude='build/' \
@@ -232,69 +192,12 @@ rsync -a --delete \
     --exclude='out/' \
     --exclude='deps/DL_CACHE/' \
     --exclude='deps/build*/' \
-    "${HOST_ROOT}/" "${GUEST_ROOT}/"
+    "${HOST_ROOT}/" "${GUEST_ROOT}/src/"
 
-cd "${GUEST_ROOT}"
+cd "${GUEST_ROOT}/src"
 
-export FLATPAK_BUILDER_N_JOBS="${BUILD_JOBS}"
-export CMAKE_BUILD_PARALLEL_LEVEL="${BUILD_JOBS}"
-
-APP_ID="io.github.crealityofficial.CrealityPrint"
-SOURCE_MANIFEST="flatpak/${APP_ID}.yml"
-BUILD_ROOT="build/flatpak-arm"
-FLATPAK_BUILD_DIR="${BUILD_ROOT}/builder"
-FLATPAK_REPO_DIR="${BUILD_ROOT}/repo"
-GENERATED_MANIFEST="flatpak/${APP_ID}.generated.yml"
-BUNDLE_PATH="build/${BUNDLE_NAME}"
-
-rm -rf "${FLATPAK_BUILD_DIR}"
-mkdir -p "${BUILD_ROOT}" "${FLATPAK_REPO_DIR}" "${FLATPAK_STATE_DIR}" build
-cp "${SOURCE_MANIFEST}" "${GENERATED_MANIFEST}"
-
-python3 - "${GENERATED_MANIFEST}" "${VERSION}" "${RTYPE}" <<'PY'
-from pathlib import Path
-import re
-import sys
-
-path = Path(sys.argv[1])
-version = sys.argv[2]
-rtype = sys.argv[3]
-text = path.read_text()
-text = re.sub(r"-DCREALITYPRINT_VERSION=[^ \\\n]+", f"-DCREALITYPRINT_VERSION={version}", text)
-text = re.sub(r"-DPROJECT_VERSION_EXTRA=[^ \\\n]+", f"-DPROJECT_VERSION_EXTRA={rtype}", text)
-text = re.sub(r"\n\s*rm -r /run/build/creality_deps/external-packages\s*\n", "\n", text)
-path.write_text(text)
-PY
-
-echo "Guest build environment:"
-echo "  arch: $(uname -m)"
-echo "  flatpak: $(flatpak --version)"
-echo "  flatpak-builder: $(flatpak-builder --version)"
-echo "  jobs: ${BUILD_JOBS}"
-echo "  state: ${FLATPAK_STATE_DIR}"
-echo
-
-flatpak-builder \
-    --force-clean \
-    --ccache \
-    --disable-updates \
-    --state-dir="${FLATPAK_STATE_DIR}" \
-    --arch=aarch64 \
-    --install-deps-from=flathub \
-    --repo="${FLATPAK_REPO_DIR}" \
-    "${FLATPAK_BUILD_DIR}" \
-    "${GENERATED_MANIFEST}"
-
-rm -f "${BUNDLE_PATH}"
-flatpak build-bundle \
-    --arch=aarch64 \
-    "${FLATPAK_REPO_DIR}" \
-    "${BUNDLE_PATH}" \
-    "${APP_ID}"
-
-echo
-echo "Flatpak bundle created:"
-ls -lh "${BUNDLE_PATH}"
+export BUILD_JOBS FLATPAK_STATE_DIR
+bash scripts/build_flatpak_linux.sh "$VERSION" "$APP_NAME" "$RTYPE" "$GUEST_ROOT/build"
 GUEST_SCRIPT
 
 mkdir -p "${ROOT_DIR}/build"

@@ -19,7 +19,7 @@ void FillConcentric::_fill_surface_single(
     coord_t min_spacing = scale_(this->spacing);
     coord_t distance = coord_t(min_spacing / params.density);
     
-    if (params.density > 0.9999f && !params.dont_adjust) {
+    if (distance > 0 && params.density > 0.9999f && !params.dont_adjust) {
         distance = this->_adjust_solid_spacing(bounding_box.size()(0), distance);
         this->spacing = unscale<double>(distance);
     }
@@ -29,7 +29,8 @@ void FillConcentric::_fill_surface_single(
 
     Polygons   loops = to_polygons(expolygon);
     ExPolygons last { std::move(expolygon) };
-    while (! last.empty()) {
+    // Keep the initial contours when no positive inward step is available.
+    while (distance > 0 && !last.empty()) {
         last = offset2_ex(last, -(distance + min_spacing/2), +min_spacing/2);
         append(loops, to_polygons(last));
     }
@@ -85,7 +86,9 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
         coord_t                loops_count = std::max(bbox_size.x(), bbox_size.y()) / min_spacing + 1;
         Polygons               polygons = offset(expolygon, float(min_spacing) / 2.f);
 
-        double min_nozzle_diameter = *std::min_element(print_config->nozzle_diameter.values.begin(), print_config->nozzle_diameter.values.end());
+        const double min_nozzle_diameter = params.nozzle_diameter_override > 0. ?
+            params.nozzle_diameter_override :
+            *std::min_element(print_config->nozzle_diameter.values.begin(), print_config->nozzle_diameter.values.end());
         Arachne::WallToolPathsParams input_params;
         input_params.min_bead_width = 0.85 * min_nozzle_diameter;
         input_params.min_feature_size = 0.25 * min_nozzle_diameter;
