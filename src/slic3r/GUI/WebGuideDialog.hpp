@@ -32,9 +32,11 @@
 
 #include <nlohmann/json.hpp>
 
+class wxPanel;
+
 namespace Slic3r { namespace GUI {
 
-class GuideFrame : public DPIDialog
+class GuideFrame : public DPIWebDialog
 {
 public:
     GuideFrame(GUI_App *pGUI, long style = wxCAPTION | wxCLOSE_BOX | wxSYSTEM_MENU | wxRESIZE_BORDER);
@@ -77,8 +79,12 @@ public:
     int SaveProfile();
 
 
-    bool apply_config(AppConfig *app_config, PresetBundle *preset_bundle, const PresetUpdater *updater, bool& apply_keeped_changes);
+    enum class PresetRefresh { Full, FilamentList, Unchanged };
+    static bool apply_config(GuidePage page, const AppConfig &selection, AppConfig *app_config,
+                             PresetBundle *preset_bundle, const PresetUpdater *updater, bool& apply_keeped_changes,
+                             PresetRefresh* refresh = nullptr);
     bool run();
+    bool requires_preset_reload() const { return m_preset_refresh == PresetRefresh::Full; }
 
     void        StrReplace(std::string &strBase, std::string strSrc, std::string strDes);
     std::string w2s(wxString sSrc);
@@ -92,8 +98,14 @@ public:
     void on_dpi_changed(const wxRect &suggested_rect) {}
 
 private:
+#ifdef __WXMSW__
+    void update_printer_title_bar(bool show);
+    wxPanel *m_printer_title_bar {nullptr};
+#endif
+
     GUI_App *m_MainPtr;
     AppConfig m_appconfig_new;
+    PresetRefresh m_preset_refresh {PresetRefresh::Full};
 
     wxWebView *m_browser;
     wxButton * m_TestBtn;

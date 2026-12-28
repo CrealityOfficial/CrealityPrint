@@ -30,6 +30,7 @@ public:
     void set_shell_transparency(float alpha = 0.15f);
 
     void reset();
+    void reset_project_preview();
 
     // 释放 gcode 文件的内存映射（释放文件锁，用于导出前替换占位符）
     void release_gcode_file_mapping();

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.13)
 
 # Data compatibility epoch; independent of the application release version.
-set(CREALITYPRINT_DATA_VERSION "7.3" CACHE STRING "User data directory compatibility version")
+set(CREALITYPRINT_DATA_VERSION "8.0" CACHE INTERNAL "User data directory compatibility version")
 
 option(CREALITYPRINT_APP_STORE "Build the macOS App Store variant" OFF)
 
@@ -63,6 +63,8 @@ else()
 endif()
 message(STATUS "CXAGENT_DEFAULT_API_BASE for ${CMAKE_BUILD_TYPE}: ${CXAGENT_DEFAULT_API_BASE}")
 
+option(CREALITY_MACOS_INCREMENTAL "Isolate macOS build metadata and enable reusable Clang PCHs" OFF)
+option(CREALITY_WINDOWS_INCREMENTAL "Isolate Windows build metadata for incremental packaging" OFF)
 include(ConfigureAllModules)
 __configure_build_info_header(
 	customized
@@ -82,7 +84,18 @@ message("mySLIC3R_APP_NAME33333=${SLIC3R_APP_NAME}")
 include(GNUInstallDirs)
 include(CMakeDependentOption)
 
+# CMake probes the localized /showIncludes prefix during project(). Use the
+# same console encoding for that probe and the compiler launchers below.
+if(WIN32 AND CREALITY_WINDOWS_INCREMENTAL)
+    include(MSVCNinjaEncoding)
+endif()
 project(${SOLUTION_NAME})
+if(APPLE AND CREALITY_MACOS_INCREMENTAL AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # Keep cached PCH files usable after a checkout changes header mtimes.
+    foreach(lang C CXX)
+        list(APPEND CMAKE_${lang}_COMPILE_OPTIONS_CREATE_PCH -Xclang -fno-pch-timestamp)
+    endforeach()
+endif()
 include(MSVCNinjaEncoding)
 message("CREALITYPRINT_VERSION=${CREALITYPRINT_VERSION}")
 message("PROCESS_NAME=${PROCESS_NAME}")
@@ -113,6 +126,7 @@ option(SLIC3R_WX_STABLE         "Build against wxWidgets stable (3.0) as oppsed 
 option(SLIC3R_PROFILE 			"Compile CrealityPrint with an invasive Shiny profiler" 0)
 option(SLIC3R_PCH               "Use precompiled headers" 1)
 option(SLIC3R_MSVC_COMPILE_PARALLEL "Compile on Visual Studio in parallel" 1)
+set(SLIC3R_MSVC_MAX_COMPILER_PROCESSES 4 CACHE STRING "Maximum MSVC compiler processes per project")
 option(SLIC3R_MSVC_PDB          "Generate PDB files on MSVC in Release mode" 1)
 option(SLIC3R_PERL_XS           "Compile XS Perl module and enable Perl unit and integration tests" 0)
 option(SLIC3R_ASAN              "Enable ASan on Clang and GCC" 0)
@@ -147,9 +161,14 @@ if (APPLE)
     message(STATUS "Orca: IS_CROSS_COMPILE: ${IS_CROSS_COMPILE}")
 endif ()
 
+option(ENABLE_MODEL_PAINT_PROFILING "Enable paint profiling logs" OFF)
+add_compile_definitions(
+    ENABLE_MODEL_PAINT_PROFILING=$<BOOL:${ENABLE_MODEL_PAINT_PROFILING}>
+)
 # Proposal for C++ unit tests and sandboxes
 option(SLIC3R_BUILD_SANDBOXES   "Build development sandboxes" OFF)
 option(SLIC3R_BUILD_TESTS       "Build unit tests" OFF)
+option(SLIC3R_BUILD_GPU_PAINT_TESTS "Build the GPU surface paint regression suite" OFF)
 option(ORCA_TOOLS       "Build Orca tools" OFF)
 
 if (IS_CROSS_COMPILE)
@@ -196,8 +215,23 @@ else ()
 endif ()
 
 if (MSVC)
+    set(SLIC3R_MSVC_COMPILE_JOBS "${SLIC3R_MSVC_MAX_COMPILER_PROCESSES}" CACHE STRING "Maximum MSVC compiler processes per project")
     if (SLIC3R_MSVC_COMPILE_PARALLEL AND NOT IS_CLANG_CL)
-           add_compile_options(/MP /FS)
+        if (NOT SLIC3R_MSVC_COMPILE_JOBS MATCHES "^[1-9][0-9]*$" OR
+            SLIC3R_MSVC_COMPILE_JOBS GREATER 65536)
+            message(FATAL_ERROR "SLIC3R_MSVC_COMPILE_JOBS must be an integer from 1 to 65536")
+        endif ()
+        # Unbounded /MP multiplies the IDE's parallel project count by every CPU.
+        # Set a project default that also applies in Visual Studio, while allowing
+        # an explicit MSBuild /p:CL_MPCount or toolchain setting to override it.
+        if (CMAKE_GENERATOR MATCHES "^Visual Studio ")
+            if (NOT CMAKE_VS_GLOBALS MATCHES "(^|;)CL_MPCount=")
+                list(APPEND CMAKE_VS_GLOBALS "CL_MPCount=${SLIC3R_MSVC_COMPILE_JOBS}")
+            endif ()
+            add_compile_options(/MP /FS)
+        else ()
+            add_compile_options(/MP${SLIC3R_MSVC_COMPILE_JOBS} /FS)
+        endif ()
     endif ()
     # /bigobj (Increase Number of Sections in .Obj file)
     # error C3859: virtual memory range for PCH exceeded; please recompile with a command line option of '-Zm90' or greater
@@ -653,21 +687,8 @@ if (NOT EIGEN3_FOUND)
 endif ()
 include_directories(BEFORE SYSTEM ${EIGEN3_INCLUDE_DIR})
 
-# Find expat or use bundled version
-# Always use the system libexpat on Linux.
-
-find_package(EXPAT)
-
-if (NOT EXPAT_FOUND)
-    add_library(expat STATIC
-        ${LIBDIR}/expat/xmlparse.c
-        ${LIBDIR}/expat/xmlrole.c
-        ${LIBDIR}/expat/xmltok.c
-    )
-    set(EXPAT_FOUND 1)
-    set(EXPAT_INCLUDE_DIRS ${LIBDIR}/expat/)
-    set(EXPAT_LIBRARIES expat)
-endif ()
+# Expat 2.7.0 fixes CVE-2024-8176 in XML entity processing.
+find_package(EXPAT 2.7.0 REQUIRED)
 
 find_package(PNG REQUIRED)
 
@@ -720,23 +741,27 @@ foreach(po_file ${BBL_L10N_PO_FILES})
         DEPENDS ${po_file}
     )
 endforeach()
-add_custom_target(gettext_po_to_mo
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-    COMMENT "Generate localization po files (binary) from mo files (texts)"
-)
-file(GLOB L10N_PO_FILES "${BBL_L18N_DIR}/*/CrealityPrint*.po")
+# Windows builds use the bundled host tool, including builds launched by an IDE.
+set(L10N_MSGFMT msgfmt)
+if(CMAKE_HOST_WIN32)
+    set(L10N_MSGFMT "${CMAKE_CURRENT_SOURCE_DIR}/tools/msgfmt.exe")
+endif()
+set(L10N_MO_FILES)
 foreach(po_file ${BBL_L10N_PO_FILES})
-    GET_FILENAME_COMPONENT(SECOND_FOLDER_ABSOLUTE ${po_file} DIRECTORY)
-    string(REGEX REPLACE ".*/(.*)" "\\1" po_dir "${SECOND_FOLDER_ABSOLUTE}" )
+    GET_FILENAME_COMPONENT(SECOND_FOLDER_ABSOLUTE "${po_file}" DIRECTORY)
+    string(REGEX REPLACE ".*/(.*)" "\\1" po_dir "${SECOND_FOLDER_ABSOLUTE}")
     SET(mo_file "${L10N_DIR}/${po_dir}/CrealityPrint.mo")
     add_custom_command(
-        TARGET gettext_po_to_mo PRE_BUILD
+        OUTPUT "${mo_file}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${L10N_DIR}/${po_dir}"
-        COMMAND msgfmt ARGS --check-format -o ${mo_file} ${po_file}
-        #COMMAND msgfmt ARGS --check-compatibility -o ${mo_file} ${po_file}
-        DEPENDS ${po_file}
+        COMMAND "${L10N_MSGFMT}" --check-format -o "${mo_file}" "${po_file}"
+        DEPENDS "${po_file}"
+        COMMENT "Compiling ${po_dir} translations"
+        VERBATIM
     )
+    list(APPEND L10N_MO_FILES "${mo_file}")
 endforeach()
+add_custom_target(gettext_po_to_mo DEPENDS ${L10N_MO_FILES})
 
 find_package(NLopt 1.4 REQUIRED)
 
@@ -1010,7 +1035,22 @@ function(crealityprint_copy_dlls target config postfix output_dlls)
 endfunction()
 
 # libslic3r, CrealityPrint GUI and the CrealityPrint executable.
+# gcc 8 needs an explicit -lstdc++fs for std::filesystem; gcc 9+ links it implicitly.
+# The vendored prebuilt CR_CLOSED libraries additionally reference
+# std::__throw_bad_array_new_length(), which the GCC 8.3 libstdc++ shipped with
+# UOS 20 does not export; gcc8_compat_shim.cpp re-provides it. As a static
+# archive the shim member is only pulled in when the symbol is actually
+# undefined, so linking it unconditionally is harmless on newer toolchains.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9.0)
+    link_libraries(stdc++fs)
+    add_library(gcc8_compat STATIC src/platform/unix/gcc8_compat_shim.cpp)
+    link_libraries(gcc8_compat)
+endif ()
 add_subdirectory(src)
+
+# Independent local calculation for AI parameter recommendation.
+set(PARAMETER_RECOMMENDATION_DEPS_ROOT "${CMAKE_PREFIX_PATH}")
+add_subdirectory(ai_parameter_recommendation)
 
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT ${STARTUP_PROJECT_NAME})
 add_dependencies(gettext_make_pot hintsToPot)
@@ -1028,6 +1068,11 @@ endif()
 
 if(SLIC3R_BUILD_TESTS)
     add_subdirectory(tests)
+elseif(SLIC3R_BUILD_GPU_PAINT_TESTS)
+    if(NOT TARGET libslic3r_gui)
+        message(FATAL_ERROR "SLIC3R_BUILD_GPU_PAINT_TESTS requires SLIC3R_GUI")
+    endif()
+    add_subdirectory(tests/gpu_surface_paint)
 endif()
 
 # add_subdirectory(compare_3mf)
@@ -1073,6 +1118,25 @@ else ()
     install(FILES src/platform/unix/CrealityPrint.desktop DESTINATION ${CMAKE_INSTALL_PREFIX}/resources/applications)
     install(DIRECTORY "${SLIC3R_RESOURCES_DIR}/" DESTINATION "${CMAKE_INSTALL_PREFIX}/resources")
 endif ()
+
+# Keep the licenses of assembly-guide export dependencies in binary packages.
+# The resource directory above already carries THIRD_PARTY_NOTICES.txt and the
+# font agreements; these two licenses otherwise exist only in the source tree.
+if (WIN32)
+    set(SLIC3R_THIRD_PARTY_LICENSE_DESTINATION "./resources/licenses")
+elseif (SLIC3R_FHS)
+    set(SLIC3R_THIRD_PARTY_LICENSE_DESTINATION "${SLIC3R_FHS_RESOURCES}/licenses")
+else ()
+    set(SLIC3R_THIRD_PARTY_LICENSE_DESTINATION "${CMAKE_INSTALL_PREFIX}/resources/licenses")
+endif ()
+install(FILES "${CMAKE_SOURCE_DIR}/src/minimp4/License"
+        DESTINATION "${SLIC3R_THIRD_PARTY_LICENSE_DESTINATION}"
+        RENAME "minimp4-CC0.txt")
+install(FILES "${CMAKE_SOURCE_DIR}/deps/libharu/libharu/LICENSE"
+        DESTINATION "${SLIC3R_THIRD_PARTY_LICENSE_DESTINATION}"
+        RENAME "libharu-LICENSE.txt")
+unset(SLIC3R_THIRD_PARTY_LICENSE_DESTINATION)
+
 if (NOT APPLE)
     install(FILES ${CMAKE_SOURCE_DIR}/LICENSE.txt DESTINATION ".")
 endif()

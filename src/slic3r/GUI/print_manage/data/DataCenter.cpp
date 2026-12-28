@@ -1,4 +1,9 @@
 #include "DataCenter.hpp"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <set>
 namespace DM{
 
 struct DataCenter::priv
@@ -242,6 +247,185 @@ DM::Device DataCenter::get_printer_data(std::string address)
     }
 
     return data;
+}
+
+static const nlohmann::json* report_field(const nlohmann::json& owner, const char* name)
+{
+    const auto field = owner.find(name);
+    return field == owner.end() ? nullptr : &*field;
+}
+
+static bool online_device_report(const nlohmann::json& device)
+{
+    const auto *online = report_field(device, "online");
+    return online != nullptr && online->is_boolean() && online->get<bool>();
+}
+
+static std::optional<int> report_id(const nlohmann::json& entry, const char* key)
+{
+    const auto *id = report_field(entry, key);
+    if (id == nullptr || !id->is_number_integer())
+        return std::nullopt;
+    if (id->is_number_unsigned()) {
+        const auto value = id->get<unsigned long long>();
+        if (value <= (std::numeric_limits<int>::max)())
+            return int(value);
+    } else {
+        const auto value = id->get<long long>();
+        if (value >= 0 && value <= (std::numeric_limits<int>::max)())
+            return int(value);
+    }
+    return std::nullopt;
+}
+
+static const nlohmann::json* reported_material_boxes(const nlohmann::json& device)
+{
+    const auto *info = report_field(device, "boxsInfo");
+    const auto *boxes = info != nullptr ? report_field(*info, "materialBoxs") : nullptr;
+    return boxes != nullptr && boxes->is_array() ? boxes : nullptr;
+}
+
+static std::optional<bool> cfs_connection_from_report(const nlohmann::json& device)
+{
+    if (!online_device_report(device))
+        return std::nullopt;
+
+    // The raw device payload is forwarded under data. The top-level
+    // cfsConnect and materialBoxs also have initialization defaults.
+    const auto *data = report_field(device, "data");
+    const auto *connected = data != nullptr ? report_field(*data, "cfsConnect") : nullptr;
+    std::optional<bool> connection;
+    if (connected != nullptr) {
+        if (connected->is_boolean())
+            connection = connected->get<bool>();
+        else if (const auto value = report_id(*data, "cfsConnect"); value && (*value == 0 || *value == 1))
+            connection = *value == 1;
+    }
+    if (connection.value_or(false))
+        return true;
+
+    const auto *boxes = reported_material_boxes(device);
+    bool only_direct = boxes != nullptr;
+    if (boxes != nullptr)
+        for (const auto &box : *boxes) {
+            const auto type = report_id(box, "type");
+            if (type == 2) // The smart rack is reported separately from cfsConnect.
+                return true;
+            if (!connection.has_value() && type == 0)
+                return true;
+            only_direct = only_direct && type == 1;
+        }
+    if (connection.has_value())
+        return connection;
+
+    const auto *info = report_field(device, "boxsInfo");
+    const auto *box_hash = info != nullptr ? report_field(*info, "hashBoxsInfo") : nullptr;
+    return only_direct && box_hash != nullptr && box_hash->is_number_integer()
+        ? std::optional<bool>(false) : std::nullopt;
+}
+
+static std::optional<K3NozzleFeed> nozzle_feed_from_report(
+    const nlohmann::json& nozzle, const nlohmann::json* route, const std::map<int, int>& box_types)
+{
+    const auto *diameter = report_field(nozzle, "diameter");
+    if (diameter == nullptr || !diameter->is_number())
+        return std::nullopt;
+    K3NozzleFeed feed;
+    feed.diameter = diameter->get<double>();
+    if (!std::isfinite(feed.diameter) || feed.diameter < 0.0)
+        return std::nullopt;
+    if (feed.diameter == 0.0)
+        return feed; // The reported position has no installed nozzle.
+
+    const auto flow = report_id(nozzle, "flow");
+    const auto *sources = route != nullptr ? report_field(*route, "sources") : nullptr;
+    if (!flow || *flow > 1 || sources == nullptr || !sources->is_array() || sources->empty())
+        return std::nullopt;
+    feed.flow = *flow;
+    for (const auto &source : *sources) {
+        const auto box = report_id(source, "boxId");
+        const auto slot = report_id(source, "slotId");
+        if (!box || !slot)
+            return std::nullopt;
+        const auto type = box_types.find(*box);
+        if (type == box_types.end() || type->second < 0 || type->second > 2)
+            return std::nullopt;
+        if (type->second == 1)
+            feed.direct_feed = true;
+        else
+            feed.cfs_slots.emplace_back(*box, *slot);
+    }
+    std::sort(feed.cfs_slots.begin(), feed.cfs_slots.end());
+    feed.cfs_slots.erase(std::unique(feed.cfs_slots.begin(), feed.cfs_slots.end()), feed.cfs_slots.end());
+    return feed;
+}
+
+static K3FeedReport k3_feed_from_report(const nlohmann::json& device)
+{
+    K3FeedReport report;
+    report.online = online_device_report(device);
+    report.has_cfs = cfs_connection_from_report(device);
+    if (!report.has_cfs.value_or(false))
+        return report;
+
+    const auto *nozzle_list = report_field(device, "nozzleList");
+    const auto *nozzles = nozzle_list != nullptr ? report_field(*nozzle_list, "nozzles") : nullptr;
+    if (nozzles == nullptr || !nozzles->is_array())
+        return report;
+
+    std::map<int, int> box_types;
+    if (const auto *boxes = reported_material_boxes(device))
+        for (const auto &box : *boxes) {
+            const auto id = report_id(box, "id");
+            const auto type = report_id(box, "type");
+            if (id && type) {
+                const auto [entry, inserted] = box_types.emplace(*id, *type);
+                if (!inserted && entry->second != *type)
+                    entry->second = -1;
+            }
+        }
+
+    std::map<int, const nlohmann::json*> routes_by_nozzle;
+    if (const auto *routes = report_field(device, "nozzleFilament"); routes != nullptr && routes->is_array())
+        for (const auto &route : *routes)
+            if (const auto id = report_id(route, "id")) {
+                const auto [entry, inserted] = routes_by_nozzle.emplace(*id, &route);
+                if (!inserted)
+                    entry->second = nullptr;
+            }
+
+    std::set<int> nozzle_ids;
+    for (const auto &nozzle : *nozzles) {
+        const auto id = report_id(nozzle, "id");
+        if (!id || !nozzle_ids.insert(*id).second) {
+            report.nozzles.clear();
+            return report;
+        }
+        const auto route = routes_by_nozzle.find(*id);
+        report.nozzles.push_back(nozzle_feed_from_report(
+            nozzle, route != routes_by_nozzle.end() ? route->second : nullptr, box_types));
+    }
+    return report;
+}
+
+K3FeedReport resolve_k3_feed_report(K3FeedReport report, std::optional<bool> saved_cfs)
+{
+    if (!report.has_cfs.has_value()) {
+        report.has_cfs = saved_cfs;
+        if (!report.has_cfs.has_value() && !report.online)
+            report.has_cfs = false; // Default for a new offline setup.
+    }
+    return report;
+}
+
+std::optional<bool> DataCenter::reported_cfs_connection(const std::string& device_mac)
+{
+    return device_mac.empty() ? std::nullopt : cfs_connection_from_report(find_printer_by_mac(device_mac));
+}
+
+K3FeedReport DataCenter::reported_k3_feed(const std::string& device_mac)
+{
+    return device_mac.empty() ? K3FeedReport{} : k3_feed_from_report(find_printer_by_mac(device_mac));
 }
 
 bool DataCenter::DeviceHasBoxColor(std::string address)

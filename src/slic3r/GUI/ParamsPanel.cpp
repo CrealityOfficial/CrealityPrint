@@ -5,18 +5,29 @@
 // PLEASE DO *NOT* EDIT THIS FILE!
 ///////////////////////////////////////////////////////////////////////////
 #include "ParamsPanel.hpp"
+#include "Widgets/ControlAppearance.hpp"
+#include "imgui/control_feedback.h"
+#include "Widgets/StyledDialog.hpp"
+#include "GUI.hpp"
 #include "Widgets/StateColor.hpp"
 #include "Widgets/ComboBox.hpp"
+#include "Widgets/TextInputCtrl.hpp"
+#include "Widgets/ScrolledWindow.hpp"
+#include "Widgets/PopupListStyle.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/MaterialListManager.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/ModelVolume.hpp"
 
 #include "Tab.hpp"
+#include "PresetComboBoxes.hpp"
 #include "format.hpp"
 #include "MainFrame.hpp"
 #include "GUI_App.hpp"
 #include "Plater.hpp"
+#include "SidebarLayout.hpp"
+#include "GUI_ObjectList.hpp"
+#include "GLCanvas3D.hpp"
 #include "simple/MCPChatPanel.hpp"
 #include "simple/bridge/SlicerBridge.hpp"
 
@@ -24,6 +35,26 @@
 #include "libslic3r/AppConfig.hpp"
 #include "Widgets/Label.hpp"
 #include "Widgets/SwitchButton.hpp"
+#include "Widgets/CheckBox.hpp"
+#include "Widgets/ParameterSwitchStyle.hpp"
+#include "Widgets/ButtonPaint.hpp"
+#include <wx/dcbuffer.h>
+#include <wx/graphics.h>
+#include <wx/image.h>
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <wx/timer.h>
+#include <wx/utils.h>
+#ifdef __WXGTK3__
+#include <gtk/gtk.h>
+#endif
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#include "SidebarSnapshot.hpp"
+#include "Widgets/ProcessScrollFade.hpp"
+#endif
+#include "Widgets/DialogRaster.hpp"
 #include "Widgets/Button.hpp"
 #include "Widgets/HoverBorderBox.hpp"
 #include "Widgets/HoverBorderIcon.hpp"
@@ -34,6 +65,8 @@
 #include <chrono>
 #include <wx/colour.h>
 #include <wx/event.h>
+#include <wx/eventfilter.h>
+#include <wx/popupwin.h>
 #include <wx/gdicmn.h>
 #include <wx/brush.h>
 //#include <wx/colour.h>
@@ -51,9 +84,323 @@ namespace Slic3r {
 namespace GUI {
 
 
+static constexpr int process_scope_track_height_dip = 24;
+static constexpr int process_scroll_divisor = 16;
+
+class ProcessHeaderSwitch final : public SwitchButton
+{
+public:
+    explicit ProcessHeaderSwitch(wxWindow* parent, const wxString& left = wxEmptyString,
+                                 const wxString& right = wxEmptyString, wxSize minimum = wxSize(104, 36))
+        : SwitchButton(parent, left.empty() ? wxID_ABOUT : wxID_ANY),
+          m_left(left), m_right(right), m_minimum(minimum)
+    {
+        SetFont(Label::Body_13);
+        if (m_left.empty()) {
+            SetCustomPainter([this](wxDC& dc) {
+                paint_parameter_switch(dc, *this, GetValue(), false, GetParent()->GetBackgroundColour());
+            });
+        } else {
+            SetCustomPainter([this](wxDC& dc) { paint_scope(dc); });
+            // The native toggle would also respond to clicks in the glow.
+            const auto hit_track = [this](wxMouseEvent& event) {
+                if (segment_at(event.GetPosition()) >= 0)
+                    event.Skip();
+            };
+            Bind(wxEVT_LEFT_DOWN, hit_track);
+            Bind(wxEVT_LEFT_DCLICK, hit_track);
+        }
+        BindParameterControlFeedback(*this);
+        if (!m_left.empty())
+            Bind(wxEVT_MOTION, [this](wxMouseEvent& event) { Refresh(false); event.Skip(); });
+        Rescale();
+    }
+
+    void Rescale() override
+    {
+        if (m_left.empty()) {
+            SetMinSize(FromDIP(wxSize(wxRound(parameter_switch_width), 22)));
+        } else {
+            wxFont font = Label::Body_14;
+#ifdef __WXMSW__
+            font.SetFractionalPointSize(14.0 * 72.0 / 96.0);
+            font.WXAdjustToPPI(GetDPI());
+#else
+            font.SetPixelSize(wxSize(0, FromDIP(14)));
+#endif
+            SetFont(font);
+            const int text_padding = FromDIP(8);
+            const int segment = std::max(FromDIP(40), std::max(GetTextExtent(m_left).x, GetTextExtent(m_right).x) + text_padding);
+            const bool inset_style = m_preset_scope != PresetScope::None;
+            m_scope_track_width = std::max(FromDIP(m_minimum.x), 2 * segment + FromDIP(inset_style ? 8 : 4));
+            // Only the paint surface grows. The track and its hit targets stay centred.
+            const int shadow_inset = FromDIP(m_shadow_inset);
+            const int height = FromDIP(m_minimum.y) - (inset_style ? 2 * FromDIP(1) : 0);
+            SetMinSize(wxSize(m_scope_track_width + 2 * shadow_inset, height));
+        }
+        Refresh(false);
+    }
+
+    enum class PresetScope { None, SystemUser, PrinterFilament };
+
+    void SetPresetScopeLayout(PresetScope scope)
+    {
+        m_preset_scope = scope;
+        // The 30 DIP track sits inside the 46 DIP filter row, leaving space for the shadow.
+        m_minimum = wxSize(172, 46);
+        m_track_height = 30;
+        m_shadow_inset = PresetScopeLayout::shadow_inset;
+        Rescale();
+    }
+
+    void EnableDirectSelection()
+    {
+        const auto press_segment = [this](wxMouseEvent& event) {
+            m_pressed_segment = segment_at(event.GetPosition());
+            if (m_pressed_segment < 0)
+                return;
+            SetFocus();
+            if (!HasCapture())
+                CaptureMouse();
+            Refresh(false);
+        };
+        Bind(wxEVT_LEFT_DOWN, press_segment);
+        Bind(wxEVT_LEFT_DCLICK, press_segment);
+        Bind(wxEVT_LEFT_UP, [this](wxMouseEvent& event) {
+            if (!HasCapture())
+                return;
+            const int segment = segment_at(event.GetPosition());
+            const bool activate = segment >= 0 && segment == m_pressed_segment;
+            m_pressed_segment = -1;
+            ReleaseMouse();
+            Refresh(false);
+            if (!activate)
+                return;
+            SetValue(segment == 1);
+            wxCommandEvent changed(wxEVT_TOGGLEBUTTON, GetId());
+            changed.SetEventObject(this);
+            changed.SetInt(GetValue());
+            ProcessWindowEvent(changed);
+        });
+        Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent&) {
+            m_pressed_segment = -1;
+            Refresh(false);
+        });
+    }
+
+private:
+    void paint_scope_shadow(wxGraphicsContext& gc, const wxSize& size, double scale,
+                            const wxRect2DDouble& thumb, bool dark)
+    {
+        if (!m_scope_shadow.IsOk() || m_scope_shadow.GetSize() != size ||
+            m_scope_shadow_scale != scale || m_scope_shadow_thumb != thumb || m_scope_shadow_dark != dark) {
+            wxImage image(size.x, size.y, false);
+            if (!image.IsOk())
+                return;
+            image.InitAlpha();
+
+            const wxColour colour(dark ? "#1FCA63" : "#30364B");
+            image.SetRGB(wxRect(wxPoint(), size), colour.Red(), colour.Green(), colour.Blue());
+            // Fade along the capsule's contour. End the glow at the nearest
+            // edge so the rectangular bounds never cut across the rounded ends.
+            const double clearance = std::min({thumb.m_x, thumb.m_y,
+                size.x / scale - thumb.m_x - thumb.m_width, size.y / scale - thumb.m_y - thumb.m_height});
+            const double spread = std::max(1.0 / scale, clearance - 0.5 / scale);
+            const double radius = thumb.m_height * 0.5;
+            const double straight_half = thumb.m_width * 0.5 - radius;
+            const double center_x = thumb.m_x + thumb.m_width * 0.5;
+            const double center_y = thumb.m_y + radius;
+            const double opacity = dark ? 0.11 : 0.035;
+            auto* alpha = image.GetAlpha();
+            for (int y = 0; y < size.y; ++y) {
+                const double dy = (y + 0.5) / scale - center_y;
+                for (int x = 0; x < size.x; ++x) {
+                    const double dx = std::max(0.0, std::abs((x + 0.5) / scale - center_x) - straight_half);
+                    const double distance = std::hypot(dx, dy) - radius;
+                    const double t = std::clamp(1.0 - distance / spread, 0.0, 1.0);
+                    *alpha++ = static_cast<unsigned char>(std::lround(255.0 * opacity * t * t * (3.0 - 2.0 * t)));
+                }
+            }
+
+            m_scope_shadow = wxBitmap(image, 32);
+            m_scope_shadow_thumb = thumb;
+            m_scope_shadow_scale = scale;
+            m_scope_shadow_dark = dark;
+        }
+        if (m_scope_shadow.IsOk())
+            gc.DrawBitmap(m_scope_shadow, 0, 0, size.x / scale, size.y / scale);
+    }
+
+    wxRect track_rect() const
+    {
+        const wxSize size = GetClientSize();
+        const int height = FromDIP(m_track_height);
+        return wxRect((size.x - m_scope_track_width) / 2, (size.y - height) / 2, m_scope_track_width, height);
+    }
+
+    int segment_at(wxPoint position) const
+    {
+        const auto track = track_rect();
+        if (!track.Contains(position))
+            return -1;
+        return position.x < track.x + track.width / 2 ? 0 : 1;
+    }
+
+    void paint_scope(wxDC& dc)
+    {
+        if (!paint_settings_panel_background(dc, *this)) {
+            dc.SetBackground(wxBrush(GetParent()->GetBackgroundColour()));
+            dc.Clear();
+        }
+        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::CreateFromUnknownDC(dc));
+        if (!gc) return;
+        const double target = GetValue() ? 1.0 : 0.0;
+        const bool dark = wxGetApp().dark_mode();
+        const double u = FromDIP(100) / 100.0;
+        const auto track = track_rect();
+        if (track.IsEmpty())
+            return;
+        const bool inset_style = m_preset_scope != PresetScope::None;
+        const double border = inset_style ? 1.0 : FromDIP(1) / u;
+        const double track_x = track.x / u;
+        const double y = track.y / u;
+        const double track_width = track.width / u;
+        const double track_height = track.height / u;
+        const double inset_x = inset_style ? 4.0 : 2.0;
+        const double thumb_height = inset_style ? 24.0 : track_height - 4.0;
+        const double inset_y = (track_height - thumb_height) / 2.0;
+        const double segment = (track_width - 2.0 * inset_x) / 2.0;
+
+        gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
+        gc->Scale(u, u);
+        const auto fill_capsule = [&gc](double x, double y, double width, double height) {
+            auto path = gc->CreatePath();
+            path.AddRoundedRectangle(x, y, width, height, std::min(width, height) * 0.5);
+            gc->FillPath(path);
+        };
+
+        const double inner_x = track_x + border, inner_y = y + border;
+        const double inner_width = track_width - 2.0 * border, inner_height = track_height - 2.0 * border;
+        const auto vertical_brush = [&](double top, double height, const wxColour& start, const wxColour& end) {
+            gc->SetBrush(gc->CreateLinearGradientBrush(0, top, 0, top + height, start, end));
+        };
+        // Fill the two edges on the same pixel grid instead of stroking a half-pixel outline.
+        if (inset_style)
+            vertical_brush(y, track_height, wxColour(dark ? "#151C24" : "#C6D2DE"),
+                           wxColour(dark ? "#4F5966" : "#FFFFFF"));
+        else
+            gc->SetBrush(wxBrush(dark ? wxColour("#566372") : wxColour("#DBDDE5")));
+        fill_capsule(track_x, y, track_width, track_height);
+        if (inset_style)
+            vertical_brush(inner_y, inner_height, wxColour(dark ? "#1C2128" : "#F4F5F6"),
+                           wxColour(dark ? "#252C35" : "#FFFFFF"));
+        else
+            gc->SetBrush(wxBrush(dark ? wxColour("#252A32") : wxColour("#F7F8FA")));
+        fill_capsule(inner_x, inner_y, inner_width, inner_height);
+        if (inset_style) {
+            // Keep the track's top inset soft so it does not read as a bar above the thumb.
+            const wxColour top_shadow = dark ? wxColour(0, 0, 0, 46) : wxColour(82, 107, 133, 26);
+            const wxColour bottom_highlight = dark ? wxColour(255, 255, 255, 10) : wxColour(228, 235, 242, 242);
+            wxGraphicsGradientStops inset_shadows(top_shadow, bottom_highlight);
+            inset_shadows.Add(wxColour(top_shadow.Red(), top_shadow.Green(), top_shadow.Blue(), 0), 3.0 / inner_height);
+            inset_shadows.Add(wxColour(bottom_highlight.Red(), bottom_highlight.Green(), bottom_highlight.Blue(), 0),
+                              1.0 - 1.0 / inner_height);
+            gc->SetBrush(gc->CreateLinearGradientBrush(0, inner_y, 0, inner_y + inner_height, inset_shadows));
+            fill_capsule(inner_x, inner_y, inner_width, inner_height);
+        }
+        const wxMouseState mouse = wxGetMouseState();
+        const int hover_index = IsEnabled() ? segment_at(ScreenToClient(mouse.GetPosition())) : -1;
+        const bool pressed = hover_index >= 0 && mouse.LeftIsDown();
+        const bool thumb_hovered = hover_index == int(target);
+        if (pressed && !thumb_hovered) {
+            gc->SetBrush(wxBrush(scope_switch_feedback_colour(dark, false, pressed)));
+            fill_capsule(track_x + inset_x + segment * hover_index, y + inset_y, segment, thumb_height);
+        }
+        const double x = track_x + inset_x + segment * target;
+        const double thumb_y = y + inset_y;
+        const double width = segment;
+        const double height = thumb_height;
+        const bool gradient_thumb = m_preset_scope == PresetScope::PrinterFilament;
+        if (inset_style) {
+            const double raster_scale = u * dc.GetContentScaleFactor();
+            const auto raster_size = [raster_scale](double w, double h) {
+                return wxSize(std::max(1, int(std::lround(w * raster_scale))),
+                              std::max(1, int(std::lround(h * raster_scale))));
+            };
+            const wxSize client = GetClientSize();
+            paint_scope_shadow(*gc, raster_size(client.x / u, client.y / u), raster_scale,
+                               wxRect2DDouble(x, thumb_y, width, height), dark);
+
+            if (gradient_thumb) {
+                const wxSize size = raster_size(width, height);
+                if (!m_inset_thumb.IsOk() || m_inset_thumb.GetSize() != size ||
+                    m_inset_thumb_dark != dark || m_inset_thumb_scale != raster_scale) {
+                    const auto image = make_inset_scope_switch_thumb(size, raster_scale, dark);
+                    m_inset_thumb = image.IsOk() ? wxBitmap(image, 32) : wxNullBitmap;
+                    m_inset_thumb_dark = dark;
+                    m_inset_thumb_scale = raster_scale;
+                }
+            }
+        }
+        if (gradient_thumb && m_inset_thumb.IsOk())
+            gc->DrawBitmap(m_inset_thumb, x, thumb_y, width, height);
+        else {
+            gc->SetBrush(wxBrush(wxColour("#1FCA63")));
+            fill_capsule(x, thumb_y, width, height);
+        }
+        if (thumb_hovered) {
+            gc->SetBrush(wxBrush(scope_switch_feedback_colour(dark, true, pressed)));
+            fill_capsule(x + border, thumb_y + border, width - 2 * border, height - 2 * border);
+        }
+        // Use the same text renderer as the rest of the settings UI.
+        gc.reset();
+        dc.SetFont(GetFont());
+        dc.SetBackgroundMode(wxTRANSPARENT);
+        for (int i = 0; i < 2; ++i) {
+            const wxString& label = i ? m_right : m_left;
+            const double center = track_x + inset_x + segment * i + segment * 0.5;
+            const bool over_thumb = center >= x && center < x + width;
+            const bool hovered = i == hover_index && !pressed;
+            const auto ink = ControlFeedback::scope_text(dark, hovered, inset_style);
+            dc.SetTextForeground(over_thumb ? (dark && gradient_thumb ? wxColour("#041B0D") : *wxWHITE)
+                                            : wxColour(ink.r, ink.g, ink.b));
+            const wxSize text = dc.GetTextExtent(label);
+            dc.DrawText(label, static_cast<int>(std::lround(center * u - text.x / 2.0)),
+                (GetClientSize().y - text.y) / 2);
+        }
+    }
+
+    wxString m_left, m_right;
+    wxSize m_minimum;
+    wxBitmap m_inset_thumb;
+    double m_inset_thumb_scale = 0.0;
+    bool m_inset_thumb_dark = false;
+    wxBitmap m_scope_shadow;
+    wxRect2DDouble m_scope_shadow_thumb;
+    double m_scope_shadow_scale = 0.0;
+    bool m_scope_shadow_dark = false;
+    int m_track_height = process_scope_track_height_dip;
+    int m_shadow_inset = 6; // The process switch shares its inset with the gap after the divider.
+    PresetScope m_preset_scope = PresetScope::None;
+    int m_scope_track_width = 0;
+    int m_pressed_segment = -1;
+};
+
+SwitchButton* make_preset_editor_scope_switch(wxWindow* parent, const wxString& left, const wxString& right)
+{
+    auto* scope = new ProcessHeaderSwitch(parent, left, right);
+    scope->SetPresetScopeLayout(ProcessHeaderSwitch::PresetScope::PrinterFilament);
+    scope->EnableDirectSelection();
+    scope->Bind(wxEVT_DPI_CHANGED, [scope](wxDPIChangedEvent& event) {
+        scope->Rescale();
+        event.Skip();
+    });
+    return scope;
+}
+
 static constexpr int parameter_diff_height_dip = 30;
 static constexpr int parameter_diff_icon_dip = 20;
-static constexpr int parameter_diff_margin_dip = 4;
+static constexpr int process_header_inset_dip = 8;
 
 static void rescale_parameter_diff_button(Button* button)
 {
@@ -65,13 +412,26 @@ static void rescale_parameter_diff_button(Button* button)
     // imposing Button's measured label width on the whole sidebar.
     button->wxWindow::SetMinSize(wxSize(0, height));
     button->SetMaxSize(wxSize(-1, height));
+
+    auto* row = button->GetParent();
+    auto* sizer = row->GetSizer();
+    const int inset = row->FromDIP(process_header_inset_dip);
+    if (auto* header = row->GetContainingSizer())
+        header->GetItem(row)->SetBorder(inset);
+    sizer->GetItem(size_t(0))->SetMinSize(inset - row->FromDIP(settings_content_inset), 0);
+    sizer->GetItem(size_t(2))->SetMinSize(
+        row->FromDIP(settings_card_margin) + inset - settings_process_scrollbar_right_inset(*row), 0);
+    row->InvalidateBestSize();
+    row->Layout();
 }
 
 static void paint_parameter_diff_button(Button* button)
 {
     wxAutoBufferedPaintDC dc(button);
-    dc.SetBackground(wxBrush(StaticBox::GetParentBackgroundColor(button->GetParent())));
-    dc.Clear();
+    if (!paint_settings_panel_background(dc, *button)) {
+        dc.SetBackground(wxBrush(button->GetParent()->GetBackgroundColour()));
+        dc.Clear();
+    }
 
     const wxSize size = button->GetClientSize();
     if (size.x <= 0 || size.y <= 0)
@@ -102,24 +462,61 @@ static void paint_parameter_diff_button(Button* button)
 
     dc.SetFont(button->GetFont());
     dc.SetTextForeground(dark ? wxColour("#E5E5E5") : wxColour("#15C059"));
-    const std::string icon_name = button->IsEnabled() ? "parameter_diff" : "parameter_diff_disabled";
+    const std::string icon_name = enabled_for_paint(*button) ? "parameter_diff" : "parameter_diff_disabled";
     const wxBitmap icon = create_scaled_bitmap(icon_name + (dark ? "_dark" : ""), button, parameter_diff_icon_dip);
-    const wxSize icon_size = icon.GetSize();
+    const wxSize icon_size = icon.GetLogicalSize();
     const int gap = button->FromDIP(8);
     const int inset = button->FromDIP(12);
+    const int leading = icon_size.x + gap;
+    const int label_left = inset + leading;
+#ifdef __WXOSX__
+    const int label_width = size.x - 2 * label_left;
+#else
+    const int label_width = size.x - label_left - inset;
+#endif
     const wxString text = wxControl::Ellipsize(button->GetLabel(), dc, wxELLIPSIZE_END,
-                                              std::max(1, size.x - 2 * inset - icon_size.x - gap));
+                                              std::max(1, label_width));
     const wxSize text_size = dc.GetTextExtent(text);
-    const int x = std::max(inset, (size.x - icon_size.x - gap - text_size.x) / 2);
-    dc.DrawBitmap(icon, x, (size.y - icon_size.y) / 2, true);
-    dc.DrawText(text, x + icon_size.x + gap, (size.y - text_size.y) / 2);
+    const int text_x = label_left + std::max(0, (label_width - text_size.x) / 2);
+    int text_y = (size.y - text_size.y) / 2;
+#ifdef __WXOSX__
+    text_y += button->FromDIP(1);
+#endif
+    dc.DrawBitmap(icon, text_x - leading, (size.y - icon_size.y) / 2, true);
+    dc.DrawText(text, text_x, text_y);
+}
+
+static void paint_process_scope_divider(wxWindow& divider)
+{
+    wxAutoBufferedPaintDC dc(&divider);
+    if (!paint_settings_panel_background(dc, divider)) {
+        dc.SetBackground(wxBrush(divider.GetParent()->GetBackgroundColour()));
+        dc.Clear();
+    }
+
+    const wxRect bounds = divider.GetClientRect();
+    if (wxGetApp().dark_mode()) {
+        paint_parameter_section_divider(dc, bounds);
+    } else if (std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::CreateFromUnknownDC(dc)}) {
+        gc->SetPen(*wxTRANSPARENT_PEN);
+        gc->SetBrush(wxBrush(wxColour(0xD6, 0xD9, 0xE2, 191)));
+        gc->DrawRectangle(0, 0, bounds.width, bounds.height);
+    } else {
+        paint_parameter_section_divider(dc, bounds);
+    }
+}
+
+static const char* process_object_settings_icon(bool dark)
+{
+    // The legacy "_dark" suffix denotes the icon ink, not the panel theme.
+    return dark ? "table_new" : "table_new_dark";
 }
 
 static void layout_parameter_diff_header(StaticBox* header, wxSizer* controls, Button* button)
 {
     auto sizer = new wxBoxSizer(wxVERTICAL);
     sizer->Add(controls, 0, wxEXPAND);
-    sizer->Add(button, 0, wxEXPAND | wxALL, header->FromDIP(parameter_diff_margin_dip));
+    sizer->Add(button->GetParent(), 0, wxEXPAND | wxBOTTOM, header->FromDIP(process_header_inset_dip));
     header->SetSizer(sizer);
 }
 
@@ -147,7 +544,7 @@ static wxString params_panel_preset_display_name(const Preset& preset, bool is_f
 {
     if (is_filament && preset.is_system)
         return from_u8(MaterialListManager::instance().display_name_with_material_alias(preset));
-    return from_u8(preset.label(true));
+    return printer_settings_preset_label(wxGetApp().preset_bundle, preset);
 }
 
     ImageTooltipPanel::ImageTooltipPanel(wxWindow* parent, wxWindowID id, const wxPoint& pos, const wxSize& size, long style)
@@ -446,42 +843,290 @@ void TipsDialog::on_ok(wxCommandEvent &event)
     EndModal(wxID_OK);
 }
 
- CustomTreeCtrl::CustomTreeCtrl(wxWindow* parent, wxWindowID id, const wxPoint& pos, const wxSize& size, long style)
-    : wxTreeCtrl(parent, id, pos, size, style)
+class PresetListView final : public SettingsScrolledWindow
 {
-    // 绑定绘制事件
-    Bind(wxEVT_PAINT, &CustomTreeCtrl::OnPaint, this);
-}
+public:
+    PresetListView(wxWindow* parent, wxWindow* scrollbar)
+        : SettingsScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxBORDER_NONE),
+          m_track(scrollbar)
+    {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        SetScrollRate(0, 1);
+        m_track->SetMinSize(wxSize(FromDIP(8), -1));
+        Bind(wxEVT_PAINT, &PresetListView::paint, this);
+        AttachScrollbar(scrollbar, 1, true);
+        const auto wheel = [this](wxMouseEvent& event) {
+            if (!HandlePixelScrollWheel(event))
+                event.Skip();
+        };
+        Bind(wxEVT_MOUSEWHEEL, wheel);
+        scrollbar->Bind(wxEVT_MOUSEWHEEL, wheel);
+        Bind(wxEVT_MOTION, [this](wxMouseEvent& event) {
+            const int index = row_at(event.GetPosition());
+            if (m_hover != index) {
+                m_hover = index;
+                Refresh(false);
+            }
+            wxString tooltip;
+            if (selectable(index)) {
+                wxClientDC dc(this);
+                if (label(index, dc) != m_rows[index].name)
+                    tooltip = m_rows[index].name;
+            }
+            set_tooltip(tooltip);
+        });
+        Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent& event) {
+            clear_hover();
+            Refresh(false);
+            event.Skip();
+        });
+        Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& event) {
+            SetFocus();
+            activate(row_at(event.GetPosition()));
+        });
+        Bind(wxEVT_CHAR, &PresetListView::on_key, this);
+    }
 
-void CustomTreeCtrl::OnPaint(wxPaintEvent& event)
-{
-    //wxPaintDC    dc(this);
-    //wxTreeItemId item      = GetFirstVisibleItem();
-    //wxPoint      mousePos  = ScreenToClient(wxGetMousePosition());
-    //wxTreeItemId hoverItem = HitTest(mousePos);
+    void ReplaceRows(const std::vector<wxString>& system, const std::vector<wxString>& user,
+                     const std::vector<wxString>& project)
+    {
+        Layout(); // Discard any pending scroll position from the previous scope.
+        Scroll(-1, 0);
+        clear_hover();
+        m_selection = -1;
+        m_search.clear();
+        m_rows.clear();
+        m_rows.reserve(system.size() + user.size() + project.size() + 3);
+        const auto append = [this](const wxString& heading, const std::vector<wxString>& names) {
+            if (names.empty())
+                return;
+            m_rows.push_back({heading, true, {}});
+            for (const auto& name : names)
+                m_rows.push_back({name, false, {}});
+        };
+        append(_L("Project presets"), project);
+        append(_L("User presets"), user);
+        append(_L("System presets"), system);
+        Rescale();
+    }
 
-    //while (item.IsOk()) {
-    //    wxRect rect;
-    //    if (GetBoundingRect(item, rect, true)) {
-    //        // 绘制悬停状态
-    //        if (item == hoverItem) {
-    //            dc.SetPen(*wxTRANSPARENT_PEN);
-    //            dc.SetBrush(wxBrush(wxColour(200, 200, 200))); // 设置悬停背景色
-    //            dc.DrawRectangle(rect);
-    //        }
+    void Rescale()
+    {
+        SetVirtualSize(0, int(m_rows.size()) * row_height());
+        m_track->SetMinSize(wxSize(FromDIP(8), -1));
+        m_track->SetBackgroundColour(GetBackgroundColour());
+        RefreshScrollbar();
+        Refresh(false);
+    }
 
-    //        // 绘制选中状态
-    //        if (IsSelected(item)) {
-    //            dc.SetPen(*wxTRANSPARENT_PEN);
-    //            dc.SetBrush(wxBrush(wxColour(21, 191, 89))); // 设置选中背景色
-    //            dc.DrawRectangle(rect);
-    //        }
-    //    }
-    //    item = GetNextVisible(item);
-    //}
+    int FindPreset(const wxString& name) const
+    {
+        const auto found = std::find_if(m_rows.begin(), m_rows.end(), [&name](const Row& row) {
+            return !row.heading && row.name == name;
+        });
+        return found == m_rows.end() ? -1 : int(found - m_rows.begin());
+    }
 
-    event.Skip(); // 继续默认绘制
-}
+    int GetSelection() const { return m_selection; }
+
+    void Select(int index)
+    {
+        m_selection = index;
+        if (selectable(index)) {
+            const int top = index * row_height();
+            const int bottom = top + row_height();
+            const int start = GetViewStart().y;
+            const int height = GetClientSize().y;
+            if (top < start)
+                Scroll(-1, top);
+            else if (bottom > start + height)
+                Scroll(-1, std::max(0, bottom - height));
+        }
+        Refresh(false);
+    }
+
+    void Rename(int index, const wxString& name)
+    {
+        m_rows[index].name = name;
+        m_rows[index].label.clear();
+        clear_hover();
+        Refresh(false);
+    }
+
+    std::function<void(wxString)> on_selected;
+
+protected:
+    void ScrollWindow(int dx, int dy, const wxRect* rect) override
+    {
+        if (dy != 0)
+            clear_hover();
+        SettingsScrolledWindow::ScrollWindow(dx, dy, rect);
+    }
+
+private:
+    struct Row {
+        wxString name;
+        bool heading;
+        wxString label;
+    };
+
+    int row_height() const { return std::max(1, FromDIP(38)); }
+
+    bool selectable(int index) const
+    {
+        return index >= 0 && index < int(m_rows.size()) && !m_rows[index].heading;
+    }
+
+    int row_at(const wxPoint& point) const
+    {
+        if (!GetClientRect().Contains(point))
+            return -1;
+        const int index = (point.y + GetViewStart().y) / row_height();
+        return selectable(index) ? index : -1;
+    }
+
+    void clear_hover()
+    {
+        m_hover = -1;
+        set_tooltip(wxEmptyString);
+    }
+
+    void set_tooltip(const wxString& text)
+    {
+        if (m_tooltip == text)
+            return;
+        m_tooltip = text;
+        if (text.empty())
+            UnsetToolTip();
+        else
+            SetToolTip(text);
+    }
+
+    const wxString& label(int index, wxDC& dc)
+    {
+        const wxFont font = GetFont();
+        const int width = std::max(1, GetClientSize().x - 2 * FromDIP(20));
+        if (width != m_label_width || font != m_label_font) {
+            m_label_width = width;
+            m_label_font = font;
+            for (Row& row : m_rows)
+                row.label.clear();
+        }
+        Row& row = m_rows[index];
+        if (row.label.empty()) {
+            dc.SetFont(m_label_font);
+            row.label = wxControl::Ellipsize(row.name, dc, wxELLIPSIZE_MIDDLE, m_label_width);
+        }
+        return row.label;
+    }
+
+    void activate(int index)
+    {
+        if (!selectable(index) || index == m_selection)
+            return;
+        Select(index);
+        if (on_selected)
+            on_selected(m_rows[index].name);
+    }
+
+    void on_key(wxKeyEvent& event)
+    {
+        const int key = event.GetKeyCode();
+        const int count = int(m_rows.size());
+        const int page = std::max(1, GetClientSize().y / row_height());
+        int index = m_selection;
+        int direction = 1;
+        switch (key) {
+        case WXK_UP:        index = m_selection < 0 ? count - 1 : m_selection - 1; direction = -1; break;
+        case WXK_DOWN:      index = m_selection + 1; break;
+        case WXK_PAGEUP:    index = std::max(0, m_selection - page); direction = index == 0 ? 1 : -1; break;
+        case WXK_PAGEDOWN:  index = std::min(count - 1, m_selection + page); break;
+        case WXK_HOME:      index = 0; break;
+        case WXK_END:       index = count - 1; direction = -1; break;
+        default: {
+            const auto character = event.GetUnicodeKey();
+            if (event.ControlDown() || event.AltDown() || character <= WXK_SPACE || count == 0) {
+                event.Skip();
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - m_last_search > std::chrono::seconds(1))
+                m_search.clear();
+            const int start = m_search.empty() ? m_selection + 1 : std::max(0, m_selection);
+            m_last_search = now;
+            m_search += wxUniChar(character);
+            const wxString prefix = m_search.Lower();
+            for (int step = 0; step < count; ++step) {
+                const int row = (start + step) % count;
+                if (selectable(row) && m_rows[row].name.Lower().StartsWith(prefix)) {
+                    activate(row);
+                    break;
+                }
+            }
+            return;
+        }
+        }
+        m_search.clear();
+        while (index >= 0 && index < count && !selectable(index))
+            index += direction;
+        activate(index);
+    }
+
+    void paint(wxPaintEvent&)
+    {
+        wxAutoBufferedPaintDC dc(this);
+        if (!paint_settings_panel_background(dc, *this)) {
+            dc.SetBackground(wxBrush(GetBackgroundColour()));
+            dc.Clear();
+        }
+
+        const auto size = GetClientSize();
+        const int scroll = GetViewStart().y, height = row_height();
+        const int first = std::min(int(m_rows.size()), scroll / height);
+        const int last = std::min(int(m_rows.size()), (scroll + size.y + height - 1) / height);
+        const bool dark = wxGetApp().dark_mode();
+        if (std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::CreateFromUnknownDC(dc)); gc) {
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            const int inset = FromDIP(12), gap = FromDIP(2);
+            for (int index : {m_selection, m_hover == m_selection ? -1 : m_hover}) {
+                if (index >= first && index < last)
+                    paint_highlight(*gc, index, scroll, height, size.x, inset, gap, dark);
+            }
+        }
+
+        dc.SetBackgroundMode(wxTRANSPARENT);
+        for (int index = first; index < last; ++index) {
+            const Row& row = m_rows[index];
+            const wxString& text = row.heading ? row.name : label(index, dc);
+            dc.SetFont(row.heading ? Label::Body_12 : GetFont());
+            dc.SetTextForeground(wxColour(index == m_selection ? "#1FCA63" :
+                row.heading ? (dark ? "#B2BAC6" : "#687386") : (dark ? "#DBDBDB" : "#20232D")));
+            const int y = index * height - scroll + (height - dc.GetTextExtent(text).y) / 2;
+            dc.DrawText(text, FromDIP(row.heading ? 12 : 20), y);
+        }
+    }
+
+    void paint_highlight(wxGraphicsContext& gc, int index, int scroll, int height,
+                         int width, int inset, int gap, bool dark) const
+    {
+        const bool selected = index == m_selection;
+        const wxColour colour = dark ? wxColour(selected ? "#203B32" : "#2D3238")
+                                     : selected ? wxColour(31, 202, 99, 36) : wxColour(0, 0, 0, 15);
+        gc.SetBrush(wxBrush(colour));
+        gc.DrawRoundedRectangle(inset, index * height - scroll + gap, std::max(0, width - 2 * inset),
+                                height - 2 * gap, FromDIP(4));
+    }
+
+    wxWindow* m_track;
+    std::vector<Row> m_rows;
+    int m_selection = -1;
+    int m_hover = -1;
+    int m_label_width = 0;
+    wxFont m_label_font;
+    wxString m_tooltip;
+    wxString m_search;
+    std::chrono::steady_clock::time_point m_last_search;
+};
 
 void ParamsPanel::Highlighter::set_timer_owner(wxEvtHandler *owner, int timerid /* = wxID_ANY*/)
 {
@@ -537,7 +1182,7 @@ void ParamsPanel::Highlighter::blink()
 }
 
 ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, const wxSize& size, long style, const wxString& name )
-    : wxPanel( parent, id, pos, size, style, name )
+    : wxPanel( parent, id, pos, size, style | wxCLIP_CHILDREN, name )
 {
     // BBS: new layout
     SetBackgroundColour(*wxWHITE);
@@ -562,20 +1207,25 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
      bool is_dark = wxGetApp().dark_mode();
     if (dynamic_cast<Notebook*>(parent)) {
         // BBS: new layout
-        m_top_panel = new StaticBox(this, wxID_ANY, wxDefaultPosition);
+        m_top_panel = new StaticBox(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxCLIP_CHILDREN);
+        m_top_panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        m_top_panel->SetName("right_settings_header");
         m_top_panel->SetBackgroundColor(0xF7F8FA);
         m_top_panel->SetBackgroundColor2(0xF7F8FA);
 
-        m_process_icon = new ScalableButton(m_top_panel, wxID_ANY, is_dark?"process_dark_default":"process_light_default");
-
         m_title_label = new Label(m_top_panel, Label::Head_16, _L("Process"));
+        style_settings_heading(*m_title_label);
+        m_process_scope_divider = new wxWindow(m_top_panel, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+        m_process_scope_divider->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        m_process_scope_divider->DisableFocusFromKeyboard();
+        m_process_scope_divider->Bind(wxEVT_PAINT, [divider = m_process_scope_divider](wxPaintEvent&) {
+            paint_process_scope_divider(*divider);
+        });
 
         //int width, height;
         // BBS: new layout
-        m_mode_region = new SwitchButton(m_top_panel);
-        m_mode_region->SetFont(Label::Body_13);
-        m_mode_region->SetMaxSize({em_unit(this) * 12, -1});
-        m_mode_region->SetLabels(_L("All"), _L("Obj"));
+        m_mode_region = new ProcessHeaderSwitch(m_top_panel, _L("Global"), _L("Objects"), wxSize(84, settings_header_height_dip));
+        m_mode_region->SetName("right_settings_scope_switch");
 
         Bind(wxEVT_IDLE, [this](wxIdleEvent& event) {
             if(m_mode_region->GetScreenRect().Contains(wxGetMousePosition())) {
@@ -588,16 +1238,22 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
         m_tips_arrow = new ScalableButton(m_top_panel, wxID_ANY, "tips_arrow");
         m_tips_arrow->Hide();
         m_title_view = new Label(m_top_panel, _L("Advance"));
-        m_mode_view  = new SwitchButton(m_top_panel, wxID_ABOUT);
+        bind_settings_label_background(*m_title_view);
+        m_mode_view  = new ProcessHeaderSwitch(m_top_panel);
         m_mode_view->SetMaxSize({em_unit(this) * 12, -1});
         //m_mode_view->SetLabels(_L("    "), _L("    "));
-        StateColor stateColor = StateColor(std::make_pair(is_dark ? 0x4B4B4D : 0xFFFFFF, (int) StateColor::Disabled),
-                                     std::make_pair(0x15BF59, (int) StateColor::Hovered),
-                                     std::make_pair(is_dark ? 0x4B4B4D : 0xFFFFFF, (int) StateColor::Normal));
-        //m_mode_view_box = new HoverBorderBox(m_top_panel, m_mode_view, wxDefaultPosition, wxSize(FromDIP(24),FromDIP(24)), wxTE_PROCESS_ENTER);
         m_mode_view->SetToolTip(_L("Advance parameters"));
 
-        m_parameter_diff_button = new Button(m_top_panel, _L("Difference explanations"), "parameter_diff", 0, parameter_diff_icon_dip);
+        auto* difference_row = new wxPanel(m_top_panel);
+        difference_row->SetName("right_settings_difference_row");
+        bind_settings_panel_background(*difference_row);
+        difference_row->SetBackgroundColour(settings_panel_background(difference_row, wxColour("#F7F8FA")));
+        m_parameter_diff_button = new Button(difference_row, _L("Difference explanations"), "parameter_diff", 0, parameter_diff_icon_dip);
+        auto* difference_sizer = new wxBoxSizer(wxHORIZONTAL);
+        difference_sizer->Add(0, 0);
+        difference_sizer->Add(m_parameter_diff_button, 1, wxEXPAND);
+        difference_sizer->Add(0, 0);
+        difference_row->SetSizer(difference_sizer);
         rescale_parameter_diff_button(m_parameter_diff_button);
         m_parameter_diff_button->SetBackgroundStyle(wxBG_STYLE_PAINT);
         m_parameter_diff_button->SetCursor(wxCURSOR_HAND);
@@ -605,14 +1261,15 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
             paint_parameter_diff_button(m_parameter_diff_button);
         });
         m_parameter_diff_button->SetToolTip(_L("Explain parameter differences"));
-        m_parameter_diff_button->Hide();
+        difference_row->Hide();
         // Listen on the visible header, not the button: a hidden button must
         // still reappear after import, selection changes or parameter edits.
-        m_top_panel->Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& event) {
+        m_top_panel->Bind(wxEVT_UPDATE_UI, [this, difference_row](wxUpdateUIEvent& event) {
             if (m_top_panel->IsShownOnScreen()) {
-                const bool show = Bridge::SlicerBridge::Instance().HasParameterDifferences(get_switch_of_object());
-                if (m_parameter_diff_button->IsShown() != show) {
-                    m_parameter_diff_button->Show(show);
+                const bool object_scope = get_switch_of_object();
+                const bool show = Bridge::SlicerBridge::Instance().HasParameterDifferences(object_scope);
+                if (difference_row->IsShown() != show) {
+                    difference_row->Show(show);
                     m_top_panel->InvalidateBestSize();
                     m_top_panel->Layout();
                     if (auto parent = m_top_panel->GetParent()) {
@@ -637,7 +1294,7 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
 
         //reset
         m_btn_reset = new ScalableButton(m_top_panel, wxID_ANY, is_dark ? "undo" : "undo", wxEmptyString,
-                                           wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER, true, FromDIP(14));
+                                           wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER, true, bitmap_px_cnt(14, this));
         m_btn_reset->SetToolTip(_L("Reset"));
         m_btn_reset->Bind(wxEVT_BUTTON, ([this](wxCommandEvent e) {
                               for (auto tab : {m_tab_print, m_tab_print_plate, m_tab_print_object, m_tab_print_part, m_tab_print_layer,
@@ -666,14 +1323,28 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
         //m_search_btn->SetToolTip(format_wxstr(_L("Search in settings [%1%]"), "Ctrl+F"));
         //m_search_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { wxGetApp().plater()->search(false); });
 
-        m_compare_btn =  new  HoverBorderIcon(m_top_panel, wxEmptyString, is_dark ? "compare_dark_default" : "compare_light_default", wxDefaultPosition, wxSize(FromDIP(24), FromDIP(24)), wxTE_PROCESS_ENTER);
+        constexpr int settings_button_dip = 24;
+        constexpr int settings_icon_dip = 14;
+        const wxSize settings_button_size = FromDIP(wxSize(settings_button_dip, settings_button_dip));
+        const double settings_icon_scale = double(settings_icon_dip) / settings_button_dip;
+
+        m_compare_btn = new HoverBorderIcon(m_top_panel, wxEmptyString, wxEmptyString, wxDefaultPosition,
+            settings_button_size, wxTE_PROCESS_ENTER);
+        m_compare_btn->SetIconScaleFactor(settings_icon_scale);
+        m_compare_btn->SetBitmap_(is_dark ? "compare_dark_default" : "compare_light_default");
         m_compare_btn->SetToolTip(_L("Compare presets"));
         m_compare_btn->Bind(wxEVT_LEFT_DOWN, ([this](auto& e) { wxGetApp().mainframe->diff_dialog->show(); }));
 
-        // m_setting_btn = new HoverBorderIcon(m_top_panel, wxID_ANY, "table", wxEmptyString, wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER, true, 16, true, wxSize(10, 10));
-        m_setting_btn = new  HoverBorderIcon(m_top_panel, wxEmptyString, is_dark ? "table_new" : "table_new_dark", wxDefaultPosition, wxSize(FromDIP(24), FromDIP(24)), wxTE_PROCESS_ENTER);
+        m_setting_btn = new HoverBorderIcon(m_top_panel, wxEmptyString, wxEmptyString, wxDefaultPosition,
+            settings_button_size, wxTE_PROCESS_ENTER);
+        m_setting_btn->SetIconScaleFactor(settings_icon_scale);
+        m_setting_btn->SetBitmap_(process_object_settings_icon(is_dark));
         m_setting_btn->SetToolTip(_L("View all object's settings"));
         m_setting_btn->Bind(wxEVT_LEFT_DOWN, [this](auto& e) { wxGetApp().plater()->PopupObjectTable(-1, -1, {0, 0}); });
+        m_compare_btn->SetBorderWidth(0);
+        m_compare_btn->UseToolbarButtonFeedback();
+        m_setting_btn->SetBorderWidth(0);
+        m_setting_btn->UseToolbarButtonFeedback();
 
         m_highlighter.set_timer_owner(this, 0);
         this->Bind(wxEVT_TIMER, [this](wxTimerEvent &)
@@ -687,37 +1358,61 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
     //m_export_to_file = new Button( this, wxT("Export To File"), "");
     //m_import_from_file = new Button( this, wxT("Import From File") );
 
-    // Initialize the page.
-//#if __WXOSX__
-//    auto page_parent = m_tmp_panel;
-//#else
-    auto page_parent = this;
-//#endif
+    const bool is_right_process_panel = m_top_panel && m_top_panel->GetName() == "right_settings_header";
+    wxWindow* parameter_parent = this;
+    if (is_right_process_panel) {
+        SetName("right_settings_process_panel");
+        m_process_parameter_area = new wxPanel(this);
+        m_process_parameter_area->SetName("right_settings_process_content");
+        parameter_parent = m_process_parameter_area;
+    }
 
-    m_color_border_box = new StaticBox(this, wxID_ANY, wxDefaultPosition);
+    m_color_border_box = new StaticBox(parameter_parent, wxID_ANY, wxDefaultPosition);
     m_color_border_box->SetBackgroundColour(*wxWHITE);
-    m_color_border_box->SetBorderWidth(1);
+    const bool preset_editor = dynamic_cast<ParamsDialog*>(parent) != nullptr;
+    if (preset_editor) {
+        m_color_border_box->SetName("preset_editor_parameter_surface");
+        m_color_border_box->SetCornerRadius(0);
+        m_color_border_box->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        m_color_border_box->Bind(wxEVT_PAINT, [surface = m_color_border_box](wxPaintEvent&) {
+            wxAutoBufferedPaintDC dc(surface);
+            paint_settings_panel_background(dc, *surface);
+        });
+    }
+    m_color_border_box->SetBorderWidth(preset_editor ? 0 : FromDIP(2));
     m_color_border_box->SetBorderColor(0x7A7A7F);
     m_color_border_box->SetCornerFlags(0xC);
     m_tmp_sizer = new wxBoxSizer(wxVERTICAL);
     m_tmp_sizer->SetMinSize(wxSize(0, FromDIP(150)));
 
-    // BBS: fix scroll to tip view
-    class PageScrolledWindow : public wxScrolledWindow
+    class PageScrolledWindow : public SettingsScrolledWindow, private wxEventFilter
     {
     public:
-        PageScrolledWindow(wxWindow* parent)
-            : wxScrolledWindow(parent,
+        PageScrolledWindow(wxWindow* parent, bool process_panel, bool preset_editor)
+            : SettingsScrolledWindow(parent,
                 wxID_ANY,
                 wxDefaultPosition,
                 wxDefaultSize,
-            	wxVSCROLL | wxHSCROLL) // hide hori-bar will cause hidden field mis-position
+                wxVSCROLL | (process_panel ? 0 : wxHSCROLL) | (preset_editor ? wxCLIP_CHILDREN : 0)),
+              m_process_panel(process_panel),
+              m_preset_editor(preset_editor)
         {
-            // ShowScrollBar(GetHandle(), SB_BOTH, FALSE);
-            Bind(wxEVT_MOUSEWHEEL, [](wxMouseEvent& e) {
-                ComboBox::DismissActiveDropDown();
-                e.Skip();
+            if (m_process_panel || m_preset_editor)
+                wxEvtHandler::AddFilter(this);
+            Bind(wxEVT_MOUSEWHEEL, &PageScrolledWindow::OnWheel, this);
+#ifdef __WXMSW__
+            if (m_process_panel) {
+                Bind(wxEVT_SHOW, [this](wxShowEvent& event) {
+                    if (!event.IsShown())
+                        m_fade.hide();
+                    else
+                        RefreshScrollbar();
+                    event.Skip();
                 });
+                m_wheel_timer.SetOwner(this);
+                Bind(wxEVT_TIMER, [this](wxTimerEvent&) { AdvanceWheel(); }, m_wheel_timer.GetId());
+            }
+#endif
             Bind(wxEVT_SCROLLWIN_THUMBTRACK, [](wxScrollWinEvent& e) {
                 ComboBox::DismissActiveDropDown();
                 e.Skip();
@@ -733,15 +1428,219 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
                     EnsureVisible(child);
                 });
         }
-        virtual bool ShouldScrollToChildOnFocus(wxWindow* child)
+        ~PageScrolledWindow() override
+        {
+            if (m_process_panel || m_preset_editor)
+                wxEvtHandler::RemoveFilter(this);
+        }
+
+        void AttachPageScrollbar(wxWindow* bar, int page_divisor)
+        {
+            AttachScrollbar(bar, page_divisor);
+            bar->Bind(wxEVT_MOUSEWHEEL, &PageScrolledWindow::OnWheel, this);
+#ifdef __WXMSW__
+            if (m_process_panel) {
+                // The fixed track also repaints on layout, thaw and theme changes.
+                bar->Bind(wxEVT_PAINT, [this](wxPaintEvent& event) {
+                    m_fade.sync(*this, wxGetApp().dark_mode());
+                    event.Skip();
+                });
+                bar->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& event) {
+                    m_wheel_timer.Stop();
+                    event.Skip();
+                });
+            }
+#endif
+        }
+
+#ifdef __WXMSW__
+        void ScrollWindow(int dx, int dy, const wxRect* rect) override
+        {
+            SettingsScrolledWindow::ScrollWindow(dx, dy, rect);
+            if (!m_process_panel || !dy)
+                return;
+
+            // wx has already advanced the view start. Switch the edge at the
+            // same time as the content, even if the track paint is coalesced.
+            const int y = GetViewStart().y;
+            const int last = GetVirtualSize().y - GetClientSize().y;
+            if (y <= 0 || y >= last || y + dy <= 0 || y + dy >= last)
+                m_fade.sync(*this, wxGetApp().dark_mode());
+        }
+#endif
+
+        bool Layout() override
+        {
+            if (!m_process_panel || !GetSizer())
+                return SettingsScrolledWindow::Layout();
+
+            // A page change or group collapse invalidates the old scroll destination.
+#ifdef __WXMSW__
+            m_wheel_timer.Stop();
+#endif
+            m_wheel_remainder = 0;
+            // The process page scrolls vertically, and its cards fill the visible width.
+            const wxSize layout_size(GetClientSize().x, GetVirtualSize().y);
+            GetSizer()->SetDimension(CalcScrolledPosition(wxPoint(0, 0)), layout_size);
+            RefreshScrollbar();
+            return true;
+        }
+
+        void DoSetVirtualSize(int width, int height) override
+        {
+            // FitInside() also passes the sizer's minimum width here.
+            wxScrolledWindow::DoSetVirtualSize(m_process_panel ? GetClientSize().x : width, height);
+        }
+
+        bool ShouldScrollToChildOnFocus(wxWindow* child) override
         {
             EnsureVisible(child);
             return false;
         }
+
+    private:
+        void OnWheel(wxMouseEvent& event)
+        {
+            if (m_preset_editor) {
+                if (!HandlePixelScrollWheel(event))
+                    event.Skip();
+                return;
+            }
+            ComboBox::DismissActiveDropDown();
+            const int delta = event.GetWheelDelta();
+            if ((!m_process_panel && !m_preset_editor && event.GetEventObject() == this) ||
+                event.GetWheelAxis() != wxMOUSE_WHEEL_VERTICAL || event.ShiftDown() || delta <= 0) {
+                event.Skip();
+                return;
+            }
+
+            if (m_process_panel) {
+                // Preserve the distance per notch while accepting fractional wheel input.
+                const int step = std::max(1, int(std::lround(double(GetClientSize().y) / process_scroll_divisor)));
+                m_wheel_remainder += event.GetWheelRotation() * step;
+                const int pixels = m_wheel_remainder / delta;
+                m_wheel_remainder %= delta;
+                if (!pixels)
+                    return;
+#ifdef __WXMSW__
+                // Precision wheels already deliver small, frequent deltas.
+                BOOL animate = TRUE;
+                if (event.GetWheelRotation() % delta == 0 &&
+                    ::SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && animate) {
+                    const int current = GetViewStart().y;
+                    const bool continuing = m_wheel_timer.IsRunning() && ((m_wheel_target < current) == (pixels > 0));
+                    const int maximum = std::max(0, GetVirtualSize().y - GetClientSize().y);
+                    m_wheel_target = std::clamp((continuing ? m_wheel_target : current) - pixels, 0, maximum);
+                    m_wheel_origin = current;
+                    m_wheel_start = std::chrono::steady_clock::now() - std::chrono::milliseconds(12);
+                    AdvanceWheel();
+                    return;
+                }
+                m_wheel_timer.Stop();
+#endif
+                RequestScrollY(GetViewStart().y - pixels);
+                return;
+            }
+
+            const bool page_scroll = event.IsPageScroll();
+            m_wheel_remainder += event.GetWheelRotation();
+            const int distance = m_wheel_remainder / delta;
+            m_wheel_remainder %= delta;
+            if (distance == 0)
+                return;
+            if (page_scroll) {
+                MovePage(-distance);
+            } else {
+                Scroll(-1, std::max(0, GetViewStart().y - distance * event.GetLinesPerAction()));
+            }
+        }
+
+#ifdef __WXMSW__
+        ProcessScrollFade m_fade{paint_settings_panel_background};
+        wxTimer m_wheel_timer;
+        int m_wheel_origin = 0;
+        int m_wheel_target = 0;
+        std::chrono::steady_clock::time_point m_wheel_start;
+
+        void AdvanceWheel()
+        {
+            if (!IsShownOnScreen() || IsFrozen()) {
+                m_wheel_timer.Stop();
+                return;
+            }
+            // Ease out over a short, time-based interval so slow paints don't queue frames.
+            const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_wheel_start).count();
+            const double remaining = std::max(0.0, 1.0 - elapsed / 85.0);
+            const int position = m_wheel_target + int(std::lround((m_wheel_origin - m_wheel_target) * remaining * remaining));
+            RequestScrollY(position);
+            if (position == m_wheel_target)
+                m_wheel_timer.Stop();
+            else if (!m_wheel_timer.IsRunning() && !m_wheel_timer.Start(15))
+                RequestScrollY(m_wheel_target);
+        }
+#endif
+
+        int FilterEvent(wxEvent& event) override
+        {
+            if (event.GetEventType() != wxEVT_MOUSEWHEEL)
+                return Event_Skip;
+
+            const auto& wheel_input = static_cast<const wxMouseEvent&>(event);
+            if (m_preset_editor && (wheel_input.GetWheelAxis() != wxMOUSE_WHEEL_VERTICAL || wheel_input.ShiftDown()))
+                return Event_Skip;
+
+            auto* source = dynamic_cast<wxWindow*>(event.GetEventObject());
+            if (!source || source == this || !IsShownOnScreen())
+                return Event_Skip;
+
+            // Parameter controls may consume wheel events before they reach the page.
+            wxWindow* parent = source;
+            while (parent && parent != this) {
+                if (parent->IsTopLevel() || dynamic_cast<wxPopupWindow*>(parent))
+                    return Event_Skip;
+                parent = parent->GetParent();
+            }
+            if (parent != this)
+                return Event_Skip;
+
+            if (const auto* input = dynamic_cast<::TextInputCtrl*>(source->GetParent());
+                input && input->ShouldScrollText(*source))
+                return Event_Skip;
+
+            if (const auto* text = dynamic_cast<wxTextCtrl*>(source);
+                text && text->IsMultiLine() && text->HasFocus() && text->GetScrollRange(wxVERTICAL) > 1)
+                return Event_Skip;
+
+            wxMouseEvent wheel(static_cast<wxMouseEvent&>(event));
+            const wxPoint position = ScreenToClient(source->ClientToScreen(wheel.GetPosition()));
+            if (!GetClientRect().Contains(position))
+                return Event_Skip;
+
+            wheel.SetEventObject(this);
+            wheel.SetId(GetId());
+            wheel.SetPosition(position);
+            wheel.StopPropagation();
+            GetEventHandler()->ProcessEvent(wheel);
+            return Event_Processed;
+        }
+
+        const bool m_process_panel;
+        const bool m_preset_editor;
+        int m_wheel_remainder = 0;
+
         void EnsureVisible(wxWindow* win)
         {
-            const wxRect viewRect(m_targetWindow->GetClientRect());
+            wxRect viewRect(m_targetWindow->GetClientRect());
             const wxRect winRect(m_targetWindow->ScreenToClient(win->GetScreenPosition()), win->GetSize());
+#ifdef __WXMSW__
+            // Keep keyboard navigation clear of the fades. A mouse press must
+            // not move its own target before the corresponding release.
+            if (m_process_panel && !wxGetMouseState().LeftIsDown()) {
+                const int edge = ProcessScrollFade::height(*this);
+                if (winRect.height + 2 * edge <= viewRect.height)
+                    viewRect.Deflate(0, edge);
+            }
+#endif
             if (viewRect.Contains(winRect)) {
                 return;
             }
@@ -757,11 +1656,11 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
             if (stepy > 0) {
                 int diff = 0;
 
-                if (winRect.GetTop() < 0) {
-                    diff = winRect.GetTop();
+                if (winRect.GetTop() < viewRect.GetTop()) {
+                    diff = winRect.GetTop() - viewRect.GetTop();
                 }
-                else if (winRect.GetBottom() > viewRect.GetHeight()) {
-                    diff = winRect.GetBottom() - viewRect.GetHeight() + 1;
+                else if (winRect.GetBottom() > viewRect.GetBottom()) {
+                    diff = winRect.GetBottom() - viewRect.GetBottom();
                     // round up to next scroll step if we can't get exact position,
                     // so that the window is fully visible:
                     diff += stepy - 1;
@@ -786,17 +1685,78 @@ ParamsPanel::ParamsPanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, c
         }
     };
 
-    // m_page_view = new PageScrolledWindow(page_parent);
-    m_page_view = new PageScrolledWindow(m_color_border_box);
-    m_page_view->SetBackgroundColour(*wxWHITE);
+    auto* page_view = new PageScrolledWindow(m_color_border_box, is_right_process_panel, preset_editor);
+    m_page_view = page_view;
+    if (is_right_process_panel) {
+        // The preset row and its margins use the base gradient. The category bar
+        // and the list share the tinted parameter surface below it.
+        m_page_view->SetName("right_settings_scroll_surface");
+        SetBackgroundColour(settings_panel_background(this, GetBackgroundColour()));
+        for (wxWindow* surface : {static_cast<wxWindow*>(this), static_cast<wxWindow*>(m_process_parameter_area),
+                                  static_cast<wxWindow*>(m_color_border_box), static_cast<wxWindow*>(m_page_view)}) {
+            const bool has_divider = surface == m_process_parameter_area;
+            bind_sidebar_surface_paint(surface, [surface, has_divider](wxDC& dc) {
+                if (!paint_settings_panel_background(dc, *surface)) {
+                    dc.SetBackground(wxBrush(surface->GetBackgroundColour()));
+                    dc.Clear();
+                }
+                if (has_divider)
+                    paint_parameter_section_divider(dc, wxRect(0, 0, surface->GetClientSize().x, surface->FromDIP(1)));
+            });
+        }
+    }
+    m_page_view->SetBackgroundColour(is_right_process_panel
+        ? settings_panel_background(m_page_view, wxColour("#F8F8FB"))
+        : *wxWHITE);
     // m_page_view->SetWindowStyle(wxBORDER_SIMPLE);
     m_page_sizer = new wxBoxSizer(wxVERTICAL);
 
     m_page_view->SetSizer(m_page_sizer);
-    m_page_view->SetScrollbars(1, 20, 1, 2);
-    //m_page_view->SetScrollRate( 5, 5 );
+    const int scroll_unit_y = (is_right_process_panel || preset_editor) ? 1 : 20;
+    m_page_view->SetScrollbars(is_right_process_panel ? 0 : 1, scroll_unit_y, is_right_process_panel ? 0 : 1, 40 / scroll_unit_y);
 
-    m_tmp_sizer->Add(m_page_view, 1, wxEXPAND | wxALL, FromDIP(10));
+    if (is_right_process_panel) {
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        auto* scrollbar = new wxPanel(m_color_border_box, wxID_ANY);
+        scrollbar->SetMinSize(wxSize(FromDIP(settings_process_scrollbar_width), -1));
+        row->Add(page_view, 1, wxEXPAND);
+        row->Add(scrollbar, 0, wxEXPAND);
+        auto* viewport = m_tmp_sizer->Add(row, 1, wxEXPAND | wxTOP);
+        auto* viewport_host = m_color_border_box;
+        const auto rescale_viewport_padding = [viewport_host, viewport, scrollbar] {
+            scrollbar->SetMinSize(wxSize(viewport_host->FromDIP(settings_process_scrollbar_width), -1));
+            // The first parameter group already contributes its own top inset.
+            viewport->SetBorder(viewport_host->FromDIP(8) - settings_process_group_inset_px);
+        };
+        rescale_viewport_padding();
+        viewport_host->Bind(wxEVT_DPI_CHANGED, [viewport_host, rescale_viewport_padding](wxDPIChangedEvent& event) {
+            rescale_viewport_padding();
+            viewport_host->Layout();
+            event.Skip();
+        });
+        page_view->AttachPageScrollbar(scrollbar, process_scroll_divisor);
+    } else if (preset_editor) {
+        m_page_view->SetName("preset_editor_scroll_surface");
+        m_page_view->SetBackgroundColour(settings_panel_background(m_page_view, *wxWHITE));
+        m_page_view->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        m_page_view->Bind(wxEVT_PAINT, [page_view](wxPaintEvent&) {
+            // The cached background is copied directly into the visible paint region.
+            wxPaintDC dc(page_view);
+            if (!paint_settings_panel_background(dc, *page_view)) {
+                dc.SetBackground(wxBrush(page_view->GetBackgroundColour()));
+                dc.Clear();
+            }
+        });
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        auto* scrollbar = new wxPanel(m_color_border_box);
+        scrollbar->SetMinSize(wxSize(FromDIP(12), -1));
+        row->Add(page_view, 1, wxEXPAND);
+        row->Add(scrollbar, 0, wxEXPAND);
+        m_tmp_sizer->Add(row, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(16));
+        page_view->AttachPageScrollbar(scrollbar, 1);
+    } else {
+        m_tmp_sizer->Add(m_page_view, 1, wxEXPAND | wxALL, FromDIP(10));
+    }
 
     //layoutPrinterAndFilament();
     //layoutOther();
@@ -835,6 +1795,314 @@ void ParamsPanel::create_layout()
     
 }
 
+void ParamsPanel::add_process_title_controls()
+{
+    m_mode_sizer->Add(m_title_label, 0, wxALIGN_CENTER_VERTICAL | wxLEFT);
+    m_mode_sizer->Add(m_process_scope_divider, 0, wxALIGN_CENTER_VERTICAL | wxLEFT);
+    // Keep the click target centred in the full header height.
+    m_mode_sizer->Add(m_mode_region, 0, wxEXPAND);
+    rescale_process_title_controls();
+}
+
+void ParamsPanel::rescale_process_title_controls()
+{
+    style_settings_heading(*m_title_label);
+    m_mode_sizer->GetItem(m_title_label)->SetBorder(FromDIP(8) - FromDIP(settings_content_inset));
+    m_mode_sizer->GetItem(m_process_scope_divider)->SetBorder(FromDIP(8));
+    m_process_scope_divider->SetMinSize(FromDIP(wxSize(1, 16)));
+
+    // The visible switch track is centred inside the taller click target.
+    m_mode_sizer->SetMinSize(-1, FromDIP(settings_header_height_dip));
+}
+
+namespace {
+
+wxColour preset_editor_chrome()
+{
+    return wxColour(wxGetApp().dark_mode() ? "#20242A" : "#FAFAFD");
+}
+
+void bind_preset_editor_chrome(wxPanel& panel, const wxString& name)
+{
+    panel.SetName(name);
+    panel.SetBackgroundStyle(wxBG_STYLE_PAINT);
+    panel.Bind(wxEVT_PAINT, [&panel](wxPaintEvent&) {
+        wxAutoBufferedPaintDC dc(&panel);
+        if (!paint_settings_panel_background(dc, panel)) {
+            dc.SetBackground(wxBrush(panel.GetBackgroundColour()));
+            dc.Clear();
+        }
+        // An embedded filter row shares the toolbar's full-width divider.
+        if (panel.GetName() == "preset_editor_printer_filters" && panel.GetParent()->GetName() != "preset_editor_title_bar") {
+            const int line = panel.FromDIP(1);
+            const wxSize size = panel.GetClientSize();
+            paint_parameter_section_divider(dc, wxRect(0, size.y - line, size.x, line), true);
+        }
+        if (!wxGetApp().dark_mode() && panel.GetName() == "preset_editor_title_bar") {
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.SetBrush(wxBrush(wxColour("#FEFEFF")));
+            dc.DrawRectangle(0, 0, panel.GetClientSize().x, panel.FromDIP(1));
+        }
+    });
+}
+
+bool preset_visible_in_editor(const Preset& preset, const std::string& printer, bool selected)
+{
+    if (!preset.is_visible || !preset.m_is_user_printer_hidden)
+        return false;
+    if (printer.empty())
+        return preset.is_compatible || selected;
+    const auto printers = preset.compatibles();
+    return std::find(printers.begin(), printers.end(), printer) != printers.end();
+}
+
+// User and project filament rows use the full preset name, possibly marked as edited.
+std::string adjacent_filament_preset(const std::vector<wxString>& rows, const std::vector<wxString>& other,
+                                     const std::string& current)
+{
+    const wxString name = from_u8(current);
+    const auto it = std::find_if(rows.begin(), rows.end(), [&](const wxString& row) {
+        return params_panel_remove_dirty_prefix(row) == name;
+    });
+    if (it != rows.end() && rows.size() > 1) {
+        const auto next = std::next(it) != rows.end() ? std::next(it) : std::prev(it);
+        return into_u8(params_panel_remove_dirty_prefix(*next));
+    }
+    return other.empty() ? std::string() : into_u8(params_panel_remove_dirty_prefix(other.front()));
+}
+
+Button* make_preset_editor_action(wxPanel* parent, const wxString& label, bool primary = false)
+{
+    auto* button = new Button(parent, label);
+    DialogStyle::StyleAction(*button, primary);
+    return button;
+}
+
+} // namespace
+
+void ParamsPanel::create_preset_editor_header()
+{
+    m_preset_editor_title_bar = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxCLIP_CHILDREN);
+    bind_preset_editor_chrome(*m_preset_editor_title_bar, "preset_editor_title_bar");
+    auto* title_row = new wxBoxSizer(wxHORIZONTAL);
+#ifndef __WXOSX__
+    m_preset_editor_title = new wxStaticText(m_preset_editor_title_bar, wxID_ANY, wxEmptyString);
+    title_row->Add(m_preset_editor_title, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(16));
+    title_row->AddStretchSpacer();
+#endif
+
+    auto make_workspace_header = [this, title_row](wxPanel* page, TabCtrl*& tab_control) -> wxPanel* {
+        auto* tab = dynamic_cast<Tab*>(page);
+        if (!tab)
+            return nullptr;
+        tab_control = tab->get_tabCtrl();
+        auto* header = new wxPanel(m_color_border_box, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                   wxTAB_TRAVERSAL | wxCLIP_CHILDREN);
+        bind_preset_editor_chrome(*header, "preset_editor_workspace_header");
+        tab->place_preset_editor_controls(*m_preset_editor_title_bar, *title_row, *header);
+        m_tmp_sizer->Prepend(header, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(16));
+        header->Hide();
+        return header;
+    };
+    m_preset_editor_printer_header = make_workspace_header(m_tab_printer, m_printer_tabCtrl);
+    m_preset_editor_filament_header = make_workspace_header(m_tab_filament, m_filament_tabCtrl);
+
+#ifdef __WXOSX__
+    title_row->AddSpacer(FromDIP(16));
+#else
+    m_preset_editor_close = new Button(m_preset_editor_title_bar, wxEmptyString, wxEmptyString, 0, 0, wxID_CANCEL);
+    m_preset_editor_close->SetName(_L("Close"));
+    m_preset_editor_close->SetToolTip(_L("Close"));
+    m_preset_editor_close->SetBackgroundStyle(wxBG_STYLE_PAINT);
+    m_preset_editor_close->Bind(wxEVT_PAINT, [this](wxPaintEvent&) {
+        auto* close = m_preset_editor_close;
+        wxAutoBufferedPaintDC dc(close);
+        if (!paint_settings_panel_background(dc, *close)) {
+            dc.SetBackground(wxBrush(close->GetParent()->GetBackgroundColour()));
+            dc.Clear();
+        }
+        const auto size = close->GetClientSize();
+        const auto mouse = wxGetMouseState();
+        const bool dark = wxGetApp().dark_mode();
+        if (close->GetScreenRect().Contains(mouse.GetPosition())) {
+            if (std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc)); gc) {
+                gc->SetPen(*wxTRANSPARENT_PEN);
+                const auto feedback = toolbar_button_feedback_colour(dark, mouse.LeftIsDown() && close->HasCapture());
+                gc->SetBrush(wxBrush(feedback));
+                gc->DrawRoundedRectangle(0, 0, size.x, size.y, close->FromDIP(4));
+            }
+        }
+        const wxBitmap icon = create_scaled_bitmap(dark ? "preset_editor_close_dark" : "preset_editor_close_light", close, 24);
+        const wxSize icon_size = icon.GetLogicalSize();
+        dc.DrawBitmap(icon, (size.x - icon_size.x) / 2, (size.y - icon_size.y) / 2, true);
+    });
+    m_preset_editor_close->SetPaddingSize(wxSize(0, 0));
+    m_preset_editor_close->SetBorderWidth(0);
+    m_preset_editor_close->SetCornerRadius(4);
+    BindParameterControlFeedback(*m_preset_editor_close);
+    m_preset_editor_close->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { GetParent()->Close(); });
+    title_row->Add(m_preset_editor_close, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP(16));
+#endif
+    m_preset_editor_title_bar->SetSizer(title_row);
+    m_top_sizer->Add(m_preset_editor_title_bar, 0, wxEXPAND);
+
+    auto* divider = new wxPanel(this);
+    divider->SetBackgroundStyle(wxBG_STYLE_PAINT);
+    divider->SetMinSize(wxSize(0, FromDIP(1)));
+    divider->Bind(wxEVT_PAINT, [divider](wxPaintEvent&) {
+        wxPaintDC dc(divider);
+        paint_parameter_section_divider(dc, divider->GetClientRect(), true);
+    });
+    m_top_sizer->Add(divider, 0, wxEXPAND);
+
+#ifdef __WXOSX__
+    // The native title bar leaves room for a single toolbar. Keep Advanced
+    // at the right edge even when the preset filters are hidden.
+    m_preset_filter_row = new wxPanel(m_preset_editor_title_bar, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                       wxTAB_TRAVERSAL | wxCLIP_CHILDREN);
+    title_row->Prepend(m_preset_filter_row, 1, wxEXPAND | wxRESERVE_SPACE_EVEN_IF_HIDDEN);
+#else
+    m_preset_filter_row = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxCLIP_CHILDREN);
+    m_top_sizer->Add(m_preset_filter_row, 0, wxEXPAND);
+#endif
+    bind_preset_editor_chrome(*m_preset_filter_row, "preset_editor_printer_filters");
+    auto* filters = new wxBoxSizer(wxHORIZONTAL);
+    m_preset_filter_row->SetSizer(filters);
+    m_preset_type_switch = new ProcessHeaderSwitch(m_preset_filter_row, _L("System"), _L("User"));
+    m_preset_type_switch->SetPresetScopeLayout(ProcessHeaderSwitch::PresetScope::SystemUser);
+    filters->Add(m_preset_type_switch, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(PresetScopeLayout::left_margin));
+    m_preset_type_switch->EnableDirectSelection();
+    m_preset_type_switch->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent& event) {
+        onChangedSysAndUser(event.IsChecked() ? PS_USER : PS_SYSTEM);
+    });
+    // These filters apply to the whole preset list, independently of the active parameter page.
+    for (auto* page : {m_tab_printer, m_tab_filament})
+        if (auto* tab = dynamic_cast<Tab*>(page))
+            tab->place_preset_filters(*m_preset_filter_row);
+    filters->AddSpacer(FromDIP(16));
+    m_preset_filter_row->Hide();
+
+#ifndef __WXOSX__
+    // Only the title strip drags, so its controls keep their ordinary click behavior.
+    auto* frame = GetParent();
+    auto* title_bar = m_preset_editor_title_bar;
+#ifdef __WXGTK3__
+    const auto begin_move = [frame](wxMouseEvent& event) {
+        // Wayland requires the compositor to move a top-level window.
+        const wxPoint mouse = wxGetMousePosition();
+        gtk_window_begin_move_drag(GTK_WINDOW(frame->GetHandle()), 1, mouse.x, mouse.y, event.GetTimestamp());
+    };
+    title_bar->Bind(wxEVT_LEFT_DOWN, begin_move);
+    m_preset_editor_title->Bind(wxEVT_LEFT_DOWN, begin_move);
+#else
+    auto drag_offset = std::make_shared<wxPoint>();
+    title_bar->Bind(wxEVT_LEFT_DOWN, [title_bar, frame, drag_offset](wxMouseEvent& event) {
+        *drag_offset = title_bar->ClientToScreen(event.GetPosition()) - frame->GetPosition();
+        if (!title_bar->HasCapture())
+            title_bar->CaptureMouse();
+    });
+    title_bar->Bind(wxEVT_MOTION, [title_bar, frame, drag_offset](wxMouseEvent& event) {
+        if (title_bar->HasCapture() && event.Dragging())
+            frame->Move(title_bar->ClientToScreen(event.GetPosition()) - *drag_offset);
+    });
+    title_bar->Bind(wxEVT_LEFT_UP, [title_bar](wxMouseEvent&) {
+        if (title_bar->HasCapture())
+            title_bar->ReleaseMouse();
+    });
+    title_bar->Bind(wxEVT_MOUSE_CAPTURE_LOST, [](wxMouseCaptureLostEvent&) {});
+#endif
+#endif
+}
+
+void ParamsPanel::refresh_preset_editor_layout()
+{
+    if (!m_preset_editor_title_bar)
+        return;
+#ifdef __WXOSX__
+    m_preset_editor_title_bar->SetMinSize(wxSize(-1, FromDIP(46)));
+#else
+    m_preset_editor_title_bar->SetMinSize(wxSize(-1, FromDIP(DialogStyle::preset_header_height_dip)));
+    m_preset_editor_close->SetMinSize(FromDIP(wxSize(24, 24)));
+#endif
+    if (m_bottomBtnsPanel)
+        m_bottomBtnsPanel->SetMinSize(wxSize(-1, FromDIP(DialogStyle::preset_footer_height_dip)));
+    for (auto* button : {m_btn_save, m_btn_saveAs, m_btn_delete, m_btn_resets}) {
+        if (button)
+            button->SetMinSize(FromDIP(DialogStyle::preset_action_size_dip()));
+    }
+    auto* sidebar = m_preset_list->GetParent();
+    sidebar->SetMinSize(wxSize(FromDIP(251), 0));
+    sidebar->GetSizer()->GetItem(size_t(2))->SetMinSize(FromDIP(4), 0);
+    m_preset_list->Rescale();
+    m_preset_editor_sidebar_rule->SetMinSize(wxSize(FromDIP(1), -1));
+    const bool printer = m_current_tab == m_tab_printer;
+    auto* filters = m_preset_filter_row->GetSizer();
+    filters->GetItem(m_preset_type_switch)->SetBorder(FromDIP(PresetScopeLayout::left_margin));
+    filters->GetItem(filters->GetItemCount() - 1)->SetMinSize(wxSize(FromDIP(16), 0));
+    m_preset_filter_row->SetMinSize(wxSize(-1, FromDIP(46)));
+    m_preset_filter_row->Show(wxGetApp().app_config->get("role_type") != "0");
+    if (m_preset_editor_printer_header)
+        m_preset_editor_printer_header->Show(printer);
+    if (m_preset_editor_filament_header)
+        m_preset_editor_filament_header->Show(!printer);
+    if (auto* tab = dynamic_cast<Tab*>(m_tab_printer))
+        tab->show_preset_editor_controls(printer);
+    if (auto* tab = dynamic_cast<Tab*>(m_tab_filament))
+        tab->show_preset_editor_controls(!printer);
+    m_preset_editor_title_bar->Layout();
+    m_preset_filter_row->Layout();
+    m_color_border_box->Layout();
+    Layout();
+}
+
+void ParamsPanel::refresh_preset_editor_theme()
+{
+    if (!m_preset_editor_title_bar)
+        return;
+    const bool dark = wxGetApp().dark_mode();
+    const auto chrome = preset_editor_chrome();
+    wxFont preset_font = Label::Body_14;
+    if (!dark)
+        preset_font.SetWeight(wxFONTWEIGHT_MEDIUM);
+    m_preset_list->SetFont(preset_font);
+    SetBackgroundColour(chrome);
+    for (wxWindow* surface : {static_cast<wxWindow*>(m_preset_editor_title_bar),
+                               static_cast<wxWindow*>(m_preset_filter_row),
+                               static_cast<wxWindow*>(m_preset_list),
+                               static_cast<wxWindow*>(m_preset_type_switch),
+                               static_cast<wxWindow*>(m_preset_empty_message),
+                               static_cast<wxWindow*>(m_bottomBtnsPanel)}) {
+        if (!surface)
+            continue;
+        surface->SetBackgroundColour(chrome);
+        surface->Refresh();
+    }
+    for (wxWindow* parent = m_preset_list->GetParent(); parent && parent != this; parent = parent->GetParent()) {
+        parent->SetBackgroundColour(chrome);
+        parent->Refresh(false);
+    }
+    if (m_preset_empty_message)
+        m_preset_empty_message->SetForegroundColour(wxColour(dark ? "#B2BAC6" : "#687386"));
+    if (m_preset_editor_title) {
+        style_settings_heading(*m_preset_editor_title);
+        m_preset_editor_title->SetForegroundColour(wxColour(dark ? "#FFFFFF" : "#20232D"));
+        m_preset_editor_title->Refresh(false);
+        m_preset_editor_title->SetBackgroundColour(chrome);
+    }
+    m_preset_editor_sidebar_rule->SetBackgroundColour(wxColour(dark ? "#3B4451" : "#C5D1DC"));
+    m_preset_editor_sidebar_rule->Refresh(false);
+    if (m_preset_editor_close) {
+        m_preset_editor_close->SetBackgroundColour(chrome);
+        m_preset_editor_close->Refresh(false);
+    }
+    for (auto* page : {m_tab_printer, m_tab_filament})
+        if (auto* tab = dynamic_cast<Tab*>(page))
+            tab->refresh_preset_filter_theme();
+    m_color_border_box->SetBackgroundColour(settings_panel_background(m_color_border_box, *wxWHITE));
+    update_settings_panel_backgrounds(m_color_border_box, true);
+    refresh_preset_editor_layout();
+}
+
 void ParamsPanel::create_layout_printerAndFilament()
 {
 //#ifdef __WINDOWS__
@@ -848,12 +2116,7 @@ void ParamsPanel::create_layout_printerAndFilament()
 
     if (m_top_panel) {
         m_mode_sizer = new wxBoxSizer(wxHORIZONTAL);
-        m_mode_sizer->AddSpacer(FromDIP(11));
-        m_mode_sizer->Add(m_process_icon, 0, wxALIGN_CENTER);
-        m_mode_sizer->AddSpacer(FromDIP(11));
-        m_mode_sizer->Add(m_title_label, 0, wxALIGN_CENTER);
-        m_mode_sizer->AddStretchSpacer(2);
-        m_mode_sizer->Add(m_mode_region, 0, wxALIGN_CENTER);
+        add_process_title_controls();
         m_mode_sizer->AddStretchSpacer(1);
         m_mode_sizer->Add(m_tips_arrow, 0, wxALIGN_CENTER);
         m_mode_sizer->AddStretchSpacer(10);
@@ -872,7 +2135,6 @@ void ParamsPanel::create_layout_printerAndFilament()
         m_mode_sizer->AddSpacer(FromDIP(15));
         //m_mode_sizer->Add( m_search_btn, 0, wxALIGN_CENTER );
         //m_mode_sizer->AddSpacer(16);
-        m_mode_sizer->SetMinSize(-1, FromDIP(35));
         layout_parameter_diff_header(m_top_panel, m_mode_sizer, m_parameter_diff_button);
         //m_left_sizer->Add( m_top_panel, 0, wxEXPAND );
     }
@@ -882,247 +2144,121 @@ void ParamsPanel::create_layout_printerAndFilament()
         size_t count = wxGetApp().preset_bundle->printers.num_default_presets();
         const Preset* pt = wxGetApp().preset_bundle->printers.find_system_preset_by_model_and_variant("1", "3");
 
-        m_preset_listBox  = new CustomTreeCtrl(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                               wxTR_HIDE_ROOT | wxTR_FULL_ROW_HIGHLIGHT | wxTR_HAS_BUTTONS | wxTR_NO_LINES | wxBORDER_NONE);
+        auto* sidebar = new wxPanel(this);
+        bind_preset_editor_chrome(*sidebar, "preset_editor_sidebar");
+        auto* scroll = new wxWindow(sidebar, wxID_ANY);
+        scroll->DisableFocusFromKeyboard();
+        m_preset_list = new PresetListView(sidebar, scroll);
+        m_preset_list->SetMinSize(wxSize(0, 0));
+        auto* sidebar_row = new wxBoxSizer(wxHORIZONTAL);
+        sidebar_row->Add(m_preset_list, 1, wxEXPAND);
+        sidebar_row->Add(scroll, 0, wxEXPAND);
+        sidebar_row->AddSpacer(FromDIP(4));
+        sidebar->SetSizer(sidebar_row);
 
-        // 添加根节点
-        wxTreeItemId rootId = m_preset_listBox->AddRoot("Root");
-
-        // 绑定 ToolTip 事件
-        m_preset_listBox->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, [this](wxTreeEvent& event) {
-            wxTreeItemId item = event.GetItem();
-            if (item.IsOk()) {
-                MyTreeItemData* data     = dynamic_cast<MyTreeItemData*>(m_preset_listBox->GetItemData(item));
-                if (!data)
-                    return;
-                wxString        itemText = data->GetData();
-                event.SetToolTip(itemText); // 设置 ToolTip 为节点的完整内容
-            }
-        });
-
-        
-        m_preset_listBox->Bind(wxEVT_TREE_SEL_CHANGED, [this](wxTreeEvent& event) {
-            if (!m_IsNeed) {
-                m_IsNeed = false;
+        m_preset_list->on_selected = [this](wxString itemString) {
+            if (itemString == m_curPreset)
                 return;
-            }
-            wxTreeItemId item = event.GetItem();
-
-            if (item.IsOk()) {
-                MyTreeItemData* data       = dynamic_cast<MyTreeItemData*>(m_preset_listBox->GetItemData(item));
-                if (!data)
-                {
-                    return;
-                }
-                wxString        itemString = data->GetData();
-                wxString        presetString = itemString;
-                auto            preset_it = m_preset_name_by_display.find(itemString);
-                if (preset_it != m_preset_name_by_display.end())
-                    presetString = preset_it->second;
-                const std::string item_u8 = into_u8(itemString);
-                const std::string cur_u8  = into_u8(m_curPreset);
-
-                if (itemString == _L("User presets") || itemString == _L("System presets") || itemString == _L("Project presets") 
-                    || itemString == m_curPreset)
-                {
-                    return;
-                }
-
-                bool optRes = false;
-                try {
-                    if (m_ws == WS_PRINTER) {
-                        auto* tab_printer = dynamic_cast<TabPrinter*>(m_tab_printer);
-                        if (!tab_printer) {
-                            BOOST_LOG_TRIVIAL(warning) << "ParamsPanel: preset tree selection tab_printer is null"
-                                                       << ", ws=" << static_cast<int>(m_ws)
-                                                       << ", item=" << item_u8
-                                                       << ", cur_preset=" << cur_u8
-                                                       << ", action=rollback_to_cur_preset";
-                            boost::log::core::get()->flush();
-                            SelectRowByString(m_curPreset);
-                            updateItemState();
-                            return;
-                        }
-                        optRes = tab_printer->changedSelectPrint(into_u8(presetString));
-                    } else {
-                        auto* tab_filament = dynamic_cast<TabFilament*>(m_tab_filament);
-                        if (!tab_filament) {
-                            BOOST_LOG_TRIVIAL(warning) << "ParamsPanel: preset tree selection tab_filament is null"
-                                                       << ", ws=" << static_cast<int>(m_ws)
-                                                       << ", item=" << item_u8
-                                                       << ", cur_preset=" << cur_u8
-                                                       << ", action=rollback_to_cur_preset";
-                            boost::log::core::get()->flush();
-                            SelectRowByString(m_curPreset);
-                            updateItemState();
-                            return;
-                        }
-                        optRes = tab_filament->changedSelectFilament(into_u8(presetString));
+            const auto preset_it = m_preset_name_by_display.find(itemString);
+            const wxString presetString = preset_it != m_preset_name_by_display.end() ? preset_it->second : itemString;
+            const std::string item_u8 = into_u8(itemString);
+            const std::string cur_u8 = into_u8(m_curPreset);
+            const bool was_multi = m_ws == WS_PRINTER && multi_nozzle_diameter_mode_enabled(wxGetApp().preset_bundle->project_config);
+            bool optRes = false;
+            try {
+                if (m_ws == WS_PRINTER) {
+                    auto* tab_printer = dynamic_cast<TabPrinter*>(m_tab_printer);
+                    if (!tab_printer) {
+                        BOOST_LOG_TRIVIAL(warning) << "ParamsPanel: preset selection tab_printer is null"
+                                                   << ", ws=" << static_cast<int>(m_ws)
+                                                   << ", item=" << item_u8
+                                                   << ", cur_preset=" << cur_u8
+                                                   << ", action=rollback_to_cur_preset";
+                        boost::log::core::get()->flush();
+                        SelectRowByString(m_curPreset);
+                        updateItemState();
+                        return;
                     }
-                } catch (const std::exception& ex) {
-                    BOOST_LOG_TRIVIAL(warning) << "ParamsPanel: preset tree selection exception"
-                                               << ", ex=" << ex.what();
-                    boost::log::core::get()->flush();
-                    optRes = false;
-                } catch (...) {
-                    BOOST_LOG_TRIVIAL(warning) << "ParamsPanel: preset tree selection unknown exception";
-                    boost::log::core::get()->flush();
-                    optRes = false;
+                    optRes = tab_printer->changedSelectPrint(into_u8(presetString));
+                } else {
+                    auto* tab_filament = dynamic_cast<TabFilament*>(m_tab_filament);
+                    if (!tab_filament) {
+                        BOOST_LOG_TRIVIAL(warning) << "ParamsPanel: preset selection tab_filament is null"
+                                                   << ", ws=" << static_cast<int>(m_ws)
+                                                   << ", item=" << item_u8
+                                                   << ", cur_preset=" << cur_u8
+                                                   << ", action=rollback_to_cur_preset";
+                        boost::log::core::get()->flush();
+                        SelectRowByString(m_curPreset);
+                        updateItemState();
+                        return;
+                    }
+                    optRes = tab_filament->changedSelectFilament(into_u8(presetString));
                 }
-
-                if (optRes)
-                {
-                    m_IsNeed    = true;
-                    m_curPreset = itemString;
-                } 
-                else 
-                {
-                    SelectRowByString(m_curPreset);
-                }
-
+            } catch (const std::exception& ex) {
+                BOOST_LOG_TRIVIAL(warning) << "ParamsPanel: preset selection exception"
+                                           << ", ex=" << ex.what();
+                boost::log::core::get()->flush();
+                optRes = false;
+            } catch (...) {
+                BOOST_LOG_TRIVIAL(warning) << "ParamsPanel: preset selection unknown exception";
+                boost::log::core::get()->flush();
+                optRes = false;
             }
-            updateItemState();
-            });
 
+            if (optRes) {
+                m_curPreset = itemString;
+                if (m_ws == WS_PRINTER) {
+                    auto* bundle = wxGetApp().preset_bundle;
+                    const wxString selected = printer_settings_preset_label(bundle, bundle->printers.get_selected_preset());
+                    if (selected != itemString || was_multi) {
+                        m_curPreset = selected;
+                        filteredData(m_curVentor, m_printerType);
+                    }
+                }
+            } else
+                SelectRowByString(m_curPreset);
+
+            updateItemState();
+        };
         size_t idx_selected = wxGetApp().preset_bundle->printers.get_selected_idx();
         const std::map<std::string, ProfileMachine>& profile_machines = wxGetApp().app_config->get_profile_machines();
         size_t size = profile_machines.size();
         AppConfig* app_config = wxGetApp().app_config;
         app_config->get_userPresets("CR-10 SE");
 
-        m_preset_listBox->SetMinSize(wxSize(FromDIP(260), -1));
-        m_left_sizer->Add(m_preset_listBox, 1, wxEXPAND | wxLEFT, FromDIP(20));
-
-        //wxString title = cur_tab->type() == Preset::TYPE_FILAMENT ? _L("Filament settings") : _L("Printer settings");
-        //wxPanel* tabCtrPanel = new wxPanel(this);
-        StaticBox* tabCtrPanel = new StaticBox(this, wxID_ANY, wxDefaultPosition, wxDefaultSize);
-        tabCtrPanel->SetBorderWidth(1);
-        tabCtrPanel->SetBorderColor(0x7A7A7F);
-        tabCtrPanel->SetMinSize(wxSize(116, -1));
-        wxBoxSizer* tabCtr_sizer = new wxBoxSizer(wxVERTICAL);
-        tabCtrPanel->SetSizer(tabCtr_sizer);
-        if (m_tab_printer) {
-            m_printer_tabCtrl = dynamic_cast<Tab*>(m_tab_printer)->get_tabCtrl();
-            //m_printer_tabCtrl->SetBackgroundColour(0xffffff);
-            //m_printer_tabCtrl->SetMinSize(wxSize(116, -1));
-            m_printer_tabCtrl->Reparent(tabCtrPanel);
-            //m_left_sizer->Add(m_printer_tabCtrl, 0, wxEXPAND | wxALL, 5);
-            tabCtr_sizer->Add(m_printer_tabCtrl, 0, wxEXPAND | wxALL, 5);
-        }
-        if (m_tab_filament) {
-            m_filament_tabCtrl = dynamic_cast<Tab*>(m_tab_filament)->get_tabCtrl();
-            //m_filament_tabCtrl->SetBackgroundColour(0xffffff);
-            //m_filament_tabCtrl->SetMinSize(wxSize(116, -1));
-            m_filament_tabCtrl->Reparent(tabCtrPanel);
-            //m_left_sizer->Add(m_filament_tabCtrl, 0, wxEXPAND | wxALL, 5);
-            tabCtr_sizer->Add(m_filament_tabCtrl, 0, wxEXPAND | wxALL, 5);
-        }
-
-        tabCtr_sizer->AddStretchSpacer();
-        m_left_sizer->Add(tabCtrPanel, 1, wxEXPAND | wxLEFT | wxRIGHT, 5);
-
-        m_btnsPanel = new wxPanel(this);
-        wxBoxSizer* buttons_sizer = new wxBoxSizer(wxHORIZONTAL);
-        m_btnsPanel->SetSizer(buttons_sizer);
-
-        bool is_dark = wxGetApp().dark_mode();
-        int em = em_unit(this);
-        StateColor bg_color = StateColor(std::pair{wxColour(21, 191, 89), (int) StateColor::Hovered},
-                                         std::pair{is_dark ? wxColour(142, 142, 159) : wxColour(214, 214, 220), (int) StateColor::Normal});
-
-        StateColor bg_checkedColor = StateColor(std::pair{wxColour(21, 191, 89), (int) StateColor::Hovered},
-                                                std::pair{wxColour(21, 191, 89), (int) StateColor::Normal});
-
-        StateColor text_color = StateColor(std::pair{is_dark ? wxColour(254, 254, 254) : wxColour(255, 255, 255), (int) StateColor::Hovered},
-                                           std::pair{is_dark ? wxColour(254, 254, 254) : wxColour(0, 0, 0), (int) StateColor::Normal});
-
-        wxFont font(12, wxFONTFAMILY_SWISS, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_BOLD, false, wxT("微软雅黑"));
-
-        m_btn_system = new Button(m_btnsPanel, _L("System"), "", wxNO_BORDER, 0, 0);
-        //m_btn_system->SetValue(StateHandler::Hovered);
-        m_btn_system->SetMinSize({FromDIP(100), FromDIP(30)});
-        m_btn_system->SetCornerRadius(0);
-        m_btn_system->SetSize(wxSize(FromDIP(100), FromDIP(30)));
-        m_btn_system->SetBackgroundColor(bg_checkedColor);
-        m_btn_system->SetTextColor(text_color);
-        m_btn_system->SetClientData(new bool(true));
-        m_btn_system->SetFont(::Label::Body_14);
-
-        Slic3r::GUI::wxGetApp().UpdateDarkUI(m_btn_system);
-
-        m_btn_user = new Button(m_btnsPanel, _L("User"), "", wxNO_BORDER, 0, 0);
-        m_btn_user->SetMinSize({FromDIP(100), FromDIP(30)});
-        m_btn_user->SetCornerRadius(0);
-        m_btn_user->SetSize(wxSize(FromDIP(100), FromDIP(30)));
-        m_btn_user->SetBackgroundColor(bg_color);
-        m_btn_user->SetTextColor(text_color);
-        m_btn_user->SetClientData(new bool(true));
-        m_btn_user->SetFont(::Label::Body_14);
-        Slic3r::GUI::wxGetApp().UpdateDarkUI(m_btn_user);
-        m_btn_user->Bind(wxEVT_BUTTON, [this, bg_color, bg_checkedColor](wxCommandEvent& event) {
-            m_ps          = ParamsPanel::PS_USER;
-            m_curVentor   = _L("ALL");
-            m_printerType = _L("ALL");
-            filteredData(m_curVentor, m_printerType);
-            m_btn_system->SetBackgroundColor(bg_color);
-            m_btn_user->SetBackgroundColor(bg_checkedColor);
-            updateItemState();
+        m_preset_list->SetFont(Label::Body_14);
+        sidebar->SetMinSize(wxSize(FromDIP(251), 0));
+        m_left_sizer->Add(sidebar, 0, wxEXPAND);
+        m_preset_editor_sidebar_rule = new wxWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+        m_preset_editor_sidebar_rule->SetMinSize(wxSize(FromDIP(1), -1));
+        m_preset_editor_sidebar_rule->DisableFocusFromKeyboard();
+        m_preset_editor_sidebar_rule->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        m_preset_editor_sidebar_rule->Bind(wxEVT_PAINT, [rule = m_preset_editor_sidebar_rule](wxPaintEvent&) {
+            wxPaintDC dc(rule);
+            if (wxGetApp().dark_mode()) {
+                dc.SetBackground(wxBrush(rule->GetBackgroundColour()));
+                dc.Clear();
+            } else {
+                paint_parameter_section_divider(dc, rule->GetClientRect(), true);
+            }
         });
+        m_left_sizer->Add(m_preset_editor_sidebar_rule, 0, wxEXPAND);
 
-       m_btn_system->Bind(wxEVT_BUTTON, [this, bg_color, bg_checkedColor](wxCommandEvent& event) {
-       m_ps          = ParamsPanel::PS_SYSTEM;
-       m_curVentor   = _L("ALL");
-       m_printerType = _L("ALL");
-       filteredData(m_curVentor, m_printerType);
-       m_btn_system->SetBackgroundColor(bg_checkedColor);
-       m_btn_user->SetBackgroundColor(bg_color);
-       updateItemState();
-        });
-
-        Slic3r::GUI::wxGetApp().UpdateDarkUI(m_btn_system);
-        Slic3r::GUI::wxGetApp().UpdateDarkUI(m_btn_user);
-
-        buttons_sizer->Add(m_btn_system);
-        buttons_sizer->Add(m_btn_user);
-
-        m_btnsPanel->Layout();
-        m_btnsPanel->Fit();
-        m_top_sizer->Add(m_btnsPanel, 0, wxALL | wxALIGN_CENTER_HORIZONTAL, 10);
+        create_preset_editor_header();
         m_top_sizer->Add(m_tab_printer, 0, wxEXPAND);
         m_top_sizer->Add(m_tab_filament, 0, wxEXPAND);
-        m_top_sizer->Add(m_left_sizer, 9, wxEXPAND | wxRight | wxLeft, 20);
+        m_top_sizer->Add(m_left_sizer, 1, wxEXPAND);
         //m_top_sizer->AddStretchSpacer();
 
-        m_bottomBtnsPanel = new wxPanel(this);
+        m_bottomBtnsPanel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxCLIP_CHILDREN);
         wxBoxSizer* buttons_sizer_bt = new wxBoxSizer(wxHORIZONTAL);
         m_bottomBtnsPanel->SetSizer(buttons_sizer_bt);
-        m_bottomBtnsPanel->SetBackgroundColour(is_dark ? wxColour("#4B4B4D") : wxColour("#FFFFFF"));
+        m_bottomBtnsPanel->SetBackgroundColour(preset_editor_chrome());
+        bind_preset_editor_chrome(*m_bottomBtnsPanel, "preset_editor_footer");
 
         //m_btn_save = new Button(this, _L("Save"));
-        m_btn_save = new wxButton(m_bottomBtnsPanel, wxID_ANY, _L("Save"), wxDefaultPosition, wxDefaultSize,
-            wxLeft | wxBORDER_NONE);
-        m_btn_save->SetMinSize({ FromDIP(100), FromDIP(30)});
-        m_btn_save->SetBackgroundColour(m_normal_color);
-        m_btn_save->SetClientData(new bool(false));
-        m_btn_save->SetFont(font);
-        m_btn_save->Bind(wxEVT_ENTER_WINDOW, [this](auto& event) {
-            bool* sys_Value = static_cast<bool*>(m_btn_save->GetClientData());
-            if (*sys_Value)
-                return;
-            m_btn_save->SetBackgroundColour(m_hover_color);
-            });
-        m_btn_save->Bind(wxEVT_LEAVE_WINDOW, [this](auto& event) {
-            bool* sys_Value = static_cast<bool*>(m_btn_save->GetClientData());
-            if (*sys_Value)
-                return;
-            m_btn_save->SetBackgroundColour(m_normal_color);
-            });
-        //m_btn_save->SetCornerRadius(3);
-        //m_btn_save->SetBorderWidth(0);
-        //m_btn_save->SetFontBold(true);
-        //m_btn_save->SetMinSize({ (100) * em / 10, 30 * em / 10 });
-        //m_btn_save->SetBackgroundColor(bg_color);
-        //m_btn_save->SetTextColor(text_color);
+        m_btn_save = make_preset_editor_action(m_bottomBtnsPanel, _L("Save"));
         m_btn_save->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event) {
             if (!m_current_tab)
                 return;
@@ -1136,28 +2272,9 @@ void ParamsPanel::create_layout_printerAndFilament()
             OnParentDialogOpen();
             Layout();
             });
-        Slic3r::GUI::wxGetApp().UpdateDarkUI(m_btn_save);
 
 
-        m_btn_saveAs = new wxButton(m_bottomBtnsPanel, wxID_ANY, _L("SaveAs"), wxDefaultPosition, wxDefaultSize,
-            wxLeft | wxBORDER_NONE);
-        m_btn_saveAs->SetMinSize({ FromDIP(100), FromDIP(30)});
-        m_btn_saveAs->SetBackgroundColour(m_normal_color);
-        m_btn_saveAs->SetClientData(new bool(false));
-        m_btn_saveAs->SetFont(font);
-        m_btn_saveAs->Bind(wxEVT_ENTER_WINDOW, [this](auto& event) {
-            bool* sys_Value = static_cast<bool*>(m_btn_saveAs->GetClientData());
-            if (*sys_Value)
-                return;
-            m_btn_saveAs->SetBackgroundColour(m_hover_color);
-            });
-        m_btn_saveAs->Bind(wxEVT_LEAVE_WINDOW, [this](auto& event) {
-            bool* sys_Value = static_cast<bool*>(m_btn_saveAs->GetClientData());
-            if (*sys_Value)
-                return;
-            m_btn_saveAs->SetBackgroundColour(m_normal_color);
-            });
-
+        m_btn_saveAs = make_preset_editor_action(m_bottomBtnsPanel, _L("SaveAs"), true);
         m_btn_saveAs->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event) {
             if (!m_current_tab)
                 return;
@@ -1168,63 +2285,52 @@ void ParamsPanel::create_layout_printerAndFilament()
             Layout();
             cur_tab->OnActivate();
             });
-        Slic3r::GUI::wxGetApp().UpdateDarkUI(m_btn_saveAs);
 
 
-        m_btn_delete = new wxButton(m_bottomBtnsPanel, wxID_ANY, _L("Delete"), wxDefaultPosition, wxDefaultSize,
-            wxLeft | wxBORDER_NONE);
-        m_btn_delete->SetMinSize({ FromDIP(100), FromDIP(30)});
-        m_btn_delete->SetBackgroundColour(m_normal_color);
-        m_btn_delete->SetClientData(new bool(false));
-        m_btn_delete->SetFont(font);
-        m_btn_delete->Bind(wxEVT_ENTER_WINDOW, [this](auto& event) {
-            bool* sys_Value = static_cast<bool*>(m_btn_delete->GetClientData());
-            if (*sys_Value)
+        m_btn_delete = make_preset_editor_action(m_bottomBtnsPanel, _L("Delete"));
+        m_btn_delete->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            auto* tab = dynamic_cast<Tab*>(m_current_tab);
+            if (!tab)
                 return;
-            m_btn_delete->SetBackgroundColour(m_hover_color);
-            });
-        m_btn_delete->Bind(wxEVT_LEAVE_WINDOW, [this](auto& event) {
-            bool* sys_Value = static_cast<bool*>(m_btn_delete->GetClientData());
-            if (*sys_Value)
+            if (m_ws != WS_FILAMENT) {
+                if (tab->delete_preset())
+                    OnParentDialogOpen();
                 return;
-            m_btn_delete->SetBackgroundColour(m_normal_color);
-            });
+            }
 
-        m_btn_delete->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event) {
-            if (!m_current_tab)
+            auto& filaments = wxGetApp().preset_bundle->filaments;
+            const auto& current = filaments.get_selected_preset();
+            if (m_preset_list->GetSelection() < 0 || current.is_system || current.is_default ||
+                params_panel_remove_dirty_prefix(m_curPreset) != from_u8(current.name))
                 return;
 
-            Tab* cur_tab = dynamic_cast<Tab*> (m_current_tab);
-            cur_tab->delete_preset();
-
-            wxTreeItemId id = m_preset_listBox->GetFocusedItem();
-            if (id.IsOk())
-                m_preset_listBox->Delete(id);
-
-            OnParentDialogOpen();
-            });
-        Slic3r::GUI::wxGetApp().UpdateDarkUI(m_btn_delete);
-
-
-        m_btn_resets = new wxButton(m_bottomBtnsPanel, wxID_ANY, _L("Reset"), wxDefaultPosition, wxDefaultSize,
-            wxLeft | wxBORDER_NONE);
-        m_btn_resets->SetMinSize({ FromDIP(100), FromDIP(30)});
-        m_btn_resets->SetBackgroundColour(m_normal_color);
-        m_btn_resets->SetClientData(new bool(false));
-        m_btn_resets->SetFont(font);
-        m_btn_resets->Bind(wxEVT_ENTER_WINDOW, [this](auto& event) {
-            bool* sys_Value = static_cast<bool*>(m_btn_resets->GetClientData());
-            if (*sys_Value)
+            const auto& rows = current.is_project_embedded ? m_project_print_list : m_user_print_list;
+            const auto& other = current.is_project_embedded ? m_user_print_list : m_project_print_list;
+            auto next = adjacent_filament_preset(rows, other, current.name);
+            const bool clear_filters = next.empty() && (m_curVentor != _L("ALL") || m_printerType != _L("ALL"));
+            if (clear_filters) {
+                // The last match was deleted. Prefer a remaining user row over a system fallback.
+                for (const auto& preset : filaments.get_presets()) {
+                    if (!preset.is_default && !preset.is_system && preset.name != current.name &&
+                        preset_visible_in_editor(preset, m_curNeedShowedPrinter, false)) {
+                        next = preset.name;
+                        break;
+                    }
+                }
+            }
+            if (!tab->delete_preset(next))
                 return;
-            m_btn_resets->SetBackgroundColour(m_hover_color);
-            });
-        m_btn_resets->Bind(wxEVT_LEAVE_WINDOW, [this](auto& event) {
-            bool* sys_Value = static_cast<bool*>(m_btn_resets->GetClientData());
-            if (*sys_Value)
-                return;
-            m_btn_resets->SetBackgroundColour(m_normal_color);
-            });
 
+            // Keep the User page even if the last row was removed and the
+            // active printer slot now needs a system filament.
+            if (clear_filters)
+                m_curVentor = m_printerType = _L("ALL");
+            m_curPreset = params_panel_preset_display_name(filaments.get_selected_preset(), true);
+            filteredData(m_curVentor, m_printerType);
+        });
+
+
+        m_btn_resets = make_preset_editor_action(m_bottomBtnsPanel, _L("Reset"));
         m_btn_resets->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event) {
             if (!m_current_tab)
                 return;
@@ -1233,7 +2339,6 @@ void ParamsPanel::create_layout_printerAndFilament()
             cur_tab->on_roll_back_value();
             Layout();
             });
-        Slic3r::GUI::wxGetApp().UpdateDarkUI(m_btn_resets);
 
         CusDialog* cd = new CusDialog(this);
         wxPanel* panel = cd->titlePanel();
@@ -1272,18 +2377,20 @@ void ParamsPanel::create_layout_printerAndFilament()
         openBtn->Hide();
 
         buttons_sizer_bt->AddStretchSpacer();
-        buttons_sizer_bt->Add(m_btn_save);
-        buttons_sizer_bt->AddSpacer(FromDIP(8));
-        buttons_sizer_bt->Add(m_btn_saveAs);
-        buttons_sizer_bt->AddSpacer(FromDIP(8));
-        buttons_sizer_bt->Add(m_btn_delete);
-        buttons_sizer_bt->AddSpacer(FromDIP(8));
-        buttons_sizer_bt->Add(m_btn_resets);
-        buttons_sizer_bt->AddSpacer(FromDIP(8));
+        for (auto* button : {m_btn_save, m_btn_delete, m_btn_resets, m_btn_saveAs})
+            buttons_sizer_bt->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(12));
         buttons_sizer_bt->Add(openBtn);
-        buttons_sizer_bt->AddStretchSpacer();
+        buttons_sizer_bt->AddSpacer(FromDIP(24));
 
-        m_top_sizer->Add(m_bottomBtnsPanel, 0, wxALL | wxEXPAND | wxALIGN_CENTER_HORIZONTAL, 10);
+        auto* footer_rule = new wxPanel(this);
+        footer_rule->SetMinSize(wxSize(0, FromDIP(1)));
+        footer_rule->SetBackgroundStyle(wxBG_STYLE_PAINT);
+        footer_rule->Bind(wxEVT_PAINT, [footer_rule](wxPaintEvent&) {
+            wxPaintDC dc(footer_rule);
+            paint_parameter_section_divider(dc, footer_rule->GetClientRect(), true);
+        });
+        m_top_sizer->Add(footer_rule, 0, wxEXPAND);
+        m_top_sizer->Add(m_bottomBtnsPanel, 0, wxEXPAND);
     }
 
     //m_right_sizer = new wxBoxSizer( wxVERTICAL );
@@ -1292,13 +2399,17 @@ void ParamsPanel::create_layout_printerAndFilament()
 
     //m_top_sizer->Add( m_right_sizer, 1, wxEXPAND, 5 );
     // BBS: new layout
-    m_left_sizer->AddSpacer(6 * em_unit(this) / 10);
 //#if __WXOSX__
 //    m_left_sizer->Add(m_tmp_panel, 1, wxEXPAND | wxALL, 0);
 //    m_tmp_panel->GetSizer()->Add(m_page_view, 1, wxEXPAND);
 //#else
     // m_left_sizer->Add( m_page_view, 4, wxEXPAND );
-    m_left_sizer->Add(m_color_border_box, 4, wxEXPAND | wxRIGHT, FromDIP(20));
+    m_left_sizer->Add(m_color_border_box, 1, wxEXPAND);
+    m_preset_empty_message = new wxStaticText(this, wxID_ANY, _L("No matching presets"),
+        wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER_HORIZONTAL | wxST_NO_AUTORESIZE);
+    m_preset_empty_message->SetFont(Label::Body_14);
+    m_left_sizer->Add(m_preset_empty_message, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP(16));
+    m_preset_empty_message->Hide();
 //#endif
 
     if (m_img_tooltip_panel)
@@ -1340,12 +2451,7 @@ void ParamsPanel::create_layout_process()
 
     if (m_top_panel) {
         m_mode_sizer = new wxBoxSizer(wxHORIZONTAL);
-        m_mode_sizer->AddSpacer(FromDIP(11));
-        m_mode_sizer->Add(m_process_icon, 0, wxALIGN_CENTER);
-        m_mode_sizer->AddSpacer(FromDIP(11));
-        m_mode_sizer->Add(m_title_label, 0, wxALIGN_CENTER);
-        m_mode_sizer->AddStretchSpacer(FromDIP(2));
-        m_mode_sizer->Add(m_mode_region, 0, wxALIGN_CENTER);
+        add_process_title_controls();
         m_mode_sizer->AddStretchSpacer(FromDIP(1));
         m_mode_sizer->Add(m_tips_arrow, 0, wxALIGN_CENTER);
         m_mode_sizer->AddStretchSpacer(FromDIP(10));
@@ -1362,7 +2468,6 @@ void ParamsPanel::create_layout_process()
         m_mode_sizer->AddSpacer(FromDIP(15));
         //m_mode_sizer->Add( m_search_btn, 0, wxALIGN_CENTER );
         //m_mode_sizer->AddSpacer(16);
-        m_mode_sizer->SetMinSize(-1, FromDIP(35));
         layout_parameter_diff_header(m_top_panel, m_mode_sizer, m_parameter_diff_button);
         //m_left_sizer->Add( m_top_panel, 0, wxEXPAND );
     }
@@ -1437,14 +2542,36 @@ void ParamsPanel::create_layout_process()
 
     //m_top_sizer->Add( m_right_sizer, 1, wxEXPAND, 5 );
     // BBS: new layout
-    m_left_sizer->AddSpacer(FromDIP(6) * em_unit(this) / 10);
+    if (!m_process_parameter_area)
+        m_left_sizer->AddSpacer(FromDIP(6) * em_unit(this) / 10);
 //#if __WXOSX__
 //    m_left_sizer->Add(m_tmp_panel, 1, wxEXPAND | wxALL, 0);
 //    m_tmp_panel->GetSizer()->Add(m_page_view, 1, wxEXPAND);
 //#else
     // m_left_sizer->Add( m_page_view, 4, wxEXPAND );
-    m_color_border_box->SetBorderColor(wxColour(21, 191, 89));
-    m_left_sizer->Add(m_color_border_box, 4, wxEXPAND | wxRIGHT | wxDOWN, FromDIP(10));
+    m_color_border_box->SetBorderWidth(0);
+    if (m_process_parameter_area) {
+        if (!m_process_parameter_area->GetSizer()) {
+            auto* parameters = new wxBoxSizer(wxVERTICAL);
+            // The category buttons sit beside the card, leaving the list below the divider.
+            auto* surface = m_process_parameter_area;
+            auto* parameter_list = parameters->Add(m_color_border_box, 1, wxEXPAND | wxTOP | wxBOTTOM);
+            surface->SetSizer(parameters);
+            const auto rescale = [surface, parameter_list] {
+                parameter_list->SetBorder(surface->FromDIP(1));
+                surface->InvalidateBestSize();
+                surface->Layout();
+            };
+            rescale();
+            surface->Bind(wxEVT_DPI_CHANGED, [rescale](wxDPIChangedEvent& event) {
+                rescale();
+                event.Skip();
+            });
+        }
+        m_left_sizer->Add(m_process_parameter_area, 4, wxEXPAND);
+    } else {
+        m_left_sizer->Add(m_color_border_box, 4, wxEXPAND | wxBOTTOM, FromDIP(6));
+    }
     //#endif
 
     if (m_img_tooltip_panel)
@@ -1541,42 +2668,45 @@ void ParamsPanel::OnToggled(wxCommandEvent& event)
 {
     if (m_mode_region && m_mode_region->GetId() == event.GetId()) {
         MCPParameterDiffWindow::Hide();
-        wxWindowUpdateLocker locker(GetParent());
-        set_active_tab(nullptr);
+        {
+            wxWindowUpdateLocker locker(this);
+            set_active_tab(nullptr);
+        }
+#ifdef __WXMSW__
+        if (IsShownOnScreen())
+            ::RedrawWindow(GetHandle(), nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+#else
+        Refresh(false);
+#endif
         event.Skip();
         return;
     }
 
-    if (wxID_ABOUT != event.GetId()) {
+    auto* toggle = dynamic_cast<SwitchButton*>(event.GetEventObject());
+    const auto* active_tab = dynamic_cast<const Tab*>(m_current_tab);
+    const bool is_tab_toggle = active_tab && toggle == active_tab->m_mode_view;
+    if (!toggle || (!is_tab_toggle && event.GetId() != wxID_ABOUT))
         return;
-    }
 
-    // this is from tab's mode switch
-    bool value = dynamic_cast<SwitchButton*>(event.GetEventObject())->GetValue();
-    int mode_id;
-
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": Advanced mode toogle to %1%") % value;
-
-    if (value)
-    {
-        //m_mode_region->SetBitmap(m_toggle_on_icon);
-        mode_id = comAdvanced;
-    }
-    else
-    {
-        //m_mode_region->SetBitmap(m_toggle_off_icon);
-        mode_id = comSimple;
-    }
-
-    Slic3r::GUI::wxGetApp().save_mode(mode_id);
+    const bool advanced = toggle->GetValue();
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": Advanced mode toggle to %1%") % advanced;
+#ifdef __WXMSW__
+    // Keep the frame until all tabs and the optional object view have been laid out.
+    auto& sidebar = wxGetApp().sidebar();
+    wxWindow* target = sidebar.IsDescendant(toggle) ? &sidebar : nullptr;
+    SidebarSnapshot snapshot(target);
+    wxWindowUpdateLocker updates;
+    if (target)
+        updates.Lock(target);
+#endif
+    Slic3r::GUI::wxGetApp().save_mode(advanced ? comAdvanced : comSimple);
 
     if (m_mode_region && m_mode_region->GetValue() && m_current_tab) {
         wxWindowUpdateLocker locker(GetParent());
         set_active_tab(m_current_tab);
     }
 
-    m_page_view->Update();
-    m_page_view->Refresh();
+    m_page_view->Refresh(false);
 }
 
 void ParamsPanel::OnToggledImageTooltip(wxCommandEvent& event)
@@ -1614,7 +2744,8 @@ void ParamsPanel::set_active_tab(wxPanel* tab)
         }
         Show(cur_tab != nullptr);
         // wxGetApp().sidebar().show_object_list(m_mode_region->GetValue());  // the object_list ui has been relayouted
-        wxGetApp().plater()->get_process_toolbar().on_params_panel_tab_changed(cur_tab);
+        if (m_top_panel)
+            wxGetApp().plater()->get_process_toolbar().on_params_panel_tab_changed(cur_tab);
         if (m_current_tab == cur_tab)
             return;
         if (cur_tab) {
@@ -1658,6 +2789,9 @@ void ParamsPanel::set_active_tab(wxPanel* tab)
     if (auto dialog = dynamic_cast<wxDialog*>(GetParent())) {
         wxString title = cur_tab->type() == Preset::TYPE_FILAMENT ? _L("Filament settings") : _L("Printer settings");
         dialog->SetTitle(title);
+        if (m_preset_editor_title)
+            m_preset_editor_title->SetLabel(title);
+        refresh_preset_editor_layout();
     }
 
     auto tab_print = dynamic_cast<Tab *>(m_tab_print);
@@ -1680,8 +2814,13 @@ bool ParamsPanel::is_active_and_shown_tab(wxPanel* tab)
 
 void ParamsPanel::on_active_tab_changed()
 {
-    auto&                      processToolBar = wxGetApp().plater()->get_process_toolbar();
-    ProcessBar::GLToolbarItem* frequency_item = processToolBar.get_item(L("Frequent"), false);
+    // Only the main process panel owns the plater toolbar selection.
+    if (!m_top_panel)
+        return;
+
+    auto* plater = wxGetApp().plater();
+    auto& processToolBar = plater->get_process_toolbar();
+    auto* frequency_item = processToolBar.get_item(L("Frequent"), false);
     if (frequency_item && m_mode_region) {
         frequency_item->set_visible(m_mode_region->GetValue());
         processToolBar.set_layout_dirty();
@@ -1689,19 +2828,17 @@ void ParamsPanel::on_active_tab_changed()
 
     processToolBar.reset_all_items_state_to_normal();
 
-    TabPrint* tab_print = dynamic_cast<TabPrint*>(m_current_tab);
-    if (tab_print != nullptr) {
-        Page* active_page = tab_print->get_active_page();
-        if (active_page != nullptr) {
-            wxString                   page_title = active_page->title();
-            if(page_title != L("Plate Settings")) {
-                ProcessBar::GLToolbarItem* title_item = processToolBar.get_item(page_title.ToStdString());
-                if (title_item) {
-                    title_item->set_state(ProcessBar::GLToolbarItem::Pressed);
-                }
-            }
+    if (auto* tab_print = dynamic_cast<TabPrint*>(m_current_tab)) {
+        if (const Page* active_page = tab_print->get_active_page()) {
+            // The plate settings page can hide the toolbar until the next canvas redraw.
+            // Restore the active category even while the toolbar is disabled.
+            if (auto* item = processToolBar.get_item(active_page->title().ToStdString(), false))
+                item->set_state(ProcessBar::GLToolbarItem::Pressed);
         }
     }
+
+    if (auto* canvas = plater->get_current_canvas3D())
+        canvas->set_as_dirty();
 }
 
 bool ParamsPanel::current_tab_is_plate_settings()
@@ -1737,13 +2874,17 @@ void ParamsPanel::create_image_tooltip_panel()
     m_btn_show_img_tooltip->Hide();
 }
 
+wxWindow* ParamsPanel::get_parameter_content_window() const
+{
+    return m_color_border_box;
+}
+
 void ParamsPanel::set_border_panel_color(const wxColour& border_color)
 {
     StateColor border_outline_bg(std::pair<wxColour, int>(border_color, StateColor::Enabled),
                                  std::pair<wxColour, int>(border_color, StateColor::Normal));
     if(m_color_border_box)
     {
-        m_color_border_box->SetBorderWidth(FromDIP(1));
         m_color_border_box->SetBorderColor(border_outline_bg);
     }
 }
@@ -1787,39 +2928,20 @@ void ParamsPanel::update_mode(const int mode)
 
 void ParamsPanel::msw_rescale()
 {
-    if (m_process_icon) m_process_icon->msw_rescale();
+    if (m_color_border_box) m_color_border_box->SetBorderWidth(m_process_parameter_area || m_preset_editor_title_bar ? 0 : FromDIP(2));
     if (m_setting_btn) m_setting_btn->msw_rescale();
     if (m_search_btn) m_search_btn->msw_rescale();
     if (m_compare_btn) m_compare_btn->msw_rescale();
     if (m_tips_arrow) m_tips_arrow->msw_rescale();
-    if (m_parameter_diff_button) {
+    if (m_parameter_diff_button)
         rescale_parameter_diff_button(m_parameter_diff_button);
-        if (auto sizer = m_top_panel->GetSizer()) {
-            if (auto item = sizer->GetItem(m_parameter_diff_button))
-                item->SetBorder(FromDIP(parameter_diff_margin_dip));
-        }
-    }
 
-    const wxSize preset_type_button_size(FromDIP(100), FromDIP(30));
-    for (Button* button : {m_btn_system, m_btn_user}) {
-        if (button == nullptr)
-            continue;
-
-        button->SetFont(::Label::Body_14);
-        button->SetMinSize(preset_type_button_size);
-        button->Rescale();
-        button->SetSize(preset_type_button_size);
-        button->Refresh();
-    }
-    if (m_btnsPanel) {
-        m_btnsPanel->InvalidateBestSize();
-        m_btnsPanel->Layout();
-        m_btnsPanel->Fit();
-    }
+    if (m_preset_type_switch)
+        m_preset_type_switch->Rescale();
 
     if (m_left_sizer) m_left_sizer->SetMinSize(wxSize(36 * em_unit(this), -1));
     if (m_mode_sizer)
-        m_mode_sizer->SetMinSize(-1, FromDIP(35));
+        rescale_process_title_controls();
     if (m_mode_region)
         ((SwitchButton* )m_mode_region)->Rescale();
     if (m_mode_view)
@@ -1827,6 +2949,7 @@ void ParamsPanel::msw_rescale()
     for (auto tab : {m_tab_print, m_tab_print_plate, m_tab_print_object, m_tab_print_part, m_tab_print_layer, m_tab_filament, m_tab_printer}) {
         if (tab) dynamic_cast<Tab*>(tab)->msw_rescale();
     }
+    refresh_preset_editor_theme();
     //((Button*)m_export_to_file)->Rescale();
     //((Button*)m_import_from_file)->Rescale();
 }
@@ -1835,16 +2958,34 @@ void ParamsPanel::switch_to_global()
 {
     if (get_switch_of_object())
         MCPParameterDiffWindow::Hide();
-    m_mode_region->SetValue(false);
-    set_active_tab(nullptr);
+    {
+        wxWindowUpdateLocker locker(this);
+        m_mode_region->SetValue(false);
+        set_active_tab(nullptr);
+    }
+#ifdef __WXMSW__
+    if (IsShownOnScreen())
+        ::RedrawWindow(GetHandle(), nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+#else
+    Refresh(false);
+#endif
 }
 
 void ParamsPanel::switch_to_object(bool with_tips)
 {
     if (!get_switch_of_object())
         MCPParameterDiffWindow::Hide();
-    m_mode_region->SetValue(true);
-    set_active_tab(nullptr);
+    {
+        wxWindowUpdateLocker locker(this);
+        m_mode_region->SetValue(true);
+        set_active_tab(nullptr);
+    }
+#ifdef __WXMSW__
+    if (IsShownOnScreen())
+        ::RedrawWindow(GetHandle(), nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+#else
+    Refresh(false);
+#endif
     if (with_tips) {
         m_highlighter.init(std::pair(m_tips_arrow, &m_tips_arror_blink), m_top_panel);
         m_highlighter.blink();
@@ -1869,20 +3010,17 @@ void ParamsPanel::refreshCurTreeItem(bool isDirty)
     if (itemName == m_curPreset)
         return;
 
-    wxTreeItemId curItem = getItemIdByName(m_curPreset);
-    if (!curItem.IsOk())
-        curItem = getItemIdByName(cleanItemName);
-    if (!curItem.IsOk())
-        curItem = getItemIdByName(params_panel_dirty_prefix() + cleanItemName);
-    if (!curItem.IsOk() && m_preset_listBox)
-        curItem = m_preset_listBox->GetSelection();
+    if (!m_preset_list)
+        return;
+    int index = m_preset_list->FindPreset(m_curPreset);
+    if (index < 0)
+        index = m_preset_list->FindPreset(cleanItemName);
+    if (index < 0)
+        index = m_preset_list->FindPreset(params_panel_dirty_prefix() + cleanItemName);
+    if (index < 0)
+        index = m_preset_list->GetSelection();
 
-    if (m_preset_listBox && curItem.IsOk()) {
-        wxString ellipsizedText = wxControl::Ellipsize(itemName, wxClientDC(this), wxELLIPSIZE_MIDDLE, FromDIP(200));
-        MyTreeItemData* data = dynamic_cast<MyTreeItemData*>(m_preset_listBox->GetItemData(curItem));
-        if (!data)
-            return;
-
+    if (index >= 0) {
         wxString presetLabel = cleanItemName;
         auto preset_it = m_preset_name_by_display.find(m_curPreset);
         if (preset_it == m_preset_name_by_display.end())
@@ -1890,14 +3028,10 @@ void ParamsPanel::refreshCurTreeItem(bool isDirty)
         if (preset_it != m_preset_name_by_display.end())
             presetLabel = params_panel_remove_dirty_prefix(preset_it->second);
 
-        data->setData(itemName);
         m_preset_name_by_display[itemName] = presetLabel;
         m_preset_name_by_display[cleanItemName] = presetLabel;
         m_preset_name_by_display[params_panel_dirty_prefix() + cleanItemName] = presetLabel;
-        m_preset_listBox->SetItemText(curItem, ellipsizedText);
-        m_preset_listBox->Refresh();
-        m_preset_listBox->Update();
-        m_preset_listBox->UpdateWindowUI();
+        m_preset_list->Rename(index, itemName);
     }
 
     m_curPreset = itemName;
@@ -1939,44 +3073,9 @@ void ParamsPanel::notify_object_config_changed()
 
 void ParamsPanel::notify_config_changed()
 {
-    auto& model      = wxGetApp().model();
-    bool  is_dirt    = false;
-    bool  has_config = false;
-    for (auto obj : model.objects) {
-        if (!obj->config.empty()) {
-            SettingsFactory::Bundle cat_options = SettingsFactory::get_bundle(&obj->config.get(), true);
-            if (cat_options.size() > 0) {
-                has_config = true;
-                break;
-            }                       
-        }
-        for (auto volume : obj->volumes) {
-            if (!volume->config.empty()) {
-                SettingsFactory::Bundle cat_options = SettingsFactory::get_bundle(&volume->config.get(), true);
-                if (cat_options.size() > 0) {
-                    has_config = true;
-                    break;
-                }
-            }
-        }
-        if (has_config)
-            break;
-    }
-
-    if (has_config)//
-        is_dirt = true;
-
-    is_dirt = false;
-    if (!is_dirt)
-    {
-        Tab* pTab = dynamic_cast<Tab*>(m_current_tab);
-        if (nullptr != pTab) {
-            PresetCollection* preset = pTab->get_presets();
-            if (nullptr != preset) {
-                is_dirt = preset->get_edited_preset().is_dirty;
-            }
-        }
-    }
+    auto* tab = dynamic_cast<Tab*>(m_current_tab);
+    const auto* presets = tab ? tab->get_presets() : nullptr;
+    const bool is_dirt = presets && presets->get_edited_preset().is_dirty;
     const bool had_dirty_prefix = params_panel_has_dirty_prefix(m_curPreset);
     refreshCurTreeItem(is_dirt);
     if (!is_dirt && had_dirty_prefix && m_ps == PS_SYSTEM) {
@@ -2014,19 +3113,40 @@ void ParamsPanel::switch_to_object_if_has_object_configs()
 void ParamsPanel::sys_color_changed()
 {
     bool is_dark = wxGetApp().dark_mode();
-    m_process_icon->SetBitmap_(is_dark ? "process_dark_default" : "process_light_default");
   //  m_btn_reset->SetBitmap_(is_dark ? "dot" : "undo");    
-    //m_setting_btn->SetBitmap_(is_dark ? "table" : "table"); 
+
 
     //m_mode_view->GetOnImg() = ScalableBitmap(m_mode_view, is_dark ? "advanced_process_dark_checked" : "advanced_process_light_checked", FromDIP(14));
     //m_mode_view->GetOffImg() = ScalableBitmap(m_mode_view, is_dark ? "advanced_process_dark" : "advanced_process_light", FromDIP(14));
 
     m_compare_btn->SetBitmap_(is_dark ? "compare_dark_default" : "compare_light_default");  
-    m_setting_btn->SetBitmap_(is_dark ? "table_new" : "table_new_dark");  
+    m_setting_btn->SetBitmap_(process_object_settings_icon(is_dark));
 
     m_compare_btn->on_sys_color_changed(is_dark);
     m_setting_btn->on_sys_color_changed(is_dark);
-
+    if (m_process_scope_divider)
+        m_process_scope_divider->Refresh(false);
+    update_settings_panel_backgrounds(this);
+    if (m_mode_sizer) {
+        rescale_process_title_controls();
+        m_top_panel->InvalidateBestSize();
+        m_top_panel->Layout();
+    } else if (m_title_label) {
+        style_settings_heading(*m_title_label);
+    }
+    if (m_search_btn)
+        m_search_btn->msw_rescale();
+    if (m_tips_arrow)
+        m_tips_arrow->msw_rescale();
+    if (m_parameter_diff_button)
+        rescale_parameter_diff_button(m_parameter_diff_button);
+    if (m_preset_type_switch)
+        m_preset_type_switch->Rescale();
+    if (m_mode_region)
+        m_mode_region->Rescale();
+    if (m_mode_view)
+        ((SwitchButton*)m_mode_view)->Rescale();
+    refresh_preset_editor_theme();
 }
 
 void ParamsPanel::show_image_tooltip(wxString text_tooltip,wxString img_path)
@@ -2097,6 +3217,11 @@ void ParamsPanel::delete_subwindows()
     {
         delete m_title_label;
         m_title_label = nullptr;
+    }
+
+    if (m_process_scope_divider) {
+        delete m_process_scope_divider;
+        m_process_scope_divider = nullptr;
     }
 
     if (m_mode_region)
@@ -2279,13 +3404,20 @@ ParamsPanel::~ParamsPanel()
         cur_tab->clear_pages();
 }
 
+void ParamsPanel::show_preset_details(bool show)
+{
+    // Navigation lives outside the parameter surface and stays available on an empty list.
+    m_color_border_box->Show(show);
+    m_preset_empty_message->Show(!show);
+    m_bottomBtnsPanel->Show(show);
+}
+
 void ParamsPanel::ShowDetialView(bool show)
 {
-    m_left_sizer->Show(show);
+    show_preset_details(show);
     if (show)
-    {
         set_active_tab(m_current_tab);
-    }
+    Layout();
 }
 
 void ParamsPanel::ShowDeleteButton(bool show)
@@ -2329,6 +3461,7 @@ void ParamsPanel::OnPanelShowInit(const std::string& printer /* = "" */)
     m_curNeedShowedPrinter = printer;
 
     OnParentDialogOpen();
+    refresh_preset_editor_layout();
 
     //initData();
     Refresh();
@@ -2350,7 +3483,7 @@ void ParamsPanel::OnPanelShowExit()
 
 void ParamsPanel::OnParentDialogOpen()
 {
-    Preset preset = m_ws == WS_PRINTER ? wxGetApp().preset_bundle->printers.get_selected_preset() 
+    const Preset& preset = m_ws == WS_PRINTER ? wxGetApp().preset_bundle->printers.get_selected_preset()
         : wxGetApp().preset_bundle->filaments.get_selected_preset();
 
     std::string name = from_u8(preset.label(false)).ToStdString();
@@ -2376,127 +3509,32 @@ void ParamsPanel::OnParentDialogOpen()
     m_curPreset = params_panel_preset_display_name(preset, m_ws == WS_FILAMENT);
     
     filteredData(m_curVentor, m_printerType);
-    updateItemState();
 }
 
 void ParamsPanel::updateItemState()
 {
-    if (!m_btnsPanel)
+    if (!m_preset_type_switch || !m_preset_empty_message)
         return;
 
-    bool isSys = false;
-    std::string res = wxGetApp().app_config->get("role_type");
-    if (m_ws == WS_PRINTER)
-    {
-        if (!m_system_print_list.size() && !m_user_print_list.size() && !m_project_print_list.size())
-        {
-            m_tab_printer->Hide();
-            m_left_sizer->Show(false);
-            m_bottomBtnsPanel->Show(false);
-        }
-        else
-        {
-            m_tab_printer->Show();
-            m_left_sizer->Show(true);
-            m_bottomBtnsPanel->Show(true);
-        }
+    const bool printer = m_ws == WS_PRINTER;
+    const bool has_presets = !m_system_print_list.empty() || !m_user_print_list.empty() ||
+        !m_project_print_list.empty();
+    const bool show_filters = wxGetApp().app_config->get("role_type") != "0";
 
-        if (res == "0")
-        {
-            m_btnsPanel->Hide();
-            dynamic_cast<TabPrinter*>(m_tab_printer)->m_boxPanel->Hide();
-        }
-        else
-        {
-            m_btnsPanel->Show();
-            dynamic_cast<TabPrinter*>(m_tab_printer)->m_boxPanel->Show();
-        }
+    m_preset_filter_row->Show(show_filters);
+    show_preset_details(has_presets);
 
-        Preset preset = wxGetApp().preset_bundle->printers.get_selected_preset();
-        if (preset.is_default || preset.is_system)
-            isSys = true;
+    bool user_presets = m_ps == PS_USER;
+    if (m_ps == PS_BASE && has_presets) {
+        const auto& bundle = *wxGetApp().preset_bundle;
+        const auto& preset = printer ? bundle.printers.get_selected_preset() : bundle.filaments.get_selected_preset();
+        user_presets = !preset.is_default && !preset.is_system;
     }
-    else if (m_ws == WS_FILAMENT)
-    {
-        if (!m_system_print_list.size() && !m_user_print_list.size() && !m_project_print_list.size())
-        {
-            m_tab_filament->Hide();
-            m_left_sizer->Show(false);
-            m_bottomBtnsPanel->Show(false);
-        }
-        else
-        {
-            m_tab_filament->Show();
-            m_left_sizer->Show(true);
-            m_bottomBtnsPanel->Show(true);
-        }
-
-        if (res == "0")
-        {
-            m_btnsPanel->Hide();
-            dynamic_cast<TabFilament*>(m_tab_filament)->m_boxPanel->Hide();
-        }
-        else
-        {
-            m_btnsPanel->Show();
-            dynamic_cast<TabFilament*>(m_tab_filament)->m_boxPanel->Show();
-        }
-
-        Preset preset = wxGetApp().preset_bundle->filaments.get_selected_preset();
-        if (preset.is_default || preset.is_system)
-            isSys = true;
-    }
-    
-    bool       is_dark  = wxGetApp().dark_mode();
-    StateColor bg_color = StateColor(std::pair{wxColour(142, 142, 159), (int) StateColor::Hovered},
-                                     std::pair{is_dark ? wxColour(142, 142, 159) : wxColour(214, 214, 220), (int) StateColor::Normal});
-
-    StateColor bg_checkedColor = StateColor(std::pair{wxColour(21, 191, 89), (int) StateColor::Hovered},
-                                            std::pair{wxColour(21, 191, 89), (int) StateColor::Normal});
-
-    function setSystemType = [this, bg_color, bg_checkedColor]() {
-        m_btn_save->Hide();
-        m_btn_delete->Hide();
-
-        bool* sys_Value = static_cast<bool*>(m_btn_system->GetClientData());
-        *sys_Value = true;
-        bool* user_Value = static_cast<bool*>(m_btn_user->GetClientData());
-        *user_Value = false;
-        
-        m_btn_system->SetBackgroundColor(bg_checkedColor);
-        m_btn_user->SetBackgroundColor(bg_color);
-    };
-
-    function setUserType = [this, bg_color, bg_checkedColor]() {
-        m_btn_save->Show();
-        m_btn_delete->Show();
-
-        bool* sys_Value = static_cast<bool*>(m_btn_system->GetClientData());
-        *sys_Value = false;
-        bool* user_Value = static_cast<bool*>(m_btn_user->GetClientData());
-        *user_Value = true;
-
-        m_btn_system->SetBackgroundColor(bg_color);
-        m_btn_user->SetBackgroundColor(bg_checkedColor);
-    };
-
-    if (m_ps == PS_SYSTEM || (m_ps == PS_BASE && isSys))
-    {
-        setSystemType();
-    }
-    else if (m_ps == PS_USER)
-    {
-        setUserType();
-    }
-    else if (m_ps == PS_BASE)
-    {
-        if (isSys)
-            setSystemType();
-        else
-            setUserType();
-    }
-
-    //选中状态
+    m_preset_type_switch->SetValue(user_presets);
+    m_preset_type_switch->Refresh(false);
+    m_btn_save->Show(user_presets);
+    m_btn_delete->Show(user_presets);
+    m_btn_delete->Enable(printer || (user_presets && m_preset_list->GetSelection() >= 0));
     Layout();
 }
 
@@ -2504,17 +3542,11 @@ void ParamsPanel::onChangedSysAndUser(PageState ps)
 {
     if (m_ps == ps)
         return;
-    m_ps = ps;
-    std::vector<wxString> system_print_list;
-    std::vector<wxString> user_print_list;
-    std::vector<wxString> project_print_list;
-    std::unordered_set<wxString>  print_list;
-    std::unordered_set<wxString>  ventor_list;
 
-    getDatas(system_print_list, user_print_list, project_print_list, print_list, ventor_list);
-    updateVentors(ventor_list);
-    updatePrinters(print_list);
-    updatePresetsList(user_print_list, system_print_list, project_print_list);
+    m_ps = ps;
+    m_curVentor = _L("ALL");
+    m_printerType = _L("ALL");
+    filteredData(m_curVentor, m_printerType);
 }
 
 void ParamsPanel::onChangedVentor(std::string ventor)
@@ -2602,40 +3634,24 @@ void ParamsPanel::filteredData(wxString choseVentor, wxString chosePrinterType, 
 
     getDatas(m_system_print_list, m_user_print_list, m_project_print_list, m_print_list, m_ventor_list);
 
-    switch (changeType)
+    if (changeType < 0 || changeType > 2)
+        return;
     {
-        case 0:
-        {
+        wxWindowUpdateLocker locker(this);
+        if (changeType == 0)
             updateVentors(m_ventor_list);
+        if (changeType <= 1)
             updatePrinters(m_print_list);
-            updatePresetsList(m_system_print_list, m_user_print_list, m_project_print_list);
-            break;
-        }
-        case 1:
-        {
-            //updateVentors(m_ventor_list);
-            updatePrinters(m_print_list);
-            updatePresetsList(m_system_print_list, m_user_print_list, m_project_print_list);
-            break;
-        }
-        case 2:
-        {
-            //updateVentors(m_ventor_list);
-            //updatePrinters(m_print_list);
-            updatePresetsList(m_system_print_list, m_user_print_list, m_project_print_list);
-            break;
-        }
-        case 3:
-        {
-            //updateVentors(ventor_list);
-            //updatePrinters(print_list);
-            //updatePresetsList(m_system_print_list, m_user_print_list);
-            break;
-        }
-        default:
-        {}
+        updatePresetsList(m_system_print_list, m_user_print_list, m_project_print_list);
+        SelectRowByString(m_curPreset);
+        updateItemState();
     }
-
+#ifdef __WXMSW__
+    if (IsShownOnScreen())
+        ::RedrawWindow(GetHandle(), nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+#else
+    Refresh(false);
+#endif
 }
 std::string ParamsPanel::findInherits(const std::string& name, Preset::Type type)
 {
@@ -2734,40 +3750,18 @@ void ParamsPanel::getDatas(std::vector<wxString>& systemPrintList, std::vector<w
     {
         m_ps = PS_BASE;
     }
-    std::deque<Preset> presets;
-    size_t count;
-    size_t idx_selected;
-    if (m_ws == WS_PRINTER)
-    {
-        count = wxGetApp().preset_bundle->printers.num_default_presets();
-        idx_selected = wxGetApp().preset_bundle->printers.get_selected_idx();
-        presets = wxGetApp().preset_bundle->printers.get_presets();
-    }
-    else if(m_ws == WS_FILAMENT)
-    {
-        count = wxGetApp().preset_bundle->filaments.num_default_presets();
-        idx_selected = wxGetApp().preset_bundle->filaments.get_selected_idx();
-        presets = wxGetApp().preset_bundle->filaments.get_presets();
-    }
-    PresetBundle* preset_bundle = wxGetApp().preset_bundle;
-    for (size_t i = presets.front().is_visible ? 0 : count; i < presets.size(); ++i)
-    {
-        Preset preset = presets[i];
+    auto* bundle = wxGetApp().preset_bundle;
+    auto& collection = m_ws == WS_PRINTER ? bundle->printers : bundle->filaments;
+    const auto& presets = collection.get_presets();
+    if (presets.empty())
+        return;
+    const size_t count = collection.num_default_presets();
+    const size_t idx_selected = collection.get_selected_idx();
+    for (size_t i = presets.front().is_visible ? 0 : count; i < presets.size(); ++i) {
+        const Preset& preset = presets[i];
 
-        if (!m_curNeedShowedPrinter.empty()) {
-            std::vector<std::string> vtPrinter = preset.compatibles();
-            if (std::find(vtPrinter.begin(), vtPrinter.end(), m_curNeedShowedPrinter) == vtPrinter.end()) {
-                continue;
-            } else {
-                if (!preset.is_visible || !preset.m_is_user_printer_hidden)
-                    continue;
-            }
-        } else {
-            if (!preset.is_visible || (!preset.is_compatible && i != idx_selected) || !preset.m_is_user_printer_hidden)
-                continue;
-        }
-
-        //Preset preset = presets[i];
+        if (!preset_visible_in_editor(preset, m_curNeedShowedPrinter, i == idx_selected))
+            continue;
 
         wxString ventor = from_u8(getVendor(preset));
         wxString presetType = from_u8(getPresetType(preset));
@@ -2874,7 +3868,7 @@ void ParamsPanel::updateVentors(const std::unordered_set<wxString>& ventors)
         TabFilament* tf = dynamic_cast<TabFilament*>(m_tab_filament);
         if (tf)
         {
-            tf->updateVentorList(ventors, _L("ALL"));
+            tf->updateVentorList(ventors, m_curVentor);
         }
     }
 }
@@ -2894,7 +3888,7 @@ void ParamsPanel::updatePrinters(const std::unordered_set<wxString>& printers)
         TabFilament* tf = dynamic_cast<TabFilament*>(m_tab_filament);
         if (tf)
         {
-            tf->updatePrintList(printers, _L("ALL"));
+            tf->updatePrintList(printers, m_printerType);
         }
     }
 }
@@ -2902,48 +3896,9 @@ void ParamsPanel::updatePrinters(const std::unordered_set<wxString>& printers)
 void ParamsPanel::updatePresetsList(const std::vector<wxString>& systemList, const std::vector<wxString>& userList,
     const std::vector<wxString>& projectList)
 {
-    if (!m_preset_listBox)
+    if (!m_preset_list)
         return;
-    m_preset_listBox->DeleteAllItems();
-    m_preset_listBox->SetIndent(0);
-
-    wxTreeItemId rootId = m_preset_listBox->AddRoot("Root");
-
-    if (projectList.size()) {
-        wxTreeItemId child1 = m_preset_listBox->AppendItem(m_preset_listBox->GetRootItem(), _L("Project presets"), -1, -1,
-                                                           new MyTreeItemData(_L("Project presets")));
-        for (auto& projectName : projectList) {
-            // 添加节点时处理文本
-            wxString ellipsizedText = wxControl::Ellipsize(projectName, wxClientDC(this), wxELLIPSIZE_MIDDLE, FromDIP(200));
-            m_preset_listBox->AppendItem(child1, ellipsizedText, -1, -1, new MyTreeItemData(projectName));
-        }
-        m_preset_listBox->Expand(child1);
-    }
-
-    if (userList.size()) {
-        wxTreeItemId child1 = m_preset_listBox->AppendItem(m_preset_listBox->GetRootItem(), _L("User presets"), -1, -1,
-                                                           new MyTreeItemData(_L("User presets")));
-        for (auto& printName : userList) {
-            wxString ellipsizedText = wxControl::Ellipsize(printName, wxClientDC(this), wxELLIPSIZE_MIDDLE, FromDIP(200));
-            m_preset_listBox->AppendItem(child1, ellipsizedText, -1, -1, new MyTreeItemData(printName));
-        }
-        m_preset_listBox->Expand(child1);
-    }    
-
-    if (systemList.size()) {
-        wxTreeItemId child2 = m_preset_listBox->AppendItem(m_preset_listBox->GetRootItem(), _L("System presets"), -1, -1,
-                                                           new MyTreeItemData(_L("System presets")));
-        for (auto& printName : systemList) {
-            wxString ellipsizedText = wxControl::Ellipsize(printName, wxClientDC(this), wxELLIPSIZE_MIDDLE, FromDIP(200));
-            m_preset_listBox->AppendItem(child2, ellipsizedText, -1, -1, new MyTreeItemData(printName));
-        }
-        m_preset_listBox->Expand(child2);
-    }
-    
-    wxFont treeFont = m_preset_listBox->GetFont();
-    treeFont.SetPointSize(10);
-    m_preset_listBox->SetFont(treeFont);
-    SelectRowByString(m_curPreset);
+    m_preset_list->ReplaceRows(systemList, userList, projectList);
 }
 
 void ParamsPanel::setCurVentor(const std::string& curVentor)
@@ -2963,26 +3918,27 @@ void ParamsPanel::setCurType(const std::string& curType)
     filteredData(m_curVentor, m_printerType, 2);
 }
 
-std::string ParamsPanel::getPresetType(Preset preset)
+std::string ParamsPanel::getPresetType(const Preset& preset)
 {
     std::string presetType;
     if (m_ws == WS_PRINTER)
     {
-        presetType = preset.config.option<ConfigOptionString>("printer_model", true)->value;
+        if (const auto* model = preset.config.option<ConfigOptionString>("printer_model"))
+            presetType = model->value;
     }
     else if(m_ws == WS_FILAMENT)
     {
         PresetBundle* preset_bundle = wxGetApp().preset_bundle;
         Preset* inherit_preset = nullptr;
-        auto inherit = dynamic_cast<ConfigOptionString*>(preset.config.option(BBL_JSON_KEY_INHERITS, false));
+        const auto* inherit = dynamic_cast<const ConfigOptionString*>(preset.config.option(BBL_JSON_KEY_INHERITS));
         if (inherit && !inherit->value.empty()) {
             std::string inherits_value = inherit->value;
             inherit_preset = preset_bundle->filaments.find_preset(inherits_value, false, true);
         }
 
-        ConfigOptionStrings* filament_types;
+        const ConfigOptionStrings* filament_types;
         if (!inherit_preset) {
-            filament_types = dynamic_cast<ConfigOptionStrings*>(preset.config.option("filament_type"));
+            filament_types = dynamic_cast<const ConfigOptionStrings*>(preset.config.option("filament_type"));
         }
         else {
             filament_types = dynamic_cast<ConfigOptionStrings*>(inherit_preset->config.option("filament_type"));
@@ -2996,63 +3952,13 @@ std::string ParamsPanel::getPresetType(Preset preset)
     }
     return presetType;
 }
-wxTreeItemId ParamsPanel::getItemIdByName(const wxString& name)
+bool ParamsPanel::SelectRowByString(const wxString& text)
 {
-    // 从根节点开始遍历
-    wxTreeItemId      rootItem = m_preset_listBox->GetRootItem();
-    wxTreeItemIdValue cookie;
-    wxTreeItemId      child = m_preset_listBox->GetFirstChild(rootItem, cookie);
-
-    while (child.IsOk()) 
-    {
-        wxTreeItemId findItem = SelectRowRecursive(child, name);
-        if (findItem.IsOk()) 
-        {
-            return findItem;
-        }
-        child = m_preset_listBox->GetNextChild(rootItem, cookie);
-    }
-
-    return wxTreeItemId();
-}
-
-wxTreeItemId ParamsPanel::SelectRowRecursive(const wxTreeItemId& item, const wxString& text)
-{
-    // 获取当前节点的文本
-    MyTreeItemData* data = dynamic_cast<MyTreeItemData*>(m_preset_listBox->GetItemData(item));
-    if (!data)
-        return wxTreeItemId();
-
-    wxString itemText = data->GetData();
-    if (itemText == text) {
-        return item;
-    }
-
-    // 遍历子节点
-    wxTreeItemIdValue cookie;
-    wxTreeItemId      child = m_preset_listBox->GetFirstChild(item, cookie);
-
-    while (child.IsOk()) {
-        wxTreeItemId findItem = SelectRowRecursive(child, text);
-        if (findItem.IsOk()) {
-            return findItem;
-        }
-        child = m_preset_listBox->GetNextChild(item, cookie);
-    }
-
-    return wxTreeItemId();
-}
-
-bool ParamsPanel::SelectRowByString(const wxString& text) 
-{
-    wxTreeItemId itemId = getItemIdByName(text);
-    if (itemId.IsOk()) {
-        m_preset_listBox->SelectItem(itemId);
-        m_preset_listBox->ExpandAll();
-        m_preset_listBox->EnsureVisible(itemId);
-        return true;
-    }
-    return false;
+    if (!m_preset_list)
+        return false;
+    const int index = m_preset_list->FindPreset(text);
+    m_preset_list->Select(index);
+    return index >= 0;
 }
 
 std::vector<std::string> ParamsPanel::filterVentor()

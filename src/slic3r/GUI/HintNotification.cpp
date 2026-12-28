@@ -357,7 +357,8 @@ void HintDatabase::load_hints_from_file(const boost::filesystem::path& path)
 			size_t      weight = 1;
 			bool		was_displayed = is_used(id_string);
 			//unescape text1
-			unescape_string_cstyle(dict["text"], fulltext);
+			const auto& hint_text = dict["text"];
+			unescape_string_cstyle(hint_text, fulltext);
 			fulltext = _utf8(fulltext);
 #ifdef __APPLE__
 			boost::replace_all(fulltext, "Ctrl+", "?");
@@ -384,19 +385,19 @@ void HintDatabase::load_hints_from_file(const boost::filesystem::path& path)
 				fulltext.erase(hypertext_start, HYPERTEXT_MARKER_START.size());
 				if (fulltext.find(HYPERTEXT_MARKER_START) != std::string::npos) {
 					// This must not happen - only 1 hypertext allowed
-					BOOST_LOG_TRIVIAL(error) << "Hint notification with multiple hypertexts: " << _utf8(dict["text"]);
+					BOOST_LOG_TRIVIAL(error) << "Hint notification with multiple hypertexts: " << _utf8(hint_text);
 					continue;
 				}
 				size_t hypertext_end = fulltext.find(HYPERTEXT_MARKER_END);
 				if (hypertext_end == std::string::npos) {
 					// hypertext was not correctly ended
-					BOOST_LOG_TRIVIAL(error) << "Hint notification without hypertext end marker: " << _utf8(dict["text"]);
+					BOOST_LOG_TRIVIAL(error) << "Hint notification without hypertext end marker: " << _utf8(hint_text);
 					continue;
 				}
 				fulltext.erase(hypertext_end, HYPERTEXT_MARKER_END.size());
 				if (fulltext.find(HYPERTEXT_MARKER_END) != std::string::npos) {
 					// This must not happen - only 1 hypertext end allowed
-					BOOST_LOG_TRIVIAL(error) << "Hint notification with multiple hypertext end markers: " << _utf8(dict["text"]);
+					BOOST_LOG_TRIVIAL(error) << "Hint notification with multiple hypertext end markers: " << _utf8(hint_text);
 					continue;
 				}
 
@@ -467,8 +468,10 @@ void HintDatabase::load_hints_from_file(const boost::filesystem::path& path)
 					m_loaded_hints.emplace_back(hint_data);
 				}
 				else if (dict["hypertext_type"] == "menubar") {
-					wxString menu(_("&" + dict["hypertext_menubar_menu_name"]));
-					wxString item(_(dict["hypertext_menubar_item_name"]));
+					const auto menu_name = "&" + dict["hypertext_menubar_menu_name"];
+					const auto& item_name = dict["hypertext_menubar_item_name"];
+					wxString menu(_(menu_name));
+					wxString item(_(item_name));
 					HintData	hint_data{ id_string, text1, weight, was_displayed, hypertext_text, follow_text, disabled_tags, enabled_tags, true, documentation_link, img_url, [menu, item]() { wxGetApp().mainframe->open_menubar_item(menu, item); } };
 					m_loaded_hints.emplace_back(hint_data);
 				}

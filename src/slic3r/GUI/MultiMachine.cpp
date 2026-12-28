@@ -1,4 +1,6 @@
 #include "MultiMachine.hpp"
+#include "Widgets/ButtonPaint.hpp"
+#include <wx/renderer.h>
 #include "I18N.hpp"
 
 #include "GUI_App.hpp"
@@ -21,6 +23,67 @@ DeviceItem::DeviceItem(wxWindow* parent,  MachineObject* obj)
 {
     sync_state();
     Bind(EVT_MULTI_REFRESH, &DeviceItem::on_refresh, this);
+}
+
+wxRect DeviceItem::selection_rect() const
+{
+    return wxRect(FromDIP(m_selection_left), 0, FromDIP(18), GetClientSize().y);
+}
+
+bool DeviceItem::selection_enabled() const
+{
+    return IsEnabled() && state_selected != 2 && m_selectable && m_selectable();
+}
+
+void DeviceItem::bind_selection_box(int left_dip, std::function<bool()> selectable, std::function<void()> toggle)
+{
+    m_selection_left = left_dip;
+    m_selectable = std::move(selectable);
+    auto update_hover = [this](wxMouseEvent& e) {
+        const bool inside = !e.Leaving() && selection_enabled() && selection_rect().Contains(e.GetPosition());
+        if (inside != m_selection_hovered) {
+            m_selection_hovered = inside;
+            SetCursor(inside ? wxCURSOR_HAND : wxCURSOR_ARROW);
+            RefreshRect(selection_rect(), false);
+        }
+        e.Skip();
+    };
+    Bind(wxEVT_MOTION, update_hover);
+    Bind(wxEVT_ENTER_WINDOW, update_hover);
+    Bind(wxEVT_LEAVE_WINDOW, update_hover);
+    Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
+        if (selection_enabled() && selection_rect().Contains(e.GetPosition())) {
+            m_selection_hovered = true;
+            CaptureMouse();
+            RefreshRect(selection_rect(), false);
+        }
+    });
+    Bind(wxEVT_LEFT_UP, [this, toggle = std::move(toggle)](wxMouseEvent& e) {
+        if (!HasCapture())
+            return;
+        ReleaseMouse();
+        m_selection_hovered = selection_enabled() && selection_rect().Contains(e.GetPosition());
+        RefreshRect(selection_rect(), false);
+        if (m_selection_hovered)
+            toggle();
+    });
+    Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent&) {
+        m_selection_hovered = false;
+        RefreshRect(selection_rect(), false);
+    });
+}
+
+void DeviceItem::draw_selection_box(wxDC& dc) const
+{
+    const bool enabled = selection_enabled();
+    const int flags = (enabled ? (state_selected == 1 ? wxCONTROL_CHECKED : 0) : wxCONTROL_DISABLED) |
+                      (m_selection_hovered ? wxCONTROL_CURRENT : 0) |
+                      (m_selection_hovered && HasCapture() ? wxCONTROL_PRESSED : 0);
+    const wxRect rect = selection_rect();
+    dc.SetPen(*wxTRANSPARENT_PEN);
+    dc.SetBrush(wxBrush(GetBackgroundColour()));
+    dc.DrawRectangle(rect);
+    paint_dialog_checkbox(dc, *this, rect, flags);
 }
 
 void DeviceItem::on_refresh(wxCommandEvent& evt)

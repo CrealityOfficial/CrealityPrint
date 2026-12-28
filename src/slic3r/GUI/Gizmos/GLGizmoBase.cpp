@@ -236,10 +236,10 @@ bool GLGizmoBase::update_items_state()
     return res;
 }
 
-bool GLGizmoBase::GizmoImguiBegin(const std::string &name, int flags)
+bool GLGizmoBase::GizmoImguiBegin(const std::string &name, int flags, float drag_region_height)
 {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, (30.0f * m_parent.get_scale() - ImGui::GetFontSize()) / 2.0)); // use for titlebar
-    bool result = m_imgui->begin_with_drag(name, flags);
+    bool result = m_imgui->begin_with_drag(name, flags, drag_region_height);
     if (result)
         GizmoImguiRenderSimpleCloseButton();
     ImGui::PopStyleVar(1);
@@ -285,9 +285,8 @@ bool GLGizmoBase::GizmoImguiRenderSimpleCloseButton()
     draw_list->AddLine(ImVec2(pos.x + pad, max.y - pad), ImVec2(max.x - pad, pos.y + pad), line_col, thickness);
 
     if (pressed) {
-        // m_parent.get_gizmos_manager().reset_all_states();
         GLCanvas3D* canvas = &m_parent;
-        wxGetApp().CallAfter([canvas]() { canvas->reset_all_gizmos(); });
+        wxGetApp().CallAfter([canvas]() { canvas->reset_all_gizmos(true); });
     }
     return pressed;
 }
@@ -451,6 +450,12 @@ void GLGizmoBase::set_dirty() {
 
 void GLGizmoBase::render_input_window(float x, float y, float bottom_limit, bool force_update_pos)
 {
+    const ImGuiWrapper::ToolPopupStyle popup_style(m_parent.get_scale(), wxGetApp().dark_mode());
+    if (m_parent.get_canvas_type() == GLCanvas3D::ECanvasType::CanvasAssembleView) {
+        const float min_left = m_parent.get_assembly_gizmo_window_min_left();
+        const float min_top  = static_cast<float>(m_parent.get_main_toolbar_height()) + 5.0f * m_parent.get_scale();
+        m_imgui->clamp_draggable_window_on_release(min_left, min_top);
+    }
     on_render_input_window(x, y, bottom_limit, force_update_pos);
     if (m_first_input_window_render) {
         // imgui windows that don't have an initial size needs to be processed once to get one

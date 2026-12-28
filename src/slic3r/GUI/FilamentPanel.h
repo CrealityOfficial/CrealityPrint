@@ -7,25 +7,40 @@
 #include <wx/sizer.h>
 #include <wx/window.h>
 #include <wx/menu.h>
+#include <wx/weakref.h>
 #include "wx/string.h"
 #include "wx/wrapsizer.h"
 #include "Widgets/PopupWindow.hpp" 
 #include "libslic3r/PresetBundle.hpp"
 #include "PresetComboBoxes.hpp"
 #include "Widgets/Label.hpp"
-#include "print_manage/data/DataType.hpp"
+#include "print_manage/data/DataCenter.hpp"
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 
 #define FILAMENT_BTN_WIDTH  110
 #define FILAMENT_BTN_HEIGHT 46
 
 class Button;
 
+struct FilamentSyncLabels
+{
+    wxString display;
+    wxString mapping;
+
+    static FilamentSyncLabels selected(const DM::Device& device, const wxString& slot);
+    static FilamentSyncLabels automatic(const DM::Device& device, int box_id, int material_id, bool cfs_mini);
+};
+
 namespace Slic3r { 
 
 namespace GUI {
+	class SettingsScrolledWindow;
+    std::vector<DeviceFilamentChoice> build_device_filament_choices(const PresetBundle& bundle, size_t filament);
+    bool apply_device_filament_choice(size_t filament, const DeviceFilamentChoice& choice);
+    std::map<unsigned int, wxString> mixed_filament_nozzle_diameter_conflicts(const PresetBundle &bundle, size_t num_physical);
 	struct BoxColorSelectPopupData {
 		wxPoint popup_position;
 		int filament_item_index;
@@ -81,6 +96,10 @@ public:
 	void SetBorderWidth(int width);
 	void SetColor(wxColour bk_color);
     void SetIcon(wxString dark_icon, wxString light_icon);
+#ifdef __WXMSW__
+    void set_sidebar_resizing(bool resizing);
+    void Refresh(bool erase_background = true, const wxRect* rect = nullptr) override;
+#endif
     void SetLabel(wxString lb);
     wxString getLabel();
 	// Keeps the label in the upper row's left slot instead of centring it across
@@ -91,6 +110,9 @@ public:
 	void update_child_button_color(const wxColour& color);
     void resetCFS(bool bCFS);
 	void update_child_button_size();
+    void set_nozzle_specification(const wxString& label, const wxString& tooltip, std::function<void()> action);
+    wxRect nozzle_specification_rect() const;
+    wxFont label_font() const;
 	// Turns the right-most quarter of the block into a "three dots" overflow menu.
 	void enable_menu_button(bool enable);
 
@@ -120,7 +142,7 @@ protected:
 	// Shared height of the inner plates (CFS / "...").
 	int inner_plate_height() const;
 	void draw_menu_area(wxDC& dc);
-	void draw_top_hover_area(wxDC& dc);
+	void draw_row_feedback(wxDC& dc);
 	void show_menu();
 	// Checkerboard fill used to visualize a fully transparent filament colour.
 	wxBrush make_transparency_brush(int tile_dip) const;
@@ -131,11 +153,16 @@ protected:
 	double m_radius;
 	int m_border_width = 1;
 	FilamentButtonStateHandler m_state_handler;
+#ifdef __WXMSW__
+    std::optional<wxBitmap> m_resize_bitmap;
+#endif
 	wxColour m_back_color;
 	wxString m_label;
 	bool m_label_top_left = false;
     ScalableBitmap m_dark_img;
     ScalableBitmap m_light_img;
+    std::function<void()> m_nozzle_spec_action;
+    wxString m_nozzle_spec_label;
 	wxString m_sync_filament_label = "cfs";
 	bool m_sync_box_filament = false;
 	// Hover target in the upper row: 0 none, 1 index, 2 CFS, 3 more.
@@ -209,6 +236,10 @@ public:
 
     void set_checked(bool checked = true);
     bool is_checked();
+    bool is_preset_list_open() const;
+#ifdef __WXMSW__
+    void set_sidebar_resizing(bool resizing);
+#endif
 
     bool to_small(bool bSmall = true);
 	void update(bool persist_changes = true);
@@ -219,6 +250,7 @@ public:
 	void update_bk_color(const std::string& bk_color);
 	std::string set_filament_selection(const wxString& filament_name, bool notify = true);
 	void update_box_sync_state(bool sync, const wxString& box_filament_name = "");
+    void apply_box_sync_labels(bool sync, const FilamentSyncLabels& labels);
 	void update_box_sync_color(const std::string& sync_color);
     void resetCFS(bool bCFS);
 	void update_button_size();
@@ -232,20 +264,29 @@ public:
     wxString    boxname();
     wxColour    color();
     wxString    preset_name();
+    void set_nozzle_compatibility_warning(const wxString& warning);
+    bool has_nozzle_compatibility_warning() const { return !m_nozzle_compatibility_warning.empty(); }
 
 private:
+    void update_preset_label(const wxString& name);
     wxBoxSizer* m_sizer;
     FilamentButton* m_btn_color;
     FilamentButton* m_btn_param_list;
+    wxWeakRef<PopupWindow> m_nozzle_spec_popup;
+
+    void update_nozzle_specification();
+    void show_nozzle_specification_menu();
+    void set_filament_tooltip(const wxString& text);
 
     wxColour m_bk_color;
-    wxColour m_checked_border_color;
+    wxString m_nozzle_compatibility_warning;
+    wxString m_filament_tooltip;
     bool m_checked_state{false};
 
-    int m_radius = 3;
+    int m_radius = 4;
     int m_border_width = 1;
 
-    FilamentPopPanel* m_popPanel;
+    FilamentPopPanel* m_popPanel{nullptr};
     bool m_small_state = false;
 	bool m_sync_box_filament = false;
 
@@ -283,10 +324,15 @@ public:
     void clear_all();
 	void del_filament(int index = -1);
 	void to_small(bool bSmall = true);
-    void update(int index=-1);
+    void update(int index = -1, bool persist_changes = true);
     bool prepare_filament_nozzle_mapping_for_slice(bool will_post_slice_event = false, bool slice_all = false, int plate_index = -1);
+    bool support_validation_waits_for_filament_grouping(const Slic3r::PresetBundle &bundle, int plate_index) const;
+    bool update_filament_nozzle_error(bool slice_all = false, int plate_index = -1, bool show_even_if_dismissed = false);
     void open_filament_grouping_dialog();
     void reflow_for_width();
+#ifdef __WXMSW__
+    void set_sidebar_resizing(bool resizing);
+#endif
     void sys_color_changed();
     void msw_rescale();
     size_t size();
@@ -299,7 +345,7 @@ public:
     void reset_device_filament_mapping_to_cfs();
     std::string get_filament_map_string();
     void updateLastFilament(const std::vector<std::string>& presetName);
-	void on_sync_one_filament(int filament_index, const std::string& new_filament_color, const std::string& new_filament_name, const wxString& sync_label);
+	void on_sync_one_filament(int filament_index, const std::string& new_filament_color, const std::string& new_filament_name, const FilamentSyncLabels& labels);
     void sync_box_filament_state(int filament_index, const std::string& new_filament_color, const wxString& sync_label);
 	void backup_extruder_colors();
 	void restore_prev_extruder_colors();
@@ -309,33 +355,48 @@ public:
 private:
     void on_filament_wheel(wxMouseEvent& event);
     void update_scroll_height();
-    bool supports_filament_nozzle_mapping() const;
+    enum class SliceGrouping { Skip, ApplyMapping, Confirm, ConfirmCurrentMapping };
+    static bool supports_filament_nozzle_mapping(const Slic3r::PresetBundle &bundle);
+    SliceGrouping slice_grouping(const Slic3r::PresetBundle &bundle, bool slice_all, int plate_index) const;
+    bool nozzle_grouping_needs_confirmation(const Slic3r::PresetBundle &bundle, bool slice_all, int plate_index) const;
+    std::vector<std::vector<size_t>> grouping_filaments_by_plate(bool slice_all, int plate_index) const;
     size_t nozzle_count_for_mapping() const;
     void refresh_filament_grouping_visibility();
-    std::vector<size_t> used_filament_ids_for_grouping(bool slice_all, int plate_index = -1) const;
-    Slic3r::FilamentMapAutoInput make_filament_map_auto_input(bool slice_all, int plate_index = -1) const;
-    bool apply_current_filament_nozzle_mapping(bool slice_all, int plate_index = -1);
-    bool show_filament_grouping_dialog(bool slice_all, bool* mapping_changed = nullptr, int plate_index = -1);
+    std::vector<size_t> used_filament_ids_for_grouping(bool slice_all, int plate_index = -1, bool printable_instances_only = false) const;
+    std::vector<size_t> required_filament_ids_for_grouping(bool slice_all, int plate_index = -1) const;
+    Slic3r::FilamentMapAutoInput make_filament_map_auto_input(bool slice_all, int plate_index,
+                                                          const Slic3r::FilamentCompatibilityMatrix &compatibility) const;
+    bool synchronize_nozzle_type_sources();
+    bool apply_current_filament_nozzle_mapping(bool slice_all, int plate_index, bool& dialog_confirmed);
+    bool show_filament_grouping_dialog(bool slice_all, bool* mapping_changed = nullptr, int plate_index = -1,
+                                      const Slic3r::FilamentCompatibilityMatrix *compatibility = nullptr,
+                                      const std::vector<size_t> *required_filaments = nullptr,
+                                      bool prefer_current_mapping = false, bool* dialog_confirmed = nullptr);
 
     bool SetFilamentProfile(const std::map<std::string, std::string>& section_new);
     void apply_auto_mapping_filament(std::vector<std::pair<int, DM::Material>> validMaterials,
                                      bool is_cfs_mini,
                                      std::map<std::string, std::string> section_new,
-                                     bool profile_available);
+                                     bool profile_available,
+                                     const AutoMappingValidator& validator);
 
 protected:
 	void paintEvent(wxPaintEvent& evt);
 	
 private:
-	wxWrapSizer* m_sizer;
+	wxFlexGridSizer* m_sizer;
 	wxBoxSizer*m_box_sizer;
-    wxScrolledWindow* m_filament_scrolled { nullptr };
+    Slic3r::GUI::SettingsScrolledWindow* m_filament_scrolled { nullptr };
+    wxPanel* m_filament_scrollbar { nullptr };
     wxPanel* m_filament_content { nullptr };
     int m_filament_wheel_rotation { 0 };
 	Button* m_grouping_btn { nullptr };
 	// Lets the event posted after pre-slice confirmation continue without reopening the dialog.
 	bool m_skip_next_filament_nozzle_mapping_dialog { false };
+    std::optional<DM::K3FeedReport> m_confirmed_nozzle_feed;
     bool m_filament_nozzle_mapping_in_progress { false };
+    wxString m_filament_nozzle_error_message;
+    std::map<size_t, wxString> m_declined_nozzle_replacements;
 	int m_max_count = { 64 };
     int m_small_count = { 64 };
 	std::vector<FilamentItem*> m_vt_filament;

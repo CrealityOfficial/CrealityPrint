@@ -38,6 +38,8 @@ cp /lib/x86_64-linux-gnu/libopus.so.* usr/lib/
 cp /lib/x86_64-linux-gnu/libspeexdsp.so.* usr/lib/
 cp /lib/x86_64-linux-gnu/libz.so.* usr/lib/
 cp /lib/x86_64-linux-gnu/liblzma.so.* usr/lib/
+# Debian/Ubuntu name it libbz2.so.1.0; Fedora-based systems only have libbz2.so.1 (GitHub #566, #650).
+cp -a /lib/x86_64-linux-gnu/libbz2.so.1.0* usr/lib/
 cp /lib/x86_64-linux-gnu/libx264.so.* usr/lib/
 cp /usr/lib/x86_64-linux-gnu/libGLU.so.* usr/lib/
 cp /usr/lib/x86_64-linux-gnu/libOpenGL.so.* usr/lib/

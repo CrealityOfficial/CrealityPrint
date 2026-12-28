@@ -1,13 +1,18 @@
 #include "libslic3r/libslic3r.h"
 #include "GLGizmosManager.hpp"
+#include "imgui/imgui.h"
+#include "imgui/imgui_internal.h"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/GUI_ObjectList.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Compatibility/CompatibilityProjectCoordinator.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
+#include "slic3r/GUI/MsgDialog.hpp"
+#include "slic3r/GUI/DoubleWallSurfaceWarning.hpp"
 
 #include "slic3r/GUI/Gizmos/GLGizmoMove.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoScale.hpp"
@@ -22,20 +27,25 @@
 #include "slic3r/GUI/Gizmos/GLGizmoHollow.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoSeam.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoMmuSegmentation.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmoTextureMapping.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoSimplify.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoEmboss.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoSVG.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoMeasure.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmoAssembly.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoMeshBoolean.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoDrill.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoSimplePaint.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoClone.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmoImageProjection.hpp"
 
 #include "libslic3r/format.hpp"
+#include "libslic3r/PaintProfiling.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/PresetBundle.hpp"
 
 #include <wx/glcanvas.h>
+#include <utility>
 
 namespace Slic3r {
 namespace GUI {
@@ -47,6 +57,31 @@ const float GLGizmosManager::Default_Icons_Size = 64;
 #endif
 
 namespace {
+struct SurfaceEffectWarningState {
+    bool shown{false};
+    size_t generation{0};
+};
+
+std::map<const GLGizmosManager*, SurfaceEffectWarningState>& surface_effect_warning_states()
+{
+    static std::map<const GLGizmosManager*, SurfaceEffectWarningState> states;
+    return states;
+}
+
+void reset_surface_effect_warning_state(const GLGizmosManager* manager, wxWindow* canvas)
+{
+    auto [it, inserted] = surface_effect_warning_states().try_emplace(manager);
+    if (inserted) {
+        canvas->Bind(wxEVT_DESTROY, [manager, canvas](wxWindowDestroyEvent& event) {
+            if (event.GetEventObject() == canvas)
+                surface_effect_warning_states().erase(manager);
+            event.Skip();
+        });
+    }
+    it->second.shown = false;
+    ++it->second.generation;
+}
+
 bool is_gizmo_shortcut_available_in_easy_mode(GLGizmosManager::EType type)
 {
     switch (type) {
@@ -76,14 +111,27 @@ GLGizmosManager::GLGizmosManager(GLCanvas3D& parent)
     m_timer_set_color.Bind(wxEVT_TIMER, &GLGizmosManager::on_set_color_timer, this);
 }
 
+GLGizmosManager::~GLGizmosManager()
+{
+    // Cancel callbacks before gizmos/common data begin member destruction.
+    m_lifetime.reset();
+}
+
 std::vector<size_t> GLGizmosManager::get_selectable_idxs() const
 {
     std::vector<size_t> out;
     out.reserve(m_gizmos.size());
     if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
-        for (size_t i = 0; i < m_gizmos.size(); ++i)
-            if (m_gizmos[i]->get_sprite_id() == (unsigned int)MmuSegmentation)
+        // Keep the assembly canvas toolbar aligned with BambuStudio.
+        for (size_t i = 0; i < m_gizmos.size(); ++i) {
+            const unsigned int sprite_id = m_gizmos[i]->get_sprite_id();
+            if (sprite_id == (unsigned int)Move ||
+                sprite_id == (unsigned int)Rotate ||
+                sprite_id == (unsigned int)Assembly ||
+                sprite_id == (unsigned int)Measure ||
+                sprite_id == (unsigned int)MmuSegmentation)
                 out.push_back(i);
+        }
     }
     else {
         for (size_t i = 0; i < m_gizmos.size(); ++i)
@@ -106,9 +154,7 @@ GLGizmosManager::EType GLGizmosManager::get_gizmo_from_mouse(const Vec2d &mouse_
     //float space_width = GLGizmosManager::Default_Icons_Size * wxGetApp().toolbar_icon_scale();;
     float top_x;
     if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
-        const float cnv_w = (float)m_parent.get_canvas_size().get_width();
-
-        top_x = 0.5f * cnv_w + 0.5f * (m_parent.get_assembly_paint_toolbar_width());
+        top_x = m_parent.get_assembly_toolbar_left();
     } else {
         const float separator_width = m_parent.get_separator_toolbar_width();
 
@@ -177,6 +223,9 @@ void GLGizmosManager::switch_gizmos_icon_filename()
         case(EType::MmuSegmentation):
             gizmo->set_icon_filename(m_is_dark ? "mmu_segmentation_dark.svg" : "mmu_segmentation.svg");
             break;
+        case(EType::TextureMapping):
+            gizmo->set_icon_filename(m_is_dark ? "toolbar_texture_mapping_dark.svg" : "toolbar_texture_mapping.svg");
+            break;
         case(EType::FuzzySkin):
             gizmo->set_icon_filename(m_is_dark ? "toolbar_fuzzy_skin_paint_dark.svg" : "toolbar_fuzzy_skin_paint.svg");
             break;
@@ -185,6 +234,9 @@ void GLGizmosManager::switch_gizmos_icon_filename()
             break;
         case(EType::Measure):
             gizmo->set_icon_filename(m_is_dark ? "toolbar_measure_dark.svg" : "toolbar_measure.svg");
+            break;
+        case(EType::Assembly):
+            gizmo->set_icon_filename(m_is_dark ? "toolbar_assembly_dark.svg" : "toolbar_assembly.svg");
             break;
         case (EType::Hollowing): 
             gizmo->set_icon_filename(m_is_dark ? "toolbar_hollow_dark.svg" : "toolbar_hollow.svg");
@@ -209,7 +261,10 @@ void GLGizmosManager::switch_gizmos_icon_filename()
 bool GLGizmosManager::init()
 {
     bool result = init_icon_textures();
-    if (!result) return result;
+    if (!result) {
+        BOOST_LOG_TRIVIAL(error) << "GLGizmosManager::init: init_icon_textures failed - gizmo pool stays empty";
+        return result;
+    }
 
     /*m_background_texture.metadata.filename = m_is_dark ? "toolbar_background_dark.png" : "toolbar_background.png";
     m_background_texture.metadata.left = 16;
@@ -227,6 +282,7 @@ bool GLGizmosManager::init()
     //BBS: GUI refactor: add obj manipulation
     m_gizmos.clear();
     unsigned int sprite_id = 0;
+    BOOST_LOG_TRIVIAL(info) << "GLGizmosManager::init: populating gizmo pool, dark=" << m_is_dark;
     m_gizmos.emplace_back(new GLGizmoMove3D(m_parent, m_is_dark ? "toolbar_move_dark.svg" : "toolbar_move.svg", EType::Move, &m_object_manipulation));
     m_gizmos.emplace_back(new GLGizmoRotate3D(m_parent, m_is_dark ? "toolbar_rotate_dark.svg" : "toolbar_rotate.svg", EType::Rotate, &m_object_manipulation));
     m_gizmos.emplace_back(new GLGizmoScale3D(m_parent, m_is_dark ? "toolbar_scale_dark.svg" : "toolbar_scale.svg", EType::Scale, &m_object_manipulation));
@@ -240,6 +296,7 @@ bool GLGizmosManager::init()
     m_gizmos.emplace_back(new GLGizmoEmboss(m_parent, m_is_dark ? "toolbar_text_dark.svg" : "toolbar_text.svg", EType::Emboss));
     m_gizmos.emplace_back(new GLGizmoSVG(m_parent));
     m_gizmos.emplace_back(new GLGizmoMeasure(m_parent, m_is_dark ? "toolbar_measure_dark.svg" : "toolbar_measure.svg", EType::Measure));
+    m_gizmos.emplace_back(new GLGizmoAssembly(m_parent, m_is_dark ? "toolbar_assembly_dark.svg" : "toolbar_assembly.svg", EType::Assembly));
     m_gizmos.emplace_back(new GLGizmoSimplify(m_parent, "reduce_triangles.svg", EType::Simplify));
     m_gizmos.emplace_back(new GLGizmoBrimEars(m_parent, m_is_dark ? "toolbar_brimears_dark.svg" : "toolbar_brimears.svg", EType::BrimEars));
     
@@ -257,6 +314,12 @@ bool GLGizmosManager::init()
     }
 
     m_gizmos.emplace_back(new GLGizmoClone(m_parent, m_is_dark ? "toolbar_clone_dark.svg" : "toolbar_clone.svg", EType::Clone, &m_object_manipulation));
+    m_gizmos.emplace_back(new GLGizmoImageProjection(m_parent,
+                                                     m_is_dark ? "mmu_segmentation_dark.svg" : "mmu_segmentation.svg",
+                                                     EType::ImageProjection));
+    m_gizmos.emplace_back(new GLGizmoTextureMapping(m_parent,
+                                                    m_is_dark ? "toolbar_texture_mapping_dark.svg" : "toolbar_texture_mapping.svg",
+                                                    EType::TextureMapping));
 
     m_common_gizmos_data.reset(new CommonGizmosDataPool(&m_parent));
     if(!m_assemble_view_data)
@@ -264,6 +327,11 @@ bool GLGizmosManager::init()
 
     for (auto& gizmo : m_gizmos) {
         if (! gizmo->init()) {
+            // Log the failing gizmo so a persistent init failure (which leaves
+            // the pool cleared and every gizmo-opening path crashing) can be
+            // diagnosed from the log instead of crashing the whole app.
+            BOOST_LOG_TRIVIAL(error) << "GLGizmosManager::init: gizmo init failed, sprite_id="
+                << gizmo->get_sprite_id() << " - clearing the gizmo pool";
             m_gizmos.clear();
             return false;
         }
@@ -276,6 +344,95 @@ bool GLGizmosManager::init()
     m_highlight = std::pair<EType, bool>(Undefined, false);
 
     return true;
+}
+
+void GLGizmosManager::render_shortcut_help(const ShortcutHelpRows& rows) const
+{
+    const float scale = m_parent.get_scale();
+    const int icon_height = std::max(1, int(std::lround(24.0f * scale)));
+    if (m_shortcut_icon_height != icon_height)
+    {
+        const std::string path = resources_dir() + "/images/";
+        m_shortcut_icon.load_from_svg_file(path + "toolbar_tooltip_6.svg", false, false, false, icon_height, icon_height);
+        m_shortcut_hover_icon.load_from_svg_file(path + "toolbar_tooltip_hover_6.svg", false, false, false, icon_height, icon_height);
+        m_shortcut_icon_height = icon_height;
+    }
+
+    ImTextureID normal = get_icon_texture_id(GLGizmosManager::IC_TOOLBAR_TOOLTIP);
+    ImTextureID hover = get_icon_texture_id(GLGizmosManager::IC_TOOLBAR_TOOLTIP_HOVER);
+    ImVec2 icon_size{float(icon_height), float(icon_height)};
+    if (m_shortcut_icon.valid() && m_shortcut_hover_icon.valid())
+    {
+        normal = reinterpret_cast<ImTextureID>(intptr_t(m_shortcut_icon.get_id()));
+        hover = reinterpret_cast<ImTextureID>(intptr_t(m_shortcut_hover_icon.get_id()));
+        icon_size = ImVec2(float(m_shortcut_icon.get_width()), float(m_shortcut_icon.get_height()));
+    }
+
+    const ImVec2 icon_pos = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos(ImVec2(std::round(icon_pos.x), std::round(icon_pos.y)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::ImageButton3(normal, hover, icon_size, ImVec2(0, 0), ImVec2(1, 1), 0);
+    ImGui::PopStyleVar();
+    if (!ImGui::IsItemHovered())
+        return;
+
+    if (rows.empty())
+        return;
+    auto* imgui = wxGetApp().imgui();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    float caption_width = 0.0f;
+    float value_width = 0.0f;
+    for (const auto& [caption, value] : rows)
+    {
+        caption_width = std::max(caption_width, imgui->calc_text_size(caption.EndsWith(":") ? caption : caption + ":").x);
+        value_width = std::max(value_width, imgui->calc_text_size(value).x);
+    }
+
+    const float column_x = style.WindowPadding.x + caption_width + 12.0f * scale;
+    const ImVec2 tooltip_size(column_x + value_width + style.WindowPadding.x,
+                              float(rows.size()) * ImGui::GetTextLineHeightWithSpacing() - style.ItemSpacing.y + 2.0f * style.WindowPadding.y);
+    ImGuiWindow* parent = ImGui::GetCurrentWindow();
+    ImRect avoid = parent->Rect();
+    avoid.Expand(6.0f * scale);
+    const ImVec2 anchor(ImGui::GetItemRectMin().x, avoid.Max.y);
+    ImGuiDir preferred_side = ImGuiDir_Down;
+    ImGui::SetNextWindowPos(ImGui::FindBestWindowPosForPopupEx(anchor, tooltip_size, &preferred_side,
+        ImGui::GetWindowAllowedExtentRect(parent), avoid, ImGuiPopupPositionPolicy_Default));
+
+    ImGui::BeginTooltip();
+    for (const auto& [caption, value] : rows)
+    {
+        imgui->text_colored(ImGuiWrapper::COL_ACTIVE, caption.EndsWith(":") ? caption : caption + ":");
+        ImGui::SameLine(column_x);
+        imgui->text_colored(ImGuiWrapper::COL_WINDOW_BG, value);
+    }
+    ImGui::EndTooltip();
+}
+
+bool GLGizmosManager::render_tool_reset_button(const char* id) const
+{
+    const float scale = m_parent.get_scale();
+    const int height = std::max(1, int(std::lround(16.0f * scale)));
+    if (height != m_process_reset_icon_height)
+    {
+        m_process_reset_icon.load_from_svg_file(resources_dir() + "/images/process_reset.svg", false, false, false, height, height);
+        m_process_reset_icon_height = height;
+    }
+
+    ImGui::PushID(id);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4());
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.06f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0, 0, 0, 0.06f));
+    const auto texture = m_process_reset_icon.valid() ?
+        reinterpret_cast<ImTextureID>(intptr_t(m_process_reset_icon.get_id())) : get_icon_texture_id(IC_TOOLBAR_RESET);
+    const ImVec2 size = m_process_reset_icon.valid() ? ImVec2(float(m_process_reset_icon.get_width()), float(m_process_reset_icon.get_height())) :
+        ImVec2(float(height), float(height));
+    const bool pressed = ImGui::ImageButton(texture, size);
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+    return pressed;
 }
 
 bool GLGizmosManager::init_icon_textures()
@@ -303,6 +460,32 @@ bool GLGizmosManager::init_icon_textures()
     else
         return false;
 
+    const std::pair<MENU_ICON_NAME, const char*> view_icons[] = {
+        {IC_VIEW_BOTTOM,      "view_bottom.svg"},
+        {IC_VIEW_TOP,         "view_top.svg"},
+        {IC_VIEW_FRONT,       "view_front.svg"},
+        {IC_VIEW_REAR,        "view_rear.svg"},
+        {IC_VIEW_LEFT,        "view_left.svg"},
+        {IC_VIEW_OK,          "view_ok.svg"},
+        {IC_VIEW_RIGHT,       "view_right.svg"},
+        {IC_VIEW_ISO,         "view_iso.svg"},
+        {IC_VIEW_BOTTOM_DARK, "view_bottom_dark.svg"},
+        {IC_VIEW_TOP_DARK,    "view_top_dark.svg"},
+        {IC_VIEW_FRONT_DARK,  "view_front_dark.svg"},
+        {IC_VIEW_REAR_DARK,   "view_rear_dark.svg"},
+        {IC_VIEW_LEFT_DARK,   "view_left_dark.svg"},
+        {IC_VIEW_RIGHT_DARK,  "view_right_dark.svg"},
+        {IC_VIEW_ISO_DARK,    "view_iso_dark.svg"}
+    };
+    for (const auto& view_icon : view_icons) {
+        if (IMTexture::load_from_svg_file(Slic3r::resources_dir() + "/images/" + view_icon.second, 64, 64, texture_id))
+            icon_list.insert(std::make_pair((int)view_icon.first, texture_id));
+        else {
+            BOOST_LOG_TRIVIAL(error) << "init_icon_textures: failed to load " << view_icon.second;
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -326,6 +509,7 @@ void GLGizmosManager::set_overlay_icon_size(float size)
     {
         m_layout.icons_size = size;
         m_icons_texture_dirty = true;
+        m_assembly_toolbar_icons_dirty = true;
     }
 }
 
@@ -335,6 +519,7 @@ void GLGizmosManager::set_overlay_scale(float scale)
     {
         m_layout.scale = scale;
         m_icons_texture_dirty = true;
+        m_assembly_toolbar_icons_dirty = true;
     }
 }
 
@@ -348,29 +533,89 @@ void GLGizmosManager::refresh_on_off_state()
         update_data(); 
 }
 
-void GLGizmosManager::reset_all_states()
+bool GLGizmosManager::release_current_gizmo_after_failed_deactivation(EType expected)
+{
+    if (m_serializing || expected == Undefined || m_current != expected ||
+        m_gizmos.empty() || static_cast<size_t>(m_current) >= m_gizmos.size())
+        return false;
+    GLGizmoBase& gizmo = *m_gizmos[m_current];
+    if (gizmo.get_state() != GLGizmoBase::Off)
+        return false;
+    gizmo.unregister_raycasters_for_picking();
+    m_current = Undefined;
+    m_hover = Undefined;
+    m_tooltip.clear();
+    if (m_common_gizmos_data)
+        m_common_gizmos_data->update(CommonGizmosDataID(0));
+    m_pending_update = true;
+    PaintProfiling::log_info([&](auto& log) {
+        log << "phase=gpu_paint_scene_visibility result=failed_publication_gizmo_released"
+            << " previous_type=" << static_cast<int>(expected)
+            << " logical_exit_retained=0 page_authority_retained=1";
+    });
+    m_parent.set_as_dirty();
+    m_parent.request_extra_frame();
+    return true;
+}
+
+
+bool GLGizmosManager::defer_current_action(std::function<void()> continuation, std::function<void()> on_cancel)
+{
+    if (!continuation || !m_enabled || m_serializing)
+        return false;
+    auto* gizmo = get_current();
+    if (gizmo == nullptr || !gizmo->is_activable())
+        return false;
+    const EType expected = m_current;
+    // The painter cancels its callback on destruction, history/selection change
+    // or conversion failure. Never resume another gizmo's request.
+    return gizmo->defer_deactivation(
+        [this, lifetime = std::weak_ptr<uint8_t>(m_lifetime), expected, continuation = std::move(continuation)] {
+            if (!lifetime.expired() && !m_serializing && m_current == expected)
+                continuation();
+        },
+        [this, lifetime = std::weak_ptr<uint8_t>(m_lifetime), expected, on_cancel = std::move(on_cancel)] {
+            if (!lifetime.expired() && !m_serializing && m_current == expected) {
+                release_current_gizmo_after_failed_deactivation(expected);
+                if (on_cancel) on_cancel();
+            }
+        });
+}
+
+void GLGizmosManager::reset_all_states(bool allow_deferred_deactivation)
 {
     if (! m_enabled || m_serializing)
         return;
 
     const EType current = get_current_type();
-    if (current != Undefined)
-        // close any open gizmo
-        open_gizmo(current);
+    if (current != Undefined) {
+        // A pending UI close retains the current gizmo until its callback runs.
+        // Do not turn that accepted asynchronous request into a forced reset.
+        open_gizmo(current, allow_deferred_deactivation);
+        if (allow_deferred_deactivation && m_current != Undefined)
+            return;
+    }
 
-    activate_gizmo(Undefined);
+    activate_gizmo(Undefined, allow_deferred_deactivation);
     // Orca: do not clear hover state, as Emboss gizmo can be used without selection
     //m_hover = Undefined;
 }
 
-bool GLGizmosManager::open_gizmo(EType type)
+bool GLGizmosManager::open_gizmo(EType type, bool allow_deferred_deactivation)
 {
     int idx = static_cast<int>(type);
+
+    // A failed init() clears the pool while the manager stays alive; indexing
+    // it here would crash (AV at m_gizmos[idx]) on every gizmo-opening click.
+    if (idx < 0 || idx >= static_cast<int>(m_gizmos.size())) {
+        BOOST_LOG_TRIVIAL(error) << "GLGizmosManager::open_gizmo: gizmo pool unavailable, ignoring open request";
+        return false;
+    }
 
     if (m_current == type)
         type = Undefined;
 
-    if (m_gizmos[idx]->is_activable() && activate_gizmo(type)) {
+    if (m_gizmos[idx]->is_activable() && activate_gizmo(type, allow_deferred_deactivation)) {
         update_data();
         m_pending_update = true;
 #if 1
@@ -428,15 +673,54 @@ void GLGizmosManager::update_data()
         // return; // 如果还是经常崩溃，这里增加一个return，等待下次update再更新数据。
     }
 
+    auto* current = get_current();
+    const bool active = current && current->get_state() == GLGizmoBase::On;
+    // An Off painter may retain its logical identity until legacy publication
+    // completes. Its scene-hiding and clipping data must stay released.
     if (m_common_gizmos_data)
-        m_common_gizmos_data->update(get_current()
-                                   ? get_current()->get_requirements()
-                                   : CommonGizmosDataID(0));
-    if (m_current != Undefined) m_gizmos[m_current]->data_changed(m_serializing);
+        m_common_gizmos_data->update(active ? current->get_requirements() : CommonGizmosDataID(0));
+    if (active) current->data_changed(m_serializing);
 
     //BBS: GUI refactor: add object manipulation in gizmo
     m_object_manipulation.update_ui_from_settings();
     m_object_manipulation.UpdateAndShow(true);
+    warn_double_wall_surface_effect();
+}
+
+void GLGizmosManager::warn_double_wall_surface_effect()
+{
+    if (m_current != Emboss && m_current != Svg && m_current != FuzzySkin)
+        return;
+
+    auto state = surface_effect_warning_states().find(this);
+    const auto* bundle = wxGetApp().preset_bundle;
+    if (state == surface_effect_warning_states().end() || state->second.shown || bundle == nullptr ||
+        !has_listed_double_wall_filament(bundle->mixed_filaments))
+        return;
+
+    // Warn once per tool activation, including when the listed material has
+    // not been assigned to a model. Undo restoration must remain silent.
+    state->second.shown = true;
+    if (m_serializing)
+        return;
+
+    const EType type = m_current;
+    const size_t generation = state->second.generation;
+    m_parent.get_wxglcanvas()->CallAfter([this, type, generation]() {
+        auto state = surface_effect_warning_states().find(this);
+        if (state == surface_effect_warning_states().end() || generation != state->second.generation ||
+            m_serializing || m_current != type)
+            return;
+        const auto* bundle = wxGetApp().preset_bundle;
+        if (bundle == nullptr || !has_listed_double_wall_filament(bundle->mixed_filaments)) {
+            state->second.shown = false;
+            return;
+        }
+        MessageDialog dialog(wxGetApp().plater(),
+            _L("Embossing or applying fuzzy skin to a double-wall mixed-color region may change wall thickness and the color blending effect. The printed color and surface appearance may be unpredictable. Please check the sliced preview and make a test print."),
+            _L("Warning"), wxOK | wxICON_WARNING);
+        dialog.ShowModal();
+    });
 }
 
 bool GLGizmosManager::is_running() const
@@ -451,7 +735,7 @@ bool GLGizmosManager::is_running() const
 
 bool GLGizmosManager::handle_shortcut(int key)
 {
-    if (!m_enabled)
+    if (!m_enabled || m_gizmos.empty())
         return false;
 
     const bool is_easy_mode = wxGetApp().easy_mode();
@@ -492,7 +776,8 @@ bool GLGizmosManager::is_dragging() const
 // Returns true if the gizmo used the event to do something, false otherwise.
 bool GLGizmosManager::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position, bool shift_down, bool alt_down, bool control_down)
 {
-    if (!m_enabled || m_gizmos.empty())
+    if (!m_enabled || m_gizmos.empty() || m_current == Undefined ||
+        m_gizmos[m_current]->get_state() != GLGizmoBase::On)
         return false;
 
     /*if (m_current == SlaSupports)
@@ -507,6 +792,8 @@ bool GLGizmosManager::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_p
         return dynamic_cast<GLGizmoMmuSegmentation*>(m_gizmos[MmuSegmentation].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
     else if (m_current == Measure)
         return dynamic_cast<GLGizmoMeasure*>(m_gizmos[Measure].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
+    else if (m_current == Assembly)
+        return dynamic_cast<GLGizmoMeasure*>(m_gizmos[Assembly].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
     else if (m_current == Cut)
         return dynamic_cast<GLGizmoCut3D*>(m_gizmos[Cut].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
     else if (m_current == FuzzySkin)
@@ -588,7 +875,7 @@ void GLGizmosManager::on_change_color_mode(bool is_dark) {
 
 void GLGizmosManager::render_current_gizmo() const
 {
-    if (!m_enabled || m_current == Undefined)
+    if (!m_enabled || m_current == Undefined || m_gizmos[m_current]->get_state() != GLGizmoBase::On)
         return;
 
     m_gizmos[m_current]->render();
@@ -599,7 +886,8 @@ void GLGizmosManager::render_painter_gizmo()
     // This function shall only be called when current gizmo is
     // derived from GLGizmoPainterBase.
 
-    if (!m_enabled || m_serializing || m_current == Undefined)
+    if (!m_enabled || m_serializing || m_current == Undefined ||
+        m_gizmos[m_current]->get_state() != GLGizmoBase::On)
         return;
 
     auto *gizmo = dynamic_cast<GLGizmoPainterBase*>(get_current());
@@ -609,8 +897,16 @@ void GLGizmosManager::render_painter_gizmo()
 
 void GLGizmosManager::render_painter_assemble_view() const
 {
-    if (m_assemble_view_data && m_assemble_view_data->model_objects_clipper())
+    if (m_assemble_view_data && m_assemble_view_data->model_objects_clipper()) {
+        // Cut caps are two-sided screen-space surfaces. Their winding may differ
+        // between mirrored or independently transformed assembly parts, so the
+        // model renderer's culling state must not hide part of the section.
+        const GLboolean cull_face_enabled = ::glIsEnabled(GL_CULL_FACE);
+        glsafe(::glDisable(GL_CULL_FACE));
         m_assemble_view_data->model_objects_clipper()->render_cut();
+        if (cull_face_enabled)
+            glsafe(::glEnable(GL_CULL_FACE));
+    }
 }
 
 void GLGizmosManager::render_overlay()
@@ -622,6 +918,97 @@ void GLGizmosManager::render_overlay()
         generate_icons_texture();*/
 
     do_render_overlay();
+}
+
+void GLGizmosManager::render_assembly_toolbar_icons(float toolbar_left, float toolbar_top,
+                                                     float border, float gap, float icon_size,
+                                                     bool transform_selection_enabled)
+{
+    if (!m_enabled || m_parent.get_canvas_type() != GLCanvas3D::CanvasAssembleView ||
+        m_gizmos.size() <= static_cast<size_t>(Rotate))
+        return;
+
+    const bool move_texture_invalid = m_assembly_move_texture.get_id() == 0 ||
+                                      ::glIsTexture(m_assembly_move_texture.get_id()) == GL_FALSE;
+    const bool rotate_texture_invalid = m_assembly_rotate_texture.get_id() == 0 ||
+                                        ::glIsTexture(m_assembly_rotate_texture.get_id()) == GL_FALSE;
+    if (m_assembly_toolbar_icons_dirty || move_texture_invalid || rotate_texture_invalid) {
+        const std::string path = resources_dir() + "/images/";
+        const unsigned int texture_size = std::max(1u, static_cast<unsigned int>(std::round(icon_size)));
+        // Keep complete Normal, Selected and Disabled tiles. The selected tile
+        // uses the pressed background and forces every icon stroke to white,
+        // matching the Prepare-page Move/Rotate appearance.
+        const std::vector<std::pair<int, bool>> states = {
+            { 1, false }, // Normal
+            { 0, true  }, // Selected
+            { 2, false }  // Disabled
+        };
+        const std::vector<std::string> borders = {
+            path + (m_is_dark ? "toolbar_border_disable_dark.svg" : "toolbar_border_disable.svg"),
+            path + "toolbar_border_hover.svg",
+            path + "toolbar_border_press.svg",
+            path + (m_is_dark ? "toolbar_border_normal_dark.svg" : "toolbar_border_normal.svg")
+        };
+        const bool move_loaded = m_assembly_move_texture.load_from_svg_files_as_sprites_array(
+            { path + m_gizmos[static_cast<size_t>(Move)]->get_icon_filename() }, borders, states, texture_size, false);
+        const bool rotate_loaded = m_assembly_rotate_texture.load_from_svg_files_as_sprites_array(
+            { path + m_gizmos[static_cast<size_t>(Rotate)]->get_icon_filename() }, borders, states, texture_size, false);
+        m_assembly_toolbar_icons_dirty = false;
+
+        if (!move_loaded || !rotate_loaded)
+            return;
+    }
+
+    const Size cnv_size = m_parent.get_canvas_size();
+    const float cnv_w = static_cast<float>(cnv_size.get_width());
+    const float cnv_h = static_cast<float>(cnv_size.get_height());
+    if (cnv_w <= 0.0f || cnv_h <= 0.0f)
+        return;
+
+    // This function is called after ImGui::render(), immediately before buffer
+    // swap, so no deferred ImGui window can cover these two glyphs.
+    glsafe(::glDisable(GL_DEPTH_TEST));
+    glsafe(::glDisable(GL_SCISSOR_TEST));
+
+    const float inv_cnv_w = 1.0f / cnv_w;
+    const float inv_cnv_h = 1.0f / cnv_h;
+    float left = 2.0f * (toolbar_left + border) * inv_cnv_w;
+    const float top = 2.0f * (toolbar_top - border) * inv_cnv_h;
+    const float icon_w = 2.0f * icon_size * inv_cnv_w;
+    const float icon_h = 2.0f * icon_size * inv_cnv_h;
+    const float stride = 2.0f * (icon_size + gap) * inv_cnv_w;
+
+    const auto render_icon = [](const GLTexture &texture, int state_index,
+                                float icon_left, float icon_right, float icon_bottom, float icon_top) {
+        const float tex_w = static_cast<float>(texture.get_width());
+        const float tex_h = static_cast<float>(texture.get_height());
+        if (texture.get_id() == 0 || tex_w <= 1.0f || tex_h <= 1.0f)
+            return;
+
+        const float u_offset = 1.0f / tex_w;
+        const float v_offset = 1.0f / tex_h;
+        constexpr float state_count = 3.0f;
+        const float du = (tex_w - 1.0f) / (state_count * tex_w);
+        const float dv = (tex_h - 1.0f) / tex_h;
+        const float u_left = u_offset + static_cast<float>(state_index) * du;
+        const float u_right = u_left + du - u_offset;
+        const float v_top = v_offset;
+        const float v_bottom = v_top + dv - v_offset;
+        GLTexture::render_sub_texture(texture.get_id(), icon_left, icon_right, icon_bottom, icon_top,
+                                      { { u_left, v_bottom }, { u_right, v_bottom },
+                                        { u_right, v_top }, { u_left, v_top } });
+    };
+
+    const bool move_enabled = transform_selection_enabled &&
+                              m_gizmos[static_cast<size_t>(Move)]->is_activable();
+    const int move_state = !move_enabled ? 2 : (m_current == Move ? 1 : 0);
+    render_icon(m_assembly_move_texture, move_state, left, left + icon_w, top - icon_h, top);
+    left += stride;
+
+    const bool rotate_enabled = transform_selection_enabled &&
+                                m_gizmos[static_cast<size_t>(Rotate)]->is_activable();
+    const int rotate_state = !rotate_enabled ? 2 : (m_current == Rotate ? 1 : 0);
+    render_icon(m_assembly_rotate_texture, rotate_state, left, left + icon_w, top - icon_h, top);
 }
 
 std::string GLGizmosManager::get_tooltip() const
@@ -637,7 +1024,7 @@ bool GLGizmosManager::on_mouse_wheel(const wxMouseEvent &evt)
 {
     bool processed = false;
 
-    if (/*m_current == SlaSupports || m_current == Hollow ||*/ m_current == FdmSupports || m_current == Seam || m_current == MmuSegmentation|| m_current == BrimEars) {
+    if (is_paint_gizmo() || m_current == BrimEars) {
         float rot = (float)evt.GetWheelRotation() / (float)evt.GetWheelDelta();
         if (gizmo_event((rot > 0.f ? SLAGizmoEventType::MouseWheelUp : SLAGizmoEventType::MouseWheelDown), Vec2d::Zero(), evt.ShiftDown(), evt.AltDown()
             // BBS
@@ -760,7 +1147,7 @@ bool GLGizmosManager::on_mouse(const wxMouseEvent &mouse_event)
 #endif // 0    
 
     // current gizmo wants to use event?
-    if (m_current != Undefined &&
+    if (m_current != Undefined && m_gizmos[m_current]->get_state() == GLGizmoBase::On &&
         // check if gizmo override method could be slower than simple call virtual function
         // &m_gizmos[m_current]->on_mouse != &GLGizmoBase::on_mouse &&
         m_gizmos[m_current]->on_mouse(mouse_event))
@@ -818,11 +1205,11 @@ bool GLGizmosManager::on_char(wxKeyEvent& evt)
         case WXK_ESCAPE:
         {
             if (m_current != Undefined) {
-                if (m_current == Measure && gizmo_event(SLAGizmoEventType::Escape)) {
+                if ((m_current == Measure || m_current == Assembly) && gizmo_event(SLAGizmoEventType::Escape)) {
                     // do nothing
                 } else
                 //if ((m_current != SlaSupports) || !gizmo_event(SLAGizmoEventType::DiscardChanges))
-                    reset_all_states();
+                    reset_all_states(true);
 
                 processed = true;
             }
@@ -831,7 +1218,7 @@ bool GLGizmosManager::on_char(wxKeyEvent& evt)
         case WXK_BACK:
         case WXK_DELETE:
         {
-            if ((m_current == Cut || m_current == Measure) && gizmo_event(SLAGizmoEventType::Delete))
+            if ((m_current == Cut || m_current == Measure || m_current == Assembly) && gizmo_event(SLAGizmoEventType::Delete))
                 processed = true;
 
             break;
@@ -986,7 +1373,7 @@ bool GLGizmosManager::on_key(wxKeyEvent& evt)
                 break;
             }
         }
-        if (!processed && m_current == Measure) {
+        if (!processed && (m_current == Measure || m_current == Assembly)) {
             if (keyCode == WXK_CONTROL)
                 gizmo_event(SLAGizmoEventType::CtrlUp, Vec2d::Zero(), evt.ShiftDown(), evt.AltDown(), evt.CmdDown());
             else if (keyCode == WXK_SHIFT)
@@ -1096,7 +1483,7 @@ bool GLGizmosManager::on_key(wxKeyEvent& evt)
                 wxGetApp().imgui()->set_requires_extra_frame();
             }
         }
-        else if (m_current == Measure) {
+        else if (m_current == Measure || m_current == Assembly) {
             if (keyCode == WXK_CONTROL)
                 gizmo_event(SLAGizmoEventType::CtrlDown, Vec2d::Zero(), evt.ShiftDown(), evt.AltDown(), evt.CmdDown());
             else if (keyCode == WXK_SHIFT)
@@ -1257,7 +1644,7 @@ void GLGizmosManager::do_render_overlay() const
 
     float top_x;
     if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
-        top_x = m_parent.get_assembly_paint_toolbar_width() * inv_cnv_w;
+        top_x = 2.0f * m_parent.get_assembly_toolbar_left() * inv_cnv_w - 1.0f;
     }
     else {
         //BBS: GUI refactor: GLToolbar&&Gizmo adjust
@@ -1339,12 +1726,13 @@ void GLGizmosManager::do_render_overlay() const
     const float cnv_w = (float) cnv_size.get_width();
     const float cnv_h = (float) cnv_size.get_height();
     
-    if (m_current != Undefined) {
+    if (m_current != Undefined && m_gizmos[m_current]->get_state() == GLGizmoBase::On) {
         auto type = m_parent.get_canvas_type();
         if (type == GLCanvas3D::ECanvasType::CanvasView3D) {
-            m_gizmos[m_current]->render_input_window(m_parent.get_input_window_render_left_pos(), m_parent.get_main_toolbar_height(), cnv_h);
+            const ImVec2 pos = m_parent.get_toolbar_popup_position();
+            m_gizmos[m_current]->render_input_window(pos.x, pos.y, cnv_h);
         } else if (type == GLCanvas3D::ECanvasType::CanvasAssembleView) {
-            m_gizmos[m_current]->render_input_window((cnv_w + m_parent.get_assembly_paint_toolbar_width()) / 2.0, m_parent.get_main_toolbar_height() + 5, cnv_h);
+            m_gizmos[m_current]->render_input_window(m_parent.get_input_window_render_left_pos(), m_parent.get_main_toolbar_height() + 5, cnv_h);
         }
     }
 }
@@ -1446,7 +1834,7 @@ void GLGizmosManager::update_hover_state(const EType &type)
     m_tooltip = hovered_gizmo.get_name();
 }
 
-bool GLGizmosManager::activate_gizmo(EType type)
+bool GLGizmosManager::activate_gizmo(EType type, bool allow_deferred_deactivation)
 {
     // On Wayland, GL init may be deferred and gizmos may not be populated yet.
     if (m_gizmos.empty())
@@ -1458,12 +1846,95 @@ bool GLGizmosManager::activate_gizmo(EType type)
     if (m_current != Undefined) {
         // clean up previous gizmo
         GLGizmoBase &old_gizmo = *m_gizmos[m_current];
-        old_gizmo.set_state(GLGizmoBase::Off);
+        const EType previous_type = m_current;
+        if (allow_deferred_deactivation && !m_serializing && old_gizmo.is_activable() &&
+            old_gizmo.defer_deactivation(
+                [this, lifetime = std::weak_ptr<uint8_t>(m_lifetime), previous_type, type]() {
+                    // The painter owns/cancels this continuation and invokes it only
+                    // after publication, while its manager/canvas are still alive.
+                    if (lifetime.expired() || m_serializing || m_current != previous_type)
+                        return;
+                    if (activate_gizmo(type)) {
+                        update_data();
+                        m_pending_update = true;
+                        m_parent.set_as_dirty();
+                        m_parent.request_extra_frame();
+                    } else {
+                        release_current_gizmo_after_failed_deactivation(previous_type);
+                    }
+                },
+                [this, lifetime = std::weak_ptr<uint8_t>(m_lifetime), previous_type] {
+                    if (!lifetime.expired())
+                        release_current_gizmo_after_failed_deactivation(previous_type);
+                }))
+            return false;
+        if (old_gizmo.get_state() != GLGizmoBase::Off)
+            old_gizmo.set_state(GLGizmoBase::Off);
         if (old_gizmo.get_state() != GLGizmoBase::Off)
             return false; // gizmo refused to be turned off, do nothing.
 
         old_gizmo.unregister_raycasters_for_picking();
-
+        // The Scene may display Page authority before legacy annotation is
+        // published. Keep this logical boundary open (with the painter Off),
+        // so neither LeavingGizmo nor the next EnteringGizmo captures old data.
+        auto* plater = wxGetApp().plater();
+        if (!m_serializing && allow_deferred_deactivation &&
+            old_gizmo.wants_enter_leave_snapshots() && plater &&
+            gpu_paint_defer_project_page_action(plater->model().id().id,
+                [this, lifetime = std::weak_ptr<uint8_t>(m_lifetime), previous_type, type] {
+                    if (lifetime.expired()) return;
+                    auto* current_plater = wxGetApp().plater();
+                    const bool scope_valid = current_plater != nullptr &&
+                        current_plater->get_current_canvas3D() == &m_parent &&
+                        &m_parent.get_gizmos_manager() == this;
+                    if (!scope_valid || m_serializing || m_current != previous_type) {
+                        if (!m_serializing)
+                            release_current_gizmo_after_failed_deactivation(previous_type);
+                        return;
+                    }
+                    if (activate_gizmo(type)) {
+                        update_data();
+                        m_pending_update = true;
+                        m_parent.set_as_dirty();
+                        m_parent.request_extra_frame();
+                    } else {
+                        release_current_gizmo_after_failed_deactivation(previous_type);
+                    }
+                }, [this, lifetime = std::weak_ptr<uint8_t>(m_lifetime), previous_type] {
+                    if (lifetime.expired()) return;
+                    // Cancellation can arrive after a project/canvas switch.
+                    // The captured manager is still the only authority needed:
+                    // release_current_gizmo_after_failed_deactivation() also
+                    // verifies that the retained slot is this exact, already
+                    // Off gizmo before changing logical state.
+                    // Page failure must release only the already-Off logical
+                    // painter. It must not replay a toolbar action or snapshot
+                    // an annotation that never crossed the Page barrier.
+                    release_current_gizmo_after_failed_deactivation(previous_type);
+                })) {
+            // The old gizmo is Off but retains its logical identity until
+            // publication. Release scene-hiding and clipping data now rather
+            // than leaving it armed throughout this deferred boundary.
+            if (m_common_gizmos_data)
+                m_common_gizmos_data->update(CommonGizmosDataID(0));
+            size_t active_volumes = 0u, inactive_volumes = 0u;
+            for (const GLVolume* volume : m_parent.get_volumes().volumes) {
+                if (!volume) continue;
+                if (volume->is_active) ++active_volumes;
+                else ++inactive_volumes;
+            }
+            PaintProfiling::log_info([&](auto& log) {
+                log << "phase=gpu_paint_scene_visibility result=gizmo_off_released"
+                    << " current_type=" << static_cast<int>(previous_type)
+                    << " active_volumes=" << active_volumes
+                    << " inactive_volumes=" << inactive_volumes
+                    << " common_data_requirements=0 publication_pending=1"
+                    << " logical_exit_retained=1";
+            });
+            m_parent.set_as_dirty();
+            m_parent.request_extra_frame();
+            return false;
+        }
         if (!m_serializing && old_gizmo.wants_enter_leave_snapshots())
             Plater::TakeSnapshot
                 snapshot(wxGetApp().plater(),
@@ -1481,12 +1952,16 @@ bool GLGizmosManager::activate_gizmo(EType type)
     GLGizmoBase& new_gizmo = *m_gizmos[type];
     if (!new_gizmo.is_activable()) return false;
 
+    if (!m_serializing)
+        if (auto* painter = dynamic_cast<GLGizmoPainterBase*>(&new_gizmo))
+            if (!painter->prepare_gpu_paint_entry_snapshot()) return false;
     if (!m_serializing && new_gizmo.wants_enter_leave_snapshots())
         Plater::TakeSnapshot snapshot(wxGetApp().plater(),
                                       new_gizmo.get_gizmo_entering_text(),
                                       UndoRedo::SnapshotType::EnteringGizmo);
 
     m_current = type;
+    reset_surface_effect_warning_state(this, m_parent.get_wxglcanvas());
     new_gizmo.set_state(GLGizmoBase::On);
     if (new_gizmo.get_state() != GLGizmoBase::On) {
         m_current = Undefined;
@@ -1558,6 +2033,10 @@ std::string get_name_from_gizmo_etype(GLGizmosManager::EType type)
         return "Hollow";
     case GLGizmosManager::EType::Clone:
         return "Clone";
+    case GLGizmosManager::EType::ImageProjection:
+        return "Image Projection";
+    case GLGizmosManager::EType::TextureMapping:
+        return "Texture Mapping";
     default:
         return "";
     }

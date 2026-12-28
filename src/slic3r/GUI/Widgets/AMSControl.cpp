@@ -1,4 +1,5 @@
 #include "AMSControl.hpp"
+#include "ControlAppearance.hpp"
 #include "Label.hpp"
 #include "../BitmapCache.hpp"
 #include "../I18N.hpp"
@@ -232,7 +233,7 @@ void AMSrefresh::paintEvent(wxPaintEvent &evt)
     wxPaintDC dc(this);
 
     auto colour = StateColor::darkModeColorFor(AMS_CONTROL_GRAY700);
-    if (!wxWindow::IsEnabled()) { colour = AMS_CONTROL_GRAY500; }
+    if (!Slic3r::GUI::enabled_for_paint(*this)) { colour = AMS_CONTROL_GRAY500; }
 
     auto pot = wxPoint((size.x - m_bitmap_selected.GetBmpSize().x) / 2, (size.y - m_bitmap_selected.GetBmpSize().y) / 2);
 
@@ -1750,7 +1751,7 @@ void AMSItem::doRender(wxDC &dc)
     for (std::vector<Caninfo>::iterator iter = m_amsinfo.cans.begin(); iter != m_amsinfo.cans.end(); iter++) {
         dc.SetPen(wxPen(*wxTRANSPARENT_PEN));
 
-        if (wxWindow::IsEnabled()) {
+        if (Slic3r::GUI::enabled_for_paint(*this)) {
             wxColour color = iter->material_colour;
             change_the_opacity(color);
             dc.SetBrush(wxBrush(color));
@@ -1811,7 +1812,7 @@ void AMSItem::doRender(wxDC &dc)
     }
 
     auto border_colour = AMS_CONTROL_BRAND_COLOUR;
-    if (!wxWindow::IsEnabled()) { border_colour = AMS_CONTROL_DISABLE_COLOUR; }
+    if (!Slic3r::GUI::enabled_for_paint(*this)) { border_colour = AMS_CONTROL_DISABLE_COLOUR; }
 
     if (m_hover) {
         dc.SetPen(wxPen(border_colour, 2));

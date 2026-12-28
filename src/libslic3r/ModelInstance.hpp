@@ -27,6 +27,7 @@ public:
     ModelInstanceEPrintVolumeState print_volume_state;
     // Whether or not this instance is printable
     bool printable;
+    bool auto_drop {true};
     bool use_loaded_id_for_label {false};
     int arrange_order = 0; // BBS
     size_t loaded_id = 0; // BBS
@@ -63,6 +64,11 @@ public:
     const Geometry::Transformation& get_old_transformation() const { return m_old_transformation; }
 
     const Geometry::Transformation& get_assemble_transformation() const { return m_assemble_transformation; }
+    void reset_assemble_transformation() {
+        m_assemble_initialized = false;
+        m_assemble_transformation.reset();
+        m_offset_to_assembly.setZero();
+    }
     void set_assemble_transformation(const Geometry::Transformation& transformation) {
         m_assemble_initialized = true;
         m_assemble_transformation = transformation;
@@ -71,7 +77,11 @@ public:
         m_assemble_initialized = true;
         m_assemble_transformation.set_matrix(transform);
     }
-    void set_assemble_offset(const Vec3d& offset) { m_assemble_transformation.set_offset(offset); }
+    void set_assemble_offset(const Vec3d& offset)
+    {
+        m_assemble_initialized = true;
+        m_assemble_transformation.set_offset(offset);
+    }
     void rotate_assemble(double angle, const Vec3d& axis) {
         m_assemble_transformation.set_rotation(m_assemble_transformation.get_rotation() + Geometry::extract_euler_angles(Eigen::Quaterniond(Eigen::AngleAxisd(angle, axis)).toRotationMatrix()));
     }
@@ -136,6 +146,9 @@ public:
     Polygon convex_hull_2d();
     void invalidate_convex_hull_2d();
 
+    // Both boxes are in world coordinates. Membership does not imply full containment.
+    bool intersects_plate(const BoundingBoxf3 &plate_box, const BoundingBoxf3 &instance_box) const;
+
     // Getting the input polygon for arrange
     // We use void* as input type to avoid including Arrange.hpp in Model.hpp.
     void get_arrange_polygon(void *arrange_polygon, const Slic3r::DynamicPrintConfig &config = Slic3r::DynamicPrintConfig()) const;
@@ -167,6 +180,7 @@ private:
         , m_offset_to_assembly(other.m_offset_to_assembly)
         , print_volume_state(ModelInstancePVS_Inside)
         , printable(other.printable)
+        , auto_drop(other.auto_drop)
         , object(object)
         , m_assemble_initialized(false) { assert(this->id().valid() && this->id() != other.id()); }
 
@@ -180,7 +194,7 @@ private:
 	ModelInstance() : ObjectBase(-1), object(nullptr) { assert(this->id().invalid()); }
     // BBS. Add added members to archive.
     template<class Archive> void serialize(Archive& ar) {
-        ar(m_transformation, print_volume_state, printable, m_assemble_transformation, m_offset_to_assembly, m_assemble_initialized);
+        ar(m_transformation, print_volume_state, printable, m_assemble_transformation, m_offset_to_assembly, m_assemble_initialized, auto_drop);
     }
 };
 

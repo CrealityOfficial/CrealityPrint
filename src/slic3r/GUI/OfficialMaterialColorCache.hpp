@@ -74,9 +74,12 @@ inline std::string normalize_hex(std::string value)
 {
     boost::algorithm::trim(value);
     boost::algorithm::to_upper(value);
-    if (value.size() != 9 || value[0] != '#' ||
+    if ((value.size() != 7 && value.size() != 9) || value[0] != '#' ||
         value.find_first_not_of("0123456789ABCDEF", 1) != std::string::npos)
-        throw std::runtime_error("Invalid official RGBA color");
+        throw std::runtime_error("Invalid official RGB/RGBA color");
+    // Canonicalize legacy opaque RGBA to RGB for caching and deduplication.
+    if (value.size() == 9 && value.compare(7, 2, "FF") == 0)
+        value.resize(7);
     return value;
 }
 
@@ -175,7 +178,7 @@ inline bool initialize_from_resources()
     }
 }
 
-// Identity is material ID plus the complete, ordered RGBA list. No SKU is invented.
+// Identity is material ID plus the complete, ordered list of normalized colors.
 inline Json convert(const Json& materials)
 {
     if (!materials.is_array() || materials.empty()) throw std::runtime_error("Empty material list");

@@ -1,0 +1,17 @@
+{
+  "description": "复制为案例包内manifest.json，替换为真实输入并独立审核基线。",
+  "cases": [
+    {
+      "name": "single_plate_basic",
+      "input": "inputs/single_plate_basic.3mf",
+      "plate": 0,
+      "modules": ["support"],
+      "args": ["--no-check"],
+      "performance": {
+        "metrics": {
+          "path.support.total": {"relative": 0.05, "absolute_ms": 50.0}
+        }
+      }
+    }
+  ]
+}

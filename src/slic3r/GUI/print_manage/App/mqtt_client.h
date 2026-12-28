@@ -9,6 +9,7 @@
 #include <vector>
 #include <iostream>
 #include <memory>
+#include <utility>
 
 /**
  * @brief MQTT客户端封装类
@@ -73,6 +74,10 @@ public:
                  int qos = 1, 
                  bool retained = false);
     
+    mqtt::delivery_token_ptr publishAsync(const std::string& topic, std::string payload, int qos) {
+        return client_->publish(topic, std::move(payload), qos, false);
+    }
+
     /**
      * @brief 订阅主题
      * @param topic 主题，支持通配符

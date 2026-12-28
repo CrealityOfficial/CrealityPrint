@@ -15,6 +15,7 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/UpdateParams.hpp"
 #include "slic3r/GUI/3DBed.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
@@ -188,7 +189,7 @@ ProfileFamilyLoader::ProfileFamilyLoader()
 void ProfileFamilyLoader::request(bool force_reload)
 {
     std::lock_guard<std::mutex> lock(m_state_mutex);
-    if (m_first_frame_loading) {
+    if (m_stopping.load() || m_first_frame_loading) {
         return;
     }
     if (m_first_frame_loaded && !force_reload)
@@ -203,13 +204,28 @@ void ProfileFamilyLoader::request(bool force_reload)
         bool load_custom_from_bundle = false;
         auto ret = LoadProfile(profile_json, machine_json, load_custom_from_bundle);
         std::lock_guard<std::mutex> lock(m_state_mutex);
-        m_profile_json = std::move(profile_json);
-        m_machine_json = std::move(machine_json);
-        m_load_curstom_from_bundle = load_custom_from_bundle;
+        if (!m_stopping.load()) {
+            m_profile_json = std::move(profile_json);
+            m_machine_json = std::move(machine_json);
+            m_load_curstom_from_bundle = load_custom_from_bundle;
+            m_first_frame_loaded = true;
+        }
         m_first_frame_loading = false;
-        m_first_frame_loaded  = true;
         return ret;
     }).share();
+}
+
+void ProfileFamilyLoader::shutdown()
+{
+    std::shared_future<int> result;
+    {
+        std::lock_guard<std::mutex> lock(m_state_mutex);
+        m_stopping.store(true);
+        result = m_ret;
+    }
+    // The worker takes m_state_mutex when publishing; never wait under it.
+    if (result.valid())
+        result.wait();
 }
 
 void ProfileFamilyLoader::wait()
@@ -376,6 +392,8 @@ int ProfileFamilyLoader::LoadProfile(
         // Backfill covers for already installed models, even when their parameter version is current.
         bool covers_changed = false;
         for (const auto& entry : m_map_machine_thumbnail) {
+            if (m_stopping.load())
+                return 0;
             if (!valid_printer_cover_component(entry.first))
                 continue;
             const auto model_file = data_system_dir / vendor_name / "machine" / (entry.first + "_model.json");
@@ -383,8 +401,12 @@ int ProfileFamilyLoader::LoadProfile(
             if (boost::filesystem::is_regular_file(model_file, ec))
                 covers_changed |= sync_printer_cover(vendor_name, entry.first, entry.second);
         }
+        if (m_stopping.load())
+            return 0;
         if (covers_changed) {
-            wxGetApp().CallAfter([] {
+            wxGetApp().CallAfter([this] {
+                if (m_stopping.load())
+                    return;
                 if (auto* plater = wxGetApp().plater()) {
                     if (auto* canvas = plater->get_current_canvas3D())
                         canvas->set_as_dirty();
@@ -480,6 +502,8 @@ int ProfileFamilyLoader::LoadMachineJson(
         if (!LoadFile(file_path, contents))
             return -1;
         json jLocal = json::parse(contents);
+        if (profile_vendor_name() == "Creality")
+            nsUpdateParams::prepareMachineCatalog(jLocal);
 
         json pmodels = jLocal["printerList"];
         json series  = jLocal["series"];
@@ -832,6 +856,8 @@ int ProfileFamilyLoader::LoadProfileFamily(
 
 bool ProfileFamilyLoader::LoadFile(const boost::filesystem::path& path, std::string& content)
 {
+    if (m_stopping.load())
+        return false;
     content.clear();
     try {
         // boost::nowide::ifstream expects an UTF-8 narrow path on Windows. Keep the

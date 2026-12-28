@@ -186,7 +186,12 @@ fi
 if [[ -n "${BUILD_DEPS}" ]]
 then
     echo "Configuring dependencies..."
-    BUILD_ARGS="-DDEP_WX_GTK3=ON -DCMAKE_C_COMPILER=${C_COMPILER} -DCMAKE_CXX_COMPILER=${CXX_COMPILER}"
+    # AppImage bundles private Pango. Deb packages use system Pango on UOS 20.
+    pango_runtime=OFF
+    if [[ -n "${BUILD_IMAGE}" ]]; then
+        pango_runtime=ON
+    fi
+    BUILD_ARGS="-DDEP_WX_GTK3=ON -DDEP_PANGO_RUNTIME:BOOL=${pango_runtime} -DCMAKE_C_COMPILER=${C_COMPILER} -DCMAKE_CXX_COMPILER=${CXX_COMPILER}"
     if [[ -n "${CLEAN_BUILD}" ]]
     then
         rm -fr deps/build

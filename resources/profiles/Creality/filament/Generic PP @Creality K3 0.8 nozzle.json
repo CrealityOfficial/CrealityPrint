@@ -1,0 +1,13 @@
+{
+    "alias": "Generic PP",
+    "compatible_printers": [
+        "Creality K3 0.8 nozzle"
+    ],
+    "filament_id": "00019",
+    "from": "system",
+    "inherits": "fdm_filament_pp_k3",
+    "instantiation": "true",
+    "name": "Generic PP @Creality K3 0.8 nozzle",
+    "setting_id": "CPF-42ae07cfca75e20ec295177f3a885d24",
+    "type": "filament"
+}

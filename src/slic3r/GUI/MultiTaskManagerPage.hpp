@@ -37,8 +37,6 @@ public:
     void OnEnterWindow(wxMouseEvent& evt);
     void OnLeaveWindow(wxMouseEvent& evt);
     void OnSelectedDevice(wxCommandEvent& evt);
-    void OnLeftDown(wxMouseEvent& evt);
-    void OnMove(wxMouseEvent& evt);
 
     void         paintEvent(wxPaintEvent& evt);
     void         render(wxDC& dc);
@@ -50,9 +48,6 @@ public:
     bool m_hover{ false };
     wxString get_left_time(int mc_left_time);
     
-    ScalableBitmap m_bitmap_check_disable;
-    ScalableBitmap m_bitmap_check_off;
-    ScalableBitmap m_bitmap_check_on;
 
     int          m_sending_percent{0};
     int          m_task_type{0}; //0-local 1-cloud

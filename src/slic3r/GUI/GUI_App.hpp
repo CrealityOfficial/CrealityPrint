@@ -2,6 +2,7 @@
 #define slic3r_GUI_App_hpp_
 
 #include <wx/app.h>
+#include "Widgets/DialogWindow.hpp"
 #include <wx/colour.h>
 #include <wx/font.h>
 #include <wx/string.h>
@@ -10,7 +11,9 @@
 #include <wx/fswatcher.h>
 #include <wx/filename.h>
 
+#include <map>
 #include <memory>
+#include <functional>
 #include <string>
 #include <atomic>
 #include <thread>
@@ -80,6 +83,7 @@ class UpgradeNetworkJob;
 class ImGuiWrapper;
 class RemovableDriveManager;
 class OtherInstanceMessageHandler;
+enum class WakeupSource;
 class MainFrame;
 class Sidebar;
 class ObjectSettings;
@@ -306,6 +310,11 @@ private:
     // login widget
     ZUserLogin*     login_dlg { nullptr };
     LoginDialog*    m_login_dialog { nullptr };
+    std::function<void()> m_login_success_action;
+    unsigned int m_login_action_generation = 0;
+    bool m_login_session_expired = false;
+    void mark_login_session_expired();
+    void complete_login_action(bool success);
 
     VersionInfo version_info;
     VersionInfo privacy_version_info;
@@ -331,6 +340,9 @@ private:
     bool             m_app_first_launch{false};
 
     bool            m_app_launch_initialized { false };
+    bool            m_cold_wakeup_reported { false };
+    std::vector<WakeupSource> m_pending_wakeups;
+    void            track_software_wakeup(WakeupSource source);
 
     //app startup start time
     std::chrono::steady_clock::time_point m_app_start_time;
@@ -356,9 +368,17 @@ private:
     void            check_filaments_in_blacklist(std::string tag_supplier, std::string tag_material, bool& in_blacklist, std::string& action, std::string& info);
     std::string     get_local_models_path();
     bool            OnInit() override;
+    void ProcessPendingEvents() override;
+    bool ProcessIdle() override;
+#if wxUSE_EXCEPTIONS
+    void CallEventHandler(wxEvtHandler* handler, wxEventFunctor& functor,
+                          wxEvent& event) const override;
+#endif
     int             OnExit() override;
     void            init_user_profile();
     void            track_event(const std::string& event, const std::string& data);
+    void            track_usage_event(const std::string& event, nlohmann::json fields = {});
+    void            queue_software_wakeup(WakeupSource source);
     void            OnUnhandledException()  override;
     bool            initialized() const { return m_initialized; }
     inline bool     is_enable_multi_machine() { return this->app_config&& this->app_config->get("enable_multi_machine") == "true"; }
@@ -383,7 +403,7 @@ private:
     //explicit GUI_App(EAppMode mode = EAppMode::Editor);
     ~GUI_App() override;
 
-    void show_message_box(std::string msg) { wxMessageBox(msg); }
+    void show_message_box(std::string msg) { show_dialog_message(msg); }
     // Warn before a mesh-rebuilding operation transfers painted surface data
     // approximately. Returns true only when the user chooses to continue.
     bool confirm_mesh_paint_warning();
@@ -395,6 +415,7 @@ private:
     bool is_editor() const { return m_app_mode == EAppMode::Editor; }
     bool is_gcode_viewer() const { return m_app_mode == EAppMode::GCodeViewer; }
     bool is_recreating_gui() const { return m_is_recreating_gui; }
+    bool can_recreate_gui() const;
     SatisfactionSurveyManager* satisfaction_survey_manager() const { return m_satisfaction_survey_manager.get(); }
     bool can_show_satisfaction_survey() const;
     std::string logo_name() const { return is_editor() ? "CrealityPrint" : "CrealityPrint-gcodeviewer"; }
@@ -435,6 +456,7 @@ private:
     bool            init_opengl();
 
     void            init_download_path();
+    std::string     resolve_download_path() const;
     void            post_openlink_cmd(std::string link);  //CP
     void            post_login_status_cmd(bool isSuccess, UserInfo user); // cp login status
     void            swith_community_sub_page(const std::string& pageName);
@@ -524,13 +546,14 @@ private:
     void            ShowUserLogin(bool show = true,const wxString& loginUrl ="");
     void            ShowOnlyFilament();
     //BBS
-    void            request_login(bool show_user_info = false);
+    void            request_login(bool show_user_info = false, std::function<void()> on_success = {});
     bool            check_login();
     void            get_login_info();
     bool            is_user_login();
     
     //CX
     bool            is_login();
+    bool            login_session_expired() const { return m_login_session_expired; }
     const UserInfo& get_user();
 
     void            request_user_login(int online_login = 0);
@@ -841,6 +864,8 @@ private:
     json& get_privacy_data() { return privacyData;}
     bool  get_send_crash_report() { return m_send_crash_report;}
 
+    // Temporarily disable the preparation-page tour; keep initial printer setup.
+    static constexpr bool kEnableUserGuideTour = false;
     void startTour(int startIndex = 0);
     void startTour_Apple();
     void startTour_Simple();
@@ -854,7 +879,6 @@ private:
 private:
     UITour* m_UITour = nullptr;
     bool install_preset_packages(const nlohmann::json &request, const std::string &prepared_directory = {}, bool notify = false);
-    int             updating_bambu_networking();
     bool            on_init_inner(bool isdump_launcher = false);
     void            parse_args();
 #if AUTO_CONVERT_3MF
@@ -865,6 +889,7 @@ private:
     bool            on_init_network(bool try_backup = false);
     void            init_networking_callbacks();
     void            init_app_config();
+    void            restart_after_preferences(std::map<std::string, std::string> changes);
     void            remove_old_networking_plugins();
     void            init_http_extra_header();
     void            update_http_extra_header();

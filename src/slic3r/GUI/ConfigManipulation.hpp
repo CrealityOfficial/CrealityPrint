@@ -359,17 +359,11 @@ public:
     void    check_nozzle_temperature_initial_layer_range(DynamicPrintConfig* config, int index = 0);
     void    check_filament_max_volumetric_speed(DynamicPrintConfig *config);
     void    check_chamber_temperature(DynamicPrintConfig* config);
+    void    check_color_penetration_layers(DynamicPrintConfig* config, const std::string& edited_key);
     void    set_is_BBL_Printer(bool is_bbl_printer) { is_BBL_Printer = is_bbl_printer; };
     void    set_is_CX_Printer(bool is_cx_printer) { is_CX_Printer = is_cx_printer; };
 
-    // Show a warning dialog when enabling variable layer height together with
-    // mixed color sublayer. Used at three trigger points (toolbar button to
-    // toggle variable layer editing, object list to add a layer range, and the
-    // print config validator that runs after the user flips the sublayer
-    // checkbox on). Coalesces repeated warnings within one session via static
-    // state; honours the per-user "Don't show again" opt-out persisted under
-    // app_config key "no_warn_mixed_sublayer_variable_layer". Mirrors the
-    // behaviour of BambuStudio's three call sites.
+    // Shared by the variable layer height toolbar action and the object list's layer range editor.
     static void warn_mixed_sublayer_variable_layer(wxWindow* parent);
     // SLA print
     void    update_print_sla_config(DynamicPrintConfig* config, const bool is_global_config = false);

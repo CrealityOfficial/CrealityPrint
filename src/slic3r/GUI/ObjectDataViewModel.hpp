@@ -94,7 +94,6 @@ class ObjectDataViewModelNode
     wxBitmap                        m_color_icon;
     wxBitmap                        m_sinking_icon;
     PrintIndicator                  m_printable {piUndef};
-    wxBitmap                        m_printable_icon;
     std::string                     m_warning_icon_name{ "" };
     bool                            m_has_lock{false};  // for cut object icon
 
@@ -302,7 +301,6 @@ public:
     int         volume_type() const { return int(m_volume_type); }
     bool        is_text_volume() const { return m_is_text_volume; }
     bool        is_svg_volume() const { return m_is_svg_volume; }
-    void        sys_color_changed();
     void        msw_rescale();
 
 #ifndef NDEBUG

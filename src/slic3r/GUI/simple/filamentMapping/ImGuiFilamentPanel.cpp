@@ -38,6 +38,7 @@
 #include "../../GLCanvas3D.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Preset.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 #include "../../Tab.hpp"
 #include "../../print_manage/data/DataCenter.hpp"
 #include "../../PartPlate.hpp"
@@ -45,6 +46,8 @@
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "slic3r/Utils/ColorSpaceConvert.hpp"
 #include "imgui/imgui_internal.h"
+#include "slic3r/GUI/I18N.hpp"
+#include "slic3r/GUI/Widgets/ImGuiDialogStyle.hpp"
 
 #include <wx/colordlg.h>
 
@@ -523,7 +526,17 @@ bool ImGuiFilamentPanel::is_dark_text_on(const ImVec4 &bg)
 
 bool ImGuiFilamentPanel::can_add_scene_color() const
 {
-    return m_items.size() < 64;
+    const PresetBundle* bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr || bundle->texture_mapping.read_only_protected())
+        return false;
+
+    const size_t num_physical = bundle->filament_presets.size();
+    if (num_physical >= kMaxPhysicalFilaments)
+        return false;
+
+    return checked_texture_mapping_layout(
+        texture_mapping_id_context(num_physical + 1, bundle->mixed_filaments),
+        bundle->texture_mapping.zone_count()).executable();
 }
 
 void ImGuiFilamentPanel::draw_capsule(const ImVec2& pos, const ImVec2& size, const ImVec4& bg, const char* text, float rounding)
@@ -659,16 +672,18 @@ void ImGuiFilamentPanel::refresh_items_from_config()
 
     DynamicPrintConfig *cfg = &bundle->project_config;
     auto *colors_opt = static_cast<ConfigOptionStrings*>(cfg->option("filament_colour"));
-    if (!colors_opt) return;
 
-    size_t count = colors_opt->values.size();
+    const size_t count = bundle->filament_presets.size();
     if (m_items.size() != count) 
         m_items.assign(count, {});
 
     for (size_t i = 0; i < count; ++i) {
         auto &it = m_items[i];
         it.index = static_cast<int>(i);
-        it.color = hex_to_imvec4(colors_opt->values[i]);
+        const std::string color =
+            colors_opt != nullptr && i < colors_opt->values.size() ?
+                colors_opt->values[i] : "#26A69A";
+        it.color = hex_to_imvec4(color);
 
         // Best-effort to fetch a readable preset label for this extruder slot.
         std::string display;
@@ -706,9 +721,15 @@ void ImGuiFilamentPanel::commit_color_change(int idx, const ImVec4 &c)
     auto *bundle = GUI::wxGetApp().preset_bundle;
     if (!bundle) return;
     DynamicPrintConfig *cfg = &bundle->project_config;
-    auto  colors = static_cast<ConfigOptionStrings*>(cfg->option("filament_colour")->clone());
-    if (!colors) return;
-    if (idx < 0 || idx >= (int)colors->values.size()) return;
+    const size_t num_physical = bundle->filament_presets.size();
+    if (idx < 0 || size_t(idx) >= num_physical)
+        return;
+    std::vector<std::string> color_values;
+    if (const auto *source =
+            cfg->option<ConfigOptionStrings>("filament_colour"))
+        color_values = source->values;
+    color_values.resize(num_physical, "#26A69A");
+    auto *colors = new ConfigOptionStrings(std::move(color_values));
 
     colors->values[idx] = imvec4_to_hex(c);
     DynamicPrintConfig cfg_new = *cfg;
@@ -1390,25 +1411,22 @@ void ImGuiFilamentPanel::Render()
     ImGui::PopStyleColor(2);
     ImGui::PopStyleVar(3);
 
+    const std::string popup_title = _u8L("Delete") + "###resident_delete_confirm";
     if (ui_state.open_delete_confirm_requested) {
-        ImGui::OpenPopup("resident_delete_confirm");
+        ImGui::OpenPopup(popup_title.c_str());
         ui_state.open_delete_confirm_requested = false;
     }
 
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(360.f * scale, 0.f), ImGuiCond_Appearing);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.f * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.f * scale, 16.f * scale));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.10f, 0.12f, 0.15f, 0.98f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.f, 1.f, 1.f, 0.10f));
-    if (ImGui::BeginPopupModal("resident_delete_confirm", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (const ImGuiDialogStyle style{scale, popup_title.c_str()};
+        style.Begin(ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
         ImGui::TextUnformatted(u8"\u5220\u9664\u8be5\u989c\u8272\uff1f");
         ImGui::Dummy(ImVec2(0.f, 8.f * scale));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.88f, 0.92f, 1.f));
         ImGui::TextWrapped("%s", u8"\u5220\u9664\u540e\uff0c\u8fd9\u4e2a\u573a\u666f\u989c\u8272\u5c06\u4ece\u5f53\u524d\u6253\u5370\u4efb\u52a1\u4e2d\u79fb\u9664\uff0c\u6620\u5c04\u5173\u7cfb\u548c\u9884\u89c8\u4f1a\u540c\u6b65\u66f4\u65b0\u3002");
         ImGui::Dummy(ImVec2(0.f, 6.f * scale));
         ImGui::TextWrapped("%s", u8"\u6b64\u64cd\u4f5c\u4e0d\u4f1a\u5220\u9664\u8bbe\u5907\u4e2d\u7684\u8017\u6750\uff0c\u53ea\u4f1a\u5220\u9664\u5f53\u524d\u573a\u666f\u989c\u8272\u3002");
-        ImGui::PopStyleColor();
         ImGui::Dummy(ImVec2(0.f, 14.f * scale));
 
         const float button_w = 112.f * scale;
@@ -1417,20 +1435,22 @@ void ImGuiFilamentPanel::Render()
         const float total_w = button_w * 2.f + gap;
         const float start_x = ImGui::GetCursorPosX() + std::max(0.f, (ImGui::GetContentRegionAvail().x - total_w) * 0.5f);
         ImGui::SetCursorPosX(start_x);
-        if (ImGui::Button(u8"\u53d6\u6d88", ImVec2(button_w, button_h))) {
+        if (ImGui::Button(_u8L("Cancel").c_str(), ImVec2(button_w, button_h))) {
             ui_state.pending_delete_row_index = -1;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SetItemDefaultFocus();
         ImGui::SameLine(0.f, gap);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 1.f, 1.f, 1.f));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.52f, 0.18f, 0.18f, 0.96f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66f, 0.22f, 0.22f, 0.98f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.44f, 0.14f, 0.14f, 1.f));
-        if (ImGui::Button(u8"\u5220\u9664", ImVec2(button_w, button_h))) {
+        if (ImGui::Button(_u8L("Delete").c_str(), ImVec2(button_w, button_h))) {
             delete_scene_color_at(*this, ui_state.pending_delete_row_index);
             ui_state.pending_delete_row_index = -1;
+            ImGui::CloseCurrentPopup();
         }
-        ImGui::PopStyleColor(3);
+        ImGui::PopStyleColor(4);
 
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             ui_state.pending_delete_row_index = -1;
@@ -1439,8 +1459,7 @@ void ImGuiFilamentPanel::Render()
 
         ImGui::EndPopup();
     }
-    ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar();
 }
 
 void ImGuiFilamentPanel::render_thumbnail_preview(float preview_w, float child_h, float scale)
@@ -1588,13 +1607,19 @@ void ImGuiFilamentPanel::render_add_button_and_palette()
 
 void ImGuiFilamentPanel::on_pick_and_add_filament_colour(const std::string& filament_colour)
 {
-    int         filament_count = m_items.size() + 1;
+    auto *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr || bundle->texture_mapping.read_only_protected())
+        return;
+
+    int         filament_count = int(bundle->filament_presets.size() + 1);
     //wxColour    new_col        = Plater::get_next_color_for_filament();
     //std::string new_color      = new_col.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
-    wxGetApp().preset_bundle->set_num_filaments(filament_count);
+    if (!bundle->set_num_filaments(filament_count) ||
+        bundle->filament_presets.size() != size_t(filament_count))
+        return;
     wxGetApp().plater()->on_filaments_change(filament_count);
     wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
-    wxGetApp().preset_bundle->export_selections(*wxGetApp().app_config);
+    bundle->export_selections(*wxGetApp().app_config);
     GUI::wxGetApp().plater()->sidebar().auto_calc_flushing_volumes(filament_count - 1);
 
     m_items.emplace_back();
@@ -1770,14 +1795,18 @@ void ImGuiFilamentPanel::on_auto_mapping_filament(const DM::Device& deviceData)
     const size_t filament_count = validMaterials.size();
     const bool need_more = (bundle->filament_presets.size() < filament_count);
     if (bundle->filament_presets.size() != filament_count) {
+        bool resized = false;
         if (need_more) {
             wxColour    new_col   = Slic3r::GUI::Plater::get_next_color_for_filament();
             std::string new_color = new_col.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
-            bundle->set_num_filaments(filament_count, new_color);
+            resized = bundle->set_num_filaments(filament_count, new_color);
         } else {
-            bundle->set_num_filaments(filament_count);
+            resized = bundle->set_num_filaments(filament_count);
         }
-        
+        if (!resized ||
+            bundle->filament_presets.size() != static_cast<size_t>(filament_count))
+            return;
+
         wxGetApp().plater()->sidebar().clear_all_filament();
         wxGetApp().plater()->on_filaments_change(filament_count);
         GUI::wxGetApp().get_tab(Slic3r::Preset::TYPE_PRINT)->update();
@@ -2177,12 +2206,17 @@ bool ImGuiFilamentPanel::apply_mapping_colors_to_scene()
         return false;
 
     DynamicPrintConfig* cfg = &bundle->project_config;
-    auto* colors = static_cast<ConfigOptionStrings*>(cfg->option("filament_colour")->clone());
-    if (!colors)
-        return false;
+    const size_t num_physical = bundle->filament_presets.size();
+    std::vector<std::string> color_values;
+    if (const auto *source =
+            cfg->option<ConfigOptionStrings>("filament_colour"))
+        color_values = source->values;
+    const bool shape_changed = color_values.size() != num_physical;
+    color_values.resize(num_physical, "#26A69A");
+    auto* colors = new ConfigOptionStrings(std::move(color_values));
 
     const DM::Device& current_device = DM::DataCenter::Ins().get_current_device_data();
-    bool changed = false;
+    bool changed = shape_changed;
     for (const auto& item : m_items) {
         if (item.index < 0 || item.index >= static_cast<int>(colors->values.size()))
             continue;
@@ -2199,6 +2233,7 @@ bool ImGuiFilamentPanel::apply_mapping_colors_to_scene()
     }
 
     if (!changed) {
+        delete colors;
         refresh_items_from_config();
         m_thumb_recolor_dirty = true;
         return true;
@@ -2305,19 +2340,21 @@ nlohmann::json ImGuiFilamentPanel::export_color_match_info() const
 
 void ImGuiFilamentPanel::remove_last_filament()
 {
-    if (m_items.empty())
-        return;
-
     auto *bundle = GUI::wxGetApp().preset_bundle;
-    if (!bundle)
+    if (bundle == nullptr || bundle->texture_mapping.read_only_protected())
         return;
 
-    const int remove_idx = static_cast<int>(m_items.size()) - 1;
-    const int filament_count = static_cast<int>(m_items.size()) - 1;
-    if (filament_count < 0)
+    const size_t current_count = bundle->filament_presets.size();
+    if (current_count <= 1 || m_items.size() != current_count) {
+        refresh_items_from_config();
         return;
+    }
+    const int remove_idx = static_cast<int>(current_count - 1);
+    const int filament_count = remove_idx;
 
-    bundle->set_num_filaments(filament_count);
+    if (!bundle->set_num_filaments(filament_count) ||
+        bundle->filament_presets.size() != size_t(filament_count))
+        return;
     GUI::wxGetApp().plater()->on_filaments_change(filament_count);
     GUI::wxGetApp().get_tab(Preset::TYPE_PRINT)->update();
     GUI::wxGetApp().preset_bundle->export_selections(*GUI::wxGetApp().app_config);

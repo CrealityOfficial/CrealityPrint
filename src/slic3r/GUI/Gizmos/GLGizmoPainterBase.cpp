@@ -1,5 +1,13 @@
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+#include "tests/gpu_surface_paint/page_hover/Hooks.hpp"
+#endif
+#include "../GLCompatState.hpp"
 #include "GLGizmoPainterBase.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Rendering/SceneOverlayRenderer.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Rendering/PagedStoreResidency.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Integration/QueuedInputPolicy.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Geometry/BrushVisibility.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmosCommon.hpp"
 #include "slic3r/GUI/Gizmos/GLGizmoSeam.hpp"
 #include "slic3r/GUI/AnalyticsDataUploadManager.hpp"
@@ -7,8 +15,13 @@
 #include <glad/gl.h>
 
 #include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/Utils/TestHelper.hpp"
+#include "slic3r/GUI/NotificationManager.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Integration/EntryPreparationPolicy.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Policy/MemoryBudget.hpp"
 #include "slic3r/GUI/OpenGLManager.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 #include "libslic3r/Model.hpp"
@@ -16,10 +29,17 @@
 #include "libslic3r/ModelObject.hpp"
 #include "libslic3r/ModelInstance.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/PaintProfiling.hpp"
+#include "libslic3r/SurfacePaint/SurfacePaintAuthorityObligationRegistry.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/TriangleMeshSlicer.hpp"
 
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <memory>
+#include <new>
+#include <limits>
 #include <optional>
 #include <imgui/imgui_internal.h>
 
@@ -27,35 +47,344 @@ namespace Slic3r::GUI {
 
 std::shared_ptr<GLModel> GLGizmoPainterBase::s_sphere = nullptr;
 
+std::vector<ColorRGBA> TriangleSelectorGUI::gpu_paint_palette() const
+{
+    return { GLVolume::NEUTRAL_COLOR };
+}
+
 GLGizmoPainterBase::GLGizmoPainterBase(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
     : GLGizmoBase(parent, icon_filename, sprite_id)
 {
+    m_height_range_input_all_size.setZero();
     m_vertical_only = false;
     m_horizontal_only = false;
+    m_gpu_paint_config.gpu_first_enabled = true;
+    m_gpu_paint_stroke_config.gpu_stroke_enabled = true;
+    // P4-W4 samples the strict process-level rollout stage once per gizmo
+    // lifetime. The resolved path is still copied at LeftDown, so neither an
+    // environment change nor later UI mutation can switch a live stroke.
 }
 
 GLGizmoPainterBase::~GLGizmoPainterBase()
 {
+    // Follow the canvas's existing GL teardown contract for selector/program/
+    // GLModel owners. An uninitialized canvas can have no context or GL names.
+    m_parent.make_current_for_postinit();
+    if (m_gpu_page_gap_session) m_gpu_page_gap_session->release();
+    if (m_gpu_page_fill_session) m_gpu_page_fill_session->release();
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+    PageHoverTest::release(this);
+#endif
+
+    finish_gpu_paint_conversion();
+    gpu_paint_finish_compact_transfer(m_parent, true);
+    gpu_paint_finish_compact_transfer(m_parent, false);
+    reset_gpu_paint_finalization();
+    m_gpu_paint_finalization_lifetime.reset();
+    cancel_gpu_paint_preview_stroke();
+    release_gpu_paint_stroke_resources();
+    release_gpu_paint_mesh_resources();
+    m_triangle_selectors.clear();
     if (s_sphere != nullptr)
         s_sphere.reset();
 }
 
+Transform3d GLGizmoPainterBase::get_painter_volume_transform(const Selection& selection,
+                                                             const ModelObject& object,
+                                                             const ModelVolume& volume) const
+{
+    const int instance_idx = selection.get_instance_idx();
+    const ModelInstance* instance = object.instances[instance_idx];
+    if (m_parent.get_canvas_type() != GLCanvas3D::CanvasAssembleView)
+        return instance->get_transformation().get_matrix() * volume.get_matrix();
+
+    int volume_idx = -1;
+    for (size_t i = 0; i < object.volumes.size(); ++i) {
+        if (object.volumes[i] == &volume) {
+            volume_idx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    const int object_idx = selection.get_object_idx();
+    if (object_idx >= 0 && volume_idx >= 0) {
+        if (const GLVolume* gl_volume = selection.get_volume(
+                static_cast<unsigned int>(object_idx), static_cast<unsigned int>(volume_idx),
+                static_cast<unsigned int>(instance_idx)); gl_volume != nullptr)
+            return gl_volume->world_matrix();
+    }
+
+    Transform3d transform = instance->get_assemble_transformation().get_matrix() *
+                            volume.get_assemble_transformation().get_matrix();
+    transform.translate(volume.get_assemble_transformation().get_offset() * (GLVolume::explosion_ratio - 1.0) +
+                        instance->get_offset_to_assembly() * (GLVolume::explosion_ratio - 1.0));
+    return transform;
+}
+
+Transform3d GLGizmoPainterBase::get_painter_volume_transform_no_offset(const Selection& selection,
+                                                                       const ModelObject& object,
+                                                                       const ModelVolume& volume) const
+{
+    const int instance_idx = selection.get_instance_idx();
+    const ModelInstance* instance = object.instances[instance_idx];
+    if (m_parent.get_canvas_type() != GLCanvas3D::CanvasAssembleView)
+        return instance->get_transformation().get_matrix_no_offset() * volume.get_matrix_no_offset();
+
+    int volume_idx = -1;
+    for (size_t i = 0; i < object.volumes.size(); ++i) {
+        if (object.volumes[i] == &volume) {
+            volume_idx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    const int object_idx = selection.get_object_idx();
+    if (object_idx >= 0 && volume_idx >= 0) {
+        if (const GLVolume* gl_volume = selection.get_volume(
+                static_cast<unsigned int>(object_idx), static_cast<unsigned int>(volume_idx),
+                static_cast<unsigned int>(instance_idx)); gl_volume != nullptr)
+            return gl_volume->get_instance_transformation().get_matrix_no_offset() *
+                   gl_volume->get_volume_transformation().get_matrix_no_offset();
+    }
+
+    return instance->get_assemble_transformation().get_matrix_no_offset() *
+           volume.get_assemble_transformation().get_matrix_no_offset();
+}
+
 void GLGizmoPainterBase::data_changed(bool is_serializing)
 {
+    invalidate_raycast_cache();
     if (m_state != On)
         return;
 
     const ModelObject* mo = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
     const Selection &  selection = m_parent.get_selection();
+    if (m_gpu_paint_visibility_notice && (!mo || mo->id() != m_old_mo_id || is_serializing ||
+        !selection.is_from_single_instance() || selection.get_instance_idx() != m_gpu_paint_visibility_instance))
+        dismiss_gpu_paint_visibility_issue();
     if (mo && selection.is_from_single_instance()
      && (m_schedule_update || mo->id() != m_old_mo_id || mo->volumes.size() != m_old_volumes_size))
     {
+        // Model reload can destroy selectors with retained fill SSBOs. Keep
+        // Undo/Redo's serialization intent until this owner can run with GL.
+        const bool pending_serialization =
+            is_serializing || m_gpu_paint_context_retry_serializing;
+        if (!m_parent.make_current_for_postinit()) {
+            m_gpu_paint_context_retry_serializing = pending_serialization;
+            m_schedule_update = true;
+            m_parent.set_as_dirty();
+            m_parent.request_extra_frame();
+            return;
+        }
+        is_serializing = pending_serialization;
+        m_gpu_paint_context_retry_serializing = false;
+        const bool history_retry_was_pending =
+            m_gpu_paint_history_reconcile_retry_pending;
+        bool new_history_navigation = is_serializing;
+        if (is_serializing) {
+            const size_t serialization_snapshot_time =
+                wxGetApp().plater()->get_active_snapshot_time();
+            const int8_t serialization_direction =
+                m_gpu_paint_history_snapshot_time_valid &&
+                        serialization_snapshot_time <
+                            m_gpu_paint_history_snapshot_time ? -1 :
+                m_gpu_paint_history_snapshot_time_valid &&
+                        serialization_snapshot_time >
+                            m_gpu_paint_history_snapshot_time ? 1 : 0;
+            const Model* history_model = mo->get_model();
+            const bool duplicate_history_transition =
+                history_retry_was_pending &&
+                m_gpu_paint_history_reconcile_progress.transition_valid &&
+                m_gpu_paint_history_reconcile_progress.source_snapshot_time ==
+                    m_gpu_paint_history_snapshot_time &&
+                m_gpu_paint_history_reconcile_progress
+                        .observed_snapshot_time ==
+                    serialization_snapshot_time &&
+                m_gpu_paint_history_reconcile_progress.direction ==
+                    serialization_direction &&
+                history_model != nullptr &&
+                m_gpu_paint_history_reconcile_progress.project_identity ==
+                    history_model->id().id &&
+                m_gpu_paint_history_reconcile_progress.object_id ==
+                    mo->id().id;
+            new_history_navigation = !duplicate_history_transition;
+            // Undo/Redo has already installed a different Model snapshot.
+            // Never let a candidate prepared for the superseded Store publish
+            // through update_from_model_object() before history reconciliation
+            // observes that snapshot. Running workers are only asked to
+            // cancel; their State remains pollable until the keyed lane is
+            // actually released.
+            for (GpuPaintStrokeMeshResources& stroke :
+                 m_gpu_paint_stroke_resources) {
+                stroke.hierarchy_compatibility_pending.reset();
+                stroke.hierarchy_compatibility_auto_publish_suppressed = false;
+                if (stroke.hierarchy_compatibility_history_materialization
+                        .valid()) {
+                    GpuPaintHierarchyCompatibilityMaterializationSnapshot
+                        history_observation;
+                    const GpuPaintHierarchyCompatibilityPrewarmStatus
+                        history_status =
+                            gpu_paint_poll_hierarchy_compatibility_materialization(
+                                stroke
+                                    .hierarchy_compatibility_history_materialization,
+                                history_observation);
+                    if (duplicate_history_transition) {
+                        // This callback names the exact request already owned
+                        // by the detached history worker. Preserve all request
+                        // metadata (including the one-shot learned-budget bit)
+                        // so reconcile can poll or consume this generation.
+                        if (history_status ==
+                            GpuPaintHierarchyCompatibilityPrewarmStatus::Running)
+                            m_gpu_paint_history_reconcile_retry_pending = true;
+                    } else if (history_status ==
+                        GpuPaintHierarchyCompatibilityPrewarmStatus::Running) {
+                        stroke.hierarchy_compatibility_history_materialization
+                            .request_cancel();
+                        m_gpu_paint_history_reconcile_retry_pending = true;
+                    } else {
+                        stroke.hierarchy_compatibility_history_materialization
+                            .reset();
+                    }
+                    if (!duplicate_history_transition) {
+                        if (history_status !=
+                            GpuPaintHierarchyCompatibilityPrewarmStatus::Running)
+                            stroke.hierarchy_compatibility_history_store.reset();
+                        stroke.hierarchy_compatibility_history_annotation_timestamp = 0u;
+                        stroke.hierarchy_compatibility_history_annotation_token = 0u;
+                        stroke.hierarchy_compatibility_history_next_position = 0u;
+                        stroke.hierarchy_compatibility_history_inflight_position =
+                            std::numeric_limits<uint8_t>::max();
+                        stroke.hierarchy_compatibility_history_budget_retry_used =
+                            false;
+                    }
+                }
+                if (!stroke.hierarchy_compatibility_materialization.valid())
+                    continue;
+                GpuPaintHierarchyCompatibilityMaterializationSnapshot
+                    observation;
+                const GpuPaintHierarchyCompatibilityPrewarmStatus status =
+                    gpu_paint_poll_hierarchy_compatibility_materialization(
+                        stroke.hierarchy_compatibility_materialization,
+                        observation);
+                if (status ==
+                    GpuPaintHierarchyCompatibilityPrewarmStatus::Running) {
+                    stroke.hierarchy_compatibility_materialization
+                        .request_cancel();
+                    m_gpu_paint_history_reconcile_retry_pending = true;
+                } else {
+                    stroke.hierarchy_compatibility_materialization.reset();
+                }
+            }
+        }
+        // Page-native history consumes the application cursor
+        // before update_from_model_object() rebuilds every TriangleSelector.
+        // A pending renderer residency is handled by the scheduled heartbeat.
+        const bool page_history_navigation_handled =
+            (is_serializing || history_retry_was_pending ||
+             m_gpu_paint_history_reconcile_progress.terminal_proof_rejected) &&
+            try_reconcile_gpu_paint_page_history_navigation();
         //BBS: add logic to distinguish the first_time_update and later_update
-        update_from_model_object(!m_schedule_update);
+        // Each new Undo/Redo notification must deserialize the latest Model
+        // snapshot even if an older retry is still waiting for cancellation.
+        // Owner-thread retry callbacks use is_serializing=false and therefore
+        // continue to skip this expensive work after the newest snapshot has
+        // already been loaded once.
+        if (!page_history_navigation_handled &&
+            (is_serializing || !history_retry_was_pending)) {
+            m_gpu_paint_entry_max_states.clear();
+            m_seed_fill_last_mesh_id = -1;
+            m_cpu_paint_stream_parts = 0;
+            if (!gpu_paint_acceleration_enabled() && !cpu_paint_entry_admitted(*mo, false, &m_cpu_paint_stream_parts)) {
+                abort_gpu_paint_entry(true);
+                return;
+            }
+            try {
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+                if (PageHoverTest::fail_cpu_selector_allocation)
+                    throw std::bad_alloc();
+#endif
+                update_from_model_object(!m_schedule_update);
+            } catch (const std::bad_alloc&) {
+                // Never expose a partially constructed selector to the editor.
+                abort_gpu_paint_entry(true);
+                return;
+            }
+            // Preserve the rejection callback generation; resource rebuild
+            // would retire it and clear the entry-abort flag.
+            if (m_gpu_paint_entry_abort_pending) return;
+            if (m_cpu_paint_stream_parts && m_triangle_selectors.size() != m_cpu_paint_stream_parts) {
+                abort_gpu_paint_entry(true);
+                return;
+            }
+            if (m_gpu_paint_entry_transaction && !m_gpu_paint_entry_conversion_active)
+                finish_gpu_paint_entry_transaction(true);
+        }
+        // Page navigation retains exact immutable history. Other Model
+        // changes rebuild painting resources from the restored annotation
+        // and invalidate any private work from the preceding geometry.
+        const bool history_reconciled =
+            page_history_navigation_handled ||
+            reconcile_gpu_paint_history_after_model_reload(
+                new_history_navigation);
+        if (!history_reconciled) {
+            update_gpu_paint_conversion(1u, 4u, _L("Preparing painting geometry..."));
+            rebuild_paint_bvh();
+            update_gpu_paint_conversion(2u, 4u, _L("Preparing GPU painting data..."));
+            rebuild_gpu_paint_mesh_resources();
+            // A history snapshot already carries the exact legacy paint.
+            // Leave it sliceable until another edit needs GPU authority.
+            rebuild_gpu_paint_stroke_resources(is_serializing);
+            // The retained cursor belonged to the discarded Store history.
+            // Rebase it to the Model snapshot from which the new resources
+            // were just built, so a later Undo/Redo cannot inherit direction.
+            m_gpu_paint_history_paint_snapshot_volumes.clear();
+            m_gpu_paint_history_reconcile_progress = {};
+            m_gpu_paint_history_snapshot_time =
+                wxGetApp().plater()->get_active_snapshot_time();
+            m_gpu_paint_history_snapshot_time_valid = true;
+            restore_gpu_paint_legacy_conversion_history_directions();
+        }
+
+        size_t total_source_facets = 0;
+        size_t total_chunks = 0;
+        for (const ModelVolume* mv : mo->volumes) {
+            if (! mv->is_model_part())
+                continue;
+
+            total_source_facets += mv->mesh().facets_count();
+        }
+
+        if (m_paint_bvh != nullptr) {
+            for (const MeshChunkTree& tree : m_paint_bvh->trees())
+                total_chunks += tree.chunks().size();
+        }
+
+        if (m_gpu_paint_config.gpu_first_enabled && total_source_facets <= 2000000 && total_chunks <= 8192) {
+            for (auto& selector : m_triangle_selectors) {
+                if (selector == nullptr || selector->has_deferred_state() || selector->source_geometry_deferred())
+                    continue;
+
+                selector->request_update_render_data(true);
+                selector->ensure_render_data_ready_for_cpu_fallback();
+            }
+        }
 
         m_old_mo_id = mo->id();
         m_old_volumes_size = mo->volumes.size();
-        m_schedule_update = false;
+        // A cancelled detached producer releases its lane asynchronously.
+        // Keep the normal update_data/render heartbeat alive until History
+        // clears this flag after a successful owner-thread retry.
+        m_schedule_update =
+            m_gpu_paint_history_reconcile_retry_pending;
+        if (m_schedule_update) {
+            m_parent.set_as_dirty();
+            m_parent.request_extra_frame();
+        }
+        m_gpu_paint_resources_dirty = false;
+        if (m_gpu_paint_entry_conversion_active)
+            // The normal conversion wakeup starts any deferred native import
+            // after this serialization callback has returned.
+            advance_gpu_paint_conversion(!is_serializing);
     }
 }
 
@@ -94,28 +423,14 @@ void GLGizmoPainterBase::render_triangles(const Selection& selection) const
     const ModelObject *mo      = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
     if (mo == nullptr)
         return;
-
     int                mesh_id = -1;
     for (const ModelVolume* mv : mo->volumes) {
         if (! mv->is_model_part())
             continue;
 
         ++mesh_id;
-
-        // Safety check: m_triangle_selectors may be empty if gizmo state changed
-        // during render (e.g. macOS Cocoa re-entrant event dispatch or wxBusyCursor
-        // pumping events before selectors are initialized).
-        if (mesh_id >= (int)m_triangle_selectors.size())
-            break;
         
-        Transform3d trafo_matrix;
-        if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
-            trafo_matrix = mo->instances[selection.get_instance_idx()]->get_assemble_transformation().get_matrix() * mv->get_matrix();
-            trafo_matrix.translate(mv->get_transformation().get_offset() * (GLVolume::explosion_ratio - 1.0) + mo->instances[selection.get_instance_idx()]->get_offset_to_assembly() * (GLVolume::explosion_ratio - 1.0));
-        }
-        else {
-            trafo_matrix = mo->instances[selection.get_instance_idx()]->get_transformation().get_matrix()* mv->get_matrix();
-        }
+        const Transform3d trafo_matrix = get_painter_volume_transform(selection, *mo, *mv);
 
         bool is_left_handed = trafo_matrix.matrix().determinant() < 0.;
         if (is_left_handed)
@@ -134,7 +449,7 @@ void GLGizmoPainterBase::render_triangles(const Selection& selection) const
         // wrong transformation matrix is used for "Clipping of view".
         shader->set_uniform("volume_world_matrix", trafo_matrix);
 
-        m_triangle_selectors[mesh_id]->render(m_imgui, trafo_matrix);
+        render_selector_mesh(mesh_id, trafo_matrix);
         if (is_left_handed)
             glsafe(::glFrontFace(GL_CCW));
     }
@@ -142,8 +457,9 @@ void GLGizmoPainterBase::render_triangles(const Selection& selection) const
 
 void GLGizmoPainterBase::render_cursor()
 {
+    render_gpu_paint_visibility_marker();
     // First check that the mouse pointer is on an object.
-    const ModelObject* mo = m_c->selection_info()->model_object();
+    const ModelObject* mo = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
 
 	if (mo == nullptr)
 	{
@@ -151,7 +467,6 @@ void GLGizmoPainterBase::render_cursor()
 	}
 
     const Selection& selection = m_parent.get_selection();
-    const ModelInstance* mi = mo->instances[selection.get_instance_idx()];
     const Camera& camera = wxGetApp().plater()->get_camera();
 
     // Precalculate transformations of individual meshes.
@@ -159,28 +474,36 @@ void GLGizmoPainterBase::render_cursor()
     for (const ModelVolume* mv : mo->volumes) {
         if (mv->is_model_part())
         {
-            if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
-                Transform3d temp = mi->get_assemble_transformation().get_matrix() * mv->get_matrix();
-                temp.translate(mv->get_transformation().get_offset() * (GLVolume::explosion_ratio - 1.0) + mi->get_offset_to_assembly() * (GLVolume::explosion_ratio - 1.0));
-                trafo_matrices.emplace_back(temp);
-            }
-            else {
-                trafo_matrices.emplace_back(mi->get_transformation().get_matrix() * mv->get_matrix());
-            }
+            trafo_matrices.emplace_back(get_painter_volume_transform(selection, *mo, *mv));
         }
     }
     
-    if (m_is_cursor_in_imgui == false) {
-        // Raycast and return if there's no hit.
-        update_raycast_cache(m_parent.get_local_mouse_position(), camera, trafo_matrices);
-    } else {
-        m_rr.mouse_position = m_parent.get_local_mouse_position();
+    const Vec2d mouse = m_parent.get_local_mouse_position();
+    const bool height_range = m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::HEIGHT_RANGE;
+    if (!height_range)
+        m_is_cursor_in_imgui = false;
+    if (height_range && m_show_height_range_by_imgui && m_rr.mesh_id >= 0 && gpu_height_range_available(true)) {
+        // Admit the existing editor rectangle before raycasting off the model.
+        // Otherwise the editor would vanish while the pointer approaches it.
+        if (mouse.x() >= m_height_start_pos[0] && mouse.y() >= m_height_start_pos[1] &&
+            mouse.x() <= m_height_start_pos[0] + m_height_range_input_all_size[0] &&
+            mouse.y() <= m_height_start_pos[1] + m_height_range_input_all_size[1])
+            m_is_cursor_in_imgui = true;
     }
-    if (is_mouse_hit_in_imgui()) {
+    if (is_mouse_hit_in_imgui(mouse)) {
+        invalidate_raycast_cache();
         m_rr.mesh_id = -1;
         return;
     }
-    if (m_rr.mesh_id == -1) {
+    if (!m_is_cursor_in_imgui) {
+        // Match the point used for axis-constrained strokes, keeping UI hit testing at the real pointer.
+        const bool circle = m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::CIRCLE;
+        update_raycast_cache(circle ? m_gpu_paint_brush_input_constraint.project(mouse) : mouse, camera, trafo_matrices);
+    } else {
+        invalidate_raycast_cache();
+        m_rr.mouse_position = mouse;
+    }
+    if (m_rr.mesh_id < 0 || size_t(m_rr.mesh_id) >= trafo_matrices.size()) {
         m_is_cursor_in_imgui = false;
         m_x_for_height_input = -1;
         return;
@@ -189,59 +512,107 @@ void GLGizmoPainterBase::render_cursor()
     if (m_tool_type == ToolType::BRUSH) {
         if (m_cursor_type == TriangleSelector::SPHERE)
             render_cursor_sphere(trafo_matrices[m_rr.mesh_id]);
-        else if (m_cursor_type == TriangleSelector::CIRCLE)
-            render_cursor_circle();
+        else if (m_cursor_type == TriangleSelector::CIRCLE) {
+            const Vec3d world_hit = trafo_matrices[m_rr.mesh_id] * m_rr.hit.cast<double>();
+            render_cursor_circle(world_hit);
+            // Indicate a back-facing seed before the press. Never change the
+            // tool or the selection in response to hover.
+            if (gpu_paint_acceleration_enabled() && !wants_busy_cursor() && ImGui::GetCurrentContext()) {
+                int mesh_idx = 0;
+                for (const auto* volume : mo->volumes) {
+                    if (!volume->is_model_part() || mesh_idx++ != m_rr.mesh_id)
+                        continue;
+                    const auto& its = volume->mesh().its;
+                    if (m_rr.facet >= its.indices.size())
+                        break;
+                    const auto& transform = trafo_matrices[m_rr.mesh_id];
+                    const Vec3f normal = gpu_paint_seed_normal(its_triangle_vertices(its, m_rr.facet), transform.linear(),
+                                                               transform.linear().determinant() < 0.);
+                    Vec3d ray = camera.get_dir_forward();
+                    if (camera.get_type() != Camera::EType::Ortho)
+                        ray = (world_hit - camera.get_position()).normalized();
+                    if (gpu_paint_seed_visibility(normal, ray.cast<float>()) == GpuPaintSeedVisibility::BackOrGrazing) {
+                        const float scale = std::max(1.f, m_parent.get_scale());
+                        const ImVec2 center(float(m_rr.mouse_position.x()), float(m_rr.mouse_position.y()));
+                        const float r = 7.f * scale;
+                        auto* draw = ImGui::GetBackgroundDrawList();
+                        draw->AddCircleFilled(center, r + scale, IM_COL32(25, 25, 25, 215));
+                        draw->AddCircle(center, r, IM_COL32(255, 200, 50, 255), 24, 2.f * scale);
+                        draw->AddLine(ImVec2(center.x - .7f * r, center.y + .7f * r), ImVec2(center.x + .7f * r, center.y - .7f * r),
+                                      IM_COL32(255, 200, 50, 255), 2.f * scale);
+                    }
+                    break;
+                }
+            }
+        }
         else if (m_cursor_type == TriangleSelector::HEIGHT_RANGE)
             render_cursor_height_range(trafo_matrices[m_rr.mesh_id]);
     }
 }
 
-void GLGizmoPainterBase::render_cursor_circle()
+void GLGizmoPainterBase::render_cursor_circle(const Vec3d& world_hit)
 {
-    const Size cnv_size = m_parent.get_canvas_size();
-    const float cnv_width  = float(cnv_size.get_width());
-    const float cnv_height = float(cnv_size.get_height());
-    if (cnv_width == 0.0f || cnv_height == 0.0f)
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    const auto& [viewport_x, viewport_y, viewport_width, viewport_height] = camera.get_viewport();
+    if (viewport_width <= 0 || viewport_height <= 0)
         return;
 
-    const float cnv_inv_width  = 1.0f / cnv_width;
-    const float cnv_inv_height = 1.0f / cnv_height;
+    // The scene viewport extends beneath the right sidebar. Convert from
+    // canvas mouse pixels to clip space using that viewport's full size.
+    const Vec2d& mouse = m_rr.mouse_position;
+    const double mouse_gl_y = m_parent.get_canvas_size().get_height() - mouse.y();
+    // Zoom is calibrated at the camera target. Project the world-space brush
+    // radius at the actual hit depth instead (clip.w is 1 in orthographic view).
+    const auto& projection = camera.get_projection_matrix().matrix();
+    const Vec4d clip = projection * (camera.get_view_matrix() * world_hit).homogeneous();
+    if (!clip.allFinite() || clip.w() <= 0.0)
+        return;
+    const double radius = m_cursor_radius * std::abs(projection(1, 1)) * (0.5 * viewport_height) / clip.w();
+    if (!std::isfinite(radius) || radius <= 0.0)
+        return;
 
-    const Vec2d center = m_parent.get_local_mouse_position();
-    const float radius = m_cursor_radius * float(wxGetApp().plater()->get_camera().get_zoom());
+    Transform3d circle_transform = Transform3d::Identity();
+    circle_transform.translate(Vec3d(2.0 * (mouse.x() - viewport_x) / viewport_width - 1.0,
+                                    2.0 * (mouse_gl_y - viewport_y) / viewport_height - 1.0, 0.0));
+    circle_transform.scale(Vec3d(2.0 * radius / viewport_width, 2.0 * radius / viewport_height, 1.0));
 
     glsafe(::glLineWidth(1.5f));
     glsafe(::glDisable(GL_DEPTH_TEST));
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-    glsafe(::glPushAttrib(GL_ENABLE_BIT));
-    glsafe(::glLineStipple(4, 0xAAAA));
-    glsafe(::glEnable(GL_LINE_STIPPLE));
+    glsafe(gl_compat_push_attrib(GL_ENABLE_BIT));
+    if (!gl_uses_core_profile()) glsafe(::glLineStipple(4, 0xAAAA));
+    if (!gl_uses_core_profile()) glsafe(::glEnable(GL_LINE_STIPPLE));
 #endif // ENABLE_RENDERDOC_CAPTURE
 
-    if (!m_circle.is_initialized() || !m_old_center.isApprox(center) || std::abs(m_old_cursor_radius - radius) > EPSILON) {
-        m_old_cursor_radius = radius;
-        m_old_center = center;
-        m_circle.reset();
-
+    if (!m_circle.is_initialized()) {
         GLModel::Geometry init_data;
+        if (gl_uses_core_profile()) {
+            // Keep cached geometry in unit-circle space, like the compatibility path.
+            static constexpr unsigned int dashes = 32u;
+            init_data.format = {GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P2};
+            init_data.reserve_vertices(dashes * 2u); init_data.reserve_indices(dashes * 2u);
+            for (unsigned int i = 0; i < dashes * 2u; ++i) {
+                const double angle = (double(i / 2u) + (i % 2u ? 0.5 : 0.0)) * 2.0 * PI / dashes;
+                init_data.add_vertex(Vec2f(std::cos(angle), -std::sin(angle)));
+                init_data.add_index(i);
+            }
+        } else {
         static const unsigned int StepsCount = 32;
         static const float StepSize = 2.0f * float(PI) / float(StepsCount);
         init_data.format = { GLModel::Geometry::EPrimitiveType::LineLoop, GLModel::Geometry::EVertexLayout::P2 };
-        //init_data.color  = { 0.0f, 1.0f, 0.3f, 1.0f };
         init_data.reserve_vertices(StepsCount);
         init_data.reserve_indices(StepsCount);
 
-        // vertices + indices
         for (unsigned int i = 0; i < StepsCount; ++i) {
-            const float angle = float(i * StepSize);
-            init_data.add_vertex(Vec2f(2.0f * ((center.x() + ::cos(angle) * radius) * cnv_inv_width - 0.5f),
-                                       -2.0f * ((center.y() + ::sin(angle) * radius) * cnv_inv_height - 0.5f)));
+            const float angle = i * StepSize;
+            init_data.add_vertex(Vec2f(std::cos(angle), -std::sin(angle)));
             init_data.add_index(i);
         }
 
+        }
+
         m_circle.init_from(std::move(init_data));
-        m_circle.set_color({0.0f, 1.0f, 0.3f, 1.0f});
     }
 
     // BBS
@@ -256,7 +627,7 @@ void GLGizmoPainterBase::render_cursor_circle()
     GLShaderProgram* shader = GUI::wxGetApp().get_shader("flat");
     if (shader != nullptr) {
         shader->start_using();
-        shader->set_uniform("view_model_matrix", Transform3d::Identity());
+        shader->set_uniform("view_model_matrix", circle_transform);
         shader->set_uniform("projection_matrix", Transform3d::Identity());
         m_circle.render();
         shader->stop_using();
@@ -264,7 +635,7 @@ void GLGizmoPainterBase::render_cursor_circle()
 
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-    glsafe(::glPopAttrib());
+    glsafe(gl_compat_pop_attrib());
 #endif // ENABLE_RENDERDOC_CAPTURE
 
     glsafe(::glEnable(GL_DEPTH_TEST));
@@ -318,6 +689,45 @@ void GLGizmoPainterBase::render_cursor_sphere(const Transform3d& trafo) const
 // BBS
 void GLGizmoPainterBase::render_cursor_height_range(const Transform3d& trafo) const
 {
+    if (gpu_height_range_available(true)) {
+        const auto box = bounding_box();
+        const Vec3d world = trafo * m_rr.hit.cast<double>();
+        if (!m_is_cursor_in_imgui) {
+            m_cursor_z = std::clamp(float(world.z()), float(box.min.z()), float(box.max.z()));
+            m_height_start_z_in_imgui = m_cursor_z;
+            // Project an anchor instead of finding it by slicing every mesh.
+            const Camera& camera = wxGetApp().plater()->get_camera();
+            // The editor stays at the projected left edge of the height plane,
+            // independent of horizontal pointer motion. Four bbox projections
+            // replace the former contour-vertex scan.
+            m_height_start_pos = _3d_to_mouse(Vec3d(box.min.x(), box.min.y(), m_cursor_z), camera);
+            for (int corner = 1; corner < 4; ++corner) {
+                const Vec2i32 screen = _3d_to_mouse(Vec3d(
+                    (corner & 1) ? box.max.x() : box.min.x(),
+                    (corner & 2) ? box.max.y() : box.min.y(), m_cursor_z), camera);
+                if (screen.x() < m_height_start_pos.x())
+                    m_height_start_pos = screen;
+            }
+            if (m_lock_x_for_height_bottom) {
+                if (m_x_for_height_input == -1)
+                    m_x_for_height_input = m_rr.mouse_position.x();
+                m_height_start_pos[0] = int(m_x_for_height_input);
+                m_height_start_pos[1] = int(m_rr.mouse_position.y());
+            } else {
+                m_height_start_pos[0] -= 10;
+            }
+            m_height_start_pos[1] -= 10;
+            const auto viewport = camera.get_viewport();
+            for (int axis = 0; axis < 2; ++axis)
+                m_height_start_pos[axis] = std::clamp(m_height_start_pos[axis], 0,
+                    std::max(0, int(viewport[axis + 2] - m_height_range_input_all_size[axis])));
+        }
+        m_gpu_height_preview_active = true;
+        if (m_show_height_range_by_imgui)
+            render_height_range_by_imgui(trafo);
+        m_gpu_height_preview_active = m_rr.mesh_id >= 0;
+        return;
+    }
     GLShaderProgram *shader = wxGetApp().get_shader("flat");
     if (shader == nullptr)
         return;
@@ -338,7 +748,6 @@ void GLGizmoPainterBase::render_cursor_height_range(const Transform3d& trafo) co
 
     const Selection& selection = m_parent.get_selection();
     const ModelObject* model_object = wxGetApp().model().objects[selection.get_object_idx()];
-    const ModelInstance* mi = model_object->instances[selection.get_instance_idx()];
 
     int volumes_count = model_object->volumes.size();
     if (m_cut_contours.size() != volumes_count * 2) {
@@ -349,14 +758,7 @@ void GLGizmoPainterBase::render_cursor_height_range(const Transform3d& trafo) co
         if (mv->type() != ModelVolumeType::MODEL_PART)
             continue;
         TriangleMesh vol_mesh = mv->mesh();
-        if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
-            Transform3d temp = mi->get_assemble_transformation().get_matrix() * mv->get_matrix();
-            temp.translate(mv->get_transformation().get_offset() * (GLVolume::explosion_ratio - 1.0) + mi->get_offset_to_assembly() * (GLVolume::explosion_ratio - 1.0));
-            vol_mesh.transform(temp);
-        }
-        else {
-            vol_mesh.transform(mi->get_transformation().get_matrix() * mv->get_matrix());
-        }
+        vol_mesh.transform(get_painter_volume_transform(selection, *model_object, *mv));
 
         for (int i = 0; i < zs.size(); i++) {
             update_contours(m_volumes_index, vol_mesh, zs[i], max_z, min_z, m_is_cursor_in_imgui ? false : (i == 0 ? true : false));
@@ -443,11 +845,17 @@ void GLGizmoPainterBase::render_height_range_by_imgui(const Transform3d& trafo) 
     bool hovered = ImGui::IsMouseHoveringRect(pos, pos2);
 
     wchar_t btn_icon = hovered ? ImGui::ConfirmHoverDarkIcon : ImGui::ConfirmDarkIcon;
+    imgui.disabled_begin(!gpu_paint_input_activity().can_begin());
     bool btn_clicked = ImGui::Button(into_u8(btn_icon).c_str(), button_size);
+    imgui.disabled_end();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(4);
 
     auto          imgui_size    = ImGui::GetWindowSize();
+    // The localized label width alone omits the unit and confirmation
+    // button. Keep the original hit when entering any part of this editor.
+    if (m_gpu_height_preview_active)
+        m_height_range_input_all_size = Vec2f(imgui_size.x, imgui_size.y);
     //const Camera& camera        = wxGetApp().plater()->get_camera();
     //auto          screen_height = Vec4i(camera.get_viewport().data())(3);
     if (m_rr.mouse_position[0] >= m_height_start_pos[0] && m_rr.mouse_position[0] <= m_height_start_pos[0] + imgui_size[0] &&
@@ -458,7 +866,7 @@ void GLGizmoPainterBase::render_height_range_by_imgui(const Transform3d& trafo) 
         m_is_cursor_in_imgui = false;
         ImGui::SetNextWindowFocus();
     }
-    if (btn_clicked) {
+    if (btn_clicked && gpu_paint_input_activity().can_begin()) {
         if (m_cursor_z >= min_z && m_cursor_z + m_cursor_height <= max_z) {
             m_is_set_height_start_z_by_imgui = true;
             const_cast<GLGizmoPainterBase&>(*this).gizmo_event(SLAGizmoEventType::LeftDown, Vec2d(0, 0), false, false, false);
@@ -466,6 +874,7 @@ void GLGizmoPainterBase::render_height_range_by_imgui(const Transform3d& trafo) 
             
             m_is_set_height_start_z_by_imgui = false;
         }
+        invalidate_raycast_cache();
         m_rr.mesh_id = -1; // exit
     }
 
@@ -639,21 +1048,28 @@ bool GLGizmoPainterBase::is_mesh_point_clipped(const Vec3d& point, const Transfo
 // Interpolate points between the previous and current mouse positions, which are then projected onto the object.
 // Returned projected mouse positions are grouped by mesh_idx. It may contain multiple std::vector<GLGizmoPainterBase::ProjectedMousePosition>
 // with the same mesh_idx, but all items in std::vector<GLGizmoPainterBase::ProjectedMousePosition> always have the same mesh_idx.
-std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPainterBase::get_projected_mouse_positions(const Vec2d &mouse_position, const double resolution, const std::vector<Transform3d> &trafo_matrices) const
+std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPainterBase::get_projected_mouse_positions(
+    const Vec2d &mouse_position,
+    const double resolution,
+    const std::vector<Transform3d> &trafo_matrices,
+    ProjectedMousePositionsProfile* profile) const
 {
-    // List of mouse positions that will be used as seeds for painting.
-    std::vector<Vec2d> mouse_positions{mouse_position};
-    if (m_last_mouse_click != Vec2d::Zero()) {
-        // In case current mouse position is far from the last one,
-        // add several positions from between into the list, so there
-        // are no gaps in the painted region.
-        if (size_t patches_in_between = size_t((mouse_position - m_last_mouse_click).norm() / resolution); patches_in_between > 0) {
-            const Vec2d diff = (m_last_mouse_click - mouse_position) / (patches_in_between + 1);
-            for (size_t patch_idx = 1; patch_idx <= patches_in_between; ++patch_idx)
-                mouse_positions.emplace_back(mouse_position + patch_idx * diff);
-            mouse_positions.emplace_back(m_last_mouse_click);
-        }
-    }
+    if (profile != nullptr)
+        *profile = ProjectedMousePositionsProfile();
+
+    // Triangle's queued capture and the legacy Pointer path use this same
+    // interpolation before raycasting and the existing world simplifier.
+    const bool retain_circle_hits = m_tool_type == ToolType::BRUSH &&
+        m_cursor_type == TriangleSelector::CIRCLE && gpu_paint_acceleration_enabled();
+    // A stationary pointer after a view change still needs a fresh hit on
+    // input. Keep repeated idle cursor frames on the normal cache path.
+    if (retain_circle_hits)
+        invalidate_raycast_cache();
+    const auto mouse_positions = gpu_paint_projected_mouse_seed_positions(
+        mouse_position, m_last_mouse_click, resolution);
+
+    if (profile != nullptr)
+        profile->input_position_count = mouse_positions.size();
 
     const Camera                       &camera = wxGetApp().plater()->get_camera();
     std::vector<ProjectedMousePosition> mesh_hit_points;
@@ -662,6 +1078,8 @@ std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPain
     // In mesh_hit_points only the last item could have mesh_id == -1, any other items mustn't.
     for (const Vec2d &mp : mouse_positions) {
         update_raycast_cache(mp, camera, trafo_matrices);
+        if (profile != nullptr)
+            ++profile->raycast_position_count;
         mesh_hit_points.push_back({m_rr.hit, m_rr.mesh_id, m_rr.facet});
         if (m_rr.mesh_id == -1)
             break;
@@ -704,7 +1122,7 @@ std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPain
             // If three points aren't collinear, then there exists only one plane going through all points.
             if (first_vec.cross(second_vec).squaredNorm() > sqr(EPSILON)) {
                 const Vec3d first_axis_vec_n = first_vec.normalized();
-                // Make second_vec perpendicular to first_axis_vec_n using Gram–Schmidt orthogonalization process
+                // Make second_vec perpendicular to first_axis_vec_n using Gram-Schmidt orthogonalization process
                 const Vec3d second_axis_vec_n = (second_vec - (first_vec.dot(second_vec) / first_vec.dot(first_vec)) * first_vec).normalized();
                 return Plane{second_point, first_axis_vec_n, second_axis_vec_n};
             }
@@ -724,17 +1142,25 @@ std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPain
         if (on_same_facet(hit_points)) {
             hit_points = {hit_points.front(), hit_points.back()};
         } else if (std::optional<Plane> plane = find_plane(hit_points); plane) {
-            Polyline polyline;
-            polyline.points.reserve(hit_points.size());
-            // Project hit_points into its plane to simplified them in the next step.
-            for (auto &hit_point : hit_points) {
-                const Vec3d &point  = hit_point.mesh_hit.cast<double>();
-                const double x_cord = plane->first_axis.dot(point - plane->origin);
-                const double y_cord = plane->second_axis.dot(point - plane->origin);
-                polyline.points.emplace_back(scale_(x_cord), scale_(y_cord));
+            const double tolerance = scale_(m_cursor_radius) / 10.;
+            const auto project = [&plane](const ProjectedMousePosition& hit) {
+                const Vec3d delta = hit.mesh_hit.cast<double>() - plane->origin;
+                return Point(scale_(plane->first_axis.dot(delta)), scale_(plane->second_axis.dot(delta)));
+            };
+            if (retain_circle_hits) {
+                // Simplify the hits themselves. Reconstructing a rounded position
+                // and finding its closest face can jump across a crease or thin wall.
+                auto end = douglas_peucker<double>(hit_points.begin(), hit_points.end(),
+                                                   hit_points.begin(), tolerance, project);
+                hit_points.erase(end, hit_points.end());
+                continue;
             }
 
-            polyline.simplify(scale_(m_cursor_radius) / 10.);
+            Polyline polyline;
+            polyline.points.reserve(hit_points.size());
+            for (const auto& hit : hit_points)
+                polyline.points.push_back(project(hit));
+            polyline.simplify(tolerance);
 
             const int                           mesh_idx = hit_points.front().mesh_idx;
             std::vector<ProjectedMousePosition> new_hit_points;
@@ -745,6 +1171,8 @@ std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPain
                 const double y_cord        = unscale<double>(point.y());
                 const Vec3d  new_hit_point = plane->origin + x_cord * plane->first_axis + y_cord * plane->second_axis;
                 const int    facet_idx     = m_c->raycaster()->raycasters()[mesh_idx]->get_closest_facet(new_hit_point.cast<float>());
+                if (profile != nullptr)
+                    ++profile->closest_facet_count;
                 new_hit_points.push_back({new_hit_point.cast<float>(), mesh_idx, size_t(facet_idx)});
             }
 
@@ -752,6 +1180,11 @@ std::vector<std::vector<GLGizmoPainterBase::ProjectedMousePosition>> GLGizmoPain
         } else {
             hit_points = {hit_points.front(), hit_points.back()};
         }
+    }
+
+    if (profile != nullptr) {
+        for (const std::vector<ProjectedMousePosition>& hit_points : mesh_hit_points_by_mesh)
+            profile->output_position_count += hit_points.size();
     }
 
     return mesh_hit_points_by_mesh;
@@ -831,6 +1264,31 @@ std::vector<GLGizmoPainterBase::ProjectedHeightRange> GLGizmoPainterBase::get_pr
 // concludes that the event was not intended for it, it should return false.
 bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position, bool shift_down, bool alt_down, bool control_down)
 {
+    if (filter_gpu_paint_input(action)) return true;
+    if (m_gpu_paint_entry_abort_pending) return true;
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+    // Relinquish the experimental cache pins before a real painting command
+    // can acquire the production working-cache owner on this GL thread.
+    if (PageHoverTest::enabled() && (action == SLAGizmoEventType::LeftDown ||
+        action == SLAGizmoEventType::RightDown || action == SLAGizmoEventType::Dragging)) {
+        if (!m_parent.make_current_for_postinit()) return false;
+        PageHoverTest::cancel(this);
+    }
+#endif
+    if (m_gpu_page_fill_session && (action == SLAGizmoEventType::LeftDown ||
+        action == SLAGizmoEventType::RightDown || action == SLAGizmoEventType::Dragging)) {
+        if (!m_parent.make_current_for_postinit()) return false;
+        m_gpu_page_fill_session->cancel();
+    }
+    const uint64_t gizmo_event_started_us = PaintProfiling::timestamp_us();
+    const GpuPaintConversionProgress conversion_progress = gpu_paint_conversion_progress();
+    if ((gpu_paint_finalization_active() || m_gpu_paint_history_reconcile_retry_pending ||
+         (conversion_progress.active && conversion_progress.entering)) &&
+        (action == SLAGizmoEventType::LeftDown ||
+         action == SLAGizmoEventType::RightDown ||
+         action == SLAGizmoEventType::Dragging))
+        return true;
+
     Vec2d _mouse_position = mouse_position;
     if (action == SLAGizmoEventType::MouseWheelUp
      || action == SLAGizmoEventType::MouseWheelDown) {
@@ -851,25 +1309,60 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
             }
 
             if (m_tool_type == ToolType::BUCKET_FILL || m_tool_type == ToolType::SMART_FILL) {
+                // Same-color fill has no angle threshold. Keep its negative
+                // sentinel stable when the angle-adjustment shortcut is used.
+                if (m_tool_type == ToolType::BUCKET_FILL && m_smart_fill_angle < 0.f)
+                    return true;
                 m_smart_fill_angle = action == SLAGizmoEventType::MouseWheelDown ? std::max(m_smart_fill_angle - SmartFillAngleStep, SmartFillAngleMin)
                                                                                 : std::min(m_smart_fill_angle + SmartFillAngleStep, SmartFillAngleMax);
                 m_parent.set_as_dirty();
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+                if (m_tool_type == ToolType::BUCKET_FILL && PageHoverTest::cpu_page_predicates_enabled()) {
+                    if (!m_parent.make_current_for_postinit()) return false;
+                    // Real wheel numeric stepping precedes asynchronous test selection.
+                    PageHoverTest::cancel(this);
+                    m_parent.request_extra_frame();
+                    return true;
+                }
+#endif
+                if (gpu_page_region_tool_available(m_rr.mesh_id)) {
+                    if (!m_parent.make_current_for_postinit()) return false;
+                    if (m_gpu_page_fill_session) m_gpu_page_fill_session->cancel();
+                    m_parent.request_extra_frame();
+                    return true;
+                }
                 if (m_rr.mesh_id != -1) {
+                    if (!prepare_exact_legacy_selector_from_authority(
+                            m_rr.mesh_id, "unsupported_fill_wheel_preview",
+                            false))
+                        return false;
                     const Selection     &selection                 = m_parent.get_selection();
                     const ModelObject   *mo                        = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
                     if (mo == nullptr)
                         return false;
-                    const ModelInstance *mi                        = mo->instances[selection.get_instance_idx()];
-                    const Transform3d   trafo_matrix_not_translate = m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView ?
-                        mi->get_assemble_transformation().get_matrix_no_offset() * mo->volumes[m_rr.mesh_id]->get_matrix_no_offset() :
-                        mi->get_transformation().get_matrix_no_offset() * mo->volumes[m_rr.mesh_id]->get_matrix_no_offset();
-                    const Transform3d   trafo_matrix = m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView ?
-                        mi->get_assemble_transformation().get_matrix() * mo->volumes[m_rr.mesh_id]->get_matrix() :
-                        mi->get_transformation().get_matrix() * mo->volumes[m_rr.mesh_id]->get_matrix();
-                    m_triangle_selectors[m_rr.mesh_id]->seed_fill_select_triangles(m_rr.hit, int(m_rr.facet), trafo_matrix_not_translate, this->get_clipping_plane_in_volume_coordinates(trafo_matrix), m_smart_fill_angle,
-                                                                                   m_paint_on_overhangs_only ? m_highlight_by_angle_threshold_deg : 0.f, true);
-                    m_triangle_selectors[m_rr.mesh_id]->request_update_render_data();
-                    m_seed_fill_last_mesh_id = m_rr.mesh_id;
+                    const ModelVolume* hit_volume = mo->volumes[m_rr.mesh_id];
+                    const Transform3d trafo_matrix_not_translate =
+                        get_painter_volume_transform_no_offset(selection, *mo, *hit_volume);
+                    const Transform3d trafo_matrix =
+                        get_painter_volume_transform(selection, *mo, *hit_volume);
+                    const auto clp = this->get_clipping_plane_in_volume_coordinates(trafo_matrix);
+                    m_triangle_selectors[m_rr.mesh_id]->discard_gpu_fill_exact_snapshot();
+                    if (m_tool_type != ToolType::BUCKET_FILL)
+                        m_triangle_selectors[m_rr.mesh_id]->discard_gpu_fill_preview();
+                    if (m_tool_type == ToolType::BUCKET_FILL)
+                        m_triangle_selectors[m_rr.mesh_id]->update_bucket_fill_selection(
+                            m_rr.hit, int(m_rr.facet), clp, m_smart_fill_angle, true, true, true);
+                    else
+                        m_triangle_selectors[m_rr.mesh_id]->seed_fill_select_triangles(
+                            m_rr.hit, int(m_rr.facet), trafo_matrix_not_translate, clp, m_smart_fill_angle,
+                            overhang_filter_angle(), true);
+                    if (m_triangle_selectors[m_rr.mesh_id]->gpu_fill_preview_pending()) {
+                        m_seed_fill_last_mesh_id = -1;
+                        m_parent.request_extra_frame();
+                    } else {
+                        m_triangle_selectors[m_rr.mesh_id]->request_update_render_data();
+                        m_seed_fill_last_mesh_id = m_rr.mesh_id;
+                    }
                 }
                 return true;
             }
@@ -889,12 +1382,26 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                       ? std::max(0., pos - 0.01)
                       : std::min(1., pos + 0.01);
             m_c->object_clipper()->set_position_by_ratio(pos, true);
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+            if (m_tool_type == ToolType::BUCKET_FILL && PageHoverTest::cpu_page_predicates_enabled()) {
+                if (!m_parent.make_current_for_postinit()) return false;
+                PageHoverTest::cancel(this);
+                m_parent.set_as_dirty();
+                m_parent.request_extra_frame();
+            }
+#endif
+            if (gpu_page_region_tool_available(m_rr.mesh_id)) {
+                if (!m_parent.make_current_for_postinit()) return false;
+                if (m_gpu_page_fill_session) m_gpu_page_fill_session->cancel();
+                m_parent.set_as_dirty();
+                m_parent.request_extra_frame();
+            }
             return true;
         }
     }
 
     if (action == SLAGizmoEventType::ResetClippingPlane) {
-        m_c->object_clipper()->set_position_by_ratio(-1., false);
+        reset_section_view();
         return true;
     }
 
@@ -923,18 +1430,20 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                 new_state = action == SLAGizmoEventType::LeftDown ? this->get_left_button_state_type() : this->get_right_button_state_type();
         }
 
+        // A tool switch and the next pointer-down may arrive before a render
+        // frame. Restore the completed Legacy edit before support admission
+        // and before setting m_button_down or borrowing runtime resources.
+        if ((action == SLAGizmoEventType::LeftDown || action == SLAGizmoEventType::RightDown) &&
+            m_gpu_paint_phase1_reseed_pending) {
+            ensure_gpu_paint_mesh_resources();
+            ensure_gpu_paint_stroke_resources();
+        }
+
         const Camera        &camera                      = wxGetApp().plater()->get_camera();
         const Selection     &selection                   = m_parent.get_selection();
         const ModelObject   *mo                          = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
         if (mo == nullptr)
             return false;
-        const ModelInstance *mi                          = mo->instances[selection.get_instance_idx()];
-        Transform3d   instance_trafo = m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView ?
-            mi->get_assemble_transformation().get_matrix() :
-            mi->get_transformation().get_matrix();
-        Transform3d   instance_trafo_not_translate = m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView ?
-            mi->get_assemble_transformation().get_matrix_no_offset() :
-            mi->get_transformation().get_matrix_no_offset();
         std::vector<const ModelVolume*> part_volumes;
 
         // Precalculate transformations of individual meshes.
@@ -942,27 +1451,71 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
         std::vector<Transform3d> trafo_matrices_not_translate;
         for (const ModelVolume *mv : mo->volumes)
             if (mv->is_model_part()) {
-                if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
-                    Transform3d temp = instance_trafo * mv->get_matrix();
-                    temp.translate(mv->get_transformation().get_offset() * (GLVolume::explosion_ratio - 1.0) + mi->get_offset_to_assembly() * (GLVolume::explosion_ratio - 1.0));
-                    trafo_matrices.emplace_back(temp);
-                }
-                else {
-                    trafo_matrices.emplace_back(instance_trafo* mv->get_matrix());
-                }
-                trafo_matrices_not_translate.emplace_back(instance_trafo_not_translate * mv->get_matrix_no_offset());
+                trafo_matrices.emplace_back(get_painter_volume_transform(selection, *mo, *mv));
+                trafo_matrices_not_translate.emplace_back(get_painter_volume_transform_no_offset(selection, *mo, *mv));
                 part_volumes.push_back(mv);
             }
 
         // BBS
         if (m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::CursorType::HEIGHT_RANGE)
         {
+            if (gpu_multipart_height_enabled()) {
+                // Pointer gestures are captured in on_mouse. Numeric height
+                // confirmation goes straight to gizmo_event, without a raycast.
+                if (m_is_set_height_start_z_by_imgui && action == SLAGizmoEventType::LeftDown) {
+                    wxMouseEvent down(wxEVT_LEFT_DOWN);
+                    if (handle_gpu_paint_queue_mouse(down)) finish_queued_paint_input();
+                }
+                return true;
+            }
+            if (gpu_height_range_available()) {
+                GpuPaintDragUpstreamProfileContext profile;
+                profile.enabled = action == SLAGizmoEventType::Dragging && m_paint_stroke_active;
+                profile.event_started_us = gizmo_event_started_us;
+                profile.raycast_calls_before = m_stroke_profile.raycast_calls;
+                profile.raycast_total_before_us = m_stroke_profile.raycast_total_us;
+                if (profile.enabled) {
+                    ++m_paint_drag_event_count;
+                    ++m_stroke_profile.upstream_drag_event_count;
+                }
+                // Height input does not need the legacy per-volume full facet
+                // scan, connected-region traversal, or TriangleSelector split.
+                if (!m_is_set_height_start_z_by_imgui)
+                    update_raycast_cache(_mouse_position, camera, trafo_matrices);
+                if (m_rr.mesh_id < 0 || size_t(m_rr.mesh_id) >= part_volumes.size())
+                    return m_button_down != Button::None;
+                const int mesh_idx = m_rr.mesh_id;
+                if (m_button_down == Button::None)
+                    m_button_down = action == SLAGizmoEventType::LeftDown ? Button::Left : Button::Right;
+                const auto& trafo = trafo_matrices[mesh_idx];
+                Vec3d hit_world = trafo * m_rr.hit.cast<double>();
+                if (m_is_set_height_start_z_by_imgui)
+                    hit_world.z() = m_height_start_z_in_imgui;
+                const Vec3f lower_point = (trafo.inverse() * hit_world).cast<float>();
+                const Vec3f camera_pos = (trafo.inverse() * camera.get_position()).cast<float>();
+                const auto& clp = get_clipping_plane_in_volume_coordinates(trafo);
+                const std::vector<ProjectedMousePosition> positions {
+                    {lower_point, mesh_idx, size_t(m_rr.facet)} };
+                if (dispatch_gpu_paint_brush_preview(mesh_idx, part_volumes[mesh_idx]->mesh(),
+                        _mouse_position, positions, camera_pos, trafo, clp,
+                        new_state, shift_down, profile).handled)
+                    return true;
+                // Failed admission reaches the existing exact compatibility
+                // handoff below before any legacy selector edit is allowed.
+            }
             std::vector<ProjectedHeightRange> projected_height_range_by_mesh = get_projected_height_range(_mouse_position, 1., part_volumes, trafo_matrices);
             m_last_mouse_click = Vec2d::Zero();
 
             for (int i = 0; i < projected_height_range_by_mesh.size(); i++) {
                 const ProjectedHeightRange& phr = projected_height_range_by_mesh[i];
                 int mesh_idx = phr.mesh_idx;
+
+                if (mesh_idx != -1 &&
+                    !prepare_exact_legacy_selector_from_authority(
+                        mesh_idx, "unsupported_height_range", true)) {
+                    reject_gpu_paint_legacy_edit_gesture();
+                    return true;
+                }
 
                 // The mouse button click detection is enabled when there is a valid hit.
                 // Missing the object entirely
@@ -981,7 +1534,8 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                 std::unique_ptr<TriangleSelector::Cursor> cursor = TriangleSelector::SinglePointCursor::cursor_factory(phr.z_world,
                     camera_pos, m_cursor_height, trafo_matrix, clp);
                 m_triangle_selectors[mesh_idx]->select_patch(int(phr.first_facet_idx), std::move(cursor), new_state, trafo_matrix_not_translate,
-                    m_triangle_splitting_enabled, m_paint_on_overhangs_only ? m_highlight_by_angle_threshold_deg : 0.f);
+                    m_triangle_splitting_enabled, overhang_filter_angle(),
+                    m_gpu_paint_phase1_reseed_pending);
 
                 m_triangle_selectors[mesh_idx]->request_update_render_data(true);
                 m_last_mouse_click = _mouse_position;
@@ -1023,14 +1577,108 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
             return true;
         }
 
-        if (action == SLAGizmoEventType::Dragging && m_tool_type == ToolType::BRUSH ){
-            if(m_vertical_only)
-                _mouse_position.x() = m_last_mouse_click.x();
-            else if(m_horizontal_only)
-                _mouse_position.y() = m_last_mouse_click.y();
-        }
+        if (action == SLAGizmoEventType::Dragging && m_tool_type == ToolType::BRUSH)
+            _mouse_position = m_gpu_paint_brush_input_constraint.project(_mouse_position);
+
+        const bool hierarchy_authority_sampling =
+            gpu_paint_requested_hierarchy_rollout_stage() ==
+            GpuPaintHierarchyRolloutStage::HierarchyAuthority;
+        // Keep small/on-screen brushes at the legacy one-pixel accuracy. Large
+        // brushes tolerate a wider chord while the six-pixel ceiling preserves
+        // facet/normal transitions and the existing radius/10 world simplifier.
+        const double projection_resolution_px = gpu_paint_pointer_projection_resolution(
+            hierarchy_authority_sampling, m_cursor_radius, camera.get_zoom());
         
-        std::vector<std::vector<ProjectedMousePosition>> projected_mouse_positions_by_mesh = get_projected_mouse_positions(_mouse_position, 1., trafo_matrices);
+        const bool profile_gpu_drag_upstream =
+            action == SLAGizmoEventType::Dragging &&
+            m_button_down != Button::None &&
+            m_paint_stroke_active &&
+            m_tool_type == ToolType::BRUSH &&
+            (m_cursor_type == TriangleSelector::CursorType::CIRCLE ||
+             m_cursor_type == TriangleSelector::CursorType::SPHERE);
+        uint64_t upstream_event_gap_us = 0;
+        if (profile_gpu_drag_upstream) {
+            ++m_stroke_profile.upstream_drag_event_count;
+            if (m_stroke_profile.upstream_last_drag_event_ts_us != 0 &&
+                gizmo_event_started_us >= m_stroke_profile.upstream_last_drag_event_ts_us) {
+                upstream_event_gap_us =
+                    gizmo_event_started_us - m_stroke_profile.upstream_last_drag_event_ts_us;
+                ++m_stroke_profile.upstream_event_gap_count;
+                m_stroke_profile.upstream_event_gap_total_us += upstream_event_gap_us;
+                m_stroke_profile.upstream_event_gap_max_us = std::max(
+                    m_stroke_profile.upstream_event_gap_max_us, upstream_event_gap_us);
+            }
+            m_stroke_profile.upstream_last_drag_event_ts_us = gizmo_event_started_us;
+        }
+
+        if (profile_gpu_drag_upstream && hierarchy_authority_sampling &&
+            !m_force_gpu_paint_endpoint_sample &&
+            m_last_mouse_click != Vec2d::Zero()) {
+            if (m_gpu_paint_deferred_mouse_pending) {
+                const Vec2d first_leg =
+                    m_gpu_paint_deferred_mouse_position - m_last_mouse_click;
+                const Vec2d second_leg =
+                    _mouse_position - m_gpu_paint_deferred_mouse_position;
+                const double cross = first_leg.x() * second_leg.y() -
+                                     first_leg.y() * second_leg.x();
+                const double lateral_error = first_leg.norm() > EPSILON ?
+                    std::abs(cross) / first_leg.norm() : second_leg.norm();
+                const bool straight_monotonic =
+                    first_leg.dot(second_leg) >= 0.0 &&
+                    lateral_error <= 0.25;
+                if (!straight_monotonic) {
+                    const Vec2d turning_point =
+                        m_gpu_paint_deferred_mouse_position;
+                    m_force_gpu_paint_endpoint_sample = true;
+                    gizmo_event(SLAGizmoEventType::Dragging, turning_point,
+                                shift_down, alt_down, control_down);
+                    m_force_gpu_paint_endpoint_sample = false;
+                }
+            }
+            if ((_mouse_position - m_last_mouse_click).norm() <
+                projection_resolution_px) {
+                m_gpu_paint_deferred_mouse_position = _mouse_position;
+                m_gpu_paint_deferred_mouse_pending = true;
+                ++m_stroke_profile.upstream_adaptive_deferred_event_count;
+                m_stroke_profile.upstream_adaptive_spacing_max_px = std::max(
+                    m_stroke_profile.upstream_adaptive_spacing_max_px,
+                    projection_resolution_px);
+                ++m_paint_drag_event_count;
+                return true;
+            }
+        }
+
+        ProjectedMousePositionsProfile projection_profile;
+        const uint64_t raycast_calls_before = m_stroke_profile.raycast_calls;
+        const uint64_t raycast_total_before_us = m_stroke_profile.raycast_total_us;
+        const uint64_t projection_started_us = PaintProfiling::timestamp_us();
+        const uint64_t upstream_setup_us = profile_gpu_drag_upstream && projection_started_us >= gizmo_event_started_us ?
+            projection_started_us - gizmo_event_started_us : 0;
+        std::vector<std::vector<ProjectedMousePosition>> projected_mouse_positions_by_mesh =
+            get_projected_mouse_positions(
+                _mouse_position,
+                projection_resolution_px,
+                trafo_matrices,
+                profile_gpu_drag_upstream ? &projection_profile : nullptr);
+        const uint64_t projection_finished_us = PaintProfiling::timestamp_us();
+        const uint64_t upstream_projection_us = profile_gpu_drag_upstream && projection_finished_us >= projection_started_us ?
+            projection_finished_us - projection_started_us : 0;
+        if (action == SLAGizmoEventType::Dragging && m_button_down != Button::None && m_paint_stroke_active)
+            ++m_paint_drag_event_count;
+
+        GpuPaintDragUpstreamProfileContext gpu_drag_profile;
+        gpu_drag_profile.enabled = profile_gpu_drag_upstream;
+        gpu_drag_profile.event_started_us = gizmo_event_started_us;
+        gpu_drag_profile.raycast_calls_before = raycast_calls_before;
+        gpu_drag_profile.raycast_total_before_us = raycast_total_before_us;
+        gpu_drag_profile.event_gap_us = upstream_event_gap_us;
+        gpu_drag_profile.setup_us = upstream_setup_us;
+        gpu_drag_profile.projection_us = upstream_projection_us;
+        gpu_drag_profile.projection_input_position_count = projection_profile.input_position_count;
+        gpu_drag_profile.projection_raycast_position_count = projection_profile.raycast_position_count;
+        gpu_drag_profile.projection_output_position_count = projection_profile.output_position_count;
+        gpu_drag_profile.projection_closest_facet_count = projection_profile.closest_facet_count;
+
         m_last_mouse_click = Vec2d::Zero(); // only actual hits should be saved
 
         for (const std::vector<ProjectedMousePosition> &projected_mouse_positions : projected_mouse_positions_by_mesh) {
@@ -1038,17 +1686,35 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
             const int  mesh_idx                = projected_mouse_positions.front().mesh_idx;
             const bool dragging_while_painting = (action == SLAGizmoEventType::Dragging && m_button_down != Button::None);
 
+            // Background navigation has no paint hit. Reject legacy edits only
+            // after projection, before taking capture or changing any selector.
+            const bool legacy_region_tool = m_tool_type == ToolType::SMART_FILL || m_tool_type == ToolType::BUCKET_FILL ||
+                (m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::POINTER);
+            if (mesh_idx != -1 && legacy_region_tool && !gpu_paint_legacy_edit_allowed("legacy_region_input")) {
+                reject_gpu_paint_legacy_edit_gesture();
+                wxGetApp().plater()->get_notification_manager()->push_paint_issue(
+                    NotificationType::GpuPaintOperationStatus,
+                    _u8L("This stroke could not be applied. Save a copy of your project, then reopen the painting tool and try again."));
+                return true;
+            }
+
             // The mouse button click detection is enabled when there is a valid hit.
             // Missing the object entirely
             // shall not capture the mouse.
-            if (mesh_idx != -1)
-                if (m_button_down == Button::None)
-                    m_button_down = ((action == SLAGizmoEventType::LeftDown) ? Button::Left : Button::Right);
+            if (mesh_idx != -1 && m_button_down == Button::None) {
+                m_button_down = action == SLAGizmoEventType::LeftDown ? Button::Left : Button::Right;
+                if (m_tool_type == ToolType::BRUSH &&
+                    (m_cursor_type == TriangleSelector::CIRCLE || m_cursor_type == TriangleSelector::SPHERE ||
+                     m_cursor_type == TriangleSelector::POINTER))
+                    m_gpu_paint_brush_input_constraint.begin(_mouse_position, m_vertical_only, m_horizontal_only);
+            }
 
             // In case we have no valid hit, we can return. The event will be stopped when
             // dragging while painting (to prevent scene rotations and moving the object)
-            if (mesh_idx == -1)
+            if (mesh_idx == -1) {
+                finish_gpu_paint_drag_upstream_profile(gpu_drag_profile, mesh_idx, false);
                 return dragging_while_painting;
+            }
 
             const Transform3d &trafo_matrix               = trafo_matrices[mesh_idx];
             const Transform3d &trafo_matrix_not_translate = trafo_matrices_not_translate[mesh_idx];
@@ -1059,6 +1725,11 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
             assert(mesh_idx < int(m_triangle_selectors.size()));
             const TriangleSelector::ClippingPlane &clp = this->get_clipping_plane_in_volume_coordinates(trafo_matrix);
             if (m_tool_type == ToolType::SMART_FILL || m_tool_type == ToolType::BUCKET_FILL || (m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::CursorType::POINTER)) {
+                if (!prepare_exact_legacy_selector_from_authority(
+                        mesh_idx, "unsupported_fill_tool", true)) {
+                    reject_gpu_paint_legacy_edit_gesture();
+                    return true;
+                }
                 for(const ProjectedMousePosition &projected_mouse_position : projected_mouse_positions) {
                     assert(projected_mouse_position.mesh_idx == mesh_idx);
                     const Vec3f mesh_hit = projected_mouse_position.mesh_hit;
@@ -1066,7 +1737,7 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                     m_triangle_selectors[mesh_idx]->seed_fill_apply_on_triangles(new_state);
                     if (m_tool_type == ToolType::SMART_FILL)
                         m_triangle_selectors[mesh_idx]->seed_fill_select_triangles(mesh_hit, facet_idx, trafo_matrix_not_translate, clp, m_smart_fill_angle,
-                                                                                       m_paint_on_overhangs_only ? m_highlight_by_angle_threshold_deg : 0.f, true);
+                                                                                       overhang_filter_angle(), true);
                     else if (m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::CursorType::POINTER)
                         // BBS: add infill_angle parameter
                         m_triangle_selectors[mesh_idx]->bucket_fill_select_triangles(mesh_hit, facet_idx, clp, -1.f, false, true);
@@ -1074,30 +1745,72 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                         // BBS: add infill_angle parameter
                         m_triangle_selectors[mesh_idx]->bucket_fill_select_triangles(mesh_hit, facet_idx, clp, m_smart_fill_angle, true, true);
 
+                    accumulate_selector_stroke_profile(mesh_idx);
                     m_seed_fill_last_mesh_id = -1;
                 }
             } else if (m_tool_type == ToolType::BRUSH) {
                 assert(m_cursor_type == TriangleSelector::CursorType::CIRCLE || m_cursor_type == TriangleSelector::CursorType::SPHERE);
 
+                const GpuPaintBrushPreviewResult gpu_preview_result =
+                    dispatch_gpu_paint_brush_preview(
+                        mesh_idx,
+                        part_volumes[mesh_idx]->mesh(),
+                        _mouse_position,
+                        projected_mouse_positions,
+                        camera_pos,
+                        trafo_matrix,
+                        clp,
+                        new_state,
+                        shift_down,
+                        gpu_drag_profile);
+                if (gpu_preview_result.handled)
+                    continue;
+
+                if (!prepare_exact_legacy_selector_from_authority(
+                        mesh_idx, "gpu_preview_legacy_fallback", true)) {
+                    reject_gpu_paint_legacy_edit_gesture();
+                    return true;
+                }
+
+                GpuPaintBrushProjection projection;
+                if (m_cursor_type == TriangleSelector::CIRCLE && gpu_paint_acceleration_enabled() &&
+                    camera.get_type() == Camera::EType::Ortho)
+                    projection = GpuPaintBrushProjection::orthographic(trafo_matrix, camera.get_dir_forward());
                 if (projected_mouse_positions.size() == 1) {
-                    const ProjectedMousePosition             &first_position = projected_mouse_positions.front();
-                    std::unique_ptr<TriangleSelector::Cursor> cursor         = TriangleSelector::SinglePointCursor::cursor_factory(first_position.mesh_hit,
-                                                                                                                                   camera_pos, m_cursor_radius,
-                                                                                                                                   m_cursor_type, trafo_matrix, clp);
+                    const auto& first_position = projected_mouse_positions.front();
+                    auto cursor = TriangleSelector::SinglePointCursor::cursor_factory(first_position.mesh_hit,
+                        projection.cursor_source(first_position.mesh_hit, camera_pos), m_cursor_radius, m_cursor_type, trafo_matrix, clp);
                     m_triangle_selectors[mesh_idx]->select_patch(int(first_position.facet_idx), std::move(cursor), new_state, trafo_matrix_not_translate,
-                                                                 m_triangle_splitting_enabled, m_paint_on_overhangs_only ? m_highlight_by_angle_threshold_deg : 0.f);
+                                                                 m_triangle_splitting_enabled, overhang_filter_angle());
+                    accumulate_selector_stroke_profile(mesh_idx);
                 } else {
                     for (auto first_position_it = projected_mouse_positions.cbegin(); first_position_it != projected_mouse_positions.cend() - 1; ++first_position_it) {
                         auto second_position_it = first_position_it + 1;
-                        std::unique_ptr<TriangleSelector::Cursor> cursor = TriangleSelector::DoublePointCursor::cursor_factory(first_position_it->mesh_hit, second_position_it->mesh_hit, camera_pos, m_cursor_radius, m_cursor_type, trafo_matrix, clp);
-                        m_triangle_selectors[mesh_idx]->select_patch(int(first_position_it->facet_idx), std::move(cursor), new_state, trafo_matrix_not_translate, m_triangle_splitting_enabled, m_paint_on_overhangs_only ? m_highlight_by_angle_threshold_deg : 0.f);
+                        std::unique_ptr<TriangleSelector::Cursor> cursor = TriangleSelector::DoublePointCursor::cursor_factory(
+                            first_position_it->mesh_hit, second_position_it->mesh_hit,
+                            projection.cursor_source(first_position_it->mesh_hit, camera_pos), m_cursor_radius, m_cursor_type, trafo_matrix, clp);
+                        m_triangle_selectors[mesh_idx]->select_patch(int(first_position_it->facet_idx), std::move(cursor), new_state, trafo_matrix_not_translate, m_triangle_splitting_enabled,
+                            overhang_filter_angle());
+                        accumulate_selector_stroke_profile(mesh_idx);
                     }
                 }
             }
 
-            m_triangle_selectors[mesh_idx]->request_update_render_data(true);
+            {
+                std::vector<int> dirty_chunks;
+                std::vector<int> dirty_source_facets;
+                const bool has_render_change = consume_selector_changed_chunks(mesh_idx, true, dirty_chunks, &dirty_source_facets);
+                if (! dirty_source_facets.empty()) {
+                    sync_cpu_facet_state_mirror_dirty(mesh_idx, dirty_source_facets);
+                    sync_gpu_paint_state_dirty(mesh_idx, dirty_source_facets);
+                }
+                request_selector_render_update(mesh_idx, dirty_chunks, dirty_source_facets, true, has_render_change);
+            }
 
             m_last_mouse_click = _mouse_position;
+            // An accepted CPU sample supersedes the deferred endpoint, just as
+            // GPU dispatch does. Replaying it later fills curved strokes with chords.
+            m_gpu_paint_deferred_mouse_pending = false;
         }
 
         return true;
@@ -1107,33 +1820,24 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
         if (m_triangle_selectors.empty())
             return false;
 
+        // Triangle hover and drag must select at the same constrained point.
+        // With no accepted stroke the constraint leaves free hover unchanged.
+        if (m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::POINTER)
+            _mouse_position = m_gpu_paint_brush_input_constraint.project(_mouse_position);
+
         const Camera        &camera                       = wxGetApp().plater()->get_camera();
         const Selection     &selection                    = m_parent.get_selection();
         const ModelObject   *mo                           = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
         if (mo == nullptr)
             return false;
-        const ModelInstance *mi                           = mo->instances[selection.get_instance_idx()];
-        const Transform3d    instance_trafo = m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView ?
-            mi->get_assemble_transformation().get_matrix() :
-            mi->get_transformation().get_matrix();
-        const Transform3d    instance_trafo_not_translate = m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView ?
-            mi->get_assemble_transformation().get_matrix_no_offset() :
-            mi->get_transformation().get_matrix_no_offset();
 
         // Precalculate transformations of individual meshes.
         std::vector<Transform3d> trafo_matrices;
         std::vector<Transform3d> trafo_matrices_not_translate;
         for (const ModelVolume *mv : mo->volumes)
             if (mv->is_model_part()) {
-                if (m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView) {
-                    Transform3d temp = instance_trafo * mv->get_matrix();
-                    temp.translate(mv->get_transformation().get_offset() * (GLVolume::explosion_ratio - 1.0) + mi->get_offset_to_assembly() * (GLVolume::explosion_ratio - 1.0));
-                    trafo_matrices.emplace_back(temp);
-                }
-                else {
-                    trafo_matrices.emplace_back(instance_trafo * mv->get_matrix());
-                }
-                trafo_matrices_not_translate.emplace_back(instance_trafo_not_translate * mv->get_matrix_no_offset());
+                trafo_matrices.emplace_back(get_painter_volume_transform(selection, *mo, *mv));
+                trafo_matrices_not_translate.emplace_back(get_painter_volume_transform_no_offset(selection, *mo, *mv));
             }
 
         // Now "click" into all the prepared points and spill paint around them.
@@ -1146,9 +1850,40 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
             }
         };
 
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+        if (PageHoverTest::enabled() && m_tool_type == ToolType::BUCKET_FILL &&
+            (m_smart_fill_angle < 0.f || PageHoverTest::cpu_page_predicates_enabled())) {
+            if (!m_parent.make_current_for_postinit()) return false;
+            PageHoverTest::move(this, m_rr.mesh_id, uint32_t(m_rr.facet), m_rr.hit);
+            if (PageHoverTest::pending()) { m_parent.set_as_dirty(); m_parent.request_extra_frame(); }
+            return true;
+        }
+#endif
+        bool page_region_available = gpu_page_region_tool_available(m_rr.mesh_id);
+        // Only initialize the actual hit. The contour renderer visits every
+        // part, including untouched parts without a resident Page.
+        if (page_region_available && m_rr.mesh_id >= 0 &&
+            m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::POINTER) {
+            if (!m_parent.make_current_for_postinit()) return false;
+            page_region_available = prepare_gpu_page_triangle_source(m_rr.mesh_id) !=
+                GpuPaintPageResidencyTransitionStatus::Rejected;
+        }
+        if (page_region_available) {
+            if (!m_parent.make_current_for_postinit()) return false;
+            if (m_seed_fill_last_mesh_id != -1) {
+                seed_fill_unselect_all();
+                m_seed_fill_last_mesh_id = -1;
+            }
+            if (auto* session = ensure_gpu_page_fill_session()) {
+                session->move(m_rr.mesh_id, uint32_t(m_rr.facet), m_rr.hit);
+                if (session->pending()) { m_parent.set_as_dirty(); m_parent.request_extra_frame(); }
+            }
+            return true;
+        }
         if (m_rr.mesh_id == -1) {
-            // Clean selected by seed fill for all triangles in all meshes when a mouse isn't pointing on any mesh.
-            seed_fill_unselect_all();
+            // Clear once on leaving the mesh; repeated misses retain empty contours.
+            if (m_seed_fill_last_mesh_id != -1)
+                seed_fill_unselect_all();
             m_seed_fill_last_mesh_id = -1;
 
             // In case we have no valid hit, we can return.
@@ -1156,48 +1891,196 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
         }
 
         // The mouse moved from one object's volume to another one. So it is needed to unselect all triangles selected by seed fill.
-        if(m_rr.mesh_id != m_seed_fill_last_mesh_id)
+        if (m_seed_fill_last_mesh_id != -1 && m_rr.mesh_id != m_seed_fill_last_mesh_id)
             seed_fill_unselect_all();
 
         const Transform3d &trafo_matrix = trafo_matrices[m_rr.mesh_id];
         const Transform3d &trafo_matrix_not_translate = trafo_matrices_not_translate[m_rr.mesh_id];
 
         assert(m_rr.mesh_id < int(m_triangle_selectors.size()));
+        const auto* hover_stroke = gpu_paint_stroke_mesh(m_rr.mesh_id);
+        const auto* hover_render = m_gpu_paint_resources != nullptr ?
+            m_gpu_paint_resources->mesh(m_rr.mesh_id) : nullptr;
+        const auto hover_residency = hover_render != nullptr ?
+            (hover_render->paged_store_residency != nullptr ?
+                hover_render->paged_store_residency :
+                hover_render->page_authority_residency_pending) : nullptr;
+        const auto hover_owner = hover_residency != nullptr ?
+            hover_residency->canonical_store_owner() : nullptr;
+        if (hover_owner != nullptr) {
+            const auto page = hover_owner->current_page_baseline();
+            const bool page_source = page.valid() &&
+                (page.page_authority ||
+                 (page.receipt != nullptr && page.receipt->provenance() ==
+                      GpuPaintCanonicalPageReceiptProvenance::CanonicalStoreProjection));
+            const bool store_exact = page.valid() && hover_stroke != nullptr &&
+                hover_stroke->sparse_hierarchy_store.initialized &&
+                hover_stroke->sparse_hierarchy_store.store.revision() == page.revision &&
+                (!page.compatibility_identity_available ||
+                 hover_stroke->sparse_hierarchy_store.store.identity() == page.compatibility_identity);
+            bool deferred = false;
+            if (page_source && !store_exact &&
+                !ensure_gpu_paint_region_store_projection(m_rr.mesh_id, &deferred)) {
+                m_seed_fill_last_mesh_id = -1;
+                if (deferred) {
+                    m_parent.set_as_dirty();
+                    m_parent.request_extra_frame();
+                }
+                return false;
+            }
+        }
+        if (!prepare_exact_legacy_selector_from_authority(
+                m_rr.mesh_id, "unsupported_fill_preview", false)) {
+            m_seed_fill_last_mesh_id = -1;
+            return false;
+        }
+        m_triangle_selectors[m_rr.mesh_id]->discard_gpu_fill_exact_snapshot();
+        if (m_tool_type != ToolType::BUCKET_FILL)
+            m_triangle_selectors[m_rr.mesh_id]->discard_gpu_fill_preview();
         const TriangleSelector::ClippingPlane &clp = this->get_clipping_plane_in_volume_coordinates(trafo_matrix);
+        bool selection_changed = true;
         if (m_tool_type == ToolType::SMART_FILL)
             m_triangle_selectors[m_rr.mesh_id]->seed_fill_select_triangles(m_rr.hit, int(m_rr.facet), trafo_matrix_not_translate, clp, m_smart_fill_angle,
-                                                                           m_paint_on_overhangs_only ? m_highlight_by_angle_threshold_deg : 0.f);
+                                                                           overhang_filter_angle());
         else if (m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::CursorType::POINTER)
-            // BBS: add infill_angle parameter
-            m_triangle_selectors[m_rr.mesh_id]->bucket_fill_select_triangles(m_rr.hit, int(m_rr.facet), clp, -1.f, false);
+            selection_changed = m_triangle_selectors[m_rr.mesh_id]->update_bucket_fill_selection(m_rr.hit, int(m_rr.facet), clp, -1.f, false);
         else if (m_tool_type == ToolType::BUCKET_FILL)
-            // BBS: add infill_angle parameter
-            m_triangle_selectors[m_rr.mesh_id]->bucket_fill_select_triangles(m_rr.hit, int(m_rr.facet), clp, m_smart_fill_angle, true);
-        m_triangle_selectors[m_rr.mesh_id]->request_update_render_data();
+            selection_changed = m_triangle_selectors[m_rr.mesh_id]->update_bucket_fill_selection(m_rr.hit, int(m_rr.facet), clp, m_smart_fill_angle, true, false, true);
+        if (m_triangle_selectors[m_rr.mesh_id]->gpu_fill_preview_pending()) {
+            // A stationary cursor must continue polling the private preparation.
+            // Do not mark the mesh ready or expose its previous contour.
+            m_seed_fill_last_mesh_id = -1;
+            m_parent.set_as_dirty();
+            m_parent.request_extra_frame();
+            return false;
+        }
+        if (selection_changed)
+            m_triangle_selectors[m_rr.mesh_id]->request_update_render_data();
         m_seed_fill_last_mesh_id = m_rr.mesh_id;
         return true;
     }
 
     if ((action == SLAGizmoEventType::LeftUp || action == SLAGizmoEventType::RightUp)
       && m_button_down != Button::None) {
-        // Take snapshot and update ModelVolume data.
-        wxString action_name = this->handle_snapshot_action_name(shift_down, m_button_down);
-        Plater::TakeSnapshot snapshot(wxGetApp().plater(), std::string(action_name.ToUTF8().data()), UndoRedo::SnapshotType::GizmoAction);
-        update_model_object();
-        
-        // 【新增】标记几何体修改（根据当前gizmo类型判断是支撑还是Z缝）
+        // Only the button that began the accepted stroke can complete it.
+        // An unrelated release must retain its capture and private working data.
+        if (!gpu_paint_pointer_release_matches(m_button_down == Button::Right,
+                action == SLAGizmoEventType::LeftUp, action == SLAGizmoEventType::RightUp))
+            return true;
+        if (m_gpu_paint_stroke_session.active &&
+            m_gpu_paint_deferred_mouse_pending &&
+            gpu_paint_requested_hierarchy_rollout_stage() ==
+                GpuPaintHierarchyRolloutStage::HierarchyAuthority) {
+            const Vec2d endpoint = m_gpu_paint_deferred_mouse_position;
+            m_force_gpu_paint_endpoint_sample = true;
+            gizmo_event(SLAGizmoEventType::Dragging, endpoint, shift_down,
+                        alt_down, control_down);
+            m_force_gpu_paint_endpoint_sample = false;
+        }
+        const int completed_gpu_paint_mesh_idx =
+            m_gpu_paint_stroke_session.active ?
+                m_gpu_paint_stroke_session.mesh_idx : -1;
+        const bool gpu_stroke_was_active = m_gpu_paint_stroke_session.active;
+        bool async_finalization_started = false;
+        if (m_gpu_paint_stroke_session.active) {
+            async_finalization_started =
+                begin_gpu_paint_finalization(shift_down, m_button_down);
+            if (!async_finalization_started) {
+                if (m_gpu_paint_stroke_session.skipped_circle_position &&
+                    m_gpu_paint_stroke_session.cpu_replay_samples.empty() &&
+                    !m_gpu_paint_stroke_session.persistent_hierarchy_working_failed)
+                    finish_gpu_paint_visibility_feedback(false);
+                // An accepted GPU stroke can only publish its verified Page receipt.
+                // Failure to seal discards private work without CPU replay or history.
+                m_stroke_profile.gpu_commit_route = GpuPaintCommitRoute::Aborted;
+                accumulate_gpu_preview_stroke_profile(m_gpu_paint_stroke_session);
+                cancel_gpu_paint_preview_stroke();
+            }
+        }
+
+        const auto commit_started = std::chrono::steady_clock::now();
+        if (!async_finalization_started && !gpu_stroke_was_active) {
+            // A matching release publishes the CPU stroke as one undo unit,
+            // including right-button blockers and erase operations.
+            wxString action_name = this->handle_snapshot_action_name(shift_down, m_button_down);
+            const size_t snapshot_time_before =
+                wxGetApp().plater()->get_active_snapshot_time();
+            Plater::TakeSnapshot snapshot(wxGetApp().plater(), std::string(action_name.ToUTF8().data()), UndoRedo::SnapshotType::GizmoAction);
+            // Preserve direction even when adjacent history states serialize
+            // to identical paint content. A suppressed nested TakeSnapshot
+            // does not advance the cursor and therefore is not a transition.
+            const size_t snapshot_time_after =
+                wxGetApp().plater()->get_active_snapshot_time();
+            const uint64_t painted_volume_id =
+                completed_gpu_paint_mesh_idx >= 0 &&
+                static_cast<size_t>(completed_gpu_paint_mesh_idx) <
+                    m_gpu_paint_history_volume_ids.size() ?
+                    m_gpu_paint_history_volume_ids[
+                        static_cast<size_t>(completed_gpu_paint_mesh_idx)] :
+                    kSurfacePaintAuthorityInvalidVolumeId;
+            if (snapshot_time_after > snapshot_time_before) {
+                try {
+                    // take_snapshot() replaces the active entry and, after an
+                    // Undo branch, gives the captured pre-action state the
+                    // fresh timestamp immediately before snapshot_time_after.
+                    // Carry a proof for that state before dropping the old
+                    // branch, then record this volume's new paint transition.
+                    uint64_t preceding_paint_volume_id =
+                        kSurfacePaintAuthorityInvalidVolumeId;
+                    const auto preceding_transition =
+                        m_gpu_paint_history_paint_snapshot_volumes.find(
+                            snapshot_time_before);
+                    if (preceding_transition !=
+                        m_gpu_paint_history_paint_snapshot_volumes.end())
+                        preceding_paint_volume_id =
+                            preceding_transition->second;
+                    m_gpu_paint_history_paint_snapshot_volumes.erase(
+                        m_gpu_paint_history_paint_snapshot_volumes.lower_bound(
+                            snapshot_time_before),
+                        m_gpu_paint_history_paint_snapshot_volumes.end());
+                    if (preceding_paint_volume_id !=
+                        kSurfacePaintAuthorityInvalidVolumeId)
+                        m_gpu_paint_history_paint_snapshot_volumes
+                            .insert_or_assign(snapshot_time_after - 1u,
+                                              preceding_paint_volume_id);
+                    if (painted_volume_id !=
+                        kSurfacePaintAuthorityInvalidVolumeId)
+                        m_gpu_paint_history_paint_snapshot_volumes
+                            .insert_or_assign(snapshot_time_after,
+                                              painted_volume_id);
+                    while (m_gpu_paint_history_paint_snapshot_volumes.size() >
+                           kSurfacePaintDefaultHistoryHorizon + 1u)
+                        m_gpu_paint_history_paint_snapshot_volumes.erase(
+                            m_gpu_paint_history_paint_snapshot_volumes.begin());
+                } catch (...) {
+                    // Direction metadata is an optimization/proof only. On
+                    // allocation failure equal-token history fails closed.
+                }
+            }
+            m_gpu_paint_history_reconcile_progress = {};
+            m_gpu_paint_history_snapshot_time = snapshot_time_after;
+            m_gpu_paint_history_snapshot_time_valid = true;
+            update_model_object();
+        // Preserve the release branch project-modification tracking after a
+        // completed paint action creates its model snapshot.
         if (dynamic_cast<GLGizmoSeam*>(this)) {
-            // Z缝绘制
             AnalyticsDataUploadManager::ProjectModificationTracker::getInstance()
                 .mark_modified(AnalyticsDataUploadManager::ModelModifyType::ZSEAM_PAINT);
         } else {
-            // 支撑绘制（默认）
             AnalyticsDataUploadManager::ProjectModificationTracker::getInstance()
                 .mark_modified(AnalyticsDataUploadManager::ModelModifyType::SUPPORT_PAINT);
         }
+        }
+        const uint64_t commit_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - commit_started).count());
+        if (m_paint_stroke_active && !async_finalization_started)
+            finish_stroke_profile(action == SLAGizmoEventType::LeftUp ? "left_up" : "right_up", commit_us);
 
+        m_gpu_paint_brush_input_constraint.reset();
         m_button_down = Button::None;
         m_last_mouse_click = Vec2d::Zero();
+        m_gpu_paint_deferred_mouse_position = Vec2d::Zero();
+        m_gpu_paint_deferred_mouse_pending = false;
+        m_force_gpu_paint_endpoint_sample = false;
         return true;
     }
 
@@ -1206,11 +2089,68 @@ bool GLGizmoPainterBase::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
 
 bool GLGizmoPainterBase::on_mouse(const wxMouseEvent &mouse_event)
 {
+    if ((mouse_event.Dragging() || mouse_event.GetWheelRotation() != 0) &&
+        m_tool_type == ToolType::BRUSH && m_cursor_type == TriangleSelector::CIRCLE && gpu_paint_acceleration_enabled())
+        invalidate_raycast_cache();
+    // Reject new gestures before either specialized queue handler can allocate.
+    if (filter_gpu_paint_input(mouse_event)) {
+        // Canvas retains navigation through Up even if this operation completes.
+        if (gpu_paint_input_activity().busy() &&
+            (mouse_event.LeftDown() || mouse_event.LeftDClick() ||
+             mouse_event.RightDown() || mouse_event.RightDClick() || mouse_event.Dragging()))
+            return false;
+        return true;
+    }
+    const auto input_activity = gpu_paint_input_activity();
+    if (input_activity.busy() && input_activity.capturing_buttons == 0u) {
+        m_gpu_paint_cursor_hover_motion_active = false;
+        return false; // Camera navigation and owner-thread progress remain live.
+    }
+    // Camera/brush input gets first use of CPU and memory bandwidth. Hover
+    // alone does not starve optional work. Check before specialized handlers.
+    if (mouse_event.Dragging() || mouse_event.GetWheelRotation() != 0 ||
+        mouse_event.LeftDown() || mouse_event.RightDown() || mouse_event.MiddleDown() ||
+        mouse_event.LeftUp() || mouse_event.RightUp() || mouse_event.MiddleUp())
+        m_gpu_paint_background_work->pause_for_ms(250u);
+    if (m_gpu_paint_entry_conversion_active || m_gpu_paint_entry_abort_pending) return true;
+    if (m_gpu_paint_history_reconcile_retry_pending) return false;
+    // MMU disables right-button paint. Keep its Down/double-click/Up on the
+    // navigation route before native capture, legacy rejection or redo changes.
+    // An accepted left gesture still owns its capture through the matching Up.
+    if (gpu_paint_pointer_navigation_only(
+            mouse_event.RightDown() || mouse_event.RightDClick() || mouse_event.RightUp(),
+            int(get_right_button_state_type()), m_gpu_region_pointer_capture ||
+                m_gpu_paint_queue.capturing != 0u || m_button_down != Button::None))
+        return false;
+    if (handle_gpu_region_mouse(mouse_event)) return true;
+    if (m_gpu_page_fill_session && (mouse_event.LeftDown() || mouse_event.LeftDClick() ||
+        mouse_event.RightDown() || mouse_event.RightDClick() || mouse_event.Dragging()) &&
+        m_parent.make_current_for_postinit())
+        m_gpu_page_fill_session->cancel();
+    if (handle_gpu_paint_queue_mouse(mouse_event)) return true;
     // wxCoord == int --> wx/types.h
     Vec2i32 mouse_coord(mouse_event.GetX(), mouse_event.GetY());
     Vec2d mouse_pos = mouse_coord.cast<double>();
 
+    if (gpu_paint_finalization_active()) {
+        m_gpu_paint_cursor_hover_motion_active = false;
+        // The stroke is sealed at LeftUp. Let Canvas use its configured mouse
+        // scheme for rotation/pan; wants_canvas_navigation_only() prevents these
+        // same gestures from selecting or moving a model. gizmo_event() still
+        // rejects new painting while this transaction is being finalized.
+        return false;
+    }
+
+    if (!mouse_event.Moving())
+        m_gpu_paint_cursor_hover_motion_active = false;
+
     if (mouse_event.Moving()) {
+        if (m_button_down == Button::None && !m_paint_stroke_active &&
+            m_tool_type == ToolType::BRUSH &&
+            (m_cursor_type == TriangleSelector::CursorType::CIRCLE ||
+             m_cursor_type == TriangleSelector::CursorType::SPHERE)) {
+            m_gpu_paint_cursor_hover_motion_active = true;
+        }
         gizmo_event(SLAGizmoEventType::Moving, mouse_pos, mouse_event.ShiftDown(), mouse_event.AltDown(), false);
         return false;
     }
@@ -1222,7 +2162,7 @@ bool GLGizmoPainterBase::on_mouse(const wxMouseEvent &mouse_event)
 
     const Selection &selection = m_parent.get_selection();
     int selected_object_idx = selection.get_object_idx();
-    if (mouse_event.LeftDown()) {
+    if (mouse_event.LeftDown() || mouse_event.LeftDClick()) {
         if ((!control_down || grabber_contains_mouse) &&            
             gizmo_event(SLAGizmoEventType::LeftDown, mouse_pos, mouse_event.ShiftDown(), mouse_event.AltDown(), false))
             // the gizmo got the event and took some action, there is no need
@@ -1271,14 +2211,42 @@ bool GLGizmoPainterBase::on_mouse(const wxMouseEvent &mouse_event)
     return false;
 }
 
+bool GLGizmoPainterBase::gpu_paint_cursor_hover_motion_preview_active()
+{
+    if (m_button_down != Button::None || m_paint_stroke_active ||
+        m_tool_type != ToolType::BRUSH ||
+        (m_cursor_type != TriangleSelector::CursorType::CIRCLE &&
+         m_cursor_type != TriangleSelector::CursorType::SPHERE)) {
+        m_gpu_paint_cursor_hover_motion_active = false;
+        return false;
+    }
+
+    return m_gpu_paint_cursor_hover_motion_active;
+}
+
 void GLGizmoPainterBase::update_raycast_cache(const Vec2d& mouse_position,
                                               const Camera& camera,
                                               const std::vector<Transform3d>& trafo_matrices) const
 {
-    if (m_rr.mouse_position == mouse_position) {
-        // Same query as last time - the answer is already in the cache.
+    // Page region tools also depend on mutable paint data and still require a fresh query.
+    bool reuse_screen_position = m_tool_type == ToolType::GAP_FILL || !gpu_page_region_tool_available();
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+    reuse_screen_position = reuse_screen_position && !PageHoverTest::enabled();
+#endif
+    const Matrix4d view_projection = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+    const ClippingPlane* clipping_plane = m_c->object_clipper()->get_clipping_plane();
+    const auto clip = clipping_plane ? clipping_plane->get_data() : std::array<double, 4>{};
+    if (reuse_screen_position && m_rr.valid && m_rr.mouse_position == mouse_position &&
+        m_rr.viewport == camera.get_viewport() && m_rr.view_projection == view_projection &&
+        m_rr.clipping_plane == clip &&
+        std::equal(m_rr.transforms.begin(), m_rr.transforms.end(), trafo_matrices.begin(), trafo_matrices.end(),
+                   [](const Transform3d& a, const Transform3d& b) { return a.matrix() == b.matrix(); })) {
+        accumulate_raycast_stroke_profile(0, m_rr.mesh_id == -1 ? 0 : 1, true);
         return;
     }
+
+    const uint64_t raycast_started_us = PaintProfiling::timestamp_us();
+    int hit_mesh_count = 0;
 
     Vec3f normal =  Vec3f::Zero();
     Vec3f hit = Vec3f::Zero();
@@ -1288,19 +2256,25 @@ void GLGizmoPainterBase::update_raycast_cache(const Vec2d& mouse_position,
     size_t closest_facet = 0;
     int closest_hit_mesh_id = -1;
 
-    // Cast a ray on all meshes, pick the closest hit and save it for the respective mesh
+    // Cast a ray on all meshes, pick the closest hit and save it for the respective mesh.
+    const auto raycasters = m_c->raycaster()->raycasters();
+    if (raycasters.size() != trafo_matrices.size()) {
+        invalidate_raycast_cache();
+        m_rr.mesh_id = -1;
+        return;
+    }
     for (int mesh_id = 0; mesh_id < int(trafo_matrices.size()); ++mesh_id) {
-
-        if (m_c->raycaster()->raycasters()[mesh_id]->unproject_on_mesh(
+        if (raycasters[mesh_id]->unproject_on_mesh(
                    mouse_position,
                    trafo_matrices[mesh_id],
                    camera,
                    hit,
                    normal,
-                   m_c->object_clipper()->get_clipping_plane(),
+                   clipping_plane,
                    &facet,
                    m_parent.get_canvas_type() != GLCanvas3D::CanvasAssembleView))
         {
+            ++hit_mesh_count;
             // In case this hit is clipped, skip it.
             if (is_mesh_point_clipped(hit.cast<double>(), trafo_matrices[mesh_id]))
                 continue;
@@ -1316,7 +2290,22 @@ void GLGizmoPainterBase::update_raycast_cache(const Vec2d& mouse_position,
         }
     }
 
-    m_rr = {mouse_position, closest_hit_mesh_id, closest_hit, closest_facet};
+    if (reuse_screen_position) {
+        m_rr.transforms = trafo_matrices;
+        m_rr.view_projection = view_projection;
+        m_rr.viewport = camera.get_viewport();
+        m_rr.clipping_plane = clip;
+    }
+    m_rr.mouse_position = mouse_position;
+    m_rr.mesh_id = closest_hit_mesh_id;
+    m_rr.hit = closest_hit;
+    m_rr.facet = closest_facet;
+    m_rr.valid = reuse_screen_position;
+    const uint64_t raycast_finished_us = PaintProfiling::timestamp_us();
+    accumulate_raycast_stroke_profile(
+        raycast_finished_us >= raycast_started_us ? raycast_finished_us - raycast_started_us : 0,
+        hit_mesh_count,
+        false);
 }
 
 bool GLGizmoPainterBase::on_is_activable() const
@@ -1355,13 +2344,31 @@ CommonGizmosDataID GLGizmoPainterBase::on_get_requirements() const
               | int(CommonGizmosDataID::ObjectClipper));
 }
 
-bool GLGizmoPainterBase::is_mouse_hit_in_imgui() const
+bool GLGizmoPainterBase::is_mouse_hit_in_imgui(const Vec2d& mouse) const
 {
-    if (m_rr.mouse_position[0] >= m_imgui_start_pos[0] && m_rr.mouse_position[1] >= m_imgui_start_pos[1] &&
-        m_rr.mouse_position[0] <= m_imgui_end_pos[0] && m_rr.mouse_position[1] <= m_imgui_end_pos[1]) {
-        return true;
+    return mouse.x() >= m_imgui_start_pos[0] && mouse.y() >= m_imgui_start_pos[1] &&
+           mouse.x() <= m_imgui_end_pos[0] && mouse.y() <= m_imgui_end_pos[1];
+}
+
+void GLGizmoPainterBase::release_gpu_paint_entry_scene_cache()
+{
+    // The ordinary scene displays MMU colors. Other paint targets must keep
+    // its Page display owner and proof available when they return to it.
+    if (gpu_paint_acceleration_enabled() &&
+        gpu_paint_annotation_target() == SurfacePaintAnnotationTarget::MmuSegmentation)
+        gpu_paint_release_scene_overlay_cache_for_painter();
+    const int object_idx = m_parent.get_selection().get_object_idx();
+    size_t retired = 0u;
+    if (object_idx >= 0) {
+        for (GLVolume* volume : m_parent.get_volumes().volumes) {
+            if (!volume || volume->object_idx() != object_idx || volume->mmuseg_models.empty()) continue;
+            volume->mmuseg_models.clear(); volume->mmuseg_ts = 0;
+            ++retired;
+        }
     }
-    return false;
+    PaintProfiling::log_info([&](auto& log) {
+        log << "phase=gpu_paint_legacy_scene_cache_release reason=entry_ready retired_volumes=" << retired;
+    });
 }
 
 void GLGizmoPainterBase::on_set_state()
@@ -1369,8 +2376,44 @@ void GLGizmoPainterBase::on_set_state()
     if (m_state == m_old_state)
         return;
 
-    if (m_state == On && m_old_state != On) { // the gizmo was just turned on
+    invalidate_raycast_cache();
+    m_gpu_paint_cursor_hover_motion_active = false;
+    m_gpu_height_preview_active = false;
+    m_gpu_paint_input_gate.reset();
+
+    if (m_state == On && m_old_state != On) {
+        m_gpu_paint_brush_input_constraint.reset();
+        m_gpu_paint_scene_handoff_requested = false;
+        m_gpu_paint_entry_abort_pending = false;
+        m_gpu_paint_entry_cpu_fallback = false;
+        m_cpu_paint_stream_parts = 0;
+        m_gpu_paint_page_display_recovery_notified = false;
+        m_gpu_paint_page_display_recovery_mesh_idx = -1;
+        m_gpu_paint_page_display_recovery_clear_wait_id = 0u;
+        wxGetApp().plater()->get_notification_manager()->clear_paint_feedback();
+        m_gpu_paint_resources_dirty = true;
+        if (m_gpu_paint_config.gpu_first_enabled && m_gpu_paint_stroke_config.gpu_stroke_enabled &&
+            m_parent.make_current_for_postinit() && m_gpu_paint_acceleration.available())
+            begin_gpu_paint_conversion(true);
+        // Direct CPU entry can still fail while building its selectors in data_changed().
+        if (!m_gpu_paint_entry_conversion_active && gpu_paint_acceleration_enabled())
+            finish_gpu_paint_entry_transaction(true);
+        // Snapshot reduction may have coalesced actions while this gizmo was
+        // closed. Do not carry transition proofs across that boundary.
+        m_gpu_paint_history_paint_snapshot_volumes.clear();
+        m_gpu_paint_history_reconcile_progress = {};
+        m_gpu_paint_scene_publication_proofs.clear();
+        // Keep the last complete scene geometry until entry succeeds. A budget
+        // rejection can then return to the scene without expanding it again.
+        // Ordinary CPU-only opening retains its original eager retirement.
+        if (!m_gpu_paint_entry_conversion_active)
+            release_gpu_paint_entry_scene_cache();
         on_opening();
+        // Establish the application cursor paired with the reopened Model.
+        // Store history may survive close/reopen, while direction never does.
+        m_gpu_paint_history_snapshot_time =
+            wxGetApp().plater()->get_active_snapshot_time();
+        m_gpu_paint_history_snapshot_time_valid = true;
 
         const Selection& selection = m_parent.get_selection();
         //Camera& camera = wxGetApp().plater()->get_camera();
@@ -1380,12 +2423,114 @@ void GLGizmoPainterBase::on_set_state()
         //camera.set_target(rotate_target);
         //camera.look_at(position, rotate_target, Vec3d::UnitZ());
     }
-    if (m_state == Off && m_old_state != Off) { // the gizmo was just turned Off
+    if (m_state == Off && m_old_state != Off) {
+        // Refuse before cancelling/publishing anything: a partial close cannot
+        // safely retire the retained selector GL owners.
+        if (!m_parent.make_current_for_postinit()) {
+            m_state = m_old_state;
+            return;
+        }
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+        PageHoverTest::release(this);
+#endif
+        if (m_gpu_page_gap_session) m_gpu_page_gap_session->release();
+        if (m_gpu_page_fill_session) m_gpu_page_fill_session->release();
+        cancel_gpu_paint_idle_cold_history("painter_close");
+        // Even a precomputed close can leave the ordinary scene's colour
+        // resources cold. Keep (or open) the progress UI through its first
+        // complete presented frame, while retiring painter owners as before.
+        if (!m_gpu_paint_entry_abort_pending &&
+            (gpu_paint_scene_handoff_pending() || m_gpu_paint_scene_handoff_requested))
+            begin_gpu_paint_scene_handoff(true);
+        else
+            finish_gpu_paint_conversion();
+        m_gpu_paint_scene_handoff_requested = false;
+        // A synchronous committed sequence needs no drain, but a live GPU
+        // working transaction must be cancelled before selector/model owners
+        // are released. Committed Store history remains available for reopen.
+        close_gpu_paint_transaction_state();
         // we are actually shutting down
         on_shutdown();
+        // The committed Store/annotation now belongs to the project. Retire
+        // every painter-only GL and CPU derivative while the GL context is
+        // current; reopening rebuilds them from that durable project value.
+        const size_t released_meshes = m_gpu_paint_resources ?
+            m_gpu_paint_resources->mesh_count() : 0u;
+        // The scene needs only these scalar publication proofs after the
+        // painter's model-sized Phase-1 owners are destroyed. A changed live
+        // annotation timestamp rejects the proof on the next scene frame.
+        m_gpu_paint_scene_publication_proofs.clear();
+        try {
+            if (Plater* plater = wxGetApp().plater()) {
+                const Model& model = plater->model();
+                for (const auto& stroke : m_gpu_paint_stroke_resources) {
+                    if (!stroke.sparse_hierarchy_store.initialized ||
+                        !stroke.authority_mesh_hash_valid)
+                        continue;
+                    const auto& store = stroke.sparse_hierarchy_store.store;
+                    for (const ModelObject* object : model.objects) {
+                        if (object == nullptr) continue;
+                        for (const ModelVolume* volume : object->volumes) {
+                            if (volume == nullptr ||
+                                volume->id().id != stroke.authority_mesh_hash_volume_id)
+                                continue;
+                            const FacetsAnnotation& annotation =
+                                gpu_paint_target_annotation(*volume);
+                            if (stroke.hierarchy_compatibility.published_value_matches(
+                                    volume->id().id, store.revision(),
+                                    store.identity(), stroke.authority_mesh_hash,
+                                    annotation)) {
+                                m_gpu_paint_scene_publication_proofs[volume->id().id] = {
+                                    model.id().id, annotation.timestamp(),
+                                    stroke.hierarchy_compatibility.published_annotation_token()};
+                                auto* mesh = m_gpu_paint_resources ?
+                                    m_gpu_paint_resources->mesh(stroke.mesh_idx) : nullptr;
+                                if (mesh && mesh->paged_store_residency && gpu_paint_scene_handoff_pending() &&
+                                    gpu_paint_annotation_target() == SurfacePaintAnnotationTarget::MmuSegmentation) {
+                                    const auto value = mesh->paged_store_residency->page_baseline();
+                                    // Unchanged Store-origin closes need no Page
+                                    // conversion; its existing receipt is the proof.
+                                    if (value.valid() && value.compatibility_identity_available &&
+                                        value.revision == store.revision() &&
+                                        value.compatibility_identity == store.identity())
+                                        gpu_paint_record_compact_scene_publication(m_parent, model, *object,
+                                            *volume, stroke.authority_mesh_hash, value, store.identity(),
+                                            stroke.hierarchy_compatibility.published_annotation_token());
+                                    gpu_paint_transfer_compact_to_scene(m_parent, model, *object, *volume,
+                                        stroke.authority_mesh_hash, store.revision(), store.identity(),
+                                        stroke.hierarchy_compatibility.published_annotation_token(), *mesh);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            m_gpu_paint_scene_publication_proofs.clear();
+        }
+        release_gpu_paint_mesh_resources();
+        m_gpu_paint_stroke_pipeline.reset();
+        m_gpu_paint_renderer.reset();
+        m_gpu_paint_resources.reset();
+        m_cpu_facet_state_mirror.reset();
         m_old_mo_id = -1;
-        //m_iva.release_geometry();
+        m_gpu_paint_context_retry_serializing = false;
+        // Selectors retain pointers into PaintBVH. Destroy them first, then
+        // release the large chunk/raycast tree and per-stroke chunk buffers.
         m_triangle_selectors.clear();
+        m_paint_bvh.reset();
+        reset_stroke_chunk_buffers();
+        // A failed CPU entry closes before the selector checkpoint is committed.
+        if (m_gpu_paint_entry_transaction && !gpu_paint_acceleration_enabled())
+            finish_gpu_paint_entry_transaction(false);
+        PaintProfiling::log_info([&](auto& log) {
+            log << "phase=gpu_paint_painter_close_release result=complete"
+                << " released_meshes=" << released_meshes
+                << " painter_gl_names_retired=1 painter_bvh_retired=1"
+                << " scene_publication_proofs="
+                << m_gpu_paint_scene_publication_proofs.size()
+                << " project_paint_truth_unchanged=1";
+        });
 
         //Camera& camera = wxGetApp().plater()->get_camera();
         //camera.look_at(camera.get_position(), m_previous_target, Vec3d::UnitZ());
@@ -1426,6 +2571,47 @@ TriangleSelector::ClippingPlane GLGizmoPainterBase::get_clipping_plane_in_volume
     return TriangleSelector::ClippingPlane({float(normal_transformed.x()), float(normal_transformed.y()), float(normal_transformed.z()), offset_transformed});
 }
 
+void GLGizmoPainterBase::reset_section_view()
+{
+    // Restore the full model and align the next section with the current camera.
+    m_c->object_clipper()->set_position_by_ratio(0., false);
+    if (m_gpu_page_fill_session && m_parent.make_current_for_postinit())
+        m_gpu_page_fill_session->cancel();
+    m_parent.set_as_dirty();
+    m_parent.request_extra_frame();
+}
+
+bool GLGizmoPainterBase::render_section_view_slider(float& ratio, float left, float width,
+                                                   const wxString& label, const wxString& reset_label)
+{
+    const auto record_item = [](const char* id, bool selected = false) {
+        if (Test::enable_test) {
+            const auto a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            const bool enabled = (ImGui::GetItemFlags() & ImGuiItemFlags_Disabled) == 0;
+            Test::gpu_paint_test_record_ui_rect(id, a.x, a.y, b.x, b.y, enabled, selected);
+        }
+    };
+
+    if (ratio == 0.f) {
+        ImGui::AlignTextToFramePadding();
+        m_imgui->text(label);
+    } else {
+        if (m_imgui->button(reset_label)) {
+            wxGetApp().CallAfter([this] {
+                if (get_state() == On)
+                    reset_section_view();
+            });
+        }
+        record_item("section.reset");
+    }
+
+    ImGui::SameLine(left);
+    ImGui::PushItemWidth(width);
+    const bool changed = m_imgui->bbl_slider_float_style("##clp_dist", &ratio, 0.f, 1.f, "%.2f", 1.0f, true);
+    record_item("section.slider", ratio > 0.f);
+    return changed;
+}
+
 bool GLGizmoPainterBase::cp_drag_float(const char* label, float* v, float v_stride, float v_min, float v_max, const char* format)
 {
     const float item_width = m_imgui->get_slider_icon_size().x * 2.0;
@@ -1449,8 +2635,10 @@ ColorRGBA TriangleSelectorGUI::get_seed_fill_color(const ColorRGBA& base_color)
         1.f};
 }
 
-void TriangleSelectorGUI::render(ImGuiWrapper* imgui, const Transform3d& matrix)
+void TriangleSelectorGUI::render(ImGuiWrapper* imgui, const Transform3d& matrix, bool render_contour)
 {
+    // The native body owns display until a CPU consumer publishes an admitted mesh.
+    if (source_geometry_deferred()) return;
     if (m_update_render_data) {
         update_render_data();
         m_update_render_data = false;
@@ -1476,7 +2664,8 @@ void TriangleSelectorGUI::render(ImGuiWrapper* imgui, const Transform3d& matrix)
         iva.render();
     }
 
-    render_paint_contour(matrix);
+    if (render_contour)
+        render_paint_contour(matrix);
 
 #ifdef PRUSASLICER_TRIANGLE_SELECTOR_DEBUG
     if (imgui)
@@ -1488,6 +2677,9 @@ void TriangleSelectorGUI::render(ImGuiWrapper* imgui, const Transform3d& matrix)
 
 void TriangleSelectorGUI::update_render_data()
 {
+    // The native body owns display until a CPU consumer publishes an admitted mesh.
+    if (source_geometry_deferred()) return;
+    ensure_state_materialized();
     int              enf_cnt = 0;
     int              blc_cnt = 0;
     std::vector<int> seed_fill_cnt(m_iva_seed_fills.size(), 0);
@@ -1555,16 +2747,46 @@ bool TrianglePatch::is_fragment() const
     return this->area < TriangleSelectorPatch::gap_area;
 }
 
+ColorRGBA TrianglePatch::render_color(const std::vector<ColorRGBA>& palette) const
+{
+    const bool fragment = is_fragment() && !neighbor_types.empty();
+    const size_t index = size_t(fragment ? *neighbor_types.begin() : type);
+    if (index >= palette.size()) {
+        // Preserve geometry and paint IDs even if a palette update is late.
+        static thread_local bool reported = false;
+        if (!reported) {
+            PaintProfiling::log_info([&](auto& log) {
+                log << "phase=cpu_paint_palette_fallback index=" << index << " palette_size=" << palette.size()
+                    << " fragment=" << fragment;
+            });
+            reported = true;
+        }
+        return palette.empty() ? ColorRGBA{} : palette.front();
+    }
+    ColorRGBA color = palette[index];
+    if (fragment)
+        color.a(0.85f);
+    return color;
+}
+
 float TriangleSelectorPatch::gap_area = TriangleSelectorPatch::GapAreaMin;
 
-void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matrix)
+void TriangleSelectorPatch::set_stream_display(bool stream)
 {
-    static bool last_show_wireframe = false;
-    if (last_show_wireframe != wxGetApp().plater()->is_show_wireframe()) {
-        last_show_wireframe  = wxGetApp().plater()->is_show_wireframe();
-        m_update_render_data = true;
-        m_paint_changed      = true;
+    if (m_stream_display != stream) {
+        m_stream_display = stream;
+        request_update_render_data(true);
     }
+}
+
+void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matrix, bool render_contour)
+{
+    if (source_geometry_deferred()) return;
+    const bool wireframe = m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() &&
+                           wxGetApp().plater()->is_show_wireframe();
+    // Layout belongs to this selector. A global flag misses other volumes.
+    if (m_wireframe != wireframe)
+        request_update_render_data(true);
     if (m_update_render_data) {
         update_render_data();
         m_update_render_data = false;
@@ -1574,111 +2796,111 @@ void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matri
     if (!shader)
         return;
     assert(shader->get_name() == "gouraud" || shader->get_name() == "mm_gouraud");
-    bool  show_wireframe = false;
-    if (wxGetApp().plater()->is_wireframe_enabled()) {
-        if (m_need_wireframe && wxGetApp().plater()->is_show_wireframe()) {
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", show_wireframe on");
-            shader->set_uniform("show_wireframe", true);
-            show_wireframe = true;
+    shader->set_uniform("show_wireframe", m_wireframe);
+    const GLint position = shader->get_attrib_location("v_position");
+    const GLint barycentric = shader->get_attrib_location("v_barycentric");
+    const GLsizei stride = (m_wireframe ? 6 : 3) * sizeof(float);
+    std::vector<float> scratch;
+    for (size_t i = 0; i < m_batches.size(); ++i) {
+        const auto& batch = m_batches[i];
+        glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_vertices_VBO_ids[m_streaming ? 0 : i]));
+        if (m_streaming)
+            upload_batch(batch, scratch);
+        if (position != -1) {
+            glsafe(::glVertexAttribPointer(position, 3, GL_FLOAT, GL_FALSE, stride, nullptr));
+            glsafe(::glEnableVertexAttribArray(position));
         }
-        else {
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", show_wireframe off");
-            shader->set_uniform("show_wireframe", false);
+        if (barycentric != -1) {
+            // AMD Vega needs the attribute enabled even when the shader ignores
+            // it. Alias XYZ in that case so every vertex fetch remains in bounds.
+            const auto offset = m_wireframe ? 3 * sizeof(float) : 0;
+            glsafe(::glVertexAttribPointer(barycentric, 3, GL_FLOAT, GL_FALSE, stride,
+                                           reinterpret_cast<const void*>(offset)));
+            glsafe(::glEnableVertexAttribArray(barycentric));
+        }
+
+        GLint first = 0;
+        for (const auto& range : batch.ranges) {
+            const TrianglePatch& patch = m_triangle_patches[range.patch];
+            shader->set_uniform("uniform_color", adjust_color_for_rendering(patch.render_color(m_ebt_colors)));
+            // Every leaf contributes exactly three consecutive vertices.
+            const GLsizei count = GLsizei(range.count * 3);
+            glsafe(::glDrawArrays(GL_TRIANGLES, first, count));
+            first += count;
+        }
+        if (m_streaming) {
+            // Retire this draw before replacing the storage. Otherwise a
+            // driver can keep every renamed batch alive at once.
+            GLsync fence = glFenceSync ? ::glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : nullptr;
+            const auto status = fence ?
+                ::glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull) : GL_WAIT_FAILED;
+            if (fence) glsafe(::glDeleteSync(fence));
+            if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED)
+                glsafe(::glFinish());
         }
     }
+    if (position != -1)
+        glsafe(::glDisableVertexAttribArray(position));
+    if (barycentric != -1)
+        glsafe(::glDisableVertexAttribArray(barycentric));
+    glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
 
-    for (size_t buffer_idx = 0; buffer_idx < m_triangle_patches.size(); ++buffer_idx) {
-        if (this->has_VBOs(buffer_idx)) {
-            const TrianglePatch& patch = m_triangle_patches[buffer_idx];
-            ColorRGBA color;
-            if (patch.is_fragment() && !patch.neighbor_types.empty()) {
-                size_t color_idx = (size_t)*patch.neighbor_types.begin();
-                color = m_ebt_colors[color_idx];
-                color.a(0.85);
-            }
-            else {
-                size_t color_idx = (size_t)patch.type;
-                color = m_ebt_colors[color_idx];
-            }
-            //to make black not too hard too see
-            ColorRGBA new_color = adjust_color_for_rendering(color);
-            shader->set_uniform("uniform_color", new_color);
-            this->render(buffer_idx, show_wireframe);
-        }
-    }
-
-    render_paint_contour(matrix);
+    if (render_contour)
+        render_paint_contour(matrix);
 }
 
 void TriangleSelectorPatch::update_triangles_per_type()
 {
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", enter");
-    m_triangle_patches.resize((int)EnforcerBlockerType::ExtruderMax + 1);
-    for (int i = 0; i < m_triangle_patches.size(); i++) {
-        auto& patch = m_triangle_patches[i];
-        patch.type = (EnforcerBlockerType)i;
-        patch.triangle_indices.reserve(m_triangles.size() / 3);
+    if (source_geometry_deferred()) return;
+    ensure_state_materialized();
+    std::array<size_t, size_t(EnforcerBlockerType::ExtruderMax) + 1u> leaf_counts{};
+    for (const auto& triangle : m_triangles) {
+        if (triangle.valid() && !triangle.is_split())
+            ++leaf_counts[size_t(triangle.get_state())];
     }
-
-    bool using_wireframe = (m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() && wxGetApp().plater()->is_show_wireframe()) ? true : false;
-
-    for (auto& triangle : m_triangles) {
-        if (!triangle.valid() || triangle.is_split())
-            continue;
-
-        int state = (int)triangle.get_state();
-        auto& patch = m_triangle_patches[state];
-        //patch.triangle_indices.insert(patch.triangle_indices.end(), triangle.verts_idxs.begin(), triangle.verts_idxs.end());
-        for (int i = 0; i < 3; ++i) {
-            int j = triangle.verts_idxs[i];
-            int index = using_wireframe?int(patch.patch_vertices.size()/6) : int(patch.patch_vertices.size()/3);
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: i=%2%, j=%3%, index=%4%, v[%5%,%6%,%7%]")%__LINE__%i%j%index%m_vertices[j].v(0)%m_vertices[j].v(1)%m_vertices[j].v(2);
-            patch.patch_vertices.emplace_back(m_vertices[j].v(0));
-            patch.patch_vertices.emplace_back(m_vertices[j].v(1));
-            patch.patch_vertices.emplace_back(m_vertices[j].v(2));
-            if (using_wireframe) {
-                if (i == 0) {
-                    patch.patch_vertices.emplace_back(1.0);
-                    patch.patch_vertices.emplace_back(0.0);
-                    patch.patch_vertices.emplace_back(0.0);
-                }
-                else if (i == 1) {
-                    patch.patch_vertices.emplace_back(0.0);
-                    patch.patch_vertices.emplace_back(1.0);
-                    patch.patch_vertices.emplace_back(0.0);
-                }
-                else {
-                    patch.patch_vertices.emplace_back(0.0);
-                    patch.patch_vertices.emplace_back(0.0);
-                    patch.patch_vertices.emplace_back(1.0);
-                }
-            }
-            patch.triangle_indices.emplace_back( index);
-        }
-        //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: state=%2%, vertice size=%3%, triangle size %4%")%__LINE__%state%patch.patch_vertices.size()%patch.triangle_indices.size();
+    m_triangle_patches.resize(leaf_counts.size());
+    for (size_t i = 0; i < leaf_counts.size(); ++i) {
+        m_triangle_patches[i].type = EnforcerBlockerType(i);
+        m_triangle_patches[i].facet_indices.reserve(leaf_counts[i]);
     }
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("exit");
+    for (size_t i = 0; i < m_triangles.size(); ++i) {
+        const auto& triangle = m_triangles[i];
+        if (triangle.valid() && !triangle.is_split())
+            m_triangle_patches[size_t(triangle.get_state())].facet_indices.push_back(int(i));
+    }
 }
 
 void TriangleSelectorPatch::update_selector_triangles()
 {
+    // The native body owns display until a CPU consumer publishes an admitted mesh.
+    if (source_geometry_deferred()) return;
+    ensure_state_materialized();
     for (TrianglePatch& patch : m_triangle_patches) {
         if (!patch.is_fragment() || patch.neighbor_types.empty())
             continue;
 
         EnforcerBlockerType type = *patch.neighbor_types.begin();
         for (int facet_idx : patch.facet_indices) {
-            m_triangles[facet_idx].set_state(type);
+            Triangle& triangle = m_triangles[facet_idx];
+            if (triangle.get_state() != type) {
+                mark_paint_source_facet_changed(triangle.source_triangle);
+                triangle.set_state(type);
+            }
         }
     }
 }
 
 void TriangleSelectorPatch::update_triangles_per_patch()
 {
+    // The native body owns display until a CPU consumer publishes an admitted mesh.
+    if (source_geometry_deferred()) return;
+    ensure_state_materialized();
+    if (update_triangles_per_patch_gpu())
+        return;
+    // Original CPU traversal remains the exact fallback.
+
     auto [neighbors, neighbors_propagated] = this->precompute_all_neighbors();
     std::vector<bool>  visited(m_triangles.size(), false);
-
-    bool using_wireframe = (m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() && wxGetApp().plater()->is_show_wireframe()) ? true : false; 
 
     auto get_all_touching_triangles = [this](int facet_idx, const Vec3i32& neighbors, const Vec3i32& neighbors_propagated) -> std::vector<int> {
         assert(facet_idx != -1 && facet_idx < int(m_triangles.size()));
@@ -1696,28 +2918,6 @@ void TriangleSelectorPatch::update_triangles_per_patch()
         return touching_triangles;
     };
 
-    auto calc_fragment_area = [this](const TrianglePatch& patch, float max_limit_area, int stride) {
-        double total_area = 0.f;
-        const std::vector<int>& ti = patch.triangle_indices;
-        /*for (int i = 0; i < ti.size() / 3; i++) {
-            total_area += std::abs((m_vertices[ti[i]].v - m_vertices[ti[i + 1]].v)
-                .cross(m_vertices[ti[i]].v - m_vertices[ti[i + 2]].v).norm()) / 2;
-            if (total_area >= max_limit_area)
-                break;
-        }*/
-        const std::vector<float>& vertices = patch.patch_vertices;
-        for (int i = 0; i < ti.size(); i+=3) {
-            stl_vertex v0(vertices[ti[i] * stride], vertices[ti[i] * stride + 1], vertices[ti[i] * stride + 2]);
-            stl_vertex v1(vertices[ti[i + 1] * stride], vertices[ti[i + 1] * stride + 1], vertices[ti[i + 1] * stride + 2]);
-            stl_vertex v2(vertices[ti[i + 2] * stride], vertices[ti[i + 2] * stride + 1], vertices[ti[i + 2] * stride + 2]);
-            total_area += std::abs((v0 - v1).cross(v0 - v2).norm()) / 2;
-            if (total_area >= max_limit_area)
-                break;
-        }
-
-        return total_area;
-    };
-
     int start_facet_idx = 0;
     while (1) {
         for (; start_facet_idx < visited.size(); start_facet_idx++) {
@@ -1730,6 +2930,7 @@ void TriangleSelectorPatch::update_triangles_per_patch()
 
         EnforcerBlockerType start_facet_state = m_triangles[start_facet_idx].get_state();
         TrianglePatch patch;
+        double area = 0.;
         std::queue<int> facet_queue;
         facet_queue.push(start_facet_idx);
         while (!facet_queue.empty()) {
@@ -1738,33 +2939,8 @@ void TriangleSelectorPatch::update_triangles_per_patch()
             assert(!m_triangles[current_facet].is_split());
 
             if (!visited[current_facet]) {
-                Triangle& triangle = m_triangles[current_facet];
-                for (int i = 0; i < 3; ++i) {
-                    int j = triangle.verts_idxs[i];
-                    int index = using_wireframe?int(patch.patch_vertices.size()/6) : int(patch.patch_vertices.size()/3);
-                    patch.patch_vertices.emplace_back(m_vertices[j].v(0));
-                    patch.patch_vertices.emplace_back(m_vertices[j].v(1));
-                    patch.patch_vertices.emplace_back(m_vertices[j].v(2));
-                    if (using_wireframe) {
-                        if (i == 0) {
-                            patch.patch_vertices.emplace_back(1.0);
-                            patch.patch_vertices.emplace_back(0.0);
-                            patch.patch_vertices.emplace_back(0.0);
-                        }
-                        else if (i == 1) {
-                            patch.patch_vertices.emplace_back(0.0);
-                            patch.patch_vertices.emplace_back(1.0);
-                            patch.patch_vertices.emplace_back(0.0);
-                        }
-                        else {
-                            patch.patch_vertices.emplace_back(0.0);
-                            patch.patch_vertices.emplace_back(0.0);
-                            patch.patch_vertices.emplace_back(1.0);
-                        }
-                    }
-                    patch.triangle_indices.emplace_back( index);
-                }
-                //patch.triangle_indices.insert(patch.triangle_indices.end(), triangle.verts_idxs.begin(), triangle.verts_idxs.end());
+                if (area < GapAreaMax)
+                    area += gap_fill_triangle_area(current_facet);
                 patch.facet_indices.push_back(current_facet);
 
                 std::vector<int> touching_triangles = get_all_touching_triangles(current_facet, neighbors[current_facet], neighbors_propagated[current_facet]);
@@ -1789,7 +2965,7 @@ void TriangleSelectorPatch::update_triangles_per_patch()
             visited[current_facet] = true;
         }
 
-        patch.area = calc_fragment_area(patch, GapAreaMax, using_wireframe?6:3);
+        patch.area = float(area);
         patch.type = start_facet_state;
         m_triangle_patches.emplace_back(std::move(patch));
      }
@@ -1797,158 +2973,200 @@ void TriangleSelectorPatch::update_triangles_per_patch()
 
 void TriangleSelectorPatch::set_filter_state(bool is_filter_state)
 {
-    if (!m_filter_state && is_filter_state) {
-        m_filter_state = is_filter_state;
-        this->release_geometry();
-        update_render_data();
-    }
-
+    if (m_filter_state == is_filter_state)
+        return;
     m_filter_state = is_filter_state;
+    // Rebuild on either transition, after any Authority selector hand-off.
+    // Leaving gap preview must discard its temporary neighbor-color patches.
+    request_update_render_data(true);
 }
 
 void TriangleSelectorPatch::update_render_data()
 {
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", m_paint_changed=%1%, m_triangle_patches.size %2%")%m_paint_changed%m_triangle_patches.size();
-    if (m_paint_changed || (m_triangle_patches.size() == 0)) {
-        this->release_geometry();
-
-        /*m_patch_vertices.reserve(m_vertices.size() * 3);
-        for (const Vertex& vr : m_vertices) {
-            m_patch_vertices.emplace_back(vr.v.x());
-            m_patch_vertices.emplace_back(vr.v.y());
-            m_patch_vertices.emplace_back(vr.v.z());
-        }
-        this->finalize_vertices();*/
-
+    if (source_geometry_deferred()) return;
+    // The fallback synchronizer can prepare the buffers before the first render.
+    const bool wireframe = m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() &&
+                           wxGetApp().plater()->is_show_wireframe();
+    m_paint_changed |= m_wireframe != wireframe;
+    m_wireframe = wireframe;
+    if (m_paint_changed || m_triangle_patches.empty()) {
+        release_geometry();
         if (m_filter_state)
             update_triangles_per_patch();
         else
             update_triangles_per_type();
-        this->finalize_triangle_indices();
-
+        prepare_display();
         m_paint_changed = false;
     }
-
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", before paint_contour");
     update_paint_contour();
-    //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", exit");
 }
 
-void TriangleSelectorPatch::render(int triangle_indices_idx, bool show_wireframe)
+TriangleSelectorPatch::~TriangleSelectorPatch()
 {
-    assert(triangle_indices_idx < this->m_triangle_indices_VBO_ids.size());
-    assert(this->m_triangle_patches.size() == this->m_triangle_indices_VBO_ids.size());
-    //assert(this->m_vertices_VBO_id != 0);
-    assert(this->m_triangle_patches.size() == this->m_vertices_VBO_ids.size());
-    assert(this->m_vertices_VBO_ids[triangle_indices_idx] != 0);
-    assert(this->m_triangle_indices_VBO_ids[triangle_indices_idx] != 0);
+    // Like TriangleSelectorGUI's fill buffers, display buffers belong to the
+    // canvas GL thread. Private conversion candidates never acquire GL names.
+    release_geometry();
+}
 
-    GLShaderProgram *shader = wxGetApp().get_current_shader();
-    if (shader == nullptr)
-        return;
-
-    // the following binding is needed to set the vertex attributes
-    glsafe(::glBindBuffer(GL_ARRAY_BUFFER, this->m_vertices_VBO_ids[triangle_indices_idx]));
-    const GLint position_id = shader->get_attrib_location("v_position");
-    if (position_id != -1) {
-        if (show_wireframe) {
-            glsafe(::glVertexAttribPointer((GLint) position_id, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (const void *) 0));
-        } else {
-            glsafe(::glVertexAttribPointer((GLint) position_id, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr));
+void TriangleSelectorPatch::release_geometry() noexcept
+{
+    if (!m_vertices_VBO_ids.empty()) {
+        glsafe(::glDeleteBuffers(GLsizei(m_vertices_VBO_ids.size()), m_vertices_VBO_ids.data()));
+        if (Test::enable_test) {
+            PaintProfiling::log_info([&](auto& log) {
+                const auto live = std::count_if(m_vertices_VBO_ids.begin(), m_vertices_VBO_ids.end(),
+                    [](GLuint id) { return id && ::glIsBuffer(id); });
+                log << "phase=gpu_paint_legacy_buffers_retired count=" << m_vertices_VBO_ids.size()
+                    << " live_after_delete=" << live;
+            });
         }
-        glsafe(::glEnableVertexAttribArray((GLint)position_id));
+        m_vertices_VBO_ids.clear();
     }
-    GLint barycentric_id = -1;
-    // Orca: This is required even if wireframe is not displayed, otherwise on AMD Vega GPUs the painter gizmo won't render properly
-    /*if (show_wireframe)*/ {
-        barycentric_id = shader->get_attrib_location("v_barycentric");
-        if (barycentric_id != -1) {
-            glsafe(::glVertexAttribPointer((GLint) barycentric_id, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (const void *) (3 * sizeof(float))));
-            glsafe(::glEnableVertexAttribArray((GLint) barycentric_id));
+    m_batches.clear();
+    m_triangle_patches.clear();
+}
+
+bool TriangleSelectorPatch::discard_gpu_compact_replaced_geometry(const char* reason)
+{
+    if (m_vertices_VBO_ids.empty() && m_triangle_patches.empty())
+        return false;
+    PaintProfiling::log_info([&](auto& log) {
+        log << "phase=gpu_paint_legacy_geometry_release"
+            << " reason=" << (reason ? reason : "unspecified")
+            << " patch_count=" << m_triangle_patches.size();
+    });
+    release_geometry();
+    // Recreate only if the exact legacy renderer is requested again.
+    m_update_render_data = true;
+    m_gpu_fallback_render_sync_pending = true;
+    return true;
+}
+
+void TriangleSelectorPatch::upload_batch(const DisplayBatch& batch, std::vector<float>& scratch) const
+{
+    const size_t floats_per_leaf = m_wireframe ? 18u : 9u;
+    scratch.resize(batch.triangles * floats_per_leaf);
+    float* out = scratch.data();
+    for (const auto& range : batch.ranges) {
+        const auto& facets = m_triangle_patches[range.patch].facet_indices;
+        for (size_t i = range.first; i < range.first + range.count; ++i) {
+            const auto& triangle = m_triangles[facets[i]];
+            for (int c = 0; c < 3; ++c) {
+                const auto& v = m_vertices[triangle.verts_idxs[c]].v;
+                *out++ = v.x();
+                *out++ = v.y();
+                *out++ = v.z();
+                if (m_wireframe) {
+                    *out++ = float(c == 0);
+                    *out++ = float(c == 1);
+                    *out++ = float(c == 2);
+                }
+            }
         }
     }
-
-    // Render using the Vertex Buffer Objects.
-    if (this->m_triangle_indices_sizes[triangle_indices_idx] > 0) {
-        glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, this->m_triangle_indices_VBO_ids[triangle_indices_idx]));
-        glsafe(::glDrawElements(GL_TRIANGLES, GLsizei(this->m_triangle_indices_sizes[triangle_indices_idx]), GL_UNSIGNED_INT, nullptr));
-        glsafe(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
-        //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: triangle_indices_idx %2%, bind indices vbo, buffer id %3%")%__LINE__%triangle_indices_idx%this->m_triangle_indices_VBO_ids[triangle_indices_idx];
-    }
-
-    if (position_id != -1)
-        glsafe(::glDisableVertexAttribArray(position_id));
-    if (barycentric_id != -1)
-        glsafe(::glDisableVertexAttribArray(barycentric_id));
-
-    glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
+    assert(out == scratch.data() + scratch.size());
+    // Re-specify the streaming store with its data. In-place sub-data
+    // updates across draws can display only the last batch on AMD.
+    if (m_streaming)
+        glsafe(::glBufferData(GL_ARRAY_BUFFER, scratch.size() * sizeof(float), scratch.data(), GL_STREAM_DRAW));
+    else
+        glsafe(::glBufferSubData(GL_ARRAY_BUFFER, 0, scratch.size() * sizeof(float), scratch.data()));
 }
 
-void TriangleSelectorPatch::release_geometry()
+void TriangleSelectorPatch::prepare_display()
 {
-    /*if (m_vertices_VBO_id) {
-        glsafe(::glDeleteBuffers(1, &m_vertices_VBO_id));
-        m_vertices_VBO_id = 0;
-    }*/
-    for (auto& vertice_VBO_id : m_vertices_VBO_ids) {
-        glsafe(::glDeleteBuffers(1, &vertice_VBO_id));
-        vertice_VBO_id = 0;
+    // Pack adjacent patches together, but keep independent draw ranges so a
+    // Gap threshold change only changes uniforms. No identity index buffers.
+    const size_t bytes_per_leaf = (m_wireframe ? 18u : 9u) * sizeof(float);
+    const size_t capacity = kGpuPaintLegacyBatchBytes / bytes_per_leaf;
+    size_t leaves = 0;
+    for (size_t i = 0; i < m_triangle_patches.size(); ++i) {
+        const size_t total = m_triangle_patches[i].facet_indices.size();
+        leaves += total;
+        for (size_t first = 0; first < total;) {
+            if (m_batches.empty() || m_batches.back().triangles == capacity)
+                m_batches.emplace_back();
+            auto& batch = m_batches.back();
+            const size_t count = std::min(total - first, capacity - batch.triangles);
+            batch.ranges.push_back({i, first, count});
+            batch.triangles += count;
+            first += count;
+        }
     }
-    for (auto& triangle_indices_VBO_id : m_triangle_indices_VBO_ids) {
-        glsafe(::glDeleteBuffers(1, &triangle_indices_VBO_id));
-        triangle_indices_VBO_id = 0;
+    if (m_batches.empty()) return;
+
+    // The low-memory path never allocates a second buffer, including for
+    // wireframe, and reuses the same storage across draws and frames.
+    m_streaming = m_stream_display && m_batches.size() > 1;
+    if (!m_streaming && m_batches.size() > 1) {
+        // Undo can replace the selector, and a wireframe can outgrow the
+        // original admission estimate. Check the actual layout before upload.
+        const auto device = gpu_paint_query_memory_budget(0u);
+        if (device.telemetry.gpu_available_valid)
+            m_streaming = gpu_paint_entry_add(64ull << 20, gpu_paint_entry_mul(leaves, bytes_per_leaf)) >
+                          device.gpu_limit_bytes;
     }
-    this->clear();
-
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: released geometry")%__LINE__;
-}
-
-void TriangleSelectorPatch::finalize_vertices()
-{
-    /*assert(m_vertices_VBO_id == 0);
-    if (!this->m_patch_vertices.empty()) {
-        glsafe(::glGenBuffers(1, &this->m_vertices_VBO_id));
-        glsafe(::glBindBuffer(GL_ARRAY_BUFFER, this->m_vertices_VBO_id));
-        glsafe(::glBufferData(GL_ARRAY_BUFFER, this->m_patch_vertices.size() * sizeof(float), this->m_patch_vertices.data(), GL_STATIC_DRAW));
+    const auto allocate = [&]() {
+        m_vertices_VBO_ids.resize(m_streaming ? 1 : m_batches.size());
+        glsafe(::glGenBuffers(GLsizei(m_vertices_VBO_ids.size()), m_vertices_VBO_ids.data()));
+        for (size_t i = 0; i < m_vertices_VBO_ids.size(); ++i) {
+            if (!m_vertices_VBO_ids[i]) return false;
+            const auto bytes = m_batches[i].triangles * bytes_per_leaf;
+            glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_vertices_VBO_ids[i]));
+            glsafe(::glBufferData(GL_ARRAY_BUFFER, bytes, nullptr, m_streaming ? GL_STREAM_DRAW : GL_STATIC_DRAW));
+            GLint allocated = 0;
+            glsafe(::glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &allocated));
+            if (allocated != GLint(bytes)) return false;
+        }
+        return true;
+    };
+    while (!allocate()) {
         glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
-        this->m_patch_vertices.clear();
-    }*/
-}
-
-void TriangleSelectorPatch::finalize_triangle_indices()
-{
-    m_vertices_VBO_ids.resize(m_triangle_patches.size());
-    m_triangle_indices_VBO_ids.resize(m_triangle_patches.size());
-    m_triangle_indices_sizes.resize(m_triangle_patches.size());
-    assert(std::all_of(m_triangle_indices_VBO_ids.cbegin(), m_triangle_indices_VBO_ids.cend(), [](const auto& ti_VBO_id) { return ti_VBO_id == 0; }));
-
-    for (size_t buffer_idx = 0; buffer_idx < m_triangle_patches.size(); ++buffer_idx) {
-        std::vector<float>& patch_vertices = m_triangle_patches[buffer_idx].patch_vertices;
-        if (!patch_vertices.empty()) {
-            glsafe(::glGenBuffers(1, &m_vertices_VBO_ids[buffer_idx]));
-            glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_vertices_VBO_ids[buffer_idx]));
-            glsafe(::glBufferData(GL_ARRAY_BUFFER, patch_vertices.size() * sizeof(float), patch_vertices.data(), GL_STATIC_DRAW));
-            glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: buffer_idx %2%, vertices size %3%, buffer id %4%")%__LINE__%buffer_idx%patch_vertices.size()%m_vertices_VBO_ids[buffer_idx];
-            patch_vertices.clear();
+        glsafe(::glDeleteBuffers(GLsizei(m_vertices_VBO_ids.size()), m_vertices_VBO_ids.data()));
+        m_vertices_VBO_ids.clear();
+        if (m_streaming || m_batches.size() == 1) {
+            m_batches.clear();
+            PaintProfiling::log_info([](auto& log) {
+                log << "phase=gpu_paint_legacy_geometry_upload result=allocation_failed";
+            });
+            wxGetApp().plater()->get_notification_manager()->push_paint_issue(NotificationType::GpuPaintEntryStatus,
+                _u8L("The graphics buffer for the painting preview could not be created. Close other graphics applications and reopen the painting tool."));
+            return;
         }
-
-        std::vector<int>& triangle_indices = m_triangle_patches[buffer_idx].triangle_indices;
-        m_triangle_indices_sizes[buffer_idx] = triangle_indices.size();
-        if (!triangle_indices.empty()) {
-            glsafe(::glGenBuffers(1, &m_triangle_indices_VBO_ids[buffer_idx]));
-            glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_triangle_indices_VBO_ids[buffer_idx]));
-            glsafe(::glBufferData(GL_ELEMENT_ARRAY_BUFFER, triangle_indices.size() * sizeof(int), triangle_indices.data(), GL_STATIC_DRAW));
-            glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
-            //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: buffer_idx %2%, vertices size %3%, buffer id %4%")%__LINE__%buffer_idx%triangle_indices.size()%m_triangle_indices_VBO_ids[buffer_idx];
-            triangle_indices.clear();
+        m_streaming = true;
+    }
+    if (!m_streaming) {
+        std::vector<float> scratch;
+        scratch.reserve(m_batches.front().triangles * (bytes_per_leaf / sizeof(float)));
+        for (size_t i = 0; i < m_batches.size(); ++i) {
+            glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_vertices_VBO_ids[i]));
+            upload_batch(m_batches[i], scratch);
         }
     }
+    glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
+    if (!m_streaming && !m_filter_state) {
+        for (auto& patch : m_triangle_patches)
+            std::vector<int>().swap(patch.facet_indices);
+    }
+    PaintProfiling::log_info([&](auto& log) {
+        log << "phase=gpu_paint_legacy_geometry_upload"
+            << " policy=" << (m_streaming ? "streamed" : "resident")
+            << " selector_triangles=" << m_triangles.size()
+            << " patch_count=" << m_triangle_patches.size()
+            << " batches=" << m_batches.size()
+            << " buffer_count=" << m_vertices_VBO_ids.size()
+            << " wireframe=" << m_wireframe
+            << " geometry_bytes=" << leaves * bytes_per_leaf
+            << " buffer_bytes=" << (m_streaming ? m_batches.front().triangles : leaves) * bytes_per_leaf;
+    });
 }
 
 #ifdef PRUSASLICER_TRIANGLE_SELECTOR_DEBUG
 void TriangleSelectorGUI::render_debug(ImGuiWrapper* imgui)
 {
+    // The native body owns display until a CPU consumer publishes an admitted mesh.
+    if (source_geometry_deferred()) return;
+    ensure_state_materialized();
     imgui->begin(std::string("TriangleSelector dialog (DEV ONLY)"),
                  ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
     static float edge_limit = 1.f;
@@ -2057,10 +3275,28 @@ void TriangleSelectorGUI::render_debug(ImGuiWrapper* imgui)
 
 void TriangleSelectorGUI::update_paint_contour()
 {
+    if (source_geometry_deferred()) {
+        m_paint_contour.reset();
+        return;
+    }
+    const uint64_t started = PaintProfiling::timestamp_us();
     m_paint_contour.reset();
 
     GLModel::Geometry init_data;
-    const std::vector<Vec2i32> contour_edges = this->get_seed_fill_contour();
+    const uint64_t extraction_started = PaintProfiling::timestamp_us();
+    const std::vector<Vec2i32>& contour_edges = this->get_fill_preview_contour();
+    const uint64_t extraction_us = PaintProfiling::timestamp_us() - extraction_started;
+    // Pending is not an empty completed contour: keep the VBO hidden and
+    // leave its versions stale so stationary-frame rendering keeps polling.
+    if (gpu_fill_contour_pending()) {
+        request_gpu_fill_contour_frame();
+        return;
+    }
+    if (m_gpu_fill_contour_failed) {
+        m_paint_contour_selection_revision = seed_fill_selection_revision();
+        m_paint_contour_content_revision = fill_region_revision();
+        return;
+    }
     init_data.format = { GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P3 };
     init_data.reserve_vertices(2 * contour_edges.size());
     init_data.reserve_indices(2 * contour_edges.size());
@@ -2079,10 +3315,37 @@ void TriangleSelectorGUI::update_paint_contour()
         m_paint_contour.init_from(std::move(init_data));
         m_paint_contour.set_color(ColorRGBA::WHITE());
     }
+    m_paint_contour_selection_revision = seed_fill_selection_revision();
+    m_paint_contour_content_revision = fill_region_revision();
+    if (gpu_fill_selection_matches_cache()) {
+        PaintProfiling::log_info([&](auto& out) {
+            out << "phase=gpu_paint_fill_contour_upload result=ready"
+                << " contour_edges=" << contour_edges.size()
+                << " extraction_us=" << extraction_us
+                << " geometry_upload_us=" << PaintProfiling::timestamp_us() - started - extraction_us
+                << " total_us=" << PaintProfiling::timestamp_us() - started;
+        });
+    }
 }
 
 void TriangleSelectorGUI::render_paint_contour(const Transform3d& matrix)
 {
+    // The native body owns display until a CPU consumer publishes an admitted mesh.
+    if (source_geometry_deferred()) return;
+    if (gpu_fill_preview_pending() || gpu_fill_exact_snapshot_pending()) return;
+    // GPU body rendering bypasses update_render_data(). Keep its hover overlay
+    // current without rebuilding the discarded legacy triangle display.
+    if (gpu_fill_contour_pending() ||
+        m_paint_contour_selection_revision != seed_fill_selection_revision() ||
+        m_paint_contour_content_revision != fill_region_revision())
+        update_paint_contour();
+    if (gpu_fill_contour_pending()) {
+        request_gpu_fill_contour_frame();
+        return;
+    }
+    if (!m_paint_contour.is_initialized())
+        return;
+
     auto* curr_shader = wxGetApp().get_current_shader();
     if (curr_shader != nullptr)
         curr_shader->stop_using();
@@ -2096,7 +3359,11 @@ void TriangleSelectorGUI::render_paint_contour(const Transform3d& matrix)
         contour_shader->set_uniform("view_model_matrix", camera.get_view_matrix() * matrix);
         contour_shader->set_uniform("projection_matrix", camera.get_projection_matrix());
 
+        GLint previous_depth_function = GL_LESS;
+        glsafe(::glGetIntegerv(GL_DEPTH_FUNC, &previous_depth_function));
+        glsafe(::glDepthFunc(GL_LEQUAL));
         m_paint_contour.render();
+        glsafe(::glDepthFunc(previous_depth_function));
 
         contour_shader->stop_using();
     }

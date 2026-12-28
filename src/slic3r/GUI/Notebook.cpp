@@ -11,6 +11,7 @@
 
 #include <wx/button.h>
 #include <wx/sizer.h>
+#include <wx/scopeguard.h>
 
 wxDEFINE_EVENT(wxCUSTOMEVT_NOTEBOOK_SEL_CHANGED, wxCommandEvent);
 
@@ -247,6 +248,14 @@ wxString ButtonsListCtrl::GetPageText(size_t n) const
 }
 
 //#endif // _WIN32
+
+int Notebook::DoSetSelection(size_t n, int flags)
+{
+    // Changing handlers can veto or select another page synchronously.
+    wxON_BLOCK_EXIT_SET(m_selection_target, m_selection_target);
+    m_selection_target = n < GetPageCount() ? GetPage(n) : nullptr;
+    return wxBookCtrlBase::DoSetSelection(n, flags);
+}
 
 void Notebook::Init()
 {

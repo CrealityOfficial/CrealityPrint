@@ -81,8 +81,10 @@ private:
 
     // filter the data
     void layer_speed_filter(const int object_id, const int node_id);
+    void layer_speed_filter(const std::vector<CoolingNode*>& nodes);
 
     bool speed_filter_continue(const int object_id, const int node_id);
+    bool speed_filter_continue(const std::vector<CoolingNode*>& nodes);
 
     // filter the data
     void filter_layer_time();

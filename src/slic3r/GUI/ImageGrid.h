@@ -112,8 +112,6 @@ private:
     ScalableBitmap m_status_icon;
     wxString m_status_msg;
 
-    ScalableBitmap m_checked_icon;
-    ScalableBitmap m_unchecked_icon;
     ScalableBitmap m_model_time_icon;
     ScalableBitmap m_model_weight_icon;
     StateColor     m_buttonBackgroundColor;

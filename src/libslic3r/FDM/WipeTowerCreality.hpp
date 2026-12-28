@@ -1,8 +1,12 @@
 #ifndef WipeTowerCreality_
 #define WipeTowerCreality_
 
+#include <tuple>
+#include <unordered_set>
+
 #include "libslic3r/Point.hpp"
 #include "WipeTowerPreFlush.hpp"
+#include "WipeTowerPurge.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
 #include "libslic3r/GCode/WipeTower2.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -41,6 +45,41 @@ public:
 
 	// Set the extruder properties.
     void set_extruder(size_t idx, const PrintConfig& config);
+    void plan_idle_purges(const std::vector<float>& timed_volumes, std::vector<float>* normal_volumes);
+
+    // One immutable source plan, one export, and the last generated result.
+    // The current result owns the heavy paths and G-code. A bounded second
+    // slot handles estimates that alternate between two tower footprints.
+    class IdlePurgeCache {
+    public:
+        size_t reused_layers() const { return reused; }
+    private:
+        friend class WipeTowerCreality;
+        using LayoutKey = std::tuple<size_t, float, float, float, float, float, bool, bool>;
+        std::map<LayoutKey, wipe_tower_pre_flush::Layout> layouts;
+        size_t layout_bytes = 0;
+        size_t layout_hits = 0;
+        using State = std::tuple<size_t, unsigned, int, bool, float>;
+        struct Layer {
+            std::vector<float> inputs;
+            State entry{}, exit{};
+            std::vector<std::pair<size_t, float>> filament;
+            Polylines walls;
+            std::vector<int> solid_blocks;
+            std::vector<float> finish_depths;
+        };
+        using Results = std::vector<std::vector<WipeTower::ToolChangeResult>>;
+        std::vector<Layer> layers, alternate_layers;
+        std::vector<float> envelope, alternate_envelope;
+        Results alternate;
+        size_t reused = 0;
+        const Results::value_type* result_data = nullptr;
+        void select_envelope(std::vector<float> key, Results& previous);
+    };
+    void regenerate_idle_purges(const std::vector<float>& timed_volumes,
+                                std::vector<std::vector<WipeTower::ToolChangeResult>>& result,
+                                IdlePurgeCache& cache);
+
 
 	// Appends into internal structure m_plan containing info about the future wipe tower
 	// to be used before building begins. The entries must be added ordered in z.
@@ -63,11 +102,20 @@ public:
                          bool         round_wipe_wall,
                          const std::optional<FilamentChangeTopology>& topology);
 
+    size_t planned_layer_count() const { return m_plan.size(); }
+    size_t current_layer_change_count() const { return m_plan.empty() ? 0 : m_plan.back().tool_changes.size(); }
+    void mark_current_layer_shared() { m_plan.back().shared_by_print_layers = true; }
+
 	// Iterates through prepared m_plan, generates ToolChangeResults and appends them to "result"
 	void generate(std::vector<std::vector<WipeTower::ToolChangeResult>> &result);
 
-    // A camera tower follows model extrusion without changing or purging filament.
-    void plan_timelapse_layer(float print_z, float layer_height, unsigned int tool);
+    // An active-tool tower follows model extrusion without changing or purging filament.
+    void plan_active_tool_layer(float print_z, float layer_height, unsigned int tool);
+
+    // Plan dimensions without emitting G-code. Used with representative layers by
+    // the pre-slice preview, and by generate() with the actual tool-change plan.
+    void prepare_layout();
+    std::map<float, Polylines> preview_outer_wall();
 
     float get_depth() const { return m_wipe_tower_depth; }
 	std::vector<std::pair<float, float>> get_z_and_depth_pairs() const;
@@ -164,6 +212,8 @@ public:
         float               max_layer_height;
         float               filament_area;
         float               pre_flush_volume = 0.f;
+        float               idle_purge_minutes = 0.f;
+        float               idle_purge_volume = 0.f;
         int                 category;
         float               retract_length;
         float               retraction_minimum_travel = 0.f;
@@ -204,7 +254,7 @@ public:
                                       bool                   extrude_perimeter,
                                       bool                   skip_points);
     Polygon generate_cone_polygon(const WipeTower::box_coordinates& wt_box);
-    Polygon generate_rectange_polygon(const Vec2f& wt_box_min, const Vec2f& wt_box_max);
+    Polygon generate_rectange_polygon(const Vec2f& wt_box_min, const Vec2f& wt_box_max, bool for_fillet = false);
 
 	std::vector<int>                                    m_filament_categories;
     std::vector<WipeTower::WipeTowerBlock>              m_wipe_tower_blocks;
@@ -228,20 +278,23 @@ private:
     const float WT_EPSILON            = 1e-3f;
     float perimeter_width_for_tool(size_t tool) const { return m_filpar.at(tool).perimeter_width; }
     float sparse_grid_spacing() const;
-    float extrusion_flow_for_tool(size_t tool, float height, float width_multiplier = 1.f) const {
-        return height * (perimeter_width_for_tool(tool) * width_multiplier - height * (1.f - float(M_PI) / 4.f)) /
-               m_filpar.at(tool).filament_area;
+    WipeTowerPurge purge_lines() const { return {m_extra_flow, m_extra_spacing}; }
+    float extrusion_flow_for_width(size_t tool, float height, float width) const {
+        return height * (width - height * (1.f - float(M_PI) / 4.f)) / m_filpar.at(tool).filament_area;
+    }
+    float extrusion_flow_for_tool(size_t tool, float height) const {
+        return extrusion_flow_for_width(tool, height, perimeter_width_for_tool(tool));
     }
     // Common clearance only; it must never determine another tool's extrusion.
     float wipe_inset(size_t tool, bool first_layer) const {
-        return 0.5f * (m_layout_width + perimeter_width_for_tool(tool) * (first_layer ? 1.f : m_extra_flow));
+        return 0.5f * (m_layout_width + purge_lines().width(perimeter_width_for_tool(tool), first_layer));
     }
     float wipe_padding(size_t tool, bool first_layer) const {
         return 0.5f * std::max(0.f, m_layout_width - perimeter_width_for_tool(tool)) *
                (first_layer ? 1.f : std::max(1.f, m_extra_flow));
     }
 
-	bool   m_enable_timelapse_print = false;
+	bool   m_uniform_tower_depth = false;
     Vec2f  m_wipe_tower_pos; 			// Left front corner of the wipe tower in mm.
 	float  m_wipe_tower_width; 			// Width of the wipe tower.
 	float  m_wipe_tower_depth 	= 0.f; 	// Depth of the wipe tower
@@ -255,6 +308,9 @@ private:
     bool   m_wipe_tower_framework       = false;
     bool   m_wipe_tower_rib_wall        = false;
     bool   m_wipe_tower_gap_wall        = false;
+    bool   m_use_closed_c_wall         = false;
+    std::vector<Polyline> m_closed_c_walls;
+    void plan_closed_c_walls();
     float  m_internal_rotation  = 0.f;
 	float  m_y_shift			= 0.f;  // y shift passed to writer
 	float  m_z_pos 				= 0.f;  // Current Z position.
@@ -339,6 +395,9 @@ private:
             float first_wipe_line;
             float wipe_volume;
             float wipe_length;
+            size_t idle_purge_event = size_t(-1);
+            float idle_purge_volume = 0.f; // Increase over normal tower wiping.
+            float timed_purge_volume = 0.f;
             std::optional<wipe_tower_pre_flush::Layout> pre_flush_layout;
             float nozzle_change_depth{0};
             float purge_volume;
@@ -369,13 +428,14 @@ private:
 		float depth;	// depth of the layer based on all layers above
 		float extra_spacing;
         bool  extruder_fill{true};
+        bool  shared_by_print_layers{false};
         bool  round_wipe_wall{false};
         bool  extra_interlayer_wipe{false};
         float extra_interlayer_wipe_volume{0.f};
         float extra_interlayer_wipe_depth{0.f};
         float extra_interlayer_wipe_start_depth{0.f};
         size_t extra_interlayer_wipe_tool{size_t(-1)};
-        std::optional<size_t> timelapse_tool;
+        std::optional<size_t> active_tower_tool;
 		float toolchanges_depth() const { float sum = 0.f; for (const auto &a : tool_changes) sum += a.required_depth; return sum; }
 
 		std::vector<ToolChange> tool_changes;
@@ -383,6 +443,10 @@ private:
 		WipeTowerInfo(float z_par, float layer_height_par)
 			: z{z_par}, height{layer_height_par}, depth{0}, extra_spacing{1.f} {}
 	};
+
+    WipeTower::ToolChangeResult generate_tool_change(size_t tool, bool extrude_perimeter,
+                                                     bool first_toolchange_to_nonsoluble,
+                                                     const WipeTowerInfo::ToolChange* planned);
 
 	std::vector<WipeTowerInfo> m_plan; 	// Stores information about all layers and toolchanges for the future wipe tower (filled by plan_toolchange(...))
 	std::vector<WipeTowerInfo>::iterator m_layer_info = m_plan.end();
@@ -393,6 +457,10 @@ private:
 
     // Stores information about used filament length per extruder:
     std::vector<float> m_used_filament_length;
+    IdlePurgeCache* m_idle_cache = nullptr;
+    void add_used_filament(size_t tool, float length);
+    std::vector<float> idle_purge_envelope() const;
+    std::vector<float> idle_layer_inputs(const std::unordered_set<int>& solid_blocks) const;
 
     // Return index of first toolchange that switches to non-soluble extruder
     // ot -1 if there is no such toolchange.

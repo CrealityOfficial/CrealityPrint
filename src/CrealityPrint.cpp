@@ -20,6 +20,9 @@ static int __cdecl g_cp_sized_new_handler_adapter(size_t bytes) noexcept {
 }
 #endif
 
+#ifdef __APPLE__
+#include "slic3r/GUI/GpuSurfacePaint/Policy/MacPaintSupport.hpp"
+#endif
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -72,6 +75,7 @@ using namespace nlohmann;
 #include "libslic3r/Format/SL1.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Time.hpp"
+#include "libslic3r/Diagnostics/CliProfiler.hpp"
 #include "libslic3r/Thread.hpp"
 #include "libslic3r/BlacklistedLibraryCheck.hpp"
 #include "libslic3r/FlushVolCalc.hpp"
@@ -217,6 +221,7 @@ static int run_application(int argc, char **argv)
     } pending_preset_cache_writes_guard;
 
     ApplicationArguments arguments = parse_application_arguments(argc, argv);
+    Diagnostics::CliProfiler cli_profiler(arguments.cli_mode);
 
     set_current_thread_name("crealityprint_main");
     save_main_thread_id();
@@ -231,12 +236,13 @@ static int run_application(int argc, char **argv)
          ((wayland_display && *wayland_display) ||
           (session_type && ::strcmp(session_type, "wayland") == 0)));
 
-    // WebKit accelerated compositing can leave overlapping or unresponsive
-    // child surfaces when switching between WebViews and the 3D page on
-    // native Wayland. Set this before GTK/WebKit initialization and child
-    // process creation; keep X11 and explicit launcher settings unchanged.
+    // Older wxGTK builds can leave GDK drawing into the 3D canvas on
+    // Wayland. Keep the fallback for cached and system builds without the
+    // EGL context fix. An explicit launcher setting still takes precedence.
+#ifndef wxHAS_WAYLAND_EGL_GDK_SYNC
     if (is_wayland)
         ::setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", /* overwrite */ false);
+#endif
 
     auto has_multiple_drm_render_nodes = []() {
         int count = 0;
@@ -284,9 +290,17 @@ static int run_application(int argc, char **argv)
 
     initialize_application_environment();
 
+#if defined(SLIC3R_GUI) && (defined(_WIN32) || defined(__linux__))
+    if (argc == 2 && std::strcmp(argv[1], "--prewarm-gl-paint") == 0)
+        return GUI::run_gl_paint_prewarm(argc, argv);
+#endif
+
     if (arguments.cli_mode) {
         BOOST_LOG_TRIVIAL(info) << "launch mode: CLI";
-        return CLI::run(arguments.argc(), arguments.argv());
+        if (!cli_profiler.wait_for_capture())
+            return CLI_ENVIRONMENT_ERROR;
+        const int result = CLI::run(arguments.argc(), arguments.argv());
+        return cli_profiler.finish() ? result : CLI_ENVIRONMENT_ERROR;
     }
 
 #ifdef SLIC3R_GUI
@@ -471,6 +485,12 @@ extern "C" {
             argv_narrow.emplace_back(boost::nowide::narrow(argv[i]));
         for (size_t i = 0; i < argc; ++ i)
             argv_ptrs[i] = argv_narrow[i].data();
+
+        // Keep the helper out of the GUI crash reporter and single-instance path.
+        if (argc == 2 && argv_narrow[1] == "--prewarm-gl-paint") {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+            return run_application(argc, argv_ptrs.data());
+        }
 
 //BBS: register default exception handler
 #if BBL_RELEASE_TO_PUBLIC
@@ -827,6 +847,10 @@ static bool dumpCallback(const google_breakpad::MinidumpDescriptor& descriptor,v
 #endif
 int main(int argc, char **argv)
 {
+#ifdef __APPLE__
+    if (argc == 2 && std::string_view(argv[1]) == "--prewarm-metal-paint")
+        return Slic3r::GUI::paint_compute::run_metal_prewarm();
+#endif
    BOOST_LOG_TRIVIAL(error) << "main start";
 #ifdef __linux__
    BOOST_LOG_TRIVIAL(error) << "main __linux__";

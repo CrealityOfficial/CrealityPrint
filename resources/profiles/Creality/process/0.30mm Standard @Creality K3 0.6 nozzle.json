@@ -1,0 +1,126 @@
+{
+    "accel_to_decel_factor": "100%",
+    "alias": "0.30mm Standard",
+    "bottom_shell_layers": "3",
+    "bridge_speed": [
+        "25"
+    ],
+    "brim_object_gap": "0.1",
+    "compatible_printers": [
+        "Creality K3 0.6 nozzle"
+    ],
+    "compatible_printers_condition": "",
+    "default_acceleration": [
+        "12000"
+    ],
+    "from": "system",
+    "gap_infill_speed": [
+        "50"
+    ],
+    "infill_jerk": "12",
+    "inherits": "fdm_process_standard_k3",
+    "initial_layer_acceleration": [
+        "2000"
+    ],
+    "initial_layer_infill_speed": [
+        "60"
+    ],
+    "initial_layer_line_width": [
+        "0.62"
+    ],
+    "initial_layer_print_height": "0.3",
+    "initial_layer_speed": [
+        "40"
+    ],
+    "inner_wall_acceleration": [
+        "5000"
+    ],
+    "inner_wall_line_width": [
+        "0.62"
+    ],
+    "inner_wall_speed": [
+        "150"
+    ],
+    "instantiation": "true",
+    "internal_bridge_speed": [
+        "70"
+    ],
+    "internal_solid_infill_line_width": [
+        "0.62"
+    ],
+    "internal_solid_infill_speed": [
+        "150"
+    ],
+    "ironing_angle": "-1",
+    "ironing_flow": "10%",
+    "ironing_speed": "30",
+    "layer_height": "0.3",
+    "line_width": [
+        "0.62"
+    ],
+    "name": "0.30mm Standard @Creality K3 0.6 nozzle",
+    "outer_wall_acceleration": [
+        "5000"
+    ],
+    "outer_wall_line_width": [
+        "0.62"
+    ],
+    "outer_wall_speed": [
+        "100"
+    ],
+    "overhang_1_4_speed": [
+        "0"
+    ],
+    "overhang_3_4_speed": [
+        "20"
+    ],
+    "overhang_4_4_speed": [
+        "10"
+    ],
+    "prime_tower_width": "40",
+    "raft_first_layer_expansion": "2",
+    "setting_id": "CPP-e38461d3e489a5c9097118da4b60b421",
+    "single_extruder_multi_material_priming": "1",
+    "small_perimeter_threshold": [
+        "0"
+    ],
+    "sparse_infill_density": "15%",
+    "sparse_infill_line_width": [
+        "0.62"
+    ],
+    "sparse_infill_speed": [
+        "120"
+    ],
+    "staggered_inner_seams": "0",
+    "support_base_pattern": "default",
+    "support_interface_pattern": "rectilinear",
+    "support_interface_speed": [
+        "80"
+    ],
+    "support_line_width": [
+        "0.6"
+    ],
+    "support_speed": [
+        "150"
+    ],
+    "top_shell_layers": "4",
+    "top_surface_acceleration": [
+        "5000"
+    ],
+    "top_surface_jerk": "8",
+    "top_surface_line_width": [
+        "0.62"
+    ],
+    "top_surface_speed": [
+        "100"
+    ],
+    "travel_acceleration": [
+        "12000"
+    ],
+    "travel_speed_z": [
+        "0"
+    ],
+    "tree_support_wall_count": "1",
+    "type": "process",
+    "wall_loops": "2"
+}

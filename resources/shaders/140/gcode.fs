@@ -23,6 +23,7 @@ const vec3 KTravel_Colors[3] = vec3[3](
 uniform vec2 u_isTopLayer_hasCustomOptins;
 uniform mat3 normal_matrix;
 uniform float emission_factor;
+uniform vec2 preview_shading; // Legend color weight and RGB dimming, both zero outside preview.
 uniform vec3 u_rangeType_isUnlit_topLayerIndex;
 uniform vec4 u_isRangeView_isRangeVaild_topLayerOnly_viewType;
 uniform vec2 u_pathDataRange;
@@ -156,5 +157,8 @@ void main()
         t_emission_factor = emission_factor;
     }
 
-    frag_color = vec4(vec3(intensity.y) + mixed_color.rgb * (intensity.x + t_emission_factor), mixed_color.a);
+    vec3 shaded = vec3(intensity.y) + mixed_color.rgb * (intensity.x + t_emission_factor);
+    if (u_isRangeView_isRangeVaild_topLayerOnly_viewType.z < 0.5 || is_top_layer())
+        shaded = mix(shaded, mixed_color.rgb, preview_shading.x) * (1.0 - preview_shading.y);
+    frag_color = vec4(shaded, mixed_color.a);
 }

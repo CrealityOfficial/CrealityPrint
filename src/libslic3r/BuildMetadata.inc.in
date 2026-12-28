@@ -1,0 +1,9 @@
+namespace Slic3r {
+namespace BuildMetadata {
+const char *const build_time = "@BUILD_TIME@";
+const char *const main_git_hash = "@MAIN_GIT_HASH@";
+const char *const slic3r_version = "@SLIC3R_VERSION@";
+const char *const crealityprint_version = "@CREALITYPRINT_VERSION@";
+const char *const slic3r_build_id = "@SLIC3R_BUILD_ID@";
+} // namespace BuildMetadata
+} // namespace Slic3r

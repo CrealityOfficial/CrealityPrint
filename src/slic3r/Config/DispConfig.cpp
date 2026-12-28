@@ -2,6 +2,7 @@
 #include "../GUI/GLTexture.hpp"
 #include "../GUI/GUI_App.hpp"
 #include "../GUI/ImGuiWrapper.hpp"
+#include "../GUI/GUI_Colors.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/common_header/common_header.h"
 namespace Slic3r {
@@ -9,7 +10,11 @@ namespace Slic3r {
 namespace GUI {
 
 static bool s_isDark = true;
-static GLTexture* s_texture[DispConfig::e_tt_count][4] = {nullptr};
+struct TextureEntry {
+    GLTexture* texture = nullptr;
+    unsigned int svg_height_px = 0;
+};
+static TextureEntry s_texture[DispConfig::e_tt_count][4];
 static GLTexture* s_texture_scale[DispConfig::e_tt_count][2] = {nullptr};
 
 static int Loc_roundStyle(float rd)
@@ -85,11 +90,10 @@ void DispConfig::setDarkMode(bool dark)
     {
         for (auto &txu:s_texture)
         {
-            for (auto &tx:txu)
+            for (auto &entry:txu)
             {
-                if (tx)
-                    delete tx;
-                tx = nullptr;
+                delete entry.texture;
+                entry = {};
             }
         }
         for (auto& txu : s_texture_scale) {
@@ -113,8 +117,9 @@ void* DispConfig::getTextureId(TextureType tt, bool hover, bool sel) {
     return nullptr;
 }
 
-GLTexture* DispConfig::getTexture(TextureType tt, bool hover, bool sel, int half_top) {
-    auto& tex = (half_top == -1) ? (s_texture[tt][(sel ? 1 : 0) + (hover ? 2 : 0)]) : s_texture_scale[tt][half_top];
+GLTexture* DispConfig::getTexture(TextureType tt, bool hover, bool sel, int half_top, unsigned int svg_height_px) {
+    auto& entry = s_texture[tt][(sel ? 1 : 0) + (hover ? 2 : 0)];
+    auto& tex = half_top == -1 ? entry.texture : s_texture_scale[tt][half_top];
     // tuple0:base name
     // tuple1:needDarkLight
     // tuple2:needHover
@@ -124,8 +129,8 @@ GLTexture* DispConfig::getTexture(TextureType tt, bool hover, bool sel, int half
             {e_tt_collapse,{"collapse_bk.svg",true,false,false}},
             {e_tt_collapse_item,{"collapse.svg",true,true,true}},
             {e_tt_bed_custom,{"custom.png",false,false,false}},
-            {e_tt_bed_texture,{"texture.png",false,false,false}},
-            {e_tt_bed_smooth,{ "smooth.png", false, false, false }},
+            {e_tt_bed_texture,{"texture",false,false,false}},
+            {e_tt_bed_smooth,{ "smooth", false, false, false }},
             {e_tt_layer,{"layer.svg",false,true,false}},
             {e_tt_edit,{"edit.png",true,true,true}},
             {e_tt_close,{"close.png",true,true,true}},
@@ -138,6 +143,8 @@ GLTexture* DispConfig::getTexture(TextureType tt, bool hover, bool sel, int half
             {e_tt_cancle,{"cancel.svg",true,false,false}},
             {e_tt_error,{"error_message.svg",false,false,false}},
             {e_tt_warning,{"warning_message.svg",false,false,false}},
+            {e_tt_ask_ai_error,{"ask_ai_error.svg",false,false,false}},
+            {e_tt_ask_ai_warning,{"ask_ai_warning.svg",false,false,false}},
             {e_tt_normal,{"normal_message.svg",false,false,false}},
             {e_tt_gcode_play, {"gcode_preview_play.svg", false, false, false}},
             {e_tt_gcode_pause, {"gcode_preview_pause.svg", false, false, false}},
@@ -153,19 +160,21 @@ GLTexture* DispConfig::getTexture(TextureType tt, bool hover, bool sel, int half
         const bool is_bed_texture = (tt == e_tt_bed_texture || tt == e_tt_bed_smooth);
         std::string base_name     = name;
         if (is_bed_texture) {
+            bool uses_f022_bed = false;
             if (auto* bundle = wxGetApp().preset_bundle; bundle != nullptr) {
                 const std::string model_name = bundle->printers.get_selected_preset().config.opt_string("printer_model");
-                const auto        vendor_type = bundle->get_current_vendor_type();
-                // SPARKX i7 and SPARKX i8 share the dedicated F022 bed icons.
-                const bool uses_f022_bed = (model_name == "SPARKX i7" || model_name == "SPARKX i8");
-                if (vendor_type == VendorType::Creality && uses_f022_bed) {
-                    base_name = (tt == e_tt_bed_texture) ? std::string("texture_F022.png") : std::string("smooth_F022.png");
-                }
+                uses_f022_bed = bundle->get_current_vendor_type() == VendorType::Creality &&
+                                (model_name == "SPARKX i7" || model_name == "SPARKX i8");
             }
+            if (uses_f022_bed)
+                base_name += "_F022";
+            if (!s_isDark)
+                base_name += "_light";
+            base_name += uses_f022_bed ? ".png" : ".svg";
         }
 
         if (needDark)
-            path += s_isDark ? "dark/" : "light/";
+            path += (s_isDark && tt != e_tt_home) ? "dark/" : "light/";
         if (needSel)
             path += sel ? "select_" : "unselect_";
         if (needHover)
@@ -173,38 +182,31 @@ GLTexture* DispConfig::getTexture(TextureType tt, bool hover, bool sel, int half
 
         path += base_name;
 
-    if (tex == nullptr || tex->get_source() != path) {
+    if (tex == nullptr || tex->get_source() != path || (half_top == -1 && entry.svg_height_px != svg_height_px)) {
         if (tex != nullptr) {
             delete tex;
             tex = nullptr;
         }
         tex = new GLTexture();
         if (half_top != -1)
-            tex->load_from_png_file_half(path, half_top);
-        else
-            tex->load_from_png_svg_file(path);
+            tex->load_from_file_half(path, half_top);
+        else {
+            entry.svg_height_px = svg_height_px;
+            if (svg_height_px != 0)
+                tex->load_from_svg_file(path, false, false, false, 0, svg_height_px);
+            else
+                tex->load_from_png_svg_file(path);
+        }
     }
     return tex;
 }
 
-bool DispConfig::checkBox(const std::string& name, bool check,ButtonConfig cfg) {
-    auto bg = getColor(check? cfg.fg:cfg.bg);
-    auto fg = getColor(cfg.fg);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 2.0f);
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, bg);
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,fg);
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, fg);
-    ImGui::PushStyleColor(ImGuiCol_BorderActive, fg);
-    ImGui::PushStyleColor(ImGuiCol_Border, s_isDark ? ImVec4(122 / 255.f, 122 / 255.f, 127 /255.f, 1) :  ImVec4(214 / 255.f, 214 / 255.f, 220 / 255.f, 1));
-    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1, 1, 1, 1));
-
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, cfg.border);
+bool DispConfig::checkBox(const std::string& name, bool check, ButtonConfig cfg) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ToolPopupDark, s_isDark ? 1.f : 0.f);
     Loc_pushBoldStyle(cfg.boldScale);
     ImGui::BBLCheckbox(name.c_str(), &check);
     Loc_popBoldStyle(cfg.boldScale);
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(6);
-
+    ImGui::PopStyleVar();
     return check;
 }
 
@@ -238,46 +240,29 @@ bool DispConfig::normalButton(const std::string& name, ButtonConfig cfg,int en) 
     return en == 1 ? false : active;
 }
 
-int DispConfig::combo(const std::vector<std::string>& list,int current, ComboConfig cfg) {
+int DispConfig::combo(const std::vector<std::string>& list, int current, float scale)
+{
+    if (list.empty())
+        return -1;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0,4));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0,0,0,0));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0, 0, 0, 0));
+    const ImGuiWrapper::ComboListStyle combo_style(scale, s_isDark);
+    const int item_count = static_cast<int>(list.size());
+    const char* preview = current >= 0 && current < item_count ? list[current].c_str() : "";
+    const bool open = ImGuiWrapper::begin_panel_combo("##choice", preview, ImGui::CalcItemWidth(), scale,
+                                                      s_isDark, true, ImGuiComboFlags_HeightLarge);
 
-    ImVec4 bgc(0.0f, 0.0f, 0.0f, 0.9f);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, s_isDark ? bgc : ImVec4(1,1,1,1));
-
-    ImVec4 hgc = getColor(cfg.hgc);
-    ImGui::PushStyleColor(ImGuiCol_BorderActive, hgc);
-    ImGui::PushStyleColor(ImGuiCol_Border, s_isDark ? ImVec4(108 / 255.f, 108 / 255.f, 112 / 255.f, 1) : ImVec4(214 / 255.f, 214 / 255.f, 220 /255.f,1));
-    ImGui::PushStyleColor(ImGuiCol_Header, hgc);
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, hgc);
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, hgc);
-
-    int ret = -1;
-    if (ImGui::BBLBeginCombo("", list[current].c_str(), ImGuiComboFlags_HeightLargest))
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
-        for (int i = 0; i < list.size(); i++) {
-            const bool is_selected = (current == i);
-            if (ImGui::BBLSelectable(list[i].c_str(), is_selected)) {
-                ret = i;
-            }
-            if (is_selected) {
+    int selection = -1;
+    if (open) {
+        for (int i = 0; i < item_count; ++i) {
+            const bool selected = current == i;
+            if (ImGui::Selectable(list[i].c_str(), selected))
+                selection = i;
+            if (selected)
                 ImGui::SetItemDefaultFocus();
-            }
         }
-        ImGui::PopStyleVar(3);
         ImGui::EndCombo();
     }
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(10);
-    return ret;
+    return selection;
 }
 
 ImVec2 DispConfig::getWindowSize(WindowType tp, float scale) {
@@ -400,16 +385,17 @@ void DispConfig::processWindows(const wxString& name,CreateFn fn, WindowConfig s
     if (name == "gcode_legend") {
         if(!s_isDark)
         {
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4{ 1.f, 1.f, 1.f, 0.6f });
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4{ 1.f, 1.f, 1.f, 0.6f });
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 51 / 255.f,51 / 255.f,51 / 255.f,1.f });
-            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(225.0f / 255.0f, 228.0f / 255.0f, 233.0f / 255.0f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, LightTheme::imgui(LightTheme::Role::PopupBackground));
+            ImGui::PushStyleColor(ImGuiCol_PopupBg, LightTheme::imgui(LightTheme::Role::PopupBackground));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, LightTheme::imgui(LightTheme::Role::PopupBackground));
+            ImGui::PushStyleColor(ImGuiCol_Text, LightTheme::imgui(LightTheme::Role::TextPrimary));
+            ImGui::PushStyleColor(ImGuiCol_Border, LightTheme::imgui(LightTheme::Role::Border));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
             varnum   += 1;
-            colornum += 4;
+            colornum += 5;
         } else {
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4{ 34 / 255.f, 34 / 255.f, 34 / 255.f, 0.6f });
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4{ 34 / 255.f, 34 / 255.f, 34 / 255.f, 0.6f });
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4{ 43 / 255.f, 43 / 255.f, 43 / 255.f, 0.6f });
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4{ 43 / 255.f, 43 / 255.f, 43 / 255.f, 0.6f });
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.f, 1.f, 1.f, 1.f });
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.f, 0.f, 0.f, 0.f));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -427,6 +413,10 @@ void DispConfig::processWindows(const wxString& name,CreateFn fn, WindowConfig s
         | ImGuiWindowFlags_NoScrollbar 
         | ImGuiWindowFlags_NoScrollWithMouse 
         | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    if (name == "gcode_legend") {
+        flag &= ~(ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        wxGetApp().imgui()->prepare_glass_window("gcode_legend");
+    }
     if (ImGui::Begin(name.c_str(), nullptr, flag))
         if (fn)
             fn();
@@ -482,6 +472,25 @@ ImVec2 DispConfig::boldTextWrapped(const std::string& str, float scale, float wr
 
 
 ImU32 DispConfig::getColorImU32(ColorType ct) {
+    if (!s_isDark) {
+        using Role = LightTheme::Role;
+        const auto color = [](Role role) { return ImGui::ColorConvertFloat4ToU32(LightTheme::imgui(role)); };
+        switch (ct) {
+        case e_ct_text: return color(Role::TextPrimary);
+        case e_ct_hyperText:
+        case e_ct_btnBgSel:
+        case e_ct_sliderSel:
+        case e_ct_slider_hand:
+        case e_ct_normalTip: return color(Role::Brand);
+        case e_ct_btnBg: return color(Role::PanelBackground);
+        case e_ct_btnBgSelWhite: return color(Role::NavigationBackground);
+        case e_ct_inter: return color(Role::InputBackground);
+        case e_ct_slider: return color(Role::ToolRailBackground);
+        case e_ct_sliderTip: return color(Role::TextSecondary);
+        default: break;
+        }
+    }
+
     ImU32 ret = 0; ;
     switch (ct) {
     case Slic3r::GUI::DispConfig::e_ct_white:
@@ -497,10 +506,10 @@ ImU32 DispConfig::getColorImU32(ColorType ct) {
         ret = IM_COL32(23, 204, 95, 255);
         break;
     case Slic3r::GUI::DispConfig::e_ct_line:
-        ret = IM_COL32(67, 67, 70, 255);
+        ret = s_isDark ? IM_COL32(49, 55, 65, 255) : IM_COL32(67, 67, 70, 255);
         break;
     case Slic3r::GUI::DispConfig::e_ct_lineSel:
-        ret = IM_COL32(126, 126, 132, 255);
+        ret = s_isDark ? IM_COL32(61, 71, 84, 255) : IM_COL32(126, 126, 132, 255);
         break;
     case Slic3r::GUI::DispConfig::e_ct_btnBg:
         ret = s_isDark ? IM_COL32(89, 89, 93,255) : IM_COL32(255, 255, 255,255);

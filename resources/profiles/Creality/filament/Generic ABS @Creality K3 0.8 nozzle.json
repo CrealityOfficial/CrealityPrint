@@ -1,0 +1,37 @@
+{
+    "alias": "Generic ABS",
+    "compatible_printers": [
+        "Creality K3 0.8 nozzle"
+    ],
+    "enable_pressure_advance": [
+        "1"
+    ],
+    "filament_deretraction_speed": [
+        "30"
+    ],
+    "filament_id": "00004",
+    "filament_retract_before_wipe": [
+        "100"
+    ],
+    "filament_retraction_length": [
+        "2"
+    ],
+    "filament_retraction_minimum_travel": [
+        "2"
+    ],
+    "filament_retraction_speed": [
+        "30"
+    ],
+    "filament_shrinkage_compensation_z": [
+        "100%"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_abs_k3",
+    "instantiation": "true",
+    "name": "Generic ABS @Creality K3 0.8 nozzle",
+    "pressure_advance": [
+        "0.04"
+    ],
+    "setting_id": "CPF-16fc91b1e0f6ea88bf583f06a39f579f",
+    "type": "filament"
+}

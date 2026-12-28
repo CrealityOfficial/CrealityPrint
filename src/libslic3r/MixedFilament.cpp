@@ -1,6 +1,8 @@
 #include "MixedFilament.hpp"
 #include "ColorDecomposeKM.hpp"
-#include "filament_mixer.h"
+#include "ColorDecomposeRecipe.hpp"
+#include "I18N.hpp"
+#include "Utils.hpp"
 
 #include <algorithm>
 #include <boost/log/trivial.hpp>
@@ -13,12 +15,70 @@
 #include <sstream>
 #include <iomanip>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
 
 
 namespace Slic3r {
+
+// 内外墙颜色都已确定时的双墙显示色：内墙颜色透过给定厚度外墙后的光学合成色。
+// 外墙命中实测基色时用实测 TD，否则用实测基色 TD 的均值兜底，保证用户手工
+// 包装出来的双墙行也能看到内墙色透过外墙的效果。
+static std::string double_wall_composite_from_hex(const std::string &outer_hex,
+                                                  const std::string &inner_hex,
+                                                  double             outer_wall_thickness)
+{
+    if (outer_hex.empty() || inner_hex.empty())
+        return {};
+    return double_wall_composite_hex(outer_hex, inner_hex,
+                                     double_wall_display_transmittance(outer_hex, outer_wall_thickness));
+}
+
+// 双墙配方：单组分外墙 + 单层内墙。显示色是内墙颜色透过当前工艺外墙厚度后的
+// Beer-Lambert 合成色，与 GLB 导入/颜色拆解对话框的预览保持同一套算法。
+// 返回空字符串表示该行不是双墙配方或无法解析内外墙颜色。
+static std::string double_wall_display_color(const MixedFilament            &filament,
+                                             const std::vector<std::string> &physical_colors,
+                                             const MixedFilamentManager     &manager,
+                                             double                          outer_wall_thickness)
+{
+    if (!filament.is_single_component() || filament.gradient_enabled ||
+        filament.inner_wall_filaments.size() != 1 || filament.component_a == 0 ||
+        filament.component_a > physical_colors.size())
+        return {};
+
+    const unsigned int inner_id = filament.inner_wall_filaments.front();
+    if (inner_id == 0 || inner_id == filament.component_a)
+        return {};
+
+    std::vector<std::string> identities{physical_colors[filament.component_a - 1]};
+    std::string inner_hex = inner_id <= physical_colors.size() ? physical_colors[inner_id - 1] : std::string();
+    if (!inner_hex.empty()) identities.push_back(inner_hex);
+    if (inner_hex.empty()) {
+        // 虚拟内墙：取它自己已经算好的显示色（内墙行先于包裹行刷新）。
+        const MixedFilament *inner = manager.mixed_filament_from_id(inner_id, physical_colors.size());
+        if (inner == nullptr)
+            return {};
+        // A pure helper displays the product swatch, but wall optics must
+        // use the same spectrum as a direct physical inner-wall selection.
+        if (inner->is_single_component() && !inner->gradient_enabled &&
+            !inner->has_inner_wall_overrides() && inner->component_a <= physical_colors.size())
+            inner_hex = physical_colors[inner->component_a - 1];
+        else
+            inner_hex = inner->display_color;
+        for (unsigned int id : inner->referenced_component_ids(physical_colors.size()))
+            if (id >= 1 && id <= physical_colors.size()) identities.push_back(physical_colors[id - 1]);
+    }
+    if (inner_hex.empty())
+        return {};
+
+    const auto spectral = BaseColorSpectra::spectral_color_hexes(identities);
+    if (inner_id <= physical_colors.size() && spectral.size() > 1) inner_hex = spectral[1];
+    return double_wall_composite_from_hex(spectral.front(), inner_hex,
+                                          outer_wall_thickness);
+}
 
 static uint64_t canonical_pair_key(unsigned int a, unsigned int b)
 {
@@ -571,6 +631,17 @@ static bool use_component_b_advanced_dither(int layer_index, int ratio_a, int ra
     return b_after > b_before;
 }
 
+static std::string serialize_inner_wall_filaments(const std::vector<unsigned int> &filaments)
+{
+    std::ostringstream ss;
+    for (size_t i = 0; i < filaments.size(); ++i) {
+        if (i != 0)
+            ss << '/';
+        ss << filaments[i];
+    }
+    return ss.str();
+}
+
 static bool parse_row_definition(const std::string &row,
                                  unsigned int      &a,
                                  unsigned int      &b,
@@ -588,7 +659,11 @@ static bool parse_row_definition(const std::string &row,
                                  std::string       &gradient_curve_str,
                                  bool              &per_part_gradient,
                                  bool              &gradient_enabled,
-                                 int               &gradient_direction)
+                                 int               &gradient_direction,
+                                 bool              &internal,
+                                 std::vector<unsigned int> &inner_wall_filaments,
+                                 uint64_t          &inner_wall_owner_stable_id,
+                                 std::string       &display_color_override)
 {
     auto trim_copy = [](const std::string &s) {
         size_t lo = 0;
@@ -676,6 +751,10 @@ static bool parse_row_definition(const std::string &row,
     per_part_gradient = false;
     gradient_enabled = false;
     gradient_direction = 0;
+    internal = false;
+    inner_wall_filaments.clear();
+    inner_wall_owner_stable_id = 0;
+    display_color_override.clear();
 
     size_t token_idx = 5;
     if (tokens.size() >= 6) {
@@ -687,7 +766,8 @@ static bool parse_row_definition(const std::string &row,
         if (legacy == "0" || legacy == "1") {
             pointillism_all_filaments = (legacy == "1");
             token_idx = 6;
-        } else if (legacy.empty() || legacy[0] == 'g' || legacy[0] == 'G' || legacy[0] == 'm' || legacy[0] == 'M') {
+        } else if (legacy.empty() || legacy[0] == 'g' || legacy[0] == 'G' || legacy[0] == 'm' || legacy[0] == 'M' ||
+                   legacy[0] == 'x' || legacy[0] == 'X') {
             token_idx = 5;
         } else {
             manual_pattern = legacy;
@@ -758,10 +838,45 @@ static bool parse_row_definition(const std::string &row,
                 gradient_enabled = parsed_ge != 0;
             continue;
         }
+        if (tok[0] == 'k' || tok[0] == 'K') {
+            uint64_t parsed_owner = inner_wall_owner_stable_id;
+            if (parse_uint64_token(tok.substr(1), parsed_owner))
+                inner_wall_owner_stable_id = parsed_owner;
+            continue;
+        }
+        if (tok[0] == 'h' || tok[0] == 'H') {
+            std::vector<unsigned int> parsed_filaments;
+            std::stringstream inner_walls(tok.substr(1));
+            std::string inner_wall;
+            bool valid = true;
+            while (std::getline(inner_walls, inner_wall, '/')) {
+                int parsed = 0;
+                if (!parse_int_token(inner_wall, parsed) || parsed < 0) {
+                    valid = false;
+                    break;
+                }
+                parsed_filaments.emplace_back(unsigned(parsed));
+            }
+            if (valid)
+                inner_wall_filaments = std::move(parsed_filaments);
+            continue;
+        }
+
         if (tok[0] == 'i' || tok[0] == 'I') {
             int parsed_dir = 0;
             if (parse_int_token(tok.substr(1), parsed_dir))
                 gradient_direction = clamp_int(parsed_dir, 0, 1);
+            continue;
+        }
+        if (tok[0] == 'n' || tok[0] == 'N') {
+            int parsed_internal = internal ? 1 : 0;
+            if (parse_int_token(tok.substr(1), parsed_internal))
+                internal = parsed_internal != 0;
+            continue;
+        }
+        if (tok[0] == 'x' || tok[0] == 'X') {
+            if (tok.size() == 8 && tok[1] == '#')
+                display_color_override = tok.substr(1);
             continue;
         }
         pattern_tokens.push_back(tok);
@@ -1232,6 +1347,11 @@ std::vector<unsigned int> MixedFilament::referenced_component_ids(size_t num_phy
     return ids;
 }
 
+std::string MixedFilament::unavailable_message()
+{
+    return _u8L("The mixed filament references a filament that no longer exists. Please reselect the original filament. Slicing will be available once the configuration is complete.");
+}
+
 bool MixedFilament::has_type_mismatch(const std::vector<std::string> &physical_types) const
 {
     if (physical_types.empty())
@@ -1269,10 +1389,9 @@ void MixedFilamentManager::auto_generate(const std::vector<std::string> &filamen
     std::unordered_map<uint64_t, const MixedFilament *> old_auto_rows;
     old_auto_rows.reserve(old.size());
     for (const MixedFilament &prev : old) {
-        const bool incomplete = prev.component_a == 0 || prev.component_b == 0 ||
+        const bool incomplete = prev.has_missing_component() ||
                                 prev.component_a > n || prev.component_b > n ||
-                                prev.component_a == prev.component_b ||
-                                gradient_component_ids_has_missing(prev.gradient_component_ids);
+                                (prev.component_a == prev.component_b && !prev.is_single_component());
         if (incomplete) {
             MixedFilament retained = prev;
             retained.stable_id = normalize_stable_id(retained.stable_id);
@@ -1335,8 +1454,12 @@ void MixedFilamentManager::auto_generate(const std::vector<std::string> &filamen
 
 void MixedFilamentManager::remove_physical_filament(unsigned int deleted_filament_id, unsigned int num_physicals)
 {
-    if (deleted_filament_id == 0 || deleted_filament_id > num_physicals || m_mixed.empty())
+    if (deleted_filament_id == 0 || deleted_filament_id > num_physicals)
         return;
+    if (m_physical_filament_materials.size() == num_physicals)
+        m_physical_filament_materials.erase(m_physical_filament_materials.begin() + deleted_filament_id - 1);
+    else
+        m_physical_filament_materials.clear();
 
     for (MixedFilament &mf : m_mixed) {
         bool missing_component = false;
@@ -1415,10 +1538,19 @@ void MixedFilamentManager::remove_physical_filament(unsigned int deleted_filamen
         };
         adjust_component(mf.component_a);
         adjust_component(mf.component_b);
+        for (unsigned int &inner_wall_filament : mf.inner_wall_filaments) {
+            if (inner_wall_filament == MixedFilament::MissingInnerWallFilament)
+                continue;
+            if (inner_wall_filament == deleted_filament_id) {
+                inner_wall_filament = MixedFilament::MissingInnerWallFilament;
+                missing_component = true;
+            } else if (inner_wall_filament > deleted_filament_id)
+                --inner_wall_filament;
+        }
 
         // Keep the row and its virtual filament slot, but mark it unavailable
         // until every missing component has been selected again.
-        if (missing_component || mf.component_a == mf.component_b)
+        if (missing_component || (mf.component_a == mf.component_b && !mf.is_single_component()))
             mf.enabled = false;
     }
 }
@@ -1429,14 +1561,11 @@ void MixedFilamentManager::add_custom_filament(unsigned int component_a,
                                                const std::vector<std::string> &filament_colours)
 {
     const size_t n = filament_colours.size();
-    if (n < 2)
+    if (n == 0)
         return;
 
     component_a = std::max<unsigned int>(1, std::min<unsigned int>(component_a, unsigned(n)));
     component_b = std::max<unsigned int>(1, std::min<unsigned int>(component_b, unsigned(n)));
-    if (component_a == component_b) {
-        component_b = (component_a == 1) ? 2 : 1;
-    }
 
     MixedFilament mf;
     mf.component_a = component_a;
@@ -1463,8 +1592,7 @@ void MixedFilamentManager::clear_custom_entries()
     // Incomplete auto rows are also reloaded from the serialized definition;
     // remove them here to avoid duplicating the same stable row on reload.
     m_mixed.erase(std::remove_if(m_mixed.begin(), m_mixed.end(), [](const MixedFilament &mf) {
-        return mf.custom || mf.component_a == 0 || mf.component_b == 0 ||
-               gradient_component_ids_has_missing(mf.gradient_component_ids);
+        return mf.custom || mf.has_missing_component();
     }), m_mixed.end());
 }
 
@@ -1549,7 +1677,15 @@ std::string MixedFilamentManager::serialize_custom_entries()
            << 'c' << encode_gradient_curve_for_row(serialize_gradient_curve(mf.gradient_curve)) << ','
            << 'p' << (mf.per_part_gradient ? 1 : 0) << ','
            << 'e' << (mf.gradient_enabled ? 1 : 0) << ','
-           << 'i' << clamp_int(mf.gradient_direction, 0, 1);
+           << 'i' << clamp_int(mf.gradient_direction, 0, 1) << ','
+           << 'h' << serialize_inner_wall_filaments(mf.inner_wall_filaments) << ','
+           << 'n' << (mf.internal ? 1 : 0);
+        // Helper rows remember which row they were built for so the numeric
+        // inner-wall id can be repaired after the rows were shifted.
+        if (mf.internal && mf.inner_wall_owner_stable_id != 0)
+            ss << ",k" << mf.inner_wall_owner_stable_id;
+        if (!mf.display_color_override.empty())
+            ss << ',' << 'x' << mf.display_color_override;
         const std::string normalized_pattern = normalize_manual_pattern(mf.manual_pattern);
         if (!normalized_pattern.empty())
             ss << ',' << normalized_pattern;
@@ -1559,6 +1695,9 @@ std::string MixedFilamentManager::serialize_custom_entries()
 
 void MixedFilamentManager::load_custom_entries(const std::string &serialized, const std::vector<std::string> &filament_colours)
 {
+    // Serialized definitions carry no product identities. Never reuse the
+    // previous project's slot context; the owning bundle supplies it afresh.
+    m_physical_filament_materials.clear();
     const size_t n = filament_colours.size();
     if (serialized.empty()) {
         BOOST_LOG_TRIVIAL(debug) << "MixedFilamentManager::load_custom_entries skipped"
@@ -1578,10 +1717,9 @@ void MixedFilamentManager::load_custom_entries(const std::string &serialized, co
     std::unordered_map<uint64_t, const MixedFilament *> auto_rows_by_pair;
     auto_rows_by_pair.reserve(m_mixed.size());
     for (const MixedFilament &mf : m_mixed) {
-        const bool complete_pair = mf.component_a != 0 && mf.component_b != 0 &&
+        const bool complete_pair = !mf.has_missing_component() &&
                                    mf.component_a <= n && mf.component_b <= n &&
-                                   mf.component_a != mf.component_b &&
-                                   !gradient_component_ids_has_missing(mf.gradient_component_ids);
+                                   mf.component_a != mf.component_b;
         if (!mf.custom && complete_pair) {
             auto_rows_in_order.push_back(&mf);
             auto_rows_by_pair.emplace(canonical_pair_key(mf.component_a, mf.component_b), &mf);
@@ -1628,16 +1766,30 @@ void MixedFilamentManager::load_custom_entries(const std::string &serialized, co
         bool per_part_gradient = false;
         bool gradient_enabled = false;
         int  gradient_direction = 0;
+        std::string display_color_override;
+        bool internal = false;
+        std::vector<unsigned int> inner_wall_filaments;
+        uint64_t inner_wall_owner_stable_id = 0;
         if (!parse_row_definition(row, a, b, stable_id, enabled, custom, origin_auto, mix, pointillism_all_filaments,
                                   gradient_component_ids, gradient_component_weights, manual_pattern, distribution_mode, deleted,
-                                  gradient_curve_str, per_part_gradient, gradient_enabled, gradient_direction)) {
+                                  gradient_curve_str, per_part_gradient, gradient_enabled, gradient_direction, internal,
+                                  inner_wall_filaments, inner_wall_owner_stable_id, display_color_override)) {
             ++skipped_rows;
             BOOST_LOG_TRIVIAL(warning) << "MixedFilamentManager::load_custom_entries invalid row format: " << row;
             continue;
         }
+        // NOTE: inner_wall_filaments may reference virtual (mixed) filament
+        // IDs which are > n.  We cannot clamp to n here because the virtual
+        // count is not yet known during deserialization.  Out-of-range values
+        // are safely handled by resolve_inner_wall_filament() at runtime.
         const std::string normalized_gradient_ids = normalize_gradient_component_ids(gradient_component_ids);
-        const bool missing_component = a == 0 || b == 0 || gradient_component_ids_has_missing(normalized_gradient_ids);
-        if ((a != 0 && a > n) || (b != 0 && b > n) || (a != 0 && b != 0 && a == b)) {
+        const bool missing_component = a == 0 || b == 0 || gradient_component_ids_has_missing(normalized_gradient_ids) ||
+            std::find(inner_wall_filaments.begin(), inner_wall_filaments.end(),
+                      MixedFilament::MissingInnerWallFilament) != inner_wall_filaments.end();
+        const bool valid_single_component = custom && a != 0 && a == b &&
+                                            normalized_gradient_ids.empty() && manual_pattern.empty();
+        if ((a != 0 && a > n) || (b != 0 && b > n) ||
+            (a != 0 && b != 0 && a == b && !valid_single_component)) {
             ++skipped_rows;
             continue;
         }
@@ -1662,6 +1814,17 @@ void MixedFilamentManager::load_custom_entries(const std::string &serialized, co
             mf.deleted = deleted;
             mf.custom = custom;
             mf.origin_auto = origin_auto;
+            // Physical deletion reloads this disabled row before comparing it
+            // with the staged recipe. Preserve the curve even when the gradient
+            // toggle is off so the recipe can round-trip and be repaired.
+            mf.gradient_curve = parse_gradient_curve(decode_gradient_curve_for_row(gradient_curve_str));
+            mf.per_part_gradient = per_part_gradient;
+            mf.gradient_enabled = gradient_enabled;
+            mf.gradient_direction = gradient_direction;
+            mf.internal = internal;
+            mf.inner_wall_owner_stable_id = inner_wall_owner_stable_id;
+            mf.inner_wall_filaments = inner_wall_filaments;
+            mf.display_color_override = display_color_override;
             rebuilt.push_back(std::move(mf));
             ++loaded_rows;
             continue;
@@ -1675,12 +1838,10 @@ void MixedFilamentManager::load_custom_entries(const std::string &serialized, co
             }
 
             auto it_auto = auto_rows_by_pair.find(key);
-            if (it_auto == auto_rows_by_pair.end()) {
-                ++skipped_rows;
-                continue;
-            }
-
-            MixedFilament mf = *it_auto->second;
+            // Project readers may load definitions before generating auto pairs.
+            // A serialized auto row is sufficient to reconstruct its slot; do
+            // not discard it or shift every later painted virtual filament ID.
+            MixedFilament mf = it_auto == auto_rows_by_pair.end() ? MixedFilament{} : *it_auto->second;
             mf.component_a = std::min(a, b);
             mf.component_b = std::max(a, b);
             mf.stable_id = dedupe_stable_id(stable_id != 0 ? stable_id : mf.stable_id);
@@ -1700,6 +1861,11 @@ void MixedFilamentManager::load_custom_entries(const std::string &serialized, co
             mf.gradient_curve = parse_gradient_curve(decode_gradient_curve_for_row(gradient_curve_str));
             mf.per_part_gradient = per_part_gradient;
             mf.gradient_enabled = gradient_enabled;
+            mf.internal = internal;
+            mf.inner_wall_owner_stable_id = inner_wall_owner_stable_id;
+            mf.inner_wall_filaments = inner_wall_filaments;
+            mf.gradient_direction = gradient_direction;
+            mf.display_color_override = display_color_override;
 
             rebuilt.push_back(std::move(mf));
             consumed_auto_pairs.insert(key);
@@ -1731,6 +1897,11 @@ void MixedFilamentManager::load_custom_entries(const std::string &serialized, co
         mf.gradient_curve = parse_gradient_curve(decode_gradient_curve_for_row(gradient_curve_str));
         mf.per_part_gradient = per_part_gradient;
         mf.gradient_enabled = gradient_enabled;
+        mf.internal = internal;
+        mf.inner_wall_owner_stable_id = inner_wall_owner_stable_id;
+        mf.inner_wall_filaments = inner_wall_filaments;
+        mf.gradient_direction = gradient_direction;
+        mf.display_color_override = display_color_override;
         rebuilt.push_back(std::move(mf));
         ++loaded_rows;
     }
@@ -1767,6 +1938,129 @@ void MixedFilamentManager::load_custom_entries(const std::string &serialized, co
                             << ", mixed_total=" << m_mixed.size();
 }
 
+void MixedFilamentManager::remap_inner_wall_filaments(const std::vector<unsigned int> &remap)
+{
+    for (MixedFilament &row : m_mixed) {
+        for (unsigned int &inner_id : row.inner_wall_filaments) {
+            if (inner_id == 0 || inner_id == MixedFilament::MissingInnerWallFilament)
+                continue;
+            inner_id = inner_id <= remap.size() && remap[inner_id - 1] != 0
+                ? remap[inner_id - 1] : MixedFilament::MissingInnerWallFilament;
+        }
+        if (row.has_missing_inner_wall())
+            row.enabled = false;
+    }
+}
+
+std::vector<unsigned int> MixedFilamentManager::normalize_visible_filament_order(size_t num_physical)
+{
+    std::vector<unsigned int> old_ids(m_mixed.size(), 0);
+    unsigned int next_id = unsigned(num_physical + 1);
+    for (size_t i = 0; i < m_mixed.size(); ++i)
+        if (m_mixed[i].occupies_virtual_slot())
+            old_ids[i] = next_id++;
+
+    std::vector<size_t> order;
+    order.reserve(m_mixed.size());
+    for (size_t i = 0; i < m_mixed.size(); ++i)
+        if (!m_mixed[i].internal || m_mixed[i].deleted)
+            order.push_back(i);
+    for (size_t i = 0; i < m_mixed.size(); ++i)
+        if (m_mixed[i].internal && !m_mixed[i].deleted)
+            order.push_back(i);
+
+    std::vector<unsigned int> remap(next_id - 1);
+    std::iota(remap.begin(), remap.end(), 1u);
+    next_id = unsigned(num_physical + 1);
+    bool changed = false;
+    for (size_t i : order) {
+        if (old_ids[i] == 0)
+            continue;
+        remap[old_ids[i] - 1] = next_id;
+        changed |= old_ids[i] != next_id;
+        ++next_id;
+    }
+    if (!changed)
+        return {};
+
+    std::vector<MixedFilament> reordered;
+    reordered.reserve(m_mixed.size());
+    for (size_t i : order)
+        reordered.push_back(std::move(m_mixed[i]));
+    m_mixed = std::move(reordered);
+    for (MixedFilament &row : m_mixed)
+        for (unsigned int &inner_id : row.inner_wall_filaments)
+            if (inner_id != 0 && inner_id != MixedFilament::MissingInnerWallFilament &&
+                inner_id <= remap.size())
+                inner_id = remap[inner_id - 1];
+    return remap;
+}
+
+bool MixedFilamentManager::repair_inner_wall_links(size_t num_physical)
+{
+    bool changed = false;
+    std::vector<unsigned int> row_ids(m_mixed.size(), 0);
+    unsigned int next_id = unsigned(num_physical + 1);
+    for (size_t i = 0; i < m_mixed.size(); ++i)
+        if (m_mixed[i].occupies_virtual_slot())
+            row_ids[i] = next_id++;
+
+    for (size_t i = 0; i < m_mixed.size(); ++i) {
+        MixedFilament &owner = m_mixed[i];
+        if (owner.internal || owner.deleted)
+            continue;
+        for (unsigned int &inner_id : owner.inner_wall_filaments) {
+            // A deletion marker is permanent until the user chooses a recipe.
+            // It must not be mistaken for a moved helper when new rows appear.
+            if (inner_id == 0 || inner_id == MixedFilament::MissingInnerWallFilament ||
+                inner_id <= num_physical)
+                continue;
+            const int resolved_idx = mixed_index_from_filament_id(inner_id, num_physical);
+            if (resolved_idx >= 0 && resolved_idx != int(i)) {
+                MixedFilament &inner = m_mixed[size_t(resolved_idx)];
+                if (!inner.has_inner_wall_overrides() &&
+                    (!inner.internal || inner.inner_wall_owner_stable_id == 0 ||
+                     inner.inner_wall_owner_stable_id == owner.stable_id)) {
+                    // Adopt legacy helpers only once. A private recipe must never
+                    // be reassigned to a different owner just because its slot is
+                    // referenced by another row in an older saved project.
+                    if (inner.internal && inner.inner_wall_owner_stable_id == 0 && owner.stable_id != 0) {
+                        inner.inner_wall_owner_stable_id = owner.stable_id;
+                        changed = true;
+                    }
+                    continue;
+                }
+            }
+
+            // A persistent owner proves the identity of a moved helper. Never
+            // revive a deleted helper or guess from an unrelated hidden row.
+            int helper_idx = -1;
+            if (owner.stable_id != 0) {
+                for (size_t j = 0; j < m_mixed.size(); ++j) {
+                    const MixedFilament &helper = m_mixed[j];
+                    if (j != i && helper.internal && !helper.deleted && row_ids[j] != 0 &&
+                        !helper.has_inner_wall_overrides() &&
+                        helper.inner_wall_owner_stable_id == owner.stable_id) {
+                        helper_idx = int(j);
+                        break;
+                    }
+                }
+            }
+            inner_id = helper_idx >= 0 ? row_ids[size_t(helper_idx)] : MixedFilament::MissingInnerWallFilament;
+            changed = true;
+        }
+        if (owner.has_missing_inner_wall() && owner.enabled) {
+            owner.enabled = false;
+            changed = true;
+        }
+    }
+
+    // Ownership is independent of the current selection. The owner's delete
+    // operation removes its helpers together and remaps their virtual slots;
+    // switching to a physical or public inner filament must retain the helper.
+    return changed;
+}
+
 bool MixedFilamentManager::is_definitions_change_append_only(const std::string &old_serialized,
                                                              const std::string &new_serialized)
 {
@@ -1798,16 +2092,28 @@ bool MixedFilamentManager::is_definitions_change_append_only(const std::string &
             bool         per_part_gradient = false;
             bool         gradient_enabled = false;
             int          gradient_direction = 0;
+            std::string display_color_override;
+            bool         internal = false;
+            std::vector<unsigned int> inner_wall_filaments;
+            // Parsed for completeness only: the owner link is not part of the
+            // geometry signature.
+            uint64_t     inner_wall_owner_stable_id = 0;
             if (!parse_row_definition(row, a, b, stable_id, enabled, custom, origin_auto, mix,
                                       pointillism_all_filaments, gradient_component_ids,
                                       gradient_component_weights, manual_pattern, distribution_mode, deleted,
-                                      gradient_curve_str, per_part_gradient, gradient_enabled, gradient_direction)) {
+                                      gradient_curve_str, per_part_gradient, gradient_enabled, gradient_direction, internal,
+                                      inner_wall_filaments, inner_wall_owner_stable_id, display_color_override)) {
                 parse_ok = false;
                 return signatures;
             }
-            // Disabled/deleted rows do not get a virtual filament ID and do not
-            // affect slicing, so they are ignored for the comparison.
-            if (!enabled || deleted)
+            // Missing rows keep their virtual slots even while disabled.
+            // Include them so editing/deleting a missing selection cannot be
+            // mistaken for an append-only change to an unrelated live row.
+            const bool missing_component = a == 0 || b == 0 ||
+                gradient_component_ids_has_missing(gradient_component_ids) ||
+                std::find(inner_wall_filaments.begin(), inner_wall_filaments.end(),
+                          MixedFilament::MissingInnerWallFilament) != inner_wall_filaments.end();
+            if (deleted || (!enabled && !missing_component))
                 continue;
             // Build a signature from exactly the fields that influence resolved
             // geometry (component IDs, blend ratio, pattern, gradient layout and
@@ -1827,7 +2133,9 @@ bool MixedFilamentManager::is_definitions_change_append_only(const std::string &
                 << 'm' << normalize_manual_pattern(manual_pattern) << '/'
                 << 'c' << normalized_curve << '/'
                 << 'p' << (per_part_gradient ? '1' : '0') << '/'
-                << 'e' << (gradient_enabled ? '1' : '0');
+                << 'e' << (gradient_enabled ? '1' : '0') << '/'
+                << 'h' << serialize_inner_wall_filaments(inner_wall_filaments) << '/'
+                << 'v' << (enabled ? '1' : '0');
             signatures.emplace_back(sig.str());
         }
         return signatures;
@@ -1863,8 +2171,8 @@ unsigned int MixedFilamentManager::resolve(unsigned int filament_id,
         return filament_id;
 
     const MixedFilament &mf = m_mixed[size_t(mixed_idx)];
-    if (!mf.is_available(num_physical))
-        throw SlicingError(L("The mixed filament references a filament that no longer exists. Please reselect the original filament. Slicing will be available once the configuration is complete."));
+    if (!is_available(filament_id, num_physical))
+        throw SlicingError(MixedFilament::unavailable_message());
 
     // Manual pattern takes precedence when provided. Pattern uses repeating
     // steps: '1' => component_a, '2' => component_b, '3'..'9' => direct
@@ -1983,6 +2291,50 @@ unsigned int MixedFilamentManager::resolve(unsigned int filament_id,
     return (pos < mf.ratio_a) ? mf.component_a : mf.component_b;
 }
 
+unsigned int MixedFilamentManager::resolve_inner_wall_filament(unsigned int filament_id,
+                                                               size_t       num_physical,
+                                                               size_t       inner_wall_index) const
+{
+    const MixedFilament *mixed = mixed_filament_from_id(filament_id, num_physical);
+    if (mixed == nullptr)
+        return filament_id;
+    if (!is_available(filament_id, num_physical))
+        throw SlicingError(MixedFilament::unavailable_message());
+    // A dual-wall recipe specifies one material for every inner wall,
+    // regardless of how many wall loops the painted region generates.
+    // Retain indexed overrides for legacy recipes with multiple entries.
+    const size_t override_index = mixed->inner_wall_filaments.size() == 1 ? 0 : inner_wall_index;
+    if (override_index >= mixed->inner_wall_filaments.size())
+        return filament_id;
+    const unsigned int resolved = mixed->inner_wall_filaments[override_index];
+    // Accept both physical filament IDs (1..num_physical) and virtual mixed
+    // filament IDs (num_physical+1..total) so that inner walls can reference
+    // other mixed filaments in addition to physical ones.
+    const size_t total = num_physical + virtual_count();
+    return resolved >= 1 && resolved <= total ? resolved : filament_id;
+}
+
+unsigned int MixedFilamentManager::resolve_infill_filament(unsigned int filament_id,
+                                                           size_t       num_physical) const
+{
+    const MixedFilament *mixed = mixed_filament_from_id(filament_id, num_physical);
+    if (mixed == nullptr)
+        return filament_id;
+    if (!is_available(filament_id, num_physical))
+        throw SlicingError(MixedFilament::unavailable_message());
+    // The infill is bounded by the innermost inner wall, while element 0 of
+    // the override list corresponds to the wall closest to the outer wall.
+    // Scan from the innermost wall outward and return the first wall that
+    // carries an explicit override so the fill colour matches that wall.
+    const size_t total = num_physical + virtual_count();
+    for (size_t idx = mixed->inner_wall_filaments.size(); idx-- > 0;) {
+        const unsigned int override_id = mixed->inner_wall_filaments[idx];
+        if (override_id >= 1 && override_id <= total)
+            return override_id;
+    }
+    return filament_id;
+}
+
 unsigned int MixedFilamentManager::resolve_perimeter(unsigned int filament_id,
                                                      size_t       num_physical,
                                                      int          layer_index,
@@ -1996,8 +2348,8 @@ unsigned int MixedFilamentManager::resolve_perimeter(unsigned int filament_id,
         return filament_id;
 
     const MixedFilament &mf = m_mixed[size_t(mixed_idx)];
-    if (!mf.is_available(num_physical))
-        throw SlicingError(L("The mixed filament references a filament that no longer exists. Please reselect the original filament. Slicing will be available once the configuration is complete."));
+    if (!is_available(filament_id, num_physical))
+        throw SlicingError(MixedFilament::unavailable_message());
 
     if (!mf.manual_pattern.empty()) {
         const std::vector<std::string> pattern_groups = split_manual_pattern_groups(mf.manual_pattern);
@@ -2032,7 +2384,7 @@ std::vector<unsigned int> MixedFilamentManager::ordered_perimeter_extruders(unsi
     }
 
     const MixedFilament &mf = m_mixed[size_t(mixed_idx)];
-    if (!mf.is_available(num_physical))
+    if (!is_available(filament_id, num_physical))
         return ordered;
 
     if (!mf.manual_pattern.empty()) {
@@ -2061,6 +2413,69 @@ std::vector<unsigned int> MixedFilamentManager::ordered_perimeter_extruders(unsi
     return ordered;
 }
 
+std::vector<unsigned int> MixedFilamentManager::potential_physical_filaments(
+    unsigned int filament_id, size_t num_physical) const
+{
+    std::vector<unsigned int> potential;
+    auto append_unique = [&potential, num_physical](unsigned int physical_id_1based) {
+        if (physical_id_1based >= 1 && physical_id_1based <= num_physical &&
+            std::find(potential.begin(), potential.end(), physical_id_1based) == potential.end())
+            potential.emplace_back(physical_id_1based);
+    };
+
+    // Inner-wall helpers are executable dependencies even when they are hidden
+    // from user selectors. Visit each row once so malformed cyclic references
+    // cannot recurse forever, while retaining the outer recipe's tool order.
+    std::vector<unsigned int> pending{filament_id};
+    std::vector<bool> visited(m_mixed.size(), false);
+    while (!pending.empty()) {
+        const unsigned int current = pending.back();
+        pending.pop_back();
+        const int mixed_idx = mixed_index_from_filament_id(current, num_physical);
+        if (mixed_idx < 0) {
+            append_unique(current);
+            continue;
+        }
+        if (visited[size_t(mixed_idx)])
+            continue;
+        visited[size_t(mixed_idx)] = true;
+
+        const MixedFilament &mf = m_mixed[size_t(mixed_idx)];
+        if (!mf.is_available(num_physical))
+            continue;
+
+        // Keep precedence identical to resolve(): manual pattern, active 3+
+        // color gradient, then the ordinary A/B cadence or same-layer mode.
+        bool has_outer_component = false;
+        if (!mf.manual_pattern.empty()) {
+            const std::string flattened_pattern = flatten_manual_pattern_groups(mf.manual_pattern);
+            for (const char token : flattened_pattern) {
+                const unsigned int physical = physical_filament_from_pattern_step(token, mf, num_physical);
+                if (physical >= 1 && physical <= num_physical) {
+                    append_unique(physical);
+                    has_outer_component = true;
+                }
+            }
+        }
+        if (!has_outer_component) {
+            const std::vector<unsigned int> gradient_ids =
+                decode_gradient_component_ids(mf.gradient_component_ids, num_physical);
+            if (mf.distribution_mode != int(MixedFilament::Simple) && gradient_ids.size() >= 3) {
+                for (const unsigned int physical : gradient_ids)
+                    append_unique(physical);
+                has_outer_component = !gradient_ids.empty();
+            }
+        }
+        if (!has_outer_component) {
+            append_unique(mf.component_a);
+            append_unique(mf.component_b);
+        }
+        for (auto it = mf.inner_wall_filaments.rbegin(); it != mf.inner_wall_filaments.rend(); ++it)
+            pending.push_back(*it);
+    }
+    return potential;
+}
+
 int MixedFilamentManager::mixed_index_from_filament_id(unsigned int filament_id, size_t num_physical) const
 {
     if (filament_id <= num_physical)
@@ -2084,6 +2499,49 @@ const MixedFilament *MixedFilamentManager::mixed_filament_from_id(unsigned int f
     return idx >= 0 ? &m_mixed[size_t(idx)] : nullptr;
 }
 
+unsigned int MixedFilamentManager::owned_inner_wall_filament_id(uint64_t owner_stable_id,
+                                                                 size_t num_physical) const
+{
+    if (owner_stable_id == 0 ||
+        std::none_of(m_mixed.begin(), m_mixed.end(), [owner_stable_id](const MixedFilament &row) {
+            return !row.internal && !row.deleted && row.stable_id == owner_stable_id;
+        }))
+        return 0;
+
+    unsigned int filament_id = unsigned(num_physical + 1);
+    for (const MixedFilament &row : m_mixed) {
+        if (!row.occupies_virtual_slot())
+            continue;
+        if (row.internal && row.inner_wall_owner_stable_id == owner_stable_id &&
+            !row.has_inner_wall_overrides())
+            return filament_id;
+        ++filament_id;
+    }
+    return 0;
+}
+
+bool MixedFilamentManager::is_available(unsigned int filament_id, size_t num_physical) const
+{
+    if (filament_id >= 1 && filament_id <= num_physical)
+        return true;
+    const MixedFilament *mixed = mixed_filament_from_id(filament_id, num_physical);
+    if (mixed == nullptr || !mixed->is_available(num_physical))
+        return false;
+    for (unsigned int inner_id : mixed->inner_wall_filaments) {
+        if (inner_id == 0 || (inner_id >= 1 && inner_id <= num_physical))
+            continue;
+        if (inner_id == MixedFilament::MissingInnerWallFilament)
+            return false;
+        const MixedFilament *inner = mixed_filament_from_id(inner_id, num_physical);
+        if (inner == nullptr || inner == mixed || !inner->is_available(num_physical) ||
+            inner->has_inner_wall_overrides() ||
+            (inner->internal && inner->inner_wall_owner_stable_id != 0 &&
+             inner->inner_wall_owner_stable_id != mixed->stable_id))
+            return false;
+    }
+    return true;
+}
+
 ExpandedFilamentUsage MixedFilamentManager::expand_filament_usage(
     const std::vector<unsigned int> &filament_ids,
     size_t                           num_physical) const
@@ -2105,7 +2563,7 @@ ExpandedFilamentUsage MixedFilamentManager::expand_filament_usage(
         }
         usage.has_mixed_filament = true;
 
-        bool valid_row = true;
+        bool valid_row = is_available(filament_id, num_physical);
         bool added_component = false;
         std::unordered_set<unsigned int> row_physical_ids;
         const auto append_mixed_component = [&](unsigned int component_id) {
@@ -2117,37 +2575,59 @@ ExpandedFilamentUsage MixedFilamentManager::expand_filament_usage(
             added_component = true;
         };
 
-        if (!mixed->manual_pattern.empty()) {
-            const std::string pattern = flatten_manual_pattern_groups(mixed->manual_pattern);
-            if (pattern.empty()) {
-                valid_row = false;
-            } else {
-                for (const char token : pattern)
-                    append_mixed_component(physical_filament_from_pattern_step(token, *mixed, num_physical));
-            }
-        } else {
-            // Keep the main branch's multi-digit component format when expanding
-            // mixed filaments for nozzle mapping and compatibility checks.
-            const std::vector<unsigned int> gradient_ids = decode_gradient_component_ids(
-                mixed->gradient_component_ids, size_t(-1));
-            if (gradient_component_ids_has_missing(mixed->gradient_component_ids))
-                valid_row = false;
-
-            const bool uses_multi_component_gradient =
-                mixed->distribution_mode != int(MixedFilament::Simple) && gradient_ids.size() >= 3;
-            if (uses_multi_component_gradient) {
-                const std::vector<int> weights =
-                    decode_gradient_component_weights(mixed->gradient_component_weights, gradient_ids.size());
-                for (size_t component_idx = 0; component_idx < gradient_ids.size(); ++component_idx) {
-                    if (!weights.empty() && weights[component_idx] <= 0)
-                        continue;
-                    append_mixed_component(gradient_ids[component_idx]);
+        const auto append_recipe_components = [&](const MixedFilament &recipe) {
+            if (!recipe.manual_pattern.empty()) {
+                const std::string pattern = flatten_manual_pattern_groups(recipe.manual_pattern);
+                if (pattern.empty()) {
+                    valid_row = false;
+                } else {
+                    for (const char token : pattern)
+                        append_mixed_component(physical_filament_from_pattern_step(token, recipe, num_physical));
                 }
             } else {
-                if (mixed->ratio_a > 0)
-                    append_mixed_component(mixed->component_a);
-                if (mixed->ratio_b > 0)
-                    append_mixed_component(mixed->component_b);
+                // Keep the main branch's multi-digit component format when expanding
+                // mixed filaments for nozzle mapping and compatibility checks.
+                const std::vector<unsigned int> gradient_ids = decode_gradient_component_ids(
+                    recipe.gradient_component_ids, size_t(-1));
+                if (gradient_component_ids_has_missing(recipe.gradient_component_ids))
+                    valid_row = false;
+
+                const bool uses_multi_component_gradient =
+                    recipe.distribution_mode != int(MixedFilament::Simple) && gradient_ids.size() >= 3;
+                if (uses_multi_component_gradient) {
+                    const std::vector<int> weights =
+                        decode_gradient_component_weights(recipe.gradient_component_weights, gradient_ids.size());
+                    for (size_t component_idx = 0; component_idx < gradient_ids.size(); ++component_idx) {
+                        if (!weights.empty() && weights[component_idx] <= 0)
+                            continue;
+                        append_mixed_component(gradient_ids[component_idx]);
+                    }
+                } else {
+                    if (recipe.ratio_a > 0)
+                        append_mixed_component(recipe.component_a);
+                    if (recipe.ratio_b > 0)
+                        append_mixed_component(recipe.component_b);
+                }
+            }
+        };
+        append_recipe_components(*mixed);
+
+        // Inner walls may use physical filaments or ordinary mixed recipes.
+        // Explicit missing/stale references invalidate the complete owner;
+        // zero alone retains the legacy default-recipe behavior.
+        for (unsigned int inner_wall : mixed->inner_wall_filaments) {
+            if (inner_wall >= 1 && inner_wall <= num_physical) {
+                // Physical filament: add directly
+                row_physical_ids.insert(inner_wall);
+            } else if (inner_wall > num_physical) {
+                // Inner-wall mixtures use the same complete recipe expansion
+                // as the body, including all CMYW / RYBW components.
+                const MixedFilament *inner_mixed = mixed_filament_from_id(inner_wall, num_physical);
+                if (inner_mixed != nullptr && inner_mixed->is_available(num_physical) &&
+                    !inner_mixed->has_inner_wall_overrides())
+                    append_recipe_components(*inner_mixed);
+                else
+                    valid_row = false;
             }
         }
 
@@ -2165,19 +2645,14 @@ ExpandedFilamentUsage MixedFilamentManager::expand_filament_usage(
     return usage;
 }
 
-// Blend N colours. Prefer K-M spectral mixing when every component color
-// matches a measured base-color spectrum (official Hyper PLA base colors),
-// so the displayed mixed color agrees with the K-M-based color-decompose
-// recommendation; arbitrary colors keep the weighted pairwise polynomial
-// blending below.
+// Display prediction uses measured recipes first, then spectral K-M, and
+// finally polynomial mixing, shared with recipe search and scoring. A pure
+// display result uses the physical filament's catalog color.
 std::string MixedFilamentManager::blend_color_multi(
     const std::vector<std::pair<std::string, int>> &color_percents)
 {
     if (color_percents.empty())
         return "#000000";
-    if (color_percents.size() == 1)
-        return color_percents.front().first;
-
     std::vector<std::string> hexes;
     std::vector<int> weights;
     hexes.reserve(color_percents.size());
@@ -2192,87 +2667,46 @@ std::string MixedFilamentManager::blend_color_multi(
     if (hexes.empty())
         return "#000000";
 
-    const std::string spectral = BaseColorSpectra::blend_color_multi_spectrum_first(hexes, weights);
-    if (!spectral.empty())
-        return spectral;
-
-    struct WeightedColor {
-        RGB color;
-        int pct;
-    };
-    std::vector<WeightedColor> colors;
-    colors.reserve(color_percents.size());
-
-    int total_pct = 0;
-    for (const auto &[hex, pct] : color_percents) {
-        if (pct <= 0)
-            continue;
-        colors.push_back({parse_hex_color(hex), pct});
-        total_pct += pct;
-    }
-    if (colors.empty() || total_pct <= 0)
-        return "#000000";
-
-    unsigned char r = static_cast<unsigned char>(colors.front().color.r);
-    unsigned char g = static_cast<unsigned char>(colors.front().color.g);
-    unsigned char b = static_cast<unsigned char>(colors.front().color.b);
-    int accumulated_pct = colors.front().pct;
-
-    for (size_t i = 1; i < colors.size(); ++i) {
-        const auto &next = colors[i];
-        const int new_total = accumulated_pct + next.pct;
-        if (new_total <= 0)
-            continue;
-        const float t = static_cast<float>(next.pct) / static_cast<float>(new_total);
-        filament_mixer_lerp(
-            r, g, b,
-            static_cast<unsigned char>(next.color.r),
-            static_cast<unsigned char>(next.color.g),
-            static_cast<unsigned char>(next.color.b),
-            t, &r, &g, &b);
-        accumulated_pct = new_total;
-    }
-
-    return rgb_to_hex(RGB{int(r), int(g), int(b)});
+    return BaseColorSpectra::predict_color_multi(hexes, weights);
 }
 
 std::string MixedFilamentManager::blend_color(const std::string &color_a,
                                               const std::string &color_b,
                                               int ratio_a, int ratio_b)
 {
-    // Prefer K-M spectral mixing when both colors match measured base-color
-    // spectra (see BaseColorSpectra), so the preview agrees with the K-M-based
-    // color-decompose recommendation.
-    const std::string spectral = BaseColorSpectra::blend_color_multi_spectrum_first(
-        {color_a, color_b}, {ratio_a, ratio_b});
-    if (!spectral.empty())
-        return spectral;
+    // Use the same measured/spectral/polynomial display prediction as N-color
+    // rows, including catalog display colors at the pure endpoints.
+    return BaseColorSpectra::predict_color_multi({color_a, color_b}, {ratio_a, ratio_b});
+}
 
-    const int safe_a = std::max(0, ratio_a);
-    const int safe_b = std::max(0, ratio_b);
-    const int total  = safe_a + safe_b;
-    const float t    = (total > 0) ? (static_cast<float>(safe_b) / static_cast<float>(total)) : 0.5f;
+void MixedFilamentManager::set_outer_wall_thickness(double thickness)
+{
+    // 非正值会让外墙完全透明；这种情况回退到实测默认厚度。
+    m_outer_wall_thickness = thickness > 0.0 ? thickness : COLOR_DECOMPOSE_OUTER_WALL_THICKNESS;
+}
 
-    const RGB rgb_a = parse_hex_color(color_a);
-    const RGB rgb_b = parse_hex_color(color_b);
-
-    unsigned char out_r = static_cast<unsigned char>(rgb_a.r);
-    unsigned char out_g = static_cast<unsigned char>(rgb_a.g);
-    unsigned char out_b = static_cast<unsigned char>(rgb_a.b);
-    filament_mixer_lerp(static_cast<unsigned char>(rgb_a.r),
-                        static_cast<unsigned char>(rgb_a.g),
-                        static_cast<unsigned char>(rgb_a.b),
-                        static_cast<unsigned char>(rgb_b.r),
-                        static_cast<unsigned char>(rgb_b.g),
-                        static_cast<unsigned char>(rgb_b.b),
-                        t, &out_r, &out_g, &out_b);
-
-    return rgb_to_hex(RGB{int(out_r), int(out_g), int(out_b)});
+void MixedFilamentManager::set_physical_filament_materials(std::vector<std::string> materials)
+{
+    m_physical_filament_materials = std::move(materials);
 }
 
 void MixedFilamentManager::refresh_display_colors(const std::vector<std::string> &filament_colours)
 {
+    if (m_physical_filament_materials.size() != filament_colours.size())
+        m_physical_filament_materials.clear();
+    std::vector<std::string> prediction_colors = filament_colours;
+    if (!m_physical_filament_materials.empty())
+        for (size_t i = 0; i < prediction_colors.size(); ++i)
+            prediction_colors[i] = BaseColorSpectra::spectral_color_hex(
+                prediction_colors[i], m_physical_filament_materials[i]);
+
     for (MixedFilament &mf : m_mixed) {
+        // Stored catalog colors are a fallback for incomplete legacy rows, not
+        // a prediction cache: valid recipes must follow the current measured,
+        // spectral and polynomial display policy after reopening a project.
+        const std::string fallback_color =
+            !mf.internal && !mf.has_inner_wall_overrides() && !mf.display_color_override.empty()
+                ? mf.display_color_override : "#26A69A";
         const std::string normalized_pattern = normalize_manual_pattern(mf.manual_pattern);
         if (!normalized_pattern.empty()) {
             const std::string flattened_pattern = flatten_manual_pattern_groups(normalized_pattern);
@@ -2290,11 +2724,11 @@ void MixedFilamentManager::refresh_display_colors(const std::vector<std::string>
                     const int wi = std::max(0, counts[i]);
                     if (wi == 0)
                         continue;
-                    color_percents.emplace_back(filament_colours[i], wi);
+                    color_percents.emplace_back(prediction_colors[i], wi);
                 }
 
                 mf.mix_b_percent = mix_percent_from_normalized_pattern(normalized_pattern);
-                mf.display_color = color_percents.empty() ? "#26A69A" : blend_color_multi(color_percents);
+                mf.display_color = color_percents.empty() ? fallback_color : blend_color_multi(color_percents);
                 continue;
             }
         }
@@ -2307,7 +2741,7 @@ void MixedFilamentManager::refresh_display_colors(const std::vector<std::string>
                 build_weighted_gradient_sequence(gradient_ids,
                     gradient_weights.empty() ? std::vector<int>(gradient_ids.size(), 1) : gradient_weights);
             if (gradient_sequence.empty()) {
-                mf.display_color = "#26A69A";
+                mf.display_color = fallback_color;
                 continue;
             }
 
@@ -2323,22 +2757,31 @@ void MixedFilamentManager::refresh_display_colors(const std::vector<std::string>
                 const int wi = std::max(0, counts[i]);
                 if (wi == 0)
                     continue;
-                color_percents.emplace_back(filament_colours[gradient_ids[i] - 1], wi);
+                color_percents.emplace_back(prediction_colors[gradient_ids[i] - 1], wi);
             }
             mf.display_color = blend_color_multi(color_percents);
             continue;
         }
         if (mf.component_a == 0 || mf.component_b == 0 ||
             mf.component_a > filament_colours.size() || mf.component_b > filament_colours.size()) {
-            mf.display_color = "#26A69A";
+            mf.display_color = fallback_color;
             continue;
         }
         const int ratio_a = std::max(0, 100 - clamp_int(mf.mix_b_percent, 0, 100));
         const int ratio_b = clamp_int(mf.mix_b_percent, 0, 100);
         mf.display_color = blend_color(
-            filament_colours[mf.component_a - 1],
-            filament_colours[mf.component_b - 1],
+            prediction_colors[mf.component_a - 1],
+            prediction_colors[mf.component_b - 1],
             ratio_a, ratio_b);
+    }
+
+    // 双墙行（单组分外墙 + 单层内墙）的显示色由内外墙光学合成得到，依赖内墙行
+    // 已经算好的显示色，因此放在普通行全部刷新完之后再算一遍。
+    for (MixedFilament &mf : m_mixed) {
+        const std::string double_wall_color =
+            double_wall_display_color(mf, prediction_colors, *this, m_outer_wall_thickness);
+        if (!double_wall_color.empty())
+            mf.display_color = double_wall_color;
     }
 }
 
@@ -2346,8 +2789,8 @@ size_t MixedFilamentManager::enabled_count() const
 {
     size_t count = 0;
     for (const auto &mf : m_mixed)
-        if (mf.enabled && !mf.deleted && mf.component_a != 0 && mf.component_b != 0 &&
-            mf.component_a != mf.component_b && !gradient_component_ids_has_missing(mf.gradient_component_ids))
+        if (mf.enabled && !mf.deleted && !mf.has_missing_component() &&
+            (mf.component_a != mf.component_b || mf.is_single_component()))
             ++count;
     return count;
 }
@@ -2357,6 +2800,20 @@ size_t MixedFilamentManager::virtual_count() const
     return size_t(std::count_if(m_mixed.begin(), m_mixed.end(), [](const MixedFilament &mf) {
         return mf.occupies_virtual_slot();
     }));
+}
+
+size_t MixedFilamentManager::public_virtual_span() const noexcept
+{
+    size_t allocated = 0;
+    size_t public_span = 0;
+    for (const MixedFilament &mf : m_mixed) {
+        if (!mf.occupies_virtual_slot())
+            continue;
+        ++allocated;
+        if (!mf.internal)
+            public_span = allocated;
+    }
+    return public_span;
 }
 
 std::vector<std::string> MixedFilamentManager::display_colors() const

@@ -12,7 +12,7 @@ class Error : public std::runtime_error { public: using std::runtime_error::runt
 struct Options {
     fs::path target;
     fs::path resources;
-    std::string data_version = "7.3";
+    std::string data_version;
     std::string application_version;
     bool alpha = false;
     // Read-only validation. A failure isolates the preset; it never rewrites JSON or .info.

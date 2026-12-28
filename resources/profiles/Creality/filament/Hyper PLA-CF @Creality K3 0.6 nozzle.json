@@ -1,0 +1,86 @@
+{
+    "alias": "Hyper PLA-CF",
+    "compatible_printers": [
+        "Creality K3 0.6 nozzle"
+    ],
+    "complete_print_exhaust_fan_speed": [
+        "60"
+    ],
+    "cool_plate_temp": [
+        "55"
+    ],
+    "cool_plate_temp_initial_layer": [
+        "55"
+    ],
+    "cool_special_cds_fan_speed": [
+        "0"
+    ],
+    "during_print_exhaust_fan_speed": [
+        "40"
+    ],
+    "eng_plate_temp": [
+        "55"
+    ],
+    "eng_plate_temp_initial_layer": [
+        "55"
+    ],
+    "fan_cooling_layer_time": [
+        "30"
+    ],
+    "filament_cost": [
+        "32"
+    ],
+    "filament_density": [
+        "1.27"
+    ],
+    "filament_deretraction_speed": [
+        "40"
+    ],
+    "filament_end_gcode": [
+        "; filament end gcode \n"
+    ],
+    "filament_flow_ratio": [
+        "0.95"
+    ],
+    "filament_id": "02001",
+    "filament_max_volumetric_speed": [
+        "23"
+    ],
+    "filament_retract_before_wipe": [
+        "90%"
+    ],
+    "filament_retraction_length": [
+        "1"
+    ],
+    "filament_retraction_minimum_travel": [
+        "2"
+    ],
+    "filament_retraction_speed": [
+        "40"
+    ],
+    "filament_start_gcode": [
+        "; filament start gcode\n{if (position[2] > first_layer_height) }\nM104 S[nozzle_temperature]\n{else} \nM104 S[first_layer_temperature]\n{endif}"
+    ],
+    "filament_vendor": [
+        "Creality"
+    ],
+    "filament_wipe_distance": [
+        "2"
+    ],
+    "filament_z_hop_types": [
+        "Slope Lift"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_pla_cf_k3",
+    "instantiation": "true",
+    "material_flow_temp_graph": "[[0.9,210],[1.0,215],[1.1,220]]",
+    "name": "Hyper PLA-CF @Creality K3 0.6 nozzle",
+    "pressure_advance": [
+        "0.05"
+    ],
+    "setting_id": "CPF-4377d128ee9543d7c5d86e49726d641d",
+    "slow_down_min_speed": [
+        "10"
+    ],
+    "type": "filament"
+}

@@ -142,6 +142,7 @@ TEST_CASE("ZAA supplied Hilbert project completes export", "[.][zaa-collapse-pro
     }
     GCodeProcessorResult result;
     print.export_gcode(output, &result);
+    print.wait_for_gcode_write();
     const auto done = std::chrono::steady_clock::now();
     std::cout << "ZAA_COLLAPSE_RESULT layers=" << layers
               << " slice_s=" << std::chrono::duration<double>(sliced - start).count()
@@ -231,6 +232,7 @@ TEST_CASE("Skipping a micro-path preserves subsequent G-code and wipe state", "[
             boost::filesystem::unique_path("zaa-micro-state-%%%%-%%%%.gcode");
         GCodeProcessorResult result;
         print.export_gcode(output.string(), &result);
+        print.wait_for_gcode_write();
         std::ifstream file(output.string());
         REQUIRE(file.good());
         std::string line, commands;
@@ -407,6 +409,7 @@ TEST_CASE("ZAA no-motion export has no positioning or wipe side effects", "[ZAA]
             boost::filesystem::unique_path("zaa-no-motion-%%%%-%%%%.gcode");
         GCodeProcessorResult result;
         print.export_gcode(output.string(), &result);
+        print.wait_for_gcode_write();
         std::ifstream file(output.string());
         REQUIRE(file.good());
         std::string commands, line;

@@ -3,9 +3,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <thread>
+#include <vector>
 
+#include <boost/filesystem/operations.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
@@ -378,7 +382,9 @@ void UploadFile::ProgressCallback(size_t increment, int64_t transfered, int64_t 
     }
 }
 
-const int64_t PART_SIZE = 1024 * 1024; // 1MB per part
+// The bundled Windows nowide filebuf defaults to just 4 bytes.
+constexpr std::size_t kUploadFileBufferSize = 64 * 1024;
+const std::uint64_t PART_SIZE = 1024 * 1024; // 1MB per part
 string initiateUploadWithMeta(AlibabaCloud::OSS::OssClient& client, 
                             const string& bucketName, 
                             const string& objectName,
@@ -405,14 +411,18 @@ vector<AlibabaCloud::OSS::Part> UploadFile::uploadParts(AlibabaCloud::OSS::OssCl
                        const string& filePath,
                        Slic3r::GUI::ProgressCallback callback) {
     vector<AlibabaCloud::OSS::Part> partList;
-    boost::nowide::ifstream file(filePath, ios::binary | ios::ate);
-    
-    if (!file.is_open()) {
+    std::vector<char> read_buffer(kUploadFileBufferSize);
+    boost::nowide::ifstream file;
+    file.rdbuf()->pubsetbuf(read_buffer.data(), kUploadFileBufferSize);
+    file.open(filePath, ios::binary);
+
+    // nowide::tellg() uses 32-bit ftell on Windows.
+    boost::system::error_code ec;
+    const std::uint64_t fileSize = boost::filesystem::file_size(filePath, ec);
+    if (!file.is_open() || ec) {
         throw ErrorCodeException("uploadParts",1001,"Failed to open file: " + filePath);
     }
-    
-    int64_t fileSize = file.tellg();
-    file.seekg(0, ios::beg);
+
     int partCount = static_cast<int>((fileSize + PART_SIZE - 1) / PART_SIZE);
     
     for (int i = 1; i <= partCount; i++) {
@@ -484,7 +494,10 @@ int UploadFile::uploadFileToAliyun(const std::string& local_path, const std::str
         return 601;
 
     int nRet = 0;
-    boost::nowide::ifstream file_in(local_path, std::ios_base::binary);
+    std::vector<char> input_buffer(kUploadFileBufferSize);
+    boost::nowide::ifstream file_in;
+    file_in.rdbuf()->pubsetbuf(input_buffer.data(), kUploadFileBufferSize);
+    file_in.open(local_path, std::ios_base::binary);
         if (!file_in)
         {
             std::cerr << "无法打开输入文件。" << std::endl;
@@ -500,7 +513,10 @@ int UploadFile::uploadFileToAliyun(const std::string& local_path, const std::str
             "creality-upload-" + boost::uuids::to_string(boost::uuids::random_generator()()) + ".gz");
         boost::filesystem::path joined_path = temp_path / outputfile;
         TemporaryFileCleanup temp_file_cleanup(joined_path);
-        boost::nowide::ofstream file_out(joined_path.string(), boost::nowide::ofstream::binary);
+        std::vector<char> output_buffer(kUploadFileBufferSize);
+        boost::nowide::ofstream file_out;
+        file_out.rdbuf()->pubsetbuf(output_buffer.data(), kUploadFileBufferSize);
+        file_out.open(joined_path.string(), boost::nowide::ofstream::binary);
         if (!file_out)
         {
             std::cerr << "无法打开输出文件。" << std::endl;

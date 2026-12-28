@@ -61,12 +61,12 @@ static const char *INDEX_FILENAME = "index.idx";
 static const char *TMP_EXTENSION = ".data";
 
 
-void copy_file_fix(const fs::path &source, const fs::path &target)
+void copy_file_fix(const fs::path &source, const fs::path &target, FileCopySync sync)
 {
 	BOOST_LOG_TRIVIAL(debug) << format("PresetUpdater: Copying %1% -> %2%", source, target);
 	std::string error_message;
 	//CopyFileResult cfr = Slic3r::GUI::copy_file_gui(source.string(), target.string(), error_message, false);
-	CopyFileResult cfr = copy_file(source.string(), target.string(), error_message, false);
+	CopyFileResult cfr = copy_file(source.string(), target.string(), error_message, false, sync);
 	if (cfr != CopyFileResult::SUCCESS) {
 		BOOST_LOG_TRIVIAL(error) << "Copying failed(" << cfr << "): " << error_message;
 		throw Slic3r::CriticalException(GUI::format(
@@ -123,13 +123,13 @@ struct Update
 	{}
 
 	//BBS: add directory support
-	void install() const
+	void install(FileCopySync sync) const
 	{
 	    if (is_directory) {
-            copy_directory_recursively(source, target, file_filter);
+            copy_directory_recursively(source, target, file_filter, sync);
         }
         else {
-            copy_file_fix(source, target);
+            copy_file_fix(source, target, sync);
         }
 	}
 
@@ -235,7 +235,7 @@ struct PresetUpdater::priv
 	void check_installed_vendor_profiles() const;
     Updates get_printer_config_updates(bool update = false) const;
 	Updates get_config_updates(const Semver& old_slic3r_version) const;
-	bool perform_updates(Updates &&updates, bool snapshot = true) const;
+	bool perform_updates(Updates &&updates, bool snapshot = true, FileCopySync sync = FileCopySync::Sync) const;
 	void set_waiting_updates(Updates u);
 };
 
@@ -1103,7 +1103,8 @@ bool PresetUpdater::priv::install_bundles_rsrc(std::vector<std::string> bundles,
         }, false, true);
 	}
 
-	return perform_updates(std::move(updates), snapshot);
+	// Bundled presets can be restored from resources. Avoid thousands of synchronous writes on startup.
+	return perform_updates(std::move(updates), snapshot, FileCopySync::Buffered);
 }
 
 
@@ -1232,7 +1233,12 @@ Updates PresetUpdater::priv::get_printer_config_updates(bool update) const
     }
     Updates updates;
     Version version;
-    version.config_version = resc_version;
+    // Assigning the string went through Semver's throwing constructor, so a missing or unreadable
+    // printers/version.txt (the source tree's .gitignore drops it) stopped the app at startup.
+    if (const auto resc_ver = Semver::parse(resc_version))
+        version.config_version = *resc_ver;
+    else
+        BOOST_LOG_TRIVIAL(warning) << "[CrealityPrint Updater]: no readable " << (resc_folder / "version.txt").string();
     std::string change_log;
     if (update) {
         std::string changelog_file = (resc_folder / "printer.json").string();
@@ -1324,7 +1330,7 @@ Updates PresetUpdater::priv::get_config_updates(const Semver &old_slic3r_version
 }
 
 //BBS: switch to new BBL.json configs
-bool PresetUpdater::priv::perform_updates(Updates &&updates, bool snapshot) const
+bool PresetUpdater::priv::perform_updates(Updates &&updates, bool snapshot, FileCopySync sync) const
 {
     //std::string vendor_path;
     //std::string vendor_name;
@@ -1354,7 +1360,7 @@ bool PresetUpdater::priv::perform_updates(Updates &&updates, bool snapshot) cons
         for (const auto &update : updates.updates) {
             BOOST_LOG_TRIVIAL(info) << '\t' << update;
 
-            update.install();
+            update.install(sync);
             //if (!update.is_directory) {
             //    vendor_path = update.source.parent_path().string();
             //    vendor_name = update.vendor;

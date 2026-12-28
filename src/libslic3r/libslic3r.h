@@ -46,8 +46,15 @@ static constexpr double SCALING_FACTOR_INTERNAL = 0.00001;
 static constexpr double SCALING_FACTOR_INTERNAL_LARGE_PRINTER = 0.00001;
 static constexpr double LARGE_BED_THRESHOLD = 2147;
 
-// Orca: maximum number of extruders is 64. For SEMM printers, it defines maximum filament number.
-static constexpr size_t MAXIMUM_EXTRUDER_NUMBER = 64;
+// Physical slots are independent of mixed recipes. Public IDs must also
+// fit the seven-bit material field in the paint edge index. Private helpers
+// and texture zones can use the remaining byte-sized runtime IDs.
+static constexpr size_t kMaxPhysicalFilaments = 64;
+static constexpr size_t kMaxPaintFilamentId = 127;
+static constexpr size_t kMaxTextureMappingRuntimeChannels = 255;
+
+// Compatibility name used by existing FullSpectrum and printer code.
+static constexpr size_t MAXIMUM_EXTRUDER_NUMBER = kMaxPhysicalFilaments;
 
 extern double SCALING_FACTOR;
 // for creating circles (for brim_ear)

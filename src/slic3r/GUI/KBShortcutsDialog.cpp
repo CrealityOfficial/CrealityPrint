@@ -1,5 +1,16 @@
 #include "libslic3r/libslic3r.h"
 #include "KBShortcutsDialog.hpp"
+#include "Widgets/ControlAppearance.hpp"
+#include "Widgets/Button.hpp"
+#include "Widgets/CheckBox.hpp"
+#include "Widgets/PopupListStyle.hpp"
+#include "Widgets/RadioBox.hpp"
+#include "Widgets/ScrolledWindow.hpp"
+#include <algorithm>
+#include <memory>
+#include <wx/control.h>
+#include <wx/dcbuffer.h>
+#include <wx/graphics.h>
 #include "I18N.hpp"
 #include "libslic3r/Utils.hpp"
 #include "GUI.hpp"
@@ -16,359 +27,226 @@
 namespace Slic3r {
 namespace GUI {
 
-wxDEFINE_EVENT(EVT_PREFERENCES_SELECT_TAB, wxCommandEvent);
-
-SelectableCard::SelectableCard(wxWindow* parent, wxString title)
-    : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxBORDER_NONE), m_title(std::move(title))
+class SelectableCard final : public Button
 {
-    SetBackgroundStyle(wxBG_STYLE_PAINT);
-    Bind(wxEVT_PAINT, &SelectableCard::OnPaint, this);
-    Bind(wxEVT_ERASE_BACKGROUND, [](wxEraseEvent&) {}); 
-}
+public:
+    using Rows = std::vector<std::pair<wxString, wxString>>;
 
-void SelectableCard::OnPaint(wxPaintEvent&)
-{
-    wxAutoBufferedPaintDC dc(this);
-    const wxRect          rc = GetClientRect();
-
-    wxColour bg = GetBackgroundColour();
-    if (!bg.IsOk() && GetParent())
-        bg = GetParent()->GetBackgroundColour();
-    if (!bg.IsOk())
-        bg = wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW);
-    dc.SetPen(*wxTRANSPARENT_PEN);
-    dc.SetBrush(wxBrush(bg));
-    dc.DrawRectangle(rc);
-
-    // 颜色 & 尺寸
-    const wxColour colBorderSel(21, 192, 89);  // 选中边
-    const wxColour colBorderNor(150, 150, 152); // 未选边
-    const wxColour colBorderHov(190, 190, 190); // 悬停
-    const wxColour colTitle(145, 149, 153); //标题字体颜色
-    const wxColour colDivider(150, 150, 152);//分割线
-
-    const int border_w = m_selected ? FromDIP(2) : FromDIP(1);
-    const int pad      = FromDIP(8);
-    const int header_h = HeaderHeight();
-
-    // 外框
-    wxRect rOuter = rc;
-    rOuter.Deflate(FromDIP(2));
-    dc.SetBrush(*wxTRANSPARENT_BRUSH);
-    dc.SetPen(wxPen(m_selected ? colBorderSel : (m_hover ? colBorderHov : colBorderNor), border_w));
-    dc.DrawRoundedRectangle(rOuter,0);
-
-    // 内容区域
-    wxRect rInner = rOuter;
-    rInner.Deflate(FromDIP(3));
-
-    // 顶部标题条
-    wxRect rHeader = rInner;
-    rHeader.height = header_h;
-
-    dc.SetPen(*wxTRANSPARENT_PEN);
-    dc.DrawRectangle(rHeader);
-
-    // 标题文字
-    dc.SetTextForeground(colTitle);
-    wxFont f = GetFont();
-    f.SetWeight(wxFONTWEIGHT_SEMIBOLD);
-    dc.SetFont(f);
-    const int tx = rHeader.GetX() + pad;
-    const int ty = rHeader.GetY() + (header_h - dc.GetCharHeight()) / 2;
-    dc.DrawText(m_title, tx, ty);
-
-    dc.SetPen(wxPen(colDivider, FromDIP(1)));
-    const int line_y = rHeader.GetBottom();
-    dc.DrawLine(rHeader.GetLeft(), line_y, rInner.GetRight(), line_y);
-
-    if (m_selected) {
-        const int badge = FromDIP(22);
-        const int bx    = rInner.GetRight() - badge;
-        const int by    = rHeader.GetY();
-
-        dc.SetBrush(wxBrush(colBorderSel));
-        dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.DrawRectangle(wxRect(bx, by, badge, badge));
-
-         wxPen pen(*wxWHITE, FromDIP(2), wxPENSTYLE_SOLID);
-        pen.SetCap(wxCAP_ROUND);
-        pen.SetJoin(wxJOIN_ROUND);
-        dc.SetPen(pen);
-
-        const int ip = FromDIP(5); // 勾的内边距
-        wxPoint   p1(bx + ip, by + badge / 2);
-        wxPoint   p2(bx + badge / 2 - 1, by + badge - ip);
-        wxPoint   p3(bx + badge - ip, by + ip);
-        dc.DrawLine(p1, p2);
-        dc.DrawLine(p2, p3);
+    SelectableCard(wxWindow* parent, const wxString& title, Rows rows)
+        : Button(parent, title), m_rows(std::move(rows))
+    {
+        SetName(title);
+        SetFont(Label::Body_13);
+        SetCursor(wxCursor(wxCURSOR_HAND));
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        BindParameterControlFeedback(*this);
+        Bind(wxEVT_PAINT, &SelectableCard::OnPaint, this);
+        const auto refresh_focus = [this](wxFocusEvent& event) { Refresh(false); event.Skip(); };
+        Bind(wxEVT_SET_FOCUS, refresh_focus);
+        Bind(wxEVT_KILL_FOCUS, refresh_focus);
+        UpdateMetrics();
     }
-}
+
+    void SetSelected(bool selected)
+    {
+        m_selected = selected;
+        Refresh(false);
+    }
+
+    void UpdateMetrics()
+    {
+        const int header = std::max(FromDIP(20), GetCharHeight());
+        SetMinSize(wxSize(0, FromDIP(34) + header + int(m_rows.size()) * RowHeight()));
+    }
+
+private:
+    int RowHeight() const { return std::max(FromDIP(24), GetCharHeight() + FromDIP(4)); }
+
+    void OnPaint(wxPaintEvent&)
+    {
+        wxAutoBufferedPaintDC dc(this);
+        dc.SetBackground(wxBrush(DialogStyle::Surface()));
+        dc.Clear();
+        const wxSize size = GetClientSize();
+        if (size.x <= FromDIP(36) || size.y <= FromDIP(36))
+            return;
+
+        const bool dark = wxGetApp().dark_mode();
+        const wxMouseState mouse = wxGetMouseState();
+        const bool hovered = GetScreenRect().Contains(mouse.GetPosition());
+        const wxColour text(dark ? "#F4F6FA" : "#20232D");
+        const wxColour secondary(dark ? "#B2BAC6" : "#686D79");
+        const wxColour outline = m_selected || HasFocus() ? wxColour(dark ? "#27A565" : "#159753") : DialogStyle::Divider();
+        const wxColour fill(m_selected ? (dark ? "#233830" : "#EAF8F0") : (dark ? "#282F37" : "#F8FAFC"));
+        const int margin = FromDIP(12);
+        const int header = std::max(FromDIP(20), GetCharHeight());
+        const int divider_y = margin + header + FromDIP(6);
+        const double diameter = StyledRadioButton::IndicatorDiameter * FromDIP(100) / 100.0;
+        const wxRect2DDouble indicator(size.x - margin - diameter, margin + (header - diameter) / 2.0,
+                                       diameter, diameter);
+        const int border = FromDIP(2);
+        const int radius = FromDIP(8);
+        const wxRect interior(border, border, size.x - 2 * border, size.y - 2 * border);
+        if (std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::CreateFromUnknownDC(dc)}) {
+            gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            gc->SetBrush(wxBrush(outline));
+            gc->DrawRoundedRectangle(0, 0, size.x, size.y, radius);
+            gc->SetBrush(wxBrush(fill));
+            gc->DrawRoundedRectangle(interior.x, interior.y, interior.width, interior.height, radius - border);
+            if (hovered || HasFocus()) {
+                gc->SetBrush(wxBrush(PopupListStyle::HoverColour(hovered && mouse.LeftIsDown() && HasCapture())));
+                gc->DrawRoundedRectangle(interior.x, interior.y, interior.width, interior.height, radius - border);
+            }
+            gc->SetBrush(wxBrush(DialogStyle::Divider()));
+            gc->DrawRectangle(margin, divider_y, size.x - 2 * margin, FromDIP(1));
+            StyledRadioButton::PaintIndicator(*gc, indicator, m_selected, Slic3r::GUI::enabled_for_paint(*this));
+        }
+
+        wxFont title_font = GetFont();
+        title_font.SetWeight(wxFONTWEIGHT_SEMIBOLD);
+        dc.SetFont(title_font);
+        dc.SetTextForeground(text);
+        dc.DrawText(wxControl::Ellipsize(GetLabel(), dc, wxELLIPSIZE_END,
+                                        std::max(1, static_cast<int>(indicator.m_x) - margin - FromDIP(8))),
+                    margin, margin + (header - dc.GetCharHeight()) / 2);
+
+        wxFont key_font = GetFont();
+        key_font.SetWeight(wxFONTWEIGHT_MEDIUM);
+        dc.SetFont(key_font);
+        int key_width = 0;
+        for (const auto& row : m_rows)
+            key_width = std::max(key_width, dc.GetTextExtent(row.first).x);
+        const int available = size.x - 2 * margin - FromDIP(12);
+        key_width = std::min(key_width, available / 2);
+        const int desc_width = available - key_width;
+        const int right = size.x - margin;
+        const int row_height = RowHeight();
+        int y = divider_y + FromDIP(4);
+        for (const auto& [key, desc] : m_rows) {
+            dc.SetFont(key_font);
+            dc.SetTextForeground(text);
+            dc.DrawText(wxControl::Ellipsize(key, dc, wxELLIPSIZE_END, std::max(1, key_width)),
+                        margin, y + (row_height - dc.GetCharHeight()) / 2);
+            dc.SetFont(GetFont());
+            dc.SetTextForeground(secondary);
+            const wxString description = wxControl::Ellipsize(desc, dc, wxELLIPSIZE_END, std::max(1, desc_width));
+            dc.DrawText(description, right - dc.GetTextExtent(description).x, y + (row_height - dc.GetCharHeight()) / 2);
+            y += row_height;
+        }
+    }
+
+    Rows m_rows;
+    bool m_selected = false;
+};
+
+namespace {
+class ShortcutPageViewport final : public SettingsScrolledWindow
+{
+public:
+    ShortcutPageViewport(wxWindow* parent, wxWindow* bar)
+        : SettingsScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxCLIP_CHILDREN)
+    {
+        SetScrollRate(0, 1);
+        AttachScrollbar(bar, 1, true, ScrollBackground::Solid);
+        Bind(wxEVT_MOUSEWHEEL, &ShortcutPageViewport::OnWheel, this);
+        bar->Bind(wxEVT_MOUSEWHEEL, &ShortcutPageViewport::OnWheel, this);
+    }
+
+private:
+    void OnWheel(wxMouseEvent& event)
+    {
+        if (!HandlePixelScrollWheel(event))
+            event.Skip();
+    }
+};
+} // namespace
 
 KBShortcutsDialog::KBShortcutsDialog()
-    : DPIDialog(static_cast<wxWindow*>(wxGetApp().mainframe), wxID_ANY,_L("Keyboard Shortcuts"),
-    wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+    : StyledDialog(static_cast<wxWindow*>(wxGetApp().mainframe), wxID_ANY, _L("Keyboard Shortcuts"),
+                   wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
 {
-    // fonts
     const wxFont& font = wxGetApp().normal_font();
     const wxFont& bold_font = wxGetApp().bold_font();
     SetFont(font);
-
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
+    const std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
+    wxGetApp().UpdateDlgDarkUI(this);
+    SetBackgroundColour(DialogStyle::Surface());
+    SetDialogBottomLeftColour(DialogStyle::Sidebar());
 
-    this->SetSizeHints(wxDefaultSize, wxDefaultSize);
-    this->SetBackgroundColour(wxColour(255, 255, 255));
-
-    wxBoxSizer *m_sizer_top = new wxBoxSizer(wxVERTICAL);
-
-    auto m_top_line = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1), wxTAB_TRAVERSAL);
-    m_top_line->SetBackgroundColour(wxColour(166, 169, 170));
-
-    m_sizer_top->Add(m_top_line, 0, wxEXPAND, 0);
-    m_sizer_body = new wxBoxSizer(wxHORIZONTAL);
-
+    auto* body = new wxBoxSizer(wxHORIZONTAL);
     m_panel_selects = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
-    m_panel_selects->SetBackgroundColour(wxColour(248, 248, 248));
-    wxBoxSizer *m_sizer_left = new wxBoxSizer(wxVERTICAL);
+    m_panel_selects->SetBackgroundColour(DialogStyle::Sidebar());
+    auto* navigation = new wxBoxSizer(wxVERTICAL);
+    navigation->AddSpacer(FromDIP(20));
+    if (wxGetApp().is_editor()) {
+        navigation->Add(create_button(_L("Global")), 0, wxEXPAND);
+        navigation->Add(create_button(_L("Prepare")), 0, wxEXPAND);
+        navigation->Add(create_button(_L("Toolbar")), 0, wxEXPAND);
+        navigation->Add(create_button(_L("Objects list")), 0, wxEXPAND);
+    }
+    navigation->Add(create_button(_L("Preview")), 0, wxEXPAND);
+    m_panel_selects->SetSizer(navigation);
+    body->Add(m_panel_selects, 0, wxEXPAND);
 
-    m_sizer_left->Add(0, 0, 0, wxEXPAND | wxTOP, FromDIP(20));
-
-    m_sizer_left->Add(create_button(0, _L("Global")), 0, wxEXPAND, 0);
-    m_sizer_left->Add(create_button(1, _L("Prepare")), 0, wxEXPAND, 0);
-    m_sizer_left->Add(create_button(2, _L("Toolbar")), 0, wxEXPAND, 0);
-    m_sizer_left->Add(create_button(3, _L("Objects list")), 0, wxEXPAND, 0);
-    m_sizer_left->Add(create_button(4, _L("Preview")), 0, wxEXPAND, 0);
-
-    m_panel_selects->SetSizer(m_sizer_left);
-    m_panel_selects->Layout();
-    m_sizer_left->Fit(m_panel_selects);
-    m_sizer_body->Add(m_panel_selects, 0, wxEXPAND, 0);
-
-    m_sizer_right = new wxBoxSizer(wxHORIZONTAL);
-
-    m_sizer_right->Add(0, 0, 0, wxEXPAND | wxLEFT,  FromDIP(12));
-
-    m_simplebook = new wxSimplebook(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(870), FromDIP(500)), 0);
-
-    m_sizer_right->Add(m_simplebook, 1, wxEXPAND, 0);
-    m_sizer_body->Add(m_sizer_right, 1, wxEXPAND, 0);
-    m_sizer_top->Add(m_sizer_body, 1, wxEXPAND, 0);
+    const wxSize viewport_size = FromDIP(wxSize(870, 500));
+    m_simplebook = new wxSimplebook(this, wxID_ANY, wxDefaultPosition, viewport_size, 0);
+    m_simplebook->SetMinSize(viewport_size);
+    m_simplebook->SetBackgroundColour(DialogStyle::Surface());
+    body->Add(m_simplebook, 1, wxEXPAND | wxLEFT, FromDIP(12));
 
     fill_shortcuts();
-    for (size_t i = 0; i < m_full_shortcuts.size(); ++i) {
-        wxPanel *page = create_page(m_simplebook, m_full_shortcuts[i], font, bold_font);
-        m_pages.push_back(page);
-        m_simplebook->AddPage(page, m_full_shortcuts[i].first.first, i == 0);
-    }
+    for (const auto& shortcuts : m_full_shortcuts)
+        m_simplebook->AddPage(create_page(m_simplebook, shortcuts, font, bold_font), shortcuts.first.first);
 
-    Bind(EVT_PREFERENCES_SELECT_TAB, &KBShortcutsDialog::OnSelectTabel, this);
-
-    SetSizer(m_sizer_top);
+    SetDialogContentSizer(body);
+    select_tab(0);
     Layout();
     Fit();
     CenterOnParent();
-
-    // select first
-    auto event = wxCommandEvent(EVT_PREFERENCES_SELECT_TAB);
-    event.SetInt(0);
-    event.SetEventObject(this);
-    wxPostEvent(this, event);
-    wxGetApp().UpdateDlgDarkUI(this);
-}
-
-static wxSizer* make_kv(wxWindow* parent, const wxString& key, const wxString& desc)
-{
-    auto* row = new wxBoxSizer(wxHORIZONTAL);
-    auto* k   = new wxStaticText(parent, wxID_ANY, key);
-    auto* sep = new wxStaticText(parent, wxID_ANY, ": ");
-    auto* d   = new wxStaticText(parent, wxID_ANY, desc);
-    // Ensure static texts have transparent background across platforms.
-    // Otherwise, on Linux the parent panel's custom painting may overlap
-    // and visually clip the glyphs.
-    k->SetBackgroundStyle(wxBG_STYLE_TRANSPARENT);
-    sep->SetBackgroundStyle(wxBG_STYLE_TRANSPARENT);
-    d->SetBackgroundStyle(wxBG_STYLE_TRANSPARENT);
-    k->SetFont(k->GetFont().Bold());
-    // Prevent wrapping in the key/desc rows inside mouse scheme cards.
-    k->Wrap(-1);
-    d->Wrap(10000);
-    // Reserve enough width for the key label to avoid squeezing the last
-    // character to a next line on GTK.
-    k->SetMinSize(wxSize(k->GetBestSize().GetWidth(), -1));
-    row->Add(k, 0, wxALIGN_CENTER_VERTICAL);
-    row->Add(sep, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, parent->FromDIP(20));
-    row->Add(d, 0, wxALIGN_CENTER_VERTICAL);
-    return row;
-}
-
-void SelectableCard::SetSelected(bool sel)
-{
-    if (m_selected != sel) 
-    {
-        m_selected = sel;
-        Refresh();
-    }
-}
-bool SelectableCard::IsSelected() const 
-{ 
-    return m_selected; 
 }
 
 void KBShortcutsDialog::create_mouse_scheme_cards(wxWindow* parent)
 {
-    auto* h = parent->GetSizer();
-    if (!h) {
-        h = new wxBoxSizer(wxHORIZONTAL);
-        parent->SetSizer(h);
-    }
-
-    auto add_card = [&](SelectableCard*& card, const wxString& title, std::initializer_list<std::pair<wxString, wxString>> rows) {
-        card = new SelectableCard(parent, title);
-        card->SetBackgroundColour(parent->GetBackgroundColour());
-
-        auto* v = new wxBoxSizer(wxVERTICAL);
-        v->AddSpacer(card->HeaderHeight() + FromDIP(12));
-
-        // 使用 FlexGridSizer 构建两列（键、描述），让第二列自适应
-        wxFlexGridSizer* grid = new wxFlexGridSizer((int)rows.size(), 2, FromDIP(8), FromDIP(20));
-        grid->AddGrowableCol(1, 1);
-        grid->SetFlexibleDirection(wxBOTH);
-        grid->SetNonFlexibleGrowMode(wxFLEX_GROWMODE_SPECIFIED);
-
-        // 计算键列的最大文本宽度，确保不折行并与下方列表一致
-        int max_key_width = 0;
-        {
-            wxClientDC dc(card);
-            wxFont bold = card->GetFont();
-            bold.SetWeight(wxFONTWEIGHT_BOLD);
-            dc.SetFont(bold);
-            for (const auto& kv : rows) {
-                wxSize ext;
-                dc.GetTextExtent(kv.first, &ext.x, &ext.y);
-                max_key_width = std::max(max_key_width, ext.x);
-            }
-            max_key_width += FromDIP(4);
-        }
-
-        for (const auto& kv : rows) {
-            auto* key = new wxStaticText(card, wxID_ANY, kv.first);
-            key->SetBackgroundStyle(wxBG_STYLE_TRANSPARENT);
-            key->SetFont(key->GetFont().Bold());
-            key->Wrap(-1); // 键列不换行
-            key->SetMinSize(wxSize(max_key_width, -1));
-            grid->Add(key, 0, wxALIGN_CENTER_VERTICAL);
-
-            auto* desc = new wxStaticText(card, wxID_ANY, kv.second);
-            desc->SetBackgroundStyle(wxBG_STYLE_TRANSPARENT);
-            desc->Wrap(10000); // 描述列默认不换行，空间不足时由 sizer 处理
-            grid->Add(desc, 0, wxALIGN_CENTER_VERTICAL | wxEXPAND);
-        }
-
-        v->Add(grid, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(12));
-
-        card->SetSizer(v);
-        // 取消固定最小宽度，让左右两卡片按父容器宽度对半分
-        card->SetMinSize(wxSize(wxDefaultCoord, wxDefaultCoord));
-        card->SetCursor(wxCursor(wxCURSOR_HAND));
-        return card;
+#ifdef __APPLE__
+    const SelectableCard::Rows first{
+        {_L("Click"), _L("Rotate View")},
+        {_L("Control+Click"), _L("Pan View")},
+        {_L("Shift+mouse"), _L("Select objects by rectangle")},
     };
-
-    #if __APPLE__
-    add_card(reinterpret_cast<SelectableCard*&>(m_card_scheme_a), _L("Mouse shortcut scheme 1"),
-             {
-                 {_L("Click"), _L("Rotate View")},
-                 {_L("Control+Click"), _L("Pan View")},
-                 {_L("Shift+mouse"), _L("Select objects by rectangle")},
-             });
-
-    add_card(reinterpret_cast<SelectableCard*&>(m_card_scheme_b), _L("Mouse shortcut scheme 2"),
-             {
-                 {_L("Click"), _L("Rotate View")},
-                 {_L("Right mouse button"), _L("Pan View")},
-                 {_L("Shift+mouse"), _L("Select objects by rectangle")},
-             });
-
-    #else
-    add_card(reinterpret_cast<SelectableCard*&>(m_card_scheme_a), _L("Mouse shortcut scheme 1"),
-             {
-                 {_L("Left mouse button"), _L("Select objects by rectangle")},
-                 {_L("Right mouse button"), _L("Rotate View")},
-                 {_L("Shift+Left mouse button"), _L("Pan View")},
-             });
-
-    add_card(reinterpret_cast<SelectableCard*&>(m_card_scheme_b), _L("Mouse shortcut scheme 2"),
-             {
-                 {_L("Left mouse button"), _L("Rotate View")},
-                 {_L("Right mouse button"), _L("Pan View")},
-                 {_L("Shift+Left mouse button"), _L("Select objects by rectangle")},
-             });
-    #endif
-    h->Add(m_card_scheme_a, 1, wxEXPAND | wxALL, FromDIP(6));
-    h->Add(m_card_scheme_b, 1, wxEXPAND | wxALL, FromDIP(6));
-
-    m_card_scheme_a->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent&) { select_scheme(true); });
-    m_card_scheme_b->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent&) { select_scheme(false); });
-
-    static_cast<SelectableCard*>(m_card_scheme_a)->SetSelected(true);
-    static_cast<SelectableCard*>(m_card_scheme_b)->SetSelected(false);
-    m_is_a_selected = true;
-
-    auto make_texts_transparent = [](wxWindow* panel) {
-        // Make all static texts transparent so custom painting of SelectableCard
-        // doesn't cover or clip text on non-Windows platforms.
-        for (auto* child : panel->GetChildren())
-            if (auto* st = wxDynamicCast(child, wxStaticText)) {
-                st->SetBackgroundStyle(wxBG_STYLE_TRANSPARENT);
-                st->SetBackgroundColour(wxNullColour);
-            }
+    const SelectableCard::Rows second{
+        {_L("Click"), _L("Rotate View")},
+        {_L("Right mouse button"), _L("Pan View")},
+        {_L("Shift+mouse"), _L("Select objects by rectangle")},
     };
-    make_texts_transparent(m_card_scheme_a);
-    make_texts_transparent(m_card_scheme_b);
-
-    auto bind_click_recursive = [&](wxWindow* w, bool choose_a, auto&& self) -> void {
-        w->Bind(wxEVT_LEFT_DOWN, [this, choose_a](wxMouseEvent&) { select_scheme(choose_a); });
-
-        for (wxWindow* child : w->GetChildren())
-            self(child, choose_a, self);
+#else
+    const SelectableCard::Rows first{
+        {_L("Left mouse button"), _L("Select objects by rectangle")},
+        {_L("Right mouse button"), _L("Rotate View")},
+        {_L("Shift+Left mouse button"), _L("Pan View")},
     };
-    bind_click_recursive(m_card_scheme_a, true, bind_click_recursive);
-    bind_click_recursive(m_card_scheme_b, false, bind_click_recursive);
-
-    auto bind_hover_guard = [&](wxWindow* card_w) {
-        auto* card = static_cast<SelectableCard*>(card_w);
-
-        card_w->Bind(wxEVT_ENTER_WINDOW, [card](wxMouseEvent& e) {
-            card->SetHover(true);
-            e.Skip();
-        });
-
-        card_w->Bind(wxEVT_LEAVE_WINDOW, [card](wxMouseEvent& e) {
-            card->CallAfter([card] {
-                const wxPoint mouse_sp = wxGetMousePosition();
-                const wxRect  card_scr = card->GetScreenRect();
-                const bool    inside   = card_scr.Contains(mouse_sp);
-                card->SetHover(inside);
-            });
-            e.Skip();
-        });
-
-        card_w->Bind(wxEVT_MOTION, [card](wxMouseEvent& e) {
-            card->SetHover(true);
-            e.Skip();
-        });
+    const SelectableCard::Rows second{
+        {_L("Left mouse button"), _L("Rotate View")},
+        {_L("Right mouse button"), _L("Pan View")},
+        {_L("Shift+Left mouse button"), _L("Select objects by rectangle")},
     };
-
-    bind_hover_guard(m_card_scheme_a);
-    bind_hover_guard(m_card_scheme_b);
+#endif
+    m_card_scheme_a = new SelectableCard(parent, _L("Mouse shortcut scheme 1"), first);
+    m_card_scheme_b = new SelectableCard(parent, _L("Mouse shortcut scheme 2"), second);
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    row->Add(m_card_scheme_a, 1, wxEXPAND);
+    row->AddSpacer(FromDIP(12));
+    row->Add(m_card_scheme_b, 1, wxEXPAND);
+    parent->SetSizer(row);
+    m_card_scheme_a->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { select_scheme(true); });
+    m_card_scheme_b->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { select_scheme(false); });
 }
-
 
 void KBShortcutsDialog::select_scheme(bool choose_a)
 {
-    m_is_a_selected = choose_a;
-    static_cast<SelectableCard*>(m_card_scheme_a)->SetSelected(choose_a);
-    static_cast<SelectableCard*>(m_card_scheme_b)->SetSelected(!choose_a);
+    m_card_scheme_a->SetSelected(choose_a);
+    m_card_scheme_b->SetSelected(!choose_a);
 
     const int scheme = choose_a ? 0 : 1;
     wxGetApp().app_config->set("mouse_scheme", choose_a ? "0" : "1");
@@ -393,80 +271,56 @@ void KBShortcutsDialog::select_scheme(bool choose_a)
     }
 }
 
-void KBShortcutsDialog::OnSelectTabel(wxCommandEvent &event)
+void KBShortcutsDialog::select_tab(size_t index)
 {
-    auto                   id = event.GetInt();
-    SelectHash::iterator i  = m_hash_selector.begin();
-    while (i != m_hash_selector.end()) {
-        Select *sel = i->second;
-        if (id == sel->m_index) {
-            sel->m_tab_button->SetBackgroundColour(StateColor::darkModeColorFor(wxColour("#FFFFFF")));
-            sel->m_tab_text->SetBackgroundColour(StateColor::darkModeColorFor(wxColour("#FFFFFF")));
-            sel->m_tab_text->SetFont(::Label::Head_13);
-            sel->m_tab_button->Refresh();
-            sel->m_tab_text->Refresh();
-
-            m_simplebook->SetSelection(id);
-        } else {
-            sel->m_tab_button->SetBackgroundColour(StateColor::darkModeColorFor(wxColour("#F8F8F8")));
-            sel->m_tab_text->SetBackgroundColour(StateColor::darkModeColorFor(wxColour("#F8F8F8")));
-            sel->m_tab_text->SetFont(::Label::Body_13);
-            sel->m_tab_button->Refresh();
-            sel->m_tab_text->Refresh();
-        }
-        i++;
+    if (index >= m_simplebook->GetPageCount())
+        return;
+    const wxColour ink = wxGetApp().dark_mode() ? *wxWHITE : DialogStyle::Text();
+    for (size_t i = 0; i < m_navigation.size(); ++i) {
+        const auto& row = m_navigation[i];
+        const bool selected = i == index;
+        const wxColour fill = selected ? DialogStyle::SelectedRow() : DialogStyle::Sidebar();
+        row.panel->SetBackgroundColour(fill);
+        row.label->SetBackgroundColour(fill);
+        row.label->SetForegroundColour(ink);
+        row.panel->Refresh();
+        row.label->Refresh();
     }
-    wxGetApp().UpdateDlgDarkUI(this);
+    m_simplebook->SetSelection(index);
 }
 
-wxWindow *KBShortcutsDialog::create_button(int id, wxString text)
+wxWindow* KBShortcutsDialog::create_button(const wxString& text)
 {
-    auto tab_button = new wxWindow(m_panel_selects, wxID_ANY, wxDefaultPosition, wxSize( FromDIP(150),  FromDIP(28)), wxTAB_TRAVERSAL);
+    const size_t index = m_navigation.size();
+    auto* panel = new wxPanel(m_panel_selects, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(150, 28)));
+    panel->SetBackgroundColour(DialogStyle::Sidebar());
+    panel->SetCursor(wxCursor(wxCURSOR_HAND));
+    auto* label = new wxStaticText(panel, wxID_ANY, text);
+    label->SetFont(Label::Body_13);
+    label->SetForegroundColour(wxGetApp().dark_mode() ? *wxWHITE : DialogStyle::Text());
+    const wxSize label_size = label->GetBestSize();
+    const int inset = FromDIP(16);
+    panel->SetMinSize(wxSize(std::max(FromDIP(150), label_size.x + 2 * inset),
+                             std::max(FromDIP(28), label_size.y)));
 
-    wxBoxSizer *sizer = new wxBoxSizer(wxHORIZONTAL);
-
-    sizer->Add(0, 0, 0, wxEXPAND | wxLEFT, FromDIP(22));
-
-    auto stext = new wxStaticText(tab_button, wxID_ANY, text, wxDefaultPosition, wxDefaultSize, 0);
-    stext->SetFont(::Label::Body_13);
-    stext->SetForegroundColour(wxColour(38, 46, 48));
-    stext->Wrap(-1);
-    sizer->Add(stext, 1, wxALIGN_CENTER, 0);
-
-    tab_button->Bind(wxEVT_LEFT_DOWN, [this, id](auto &e) {
-        auto event = wxCommandEvent(EVT_PREFERENCES_SELECT_TAB);
-        event.SetInt(id);
-        event.SetEventObject(this);
-        wxPostEvent(this, event);
-    });
-
-    stext->Bind(wxEVT_LEFT_DOWN, [this, id](wxMouseEvent &e) {
-        auto event = wxCommandEvent(EVT_PREFERENCES_SELECT_TAB);
-        event.SetInt(id);
-        event.SetEventObject(this);
-        wxPostEvent(this, event);
-    });
-
-    Select *sel                   = new Select;
-    sel->m_index                  = id;
-    sel->m_tab_button             = tab_button;
-    sel->m_tab_text               = stext;
-    m_hash_selector[sel->m_index] = sel;
-
-    tab_button->SetSizer(sizer);
-    tab_button->Layout();
-    return tab_button;
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    row->Add(label, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, inset);
+    panel->SetSizer(row);
+    const auto select = [this, index](wxMouseEvent&) { select_tab(index); };
+    panel->Bind(wxEVT_LEFT_DOWN, select);
+    label->Bind(wxEVT_LEFT_DOWN, select);
+    m_navigation.push_back({panel, label});
+    return panel;
 }
 
-void KBShortcutsDialog::on_dpi_changed(const wxRect& suggested_rect)
+void KBShortcutsDialog::on_dpi_changed(const wxRect&)
 {
-    m_logo_bmp.msw_rescale();
-    m_header_bitmap->SetBitmap(m_logo_bmp.bmp());
-    msw_buttons_rescale(this, em_unit(), { wxID_OK });
-
+    for (auto* card : {m_card_scheme_a, m_card_scheme_b})
+        if (card)
+            card->UpdateMetrics();
     Layout();
     Fit();
-    Refresh();
+    RefreshDialogChrome();
 }
 
 void KBShortcutsDialog::fill_shortcuts()
@@ -639,39 +493,29 @@ void KBShortcutsDialog::fill_shortcuts()
 
 wxPanel* KBShortcutsDialog::create_page(wxWindow* parent, const ShortcutsItem& shortcuts, const wxFont& font, const wxFont& bold_font)
 {
-    wxPanel* main_page = new wxPanel(parent);
-    main_page->SetBackgroundColour(this->GetBackgroundColour());  
-    wxBoxSizer* main_sizer = new wxBoxSizer(wxVERTICAL);
+    auto* main_page = new wxPanel(parent);
+    main_page->SetBackgroundColour(DialogStyle::Surface());
+    auto* main_sizer = new wxBoxSizer(wxVERTICAL);
 
-    wxScrolledWindow* scrollable_panel = new wxScrolledWindow(main_page);
-    wxGetApp().UpdateDarkUI(scrollable_panel);
-    scrollable_panel->SetScrollbars(20, 20, 50, 50);
-    scrollable_panel->SetBackgroundColour(main_page->GetBackgroundColour());
-
-    wxBoxSizer* scrollable_panel_sizer = new wxBoxSizer(wxVERTICAL);
+    auto* scrollbar = new wxWindow(main_page, wxID_ANY);
+    scrollbar->SetBackgroundColour(DialogStyle::Surface());
+    scrollbar->SetMinSize(wxSize(FromDIP(8), -1));
+    auto* scrollable_panel = new ShortcutPageViewport(main_page, scrollbar);
+    scrollable_panel->SetBackgroundColour(DialogStyle::Surface());
+    auto* scrollable_panel_sizer = new wxBoxSizer(wxVERTICAL);
 
     if (shortcuts.first.first == _L("Plater")) {
-        m_mouse_cards_host = new wxPanel(scrollable_panel);
-        m_mouse_cards_host->SetBackgroundColour(scrollable_panel->GetBackgroundColour());
-        m_mouse_cards_host->SetSizer(new wxBoxSizer(wxHORIZONTAL));
-
-        create_mouse_scheme_cards(m_mouse_cards_host);
-
-        int saved = 0;
-        try {
-            saved = wxAtoi(wxGetApp().app_config->get("mouse_scheme"));
-        } catch (...) {}
+        auto* cards = new wxPanel(scrollable_panel);
+        cards->SetBackgroundColour(DialogStyle::Surface());
+        create_mouse_scheme_cards(cards);
+        const int saved = wxAtoi(wxGetApp().app_config->get("mouse_scheme"));
         select_scheme(saved == 0);
+        scrollable_panel_sizer->Add(cards, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, FromDIP(16));
 
-        scrollable_panel_sizer->Add(m_mouse_cards_host, 0, wxEXPAND | wxALL, FromDIP(8));
-
-        // 分割线
-#ifdef __WXMSW__
-        auto* line = new wxStaticLine(scrollable_panel);
-        scrollable_panel_sizer->Add(line, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(8));
-#else
-        scrollable_panel_sizer->AddSpacer(FromDIP(6));
-#endif
+        auto* line = new wxWindow(scrollable_panel, wxID_ANY);
+        line->SetBackgroundColour(DialogStyle::Divider());
+        line->SetMinSize(wxSize(-1, FromDIP(1)));
+        scrollable_panel_sizer->Add(line, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, FromDIP(16));
     }
 
     if (!shortcuts.first.second.empty()) {
@@ -684,14 +528,8 @@ wxPanel* KBShortcutsDialog::create_page(wxWindow* parent, const ShortcutsItem& s
         main_sizer->AddSpacer(FromDIP(10));
     }
 
-    int items_count = (int) shortcuts.second.size();
-    //wxScrolledWindow *scrollable_panel = new wxScrolledWindow(main_page);
-    //wxGetApp().UpdateDarkUI(scrollable_panel);
-    //scrollable_panel->SetScrollbars(20, 20, 50, 50);
-    //scrollable_panel->SetInitialSize(wxSize(FromDIP(850), FromDIP(450)));
-
-    //wxBoxSizer *     scrollable_panel_sizer = new wxBoxSizer(wxVERTICAL);
-    wxFlexGridSizer *grid_sizer             = new wxFlexGridSizer(items_count, 2, FromDIP(10), FromDIP(20));
+    const int items_count = int(shortcuts.second.size());
+    auto* grid_sizer = new wxFlexGridSizer(items_count, 2, FromDIP(10), FromDIP(20));
     // Make the description column grow to take available width to avoid
     // unintended wrapping on Linux with wider fonts.
     grid_sizer->AddGrowableCol(1, 1);
@@ -699,7 +537,7 @@ wxPanel* KBShortcutsDialog::create_page(wxWindow* parent, const ShortcutsItem& s
     grid_sizer->SetNonFlexibleGrowMode(wxFLEX_GROWMODE_SPECIFIED);
 
     // Collect description labels to update wrap width on resize (Linux/GTK).
-    std::vector<wxStaticText*> desc_labels;
+    std::vector<std::pair<wxStaticText*, wxString>> desc_labels;
     desc_labels.reserve(items_count);
 
     // Measure the maximum width needed by the first (key) column to avoid
@@ -721,7 +559,7 @@ wxPanel* KBShortcutsDialog::create_page(wxWindow* parent, const ShortcutsItem& s
     for (int i = 0; i < items_count; ++i) {
         const auto &[shortcut, description] = shortcuts.second[i];
         auto key                            = new wxStaticText(scrollable_panel, wxID_ANY, _(shortcut));
-        key->SetForegroundColour(wxColour(50, 58, 61));
+        key->SetForegroundColour(DialogStyle::Text());
         key->SetFont(bold_font);
         // Prevent any wrapping and ensure enough width for the longest key.
         key->Wrap(-1);
@@ -730,32 +568,39 @@ wxPanel* KBShortcutsDialog::create_page(wxWindow* parent, const ShortcutsItem& s
 
         auto desc = new wxStaticText(scrollable_panel, wxID_ANY, _(description));
         desc->SetFont(font);
-        desc->SetForegroundColour(wxColour(50, 58, 61));
+        desc->SetForegroundColour(DialogStyle::Text());
         // On Linux/GTK, wxStaticText may still wrap when the sizer gives
         // a smaller width. Force a very large wrap width to effectively
         // disable wrapping in normal dialog sizes.
         desc->Wrap(10000);
         grid_sizer->Add(desc, 0, wxALIGN_CENTRE_VERTICAL | wxEXPAND);
-        desc_labels.push_back(desc);
+        desc_labels.emplace_back(desc, desc->GetLabel());
     }
 
     scrollable_panel_sizer->Add(grid_sizer, 1, wxEXPAND | wxALL, FromDIP(20));
     scrollable_panel->SetSizer(scrollable_panel_sizer);
 
-    // Dynamically adjust wrap width on resize so labels keep single-line
-    // appearance when there is enough space.
-    scrollable_panel->Bind(wxEVT_SIZE, [desc_labels, scrollable_panel](wxSizeEvent& e) {
-        const int w = e.GetSize().GetWidth();
-        // Reserve space for the first column and margins.
-        const int wrap = std::max(w - scrollable_panel->FromDIP(260), scrollable_panel->FromDIP(220));
-        for (auto* st : desc_labels) {
-            if (st)
-                st->Wrap(wrap);
+    scrollable_panel->Bind(wxEVT_SIZE, [desc_labels = std::move(desc_labels), scrollable_panel, max_key_width,
+                                        last_width = 0](wxSizeEvent& event) mutable {
+        const int width = event.GetSize().x;
+        if (width > 0 && width != last_width) {
+            last_width = width;
+            const int wrap = std::max(width - max_key_width - scrollable_panel->FromDIP(68), scrollable_panel->FromDIP(80));
+            for (const auto& [label, text] : desc_labels) {
+                label->SetLabel(text);
+                label->Wrap(wrap);
+            }
+            scrollable_panel->FitInside();
+            scrollable_panel->Layout();
         }
-        e.Skip();
+        event.Skip();
     });
+    scrollable_panel->FitInside();
 
-    main_sizer->Add(scrollable_panel, 1, wxEXPAND);
+    auto* viewport_row = new wxBoxSizer(wxHORIZONTAL);
+    viewport_row->Add(scrollable_panel, 1, wxEXPAND);
+    viewport_row->Add(scrollbar, 0, wxEXPAND | wxTOP | wxBOTTOM | wxRIGHT, FromDIP(8));
+    main_sizer->Add(viewport_row, 1, wxEXPAND);
     main_page->SetSizer(main_sizer);
 
     return main_page;

@@ -25,6 +25,10 @@ struct GUI_InitParams
 	bool                        input_gcode { false };
 };
 
+#if defined(_WIN32) || defined(__linux__)
+int run_gl_paint_prewarm(int argc, char** argv);
+#endif
+
 int GUI_Run(GUI_InitParams &params);
 int GUI_Run(int argc, char **argv);
 

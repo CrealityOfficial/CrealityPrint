@@ -1,4 +1,5 @@
 #include "slic3r/GUI/simple/toolcalls/MCPToolCallsCommon.hpp"
+#include "slic3r/GUI/simple/bridge/SlicerBridgeObjectContract.hpp"
 
 #include "libslic3r/Utils.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
@@ -118,6 +119,7 @@ const std::vector<BridgeToolRouteSpec>& BridgeToolRouteSpecsStorage()
     using namespace Bridge;
 
     static const std::vector<BridgeToolRouteSpec> specs = {
+        {"recommendation_compute", "recommendation_compute", false, true, "computing", "Managing local calculation", "Local calculation response ready", "LOCAL_COMPUTE_UNAVAILABLE", "Local calculation is unavailable.", false, false, NativeExecutionMode::CustomDeferred},
         {ActionID::GET_SCENE_DIAGNOSTICS, ActionID::GET_SCENE_DIAGNOSTICS, true, true, "diagnosing", "Collecting scene diagnostics", "Scene diagnostics collected", "GET_SCENE_DIAGNOSTICS_FAILED", "Failed to collect scene diagnostics.", false, false},
         {ActionID::GET_SLICER_STATE, ActionID::GET_SLICER_STATE, true, true, "collecting", "Collecting slicer state", "Slicer state collected", "GET_SLICER_STATE_FAILED", "Failed to collect slicer state.", false, false},
         {"get_project_context", ActionID::GET_SLICER_STATE, false, true, "collecting", "Collecting project context", "Project context collected", "GET_PROJECT_CONTEXT_FAILED", "Failed to collect project context.", false, false},
@@ -152,6 +154,7 @@ const std::vector<BridgeToolRouteSpec>& BridgeToolRouteSpecsStorage()
         {ActionID::REPAIR_MESH, ActionID::REPAIR_MESH, true, true, "repairing", "Starting mesh repair", "Mesh repair completed", "REPAIR_MESH_FAILED", "Failed to repair mesh.", false, true},
         {ActionID::SIMPLIFY_MODEL, ActionID::SIMPLIFY_MODEL, true, true, "", "", "", "", "", false, false},
         {ActionID::ADD_TEST_MODEL, ActionID::ADD_TEST_MODEL, true, true, "", "", "", "", "", false, false},
+        {ActionID::SPLIT_MODEL, ActionID::SPLIT_MODEL, true, true, "", "", "", "", "", false, false},
         {ActionID::FILL_BED, ActionID::FILL_BED, true, true, "", "", "", "", "", false, false},
         {ActionID::EDIT_PLATE_NAME, ActionID::EDIT_PLATE_NAME, true, true, "", "", "", "", "", false, false},
         {"rename_plate", ActionID::EDIT_PLATE_NAME, true, true, "", "", "", "", "", false, false},
@@ -455,29 +458,7 @@ json BuildVisualRecommendationGeometryFromState(const json& state)
 
 json NormalizeApplyParamPatchArgs(const json& args)
 {
-    if (!args.is_object())
-        return json::object();
-
-    if (!args.contains("patch") || !args["patch"].is_array())
-        return args;
-
-    json normalized = json::object();
-    for (const auto& item : args["patch"]) {
-        if (!item.is_object())
-            continue;
-
-        const std::string key = item.value("key", "");
-        if (key.empty() || !item.contains("to"))
-            continue;
-
-        normalized[key] = item["to"];
-    }
-    if (!normalized.empty()) {
-        for (const auto* key : {"recommend_id", "scope", "object_name"})
-            if (args.contains(key) && args[key].is_string()) normalized[key] = args[key];
-    }
-
-    return normalized;
+    return Bridge::ObjectTarget::NormalizeParameterPatch(args);
 }
 
 std::string SafeJsonDumpForLog(const json& value)

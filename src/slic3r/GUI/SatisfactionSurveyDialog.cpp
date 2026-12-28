@@ -126,7 +126,7 @@ SatisfactionSurveyDialog::SatisfactionSurveyDialog(wxWindow* parent,
                                                    std::string trusted_origin,
                                                    Callback on_ready,
                                                    Callback on_failed)
-    : DPIDialog(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE)
+    : DPIWebDialog(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE)
     , m_page_url(page_url)
     , m_trusted_origin(std::move(trusted_origin))
     , m_on_ready(std::move(on_ready))

@@ -1,4 +1,5 @@
 #include "slic3r/GUI/ProfileUpdatePolicy.hpp"
+#include "slic3r/GUI/ProfilePackageIO.hpp"
 #include <cstdlib>
 #include <iostream>
 #include <set>
@@ -48,7 +49,116 @@ static std::set<std::string> automatic_pending(const json& remote,
 
 int main()
 {
+    auto bundle = printer("K3", "V2.0.19", {"0.4", "0.4", "0.4", "0.4"});
+    bundle["isMultiConfigInOne"] = true;
+    require(package_nozzle_sizes(bundle).empty(), "Repeated toolheads are not distinct sizes");
+    bundle["includedNozzleDiameters"] = {"0.8", "0.4", "0.2", "0.6", "0.4"};
+    require(package_nozzle_sizes(bundle) == "0.2 / 0.4 / 0.6 / 0.8", "List each supported size once");
+    require(package_nozzle_sizes(printer("SPARKX i8", "V3.14.3", {"0.4"})).empty(), "Keep single nozzle title");
+    require(should_follow_bed_default(1, 4, "1", 1), "A remembered old default follows the updated model");
+    require(should_follow_bed_default(1, 4, "", 1), "An unset preference follows the updated model");
+    require(should_follow_bed_default(1, 4, "1", std::nullopt), "An inactive nozzle follows its old default");
+    require(!should_follow_bed_default(1, 4, "3", std::nullopt), "Preserve a different saved bed");
+    require(!should_follow_bed_default(1, 4, "1", 3), "Preserve the active project's bed");
+    require(!should_follow_bed_default(4, 4, "1", 1), "A later update must keep a manual selection");
+
+    const auto policy_directory = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+        "resources/printers/preset_policy";
+    const auto require_multi = Slic3r::GUI::ProfilePackageIO::multi_config_required_models(policy_directory);
+    auto old_package = printer("K3", "V9.0.0", {"0.4", "0.4"});
+    old_package["printerIntName"] = "F039";
+    auto combined = printer("K3", "V2.0.0", {"0.8", "0.8"});
+    combined["printerIntName"] = "F039";
+    combined["isMultiConfigInOne"] = true;
+    combined["zipUrl"] = "combined.zip";
+    old_package["zipUrl"] = "old.zip";
+    old_package["seriesId"] = 10;
+    auto unrestricted = printer("K1", "V1.0.0", {"0.4"});
+    unrestricted["printerIntName"] = "F001";
+    json rejected = json::array({old_package});
+    for (const auto& flag : json::array({false, nullptr, "true", 1})) {
+        auto invalid = old_package;
+        invalid["isMultiConfigInOne"] = flag;
+        rejected.push_back(invalid);
+    }
+    for (bool legacy_first : {true, false}) {
+        auto catalog = rejected;
+        catalog.insert(legacy_first ? catalog.end() : catalog.begin(), combined);
+        catalog.push_back(unrestricted);
+        filter_preset_packages(catalog, require_multi);
+        require(catalog == json::array({combined, unrestricted}), "Filter F039 before the standard nozzle preference");
+        require(select_added_updates(catalog, {"Creality K3"}, {}, {}).at("Creality K3") == combined,
+                "The combined package is the only eligible update");
+    }
+    auto no_download = combined;
+    no_download["zipUrl"] = "";
+    rejected.push_back(no_download);
+    const json bundled = {{"printerList", json::array({old_package})},
+                          {"series", json::array({{{"id", 10}, {"name", "Flagship"}}})}};
+    json picker = {{"printerList", rejected}, {"series", json::array()}};
+    for (int refresh = 0; refresh < 2; ++refresh) {
+        filter_preset_packages(picker["printerList"], require_multi);
+        restore_bundled_printers(picker, bundled, require_multi);
+        require(picker["printerList"].size() == 1 && picker["printerList"][0]["printerIntName"] == "F039" &&
+                picker["printerList"][0]["zipUrl"] == "" && picker["series"].size() == 1,
+                "Keep one bundled printer and its series across catalog refreshes");
+    }
+    auto candidates = picker["printerList"];
+    filter_preset_packages(candidates, require_multi);
+    require(candidates.empty(), "Local visibility must not trigger a download");
+    picker["printerList"] = json::array({combined});
+    restore_bundled_printers(picker, bundled, require_multi);
+    require(picker["printerList"] == json::array({combined}), "Prefer the compatible cloud package once published");
+
+    filter_preset_packages(rejected, require_multi);
+    require(rejected.empty(), "Old F039 packages alone must not offer an update");
+    require(installed_versions(json::array({old_package})).at("Creality K3") == "V9.0.0",
+            "Older receipts still report the installed version");
+
+    const json whole_model = json::array({printer("K3", "V2.0.2", {"0.8"})});
+    require(select_automatic_packages(whole_model, {"Creality K3 0.4 nozzle"}, {"Creality K3"}).empty(),
+            "Any added K3 nozzle must prevent silent whole-model replacement");
+    require(select_automatic_packages(whole_model, {}, {"Creality K3"}).size() == 1,
+            "Unadded native models can still be installed");
+    require(needs_native_update(true, "", "new.zip"), "Bundled native profiles need an initial receipt");
+    require(!needs_native_update(true, "same.zip", "same.zip"), "Same native package must not prompt repeatedly");
+    require(needs_native_update(true, "old.zip", "new.zip"), "New package identity must update despite display version reset");
+    require(needs_native_update(false, "same.zip", "same.zip"), "Missing machine file must be repairable");
+    require(!needs_native_update(true, "old.zip", ""), "Missing package URL cannot establish an update");
+    require(!belongs_to_model("Creality K3 Max 0.4 nozzle", "Creality K3") &&
+            belongs_to_model("Creality K3 0.4 nozzle", "Creality K3"), "Native nozzle names must be recognized");
+
     const auto k3 = printer("K3", "V3.10.0", {"0.4", "0.4", "0.4"});
+    // A restricted catalog can contain only K2 Plus even though all three
+    // machines appear in the printer selector. Installed versions are local.
+    const std::set<std::string> visible{
+        local_profile_name("Creality K2 Plus 0.4 nozzle", "Creality K2 Plus", "0.4", 1),
+        local_profile_name("Creality K3 0.4 nozzle", "Creality K3", "0.4", 4),
+        local_profile_name("Creality K3 0.8 nozzle", "Creality K3", "0.8", 4),
+        local_profile_name("SPARKX i8 0.4 nozzle", "SPARKX i8", "0.4", 1)};
+    require(local_profile_name("Creality Sermoon D3 Pro 0.4 nozzle", "Creality Sermoon D3 Pro", "0.4", 2) ==
+            "Creality Sermoon D3 Pro 0.4 nozzle", "The legacy D3 Pro retains its nozzle-specific package");
+    auto k2_package = printer("K2 Plus", "V3.28.0", {"0.4"});
+    k2_package["index"] = 0;
+    auto other_package = printer("K1", "V3.10.0", {"0.4"});
+    other_package["index"] = 1;
+    const Versions installed{{"Creality K2 Plus 0.4 nozzle", "V3.27.0"}, {"Creality K3", "V3.6.1"}};
+    const auto rows = added_preset_rows(json::array({k2_package, other_package}), visible, installed, visible);
+    require(rows.size() == 3 && rows[0]["profileName"] == "Creality K2 Plus 0.4 nozzle" &&
+            rows[0].at("index") == 0 && rows[0].at("hasUpdate") == true, "Only an added, published package can update");
+    require(rows[1]["profileName"] == "Creality K3" && rows[1]["currentVersion"] == "V3.6.1" &&
+            !rows[1].contains("index") && rows[1]["hasUpdate"] == false, "An unpublished printer retains its local version");
+    require(rows[2]["profileName"] == "SPARKX i8 0.4 nozzle" && rows[2]["currentVersion"] == "" &&
+            !rows[2].contains("index") && rows[2]["hasUpdate"] == false, "A missing receipt must not hide an added printer");
+    require(added_preset_rows(json::array(), visible, installed, {}).size() == 3 &&
+            added_preset_rows(json::array({k2_package}), {}, installed, visible).empty(), "All follows local additions alone");
+
+    auto published = k3;
+    published["index"] = 1;
+    const auto published_rows = added_preset_rows(json::array({k2_package, published}), visible, installed, visible);
+    require(published_rows.size() == 3 && published_rows[1].at("index") == 1 && published_rows[1].at("hasUpdate") == true,
+            "Publishing the shared K3 package must enable one update for its existing local row");
+
     const json allowed = json::array({k3});
     const json empty = json::array();
     const std::set<std::string> beta_files{"Creality K3"};

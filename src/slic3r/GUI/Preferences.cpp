@@ -1,24 +1,49 @@
 #include "Preferences.hpp"
+#include "print_manage/Device/LanPrinterProxy.hpp"
 #include "OptionsGroup.hpp"
 #include "GUI_App.hpp"
+#include "simple/MCPChatPanel.hpp"
+#include "GLCanvas3D.hpp"
+#include "GpuSurfacePaint/Policy/Acceleration.hpp"
+#include "GpuSurfacePaint/Policy/PaintPrewarm.hpp"
+#ifdef __APPLE__
+#include "GpuSurfacePaint/Policy/MacPaintSupport.hpp"
+#include "../Utils/TestHelper.hpp"
+#elif defined(__WXMSW__)
+#include "GpuSurfacePaint/Policy/WindowsPaintSupport.hpp"
+#endif
 #include "slic3r/GUI/WebViewDialog.hpp"
 #include "MainFrame.hpp"
 #include "Plater.hpp"
 #include "MsgDialog.hpp"
 #include "I18N.hpp"
+#include "format.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include <string>
+#include <algorithm>
 #include <wx/event.h>
+#include <wx/dcclient.h>
 #include <wx/gdicmn.h>
 #include <wx/hyperlink.h>
 #include <wx/language.h>
 #include <wx/colour.h>
 #include <wx/window.h>
+#include <wx/wupdlock.h>
+#include <wx/wrapsizer.h>
+#include <wx/statbmp.h>
 #include <wx/notebook.h>
+#ifdef __WXMSW__
+#include <wx/eventfilter.h>
+#include <wx/popupwin.h>
+#include <wx/msw/wrapwin.h>
+#endif
 #include "Notebook.hpp"
+#include "wxExtensions.hpp"
 #include "OG_CustomCtrl.hpp"
 #include "wx/graphics.h"
+#include "Widgets/Button.hpp"
 #include "Widgets/CheckBox.hpp"
+#include "Widgets/ScrolledWindow.hpp"
 #include "Widgets/ComboBox.hpp"
 #include "Widgets/RadioBox.hpp"
 #include "Widgets/TextInput.hpp"
@@ -38,23 +63,130 @@
 #include "print_manage/AppMgr.hpp"
 #include "libslic3r/common_header/common_header.h"
 #include "buildinfo.h"
+#ifdef __linux__
+#include <algorithm>
+#include <wx/display.h>
+#include <wx/settings.h>
+#include <wx/stattext.h>
+#endif
 namespace Slic3r { namespace GUI {
 
 WX_DEFINE_LIST(RadioSelectorList);
 wxDEFINE_EVENT(EVT_PREFERENCES_SELECT_TAB, wxCommandEvent);
 
 
-class MyscrolledWindow : public wxScrolledWindow {
+class PreferencesScrolledWindow final : public SettingsScrolledWindow
+#ifdef __WXMSW__
+    , private wxEventFilter
+#endif
+{
 public:
-    MyscrolledWindow(wxWindow* parent,
-        wxWindowID id = wxID_ANY,
-        const wxPoint& pos = wxDefaultPosition,
-        const wxSize& size = wxDefaultSize,
-        long style = wxVSCROLL) : wxScrolledWindow(parent, id, pos, size, style) {}
+    PreferencesScrolledWindow(wxWindow* parent, const wxSize& size, long style)
+        : SettingsScrolledWindow(parent, wxID_ANY, wxDefaultPosition, size, style)
+    {
+#ifdef __WXMSW__
+        SetScrollRate(0, 1);
+        Bind(wxEVT_MOUSEWHEEL, &PreferencesScrolledWindow::OnWheel, this);
+        wxEvtHandler::AddFilter(this);
+#else
+        SetScrollRate(5, 5);
+#endif
+    }
 
-    bool ShouldScrollToChildOnFocus(wxWindow* child) override { return false; }
+    bool ShouldScrollToChildOnFocus(wxWindow*) override { return false; }
+
+#ifdef __WXMSW__
+    ~PreferencesScrolledWindow() override { wxEvtHandler::RemoveFilter(this); }
+
+    void AttachPreferencesScrollbar(wxWindow* bar)
+    {
+        AttachScrollbar(bar, 1, true, ScrollBackground::Solid);
+        bar->Bind(wxEVT_MOUSEWHEEL, &PreferencesScrolledWindow::OnWheel, this);
+    }
+
+private:
+    void OnWheel(wxMouseEvent& event)
+    {
+        if (!HandlePixelScrollWheel(event))
+            event.Skip();
+    }
+
+    int FilterEvent(wxEvent& event) override
+    {
+        if (event.GetEventType() != wxEVT_MOUSEWHEEL || !IsShownOnScreen())
+            return Event_Skip;
+        auto* source = dynamic_cast<wxWindow*>(event.GetEventObject());
+        if (!source || source == this)
+            return Event_Skip;
+
+        // Native controls can consume wheel events before they reach the viewport.
+        // Open drop-downs handle their own scrolling.
+        auto* parent = source;
+        while (parent && parent != this) {
+            if (parent->IsTopLevel() || dynamic_cast<wxPopupWindow*>(parent))
+                return Event_Skip;
+            parent = parent->GetParent();
+        }
+        auto& wheel = static_cast<wxMouseEvent&>(event);
+        if (parent != this || !GetClientRect().Contains(ScreenToClient(source->ClientToScreen(wheel.GetPosition()))))
+            return Event_Skip;
+        if (wheel.GetWheelAxis() != wxMOUSE_WHEEL_VERTICAL || wheel.ShiftDown())
+            return Event_Skip;
+        return HandlePixelScrollWheel(wheel) ? Event_Processed : Event_Skip;
+    }
+#endif
 };
+#ifdef __linux__
+// GTK grows fonts with GDK_DPI_SCALE but FromDIP() does not, so fixed-width titles
+// cut their text (GitHub #440). Widening each label on its own is not enough either:
+// rows are independent horizontal sizers, so per-row label widths leave the control
+// columns misaligned. Fix both at once: collect every Body_13 row label across the
+// dialog and set ALL of them to the same width = the widest natural text extent.
+// Labels never truncate and every control column starts at the same x, at any DPI
+// scale. Section titles use the bold Head_13 font and are not touched; Windows and
+// macOS are unchanged. Labels that are capped with an explicit max width and
+// ellipsized (e.g. the Clear-my-choice rows, 340 DIP) are handled too: at GDK
+// scales their text needs more than the cap, so their min/max are set to the
+// natural text extent (uncapped).
+static void collect_body13_row_labels(wxWindow* root, std::vector<wxStaticText*>& labels,
+                                      std::vector<wxStaticText*>& capped, int& max_w)
+{
+    for (wxWindow* child : root->GetChildren()) {
+        if (auto* text = dynamic_cast<wxStaticText*>(child)) {
+            const wxString label = text->GetLabel();
+            const int      need_w = text->GetTextExtent(label).x + text->FromDIP(4);
+            if (!text->HasFlag(wxST_ELLIPSIZE_MASK) && text->GetMaxSize().x == wxDefaultCoord
+                && !label.Contains('\n') && text->GetFont() == Label::Body_13) {
+                if (need_w > max_w)
+                    max_w = need_w;
+                labels.push_back(text);
+            } else if (text->HasFlag(wxST_ELLIPSIZE_END) && text->GetMaxSize().x != wxDefaultCoord
+                       && !label.Contains('\n') && text->GetFont() == Label::Body_13) {
+                if (need_w > max_w)
+                    max_w = need_w;
+                capped.push_back(text);
+            }
+        }
+        collect_body13_row_labels(child, labels, capped, max_w);
+    }
+}
 
+static void sync_row_label_widths(wxWindow* root)
+{
+    std::vector<wxStaticText*> labels;
+    std::vector<wxStaticText*> capped;
+    int max_w = 0;
+    collect_body13_row_labels(root, labels, capped, max_w);
+    for (wxStaticText* text : labels) {
+        const int keep_y = std::max(text->GetMinSize().y, text->GetTextExtent(text->GetLabel()).y);
+        text->SetMinSize(wxSize(max_w, keep_y));
+    }
+    for (wxStaticText* text : capped) {
+        text->SetMinSize(wxSize(max_w, -1));
+        text->SetMaxSize(wxSize(max_w, -1));
+    }
+}
+#endif
 
 wxBoxSizer *PreferencesDialog::create_item_title(wxString title, wxWindow *parent, wxString tooltip)
 {
@@ -67,6 +199,7 @@ wxBoxSizer *PreferencesDialog::create_item_title(wxString title, wxWindow *paren
     //m_title->SetToolTip(tooltip);
 
     auto m_line = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(-1, 1), wxTAB_TRAVERSAL);
+    m_line->SetName("preferences.divider");
     m_line->SetBackgroundColour(DESIGN_GRAY400_COLOR);
 
     m_sizer_title->Add(m_title, 0, wxALIGN_CENTER | wxALL, 3);
@@ -80,7 +213,10 @@ wxBoxSizer *PreferencesDialog::create_item_title(wxString title, wxWindow *paren
     return m_sizer_title;
 }
 
-wxBoxSizer *PreferencesDialog::create_item_combobox(wxString title, wxWindow *parent, wxString tooltip, std::string param, std::vector<wxString> vlist)
+wxBoxSizer *PreferencesDialog::create_item_combobox(wxString title, wxWindow *parent, wxString tooltip, std::string param,
+                                                    const std::vector<wxString>& label_list,
+                                                    const std::vector<std::string>& value_list,
+                                                    std::function<void(int)> callback)
 {
     wxBoxSizer *m_sizer_combox = new wxBoxSizer(wxHORIZONTAL);
     m_sizer_combox->Add(0, 0, 0, wxEXPAND | wxLEFT, 23);
@@ -94,25 +230,83 @@ wxBoxSizer *PreferencesDialog::create_item_combobox(wxString title, wxWindow *pa
 
     auto combobox = new ::ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, DESIGN_COMMON_INPUT_SIZE, 0, nullptr, wxCB_READONLY);
     combobox->SetFont(::Label::Body_13);
-    combobox->GetDropDown().SetFont(::Label::Body_13);
 
-    std::vector<wxString>::iterator iter;
-    for (iter = vlist.begin(); iter != vlist.end(); iter++) { combobox->Append(*iter); }
+    for (const wxString& label : label_list)
+        combobox->Append(label);
 
-
-    auto use_inch = app_config->get(param);
-    if (!use_inch.empty()) { combobox->SetSelection(atoi(use_inch.c_str())); }
+    const std::string current_value = app_config->get(param);
+    int selection = 0;
+    if (!current_value.empty()) {
+        if (value_list.empty()) {
+            selection = atoi(current_value.c_str());
+        } else {
+            auto it = std::find(value_list.begin(), value_list.end(), current_value);
+            if (it != value_list.end())
+                selection = static_cast<int>(std::distance(value_list.begin(), it));
+        }
+    }
+    if (!label_list.empty())
+        combobox->SetSelection(std::clamp(selection, 0, static_cast<int>(label_list.size()) - 1));
 
     m_sizer_combox->AddSpacer(FromDIP(LAYOUT_COMMON_INTERVAL));
     m_sizer_combox->Add(combobox, 0, wxALIGN_CENTER, 0);
 
     //// save config
-    combobox->GetDropDown().Bind(wxEVT_COMBOBOX, [this, param](wxCommandEvent &e) {
-        app_config->set(param, std::to_string(e.GetSelection()));
+    combobox->GetDropDown().Bind(wxEVT_COMBOBOX, [this, param, value_list, callback](wxCommandEvent &e) {
+        const int selection = e.GetSelection();
+        if (!value_list.empty() && selection >= 0 && selection < static_cast<int>(value_list.size()))
+            app_config->set(param, value_list[selection]);
+        else
+            app_config->set(param, std::to_string(selection));
+        app_config->save();
+        if (callback)
+            callback(selection);
         this->notify_preferences_changed();
         e.Skip();
     });
     return m_sizer_combox;
+}
+
+// Labels may be much wider than the original row, especially in translation.
+static void set_restart_label(wxStaticText* label, const wxString& title, int width_dip)
+{
+    wxClientDC dc(label);
+    dc.SetFont(label->GetFont());
+    wxString wrapped;
+    const auto extent = ::Label::split_lines(dc, label->FromDIP(width_dip),
+                                              format_wxstr(_L("%1% (effective after restart)"), title), wrapped);
+    label->SetLabelText(wrapped);
+    label->SetMinSize(extent + label->FromDIP(wxSize(5, 2)));
+}
+
+void PreferencesDialog::EndModal(int retCode)
+{
+    // The nested confirmation must finish before wxDialog hides Preferences.
+    wxRecursionGuard guard(m_ending_modal);
+    if (guard.IsInside())
+        return;
+
+    std::map<std::string, std::string> changes;
+    wxString items;
+    for (const auto& option : m_restart_options) {
+        const auto value = option.read();
+        if (value != option.initial) {
+            changes.emplace(option.key, value);
+            items += L"\u2022 " + option.title + "\n";
+        }
+    }
+
+    if (!changes.empty() && IsShown() && !IsBeingDeleted() && wxGetApp().can_recreate_gui()) {
+        const wxString message = _L("The following settings have changed and require a restart to take effect:") +
+                                 "\n\n" + items + "\n" + _L("Restart Creality Print now?");
+        StyledConfirmDialog confirm(this, _L("Restart application"), message,
+                                    wxICON_QUESTION | wxYES | wxCANCEL | wxCANCEL_DEFAULT,
+                                    false, wxEmptyString, wxEmptyString, StyledConfirmDialog::Presentation::Restart);
+        if (confirm.ShowModal() == wxID_YES)
+            m_confirmed_restart_preferences = std::move(changes);
+    }
+
+    StyledDialog::EndModal(retCode);
 }
 
 wxBoxSizer *PreferencesDialog::create_item_language_combobox(
@@ -125,16 +319,20 @@ wxBoxSizer *PreferencesDialog::create_item_language_combobox(
     combo_title->SetForegroundColour(wxGetApp().dark_mode() ? DESIGN_GRAY300_LIGTH_COLOR : DESIGN_GRAY300_DARK_COLOR);
     combo_title->SetFont(::Label::Body_13);
     combo_title->SetToolTip(tooltip);
-    combo_title->Wrap(-1);
-    m_sizer_combox->Add(combo_title, 0, wxALIGN_CENTER | wxALL, 3);
+#ifdef __linux__
+    // GTK aligns all single-line titles in sync_row_label_widths() after layout.
+    set_restart_label(combo_title, title, -1);
+    const int gap = FromDIP(LAYOUT_COMMON_INTERVAL);
+#else
+    set_restart_label(combo_title, title, 180);
+    const int gap = std::max(0, DESIGN_TITLE_SIZE.x + FromDIP(LAYOUT_COMMON_INTERVAL) - combo_title->GetMinSize().x);
+#endif
+    m_sizer_combox->Add(combo_title, 0, wxALIGN_CENTER_VERTICAL | wxALL, 3);
 
 
     auto combobox = new ::ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, DESIGN_COMMON_INPUT_SIZE, 0, nullptr, wxCB_READONLY);
     combobox->SetFont(::Label::Body_13);
-    combobox->GetDropDown().SetFont(::Label::Body_13);
-    auto language = app_config->get(param);
-    m_current_language_selected = -1;
-    std::vector<wxString>::iterator iter;
+    const auto language = app_config->get(param);
     for (size_t i = 0; i < vlist.size(); ++i) {
         auto language_name = vlist[i]->Description;
 
@@ -202,82 +400,47 @@ wxBoxSizer *PreferencesDialog::create_item_language_combobox(
             language_name = wxString::FromUTF8("\xe0\xb9\x84\xe0\xb8\x97\xe0\xb8\xa2");
         }
 
-        if (app_config->get(param) == vlist[i]->CanonicalName) {
-            m_current_language_selected = i;
-        }
         combobox->Append(language_name);
     }
-    if (m_current_language_selected == -1 && language.size() >= 5) {
-        language = language.substr(0, 2);
-        for (size_t i = 0; i < vlist.size(); ++i) {
-            if (vlist[i]->CanonicalName.StartsWith(language)) {
-                m_current_language_selected = i;
-                break;
-            }
+    const auto find_language = [&vlist](const std::string& code) -> int {
+        const auto locale = wxString::FromUTF8(code);
+        for (size_t i = 0; i < vlist.size(); ++i)
+            if (vlist[i]->CanonicalName == locale)
+                return static_cast<int>(i);
+        if (code.size() >= 2) {
+            for (size_t i = 0; i < vlist.size(); ++i)
+                if (vlist[i]->CanonicalName.StartsWith(locale.Left(2)))
+                    return static_cast<int>(i);
         }
-    }
-    combobox->SetSelection(m_current_language_selected);
+        return wxNOT_FOUND;
+    };
+    const auto canonical = [vlist](int index) -> std::string {
+        return index >= 0 && static_cast<size_t>(index) < vlist.size()
+            ? std::string(vlist[index]->CanonicalName.ToUTF8().data()) : std::string();
+    };
+    const int initial_selection = find_language(language);
+    combobox->SetSelection(initial_selection);
+    auto read = [combobox, canonical, language]() {
+        const auto code = canonical(combobox->GetSelection());
+        return code.empty() ? language : code;
+    };
+    m_restart_options.push_back({param, title, read(), read});
 
-    m_sizer_combox->AddSpacer(FromDIP(LAYOUT_COMMON_INTERVAL));
-    m_sizer_combox->Add(combobox, 0, wxALIGN_CENTER, 0);
-
-    combobox->Bind(wxEVT_LEFT_DOWN, [this, combobox](wxMouseEvent &e) {
-        m_current_language_selected = combobox->GetSelection();
-        e.Skip();
-    });
-
-    combobox->Bind(wxEVT_COMBOBOX, [this, param, vlist, combobox](wxCommandEvent &e) {
-        if (combobox->GetSelection() == m_current_language_selected)
+    combobox->Bind(wxEVT_COMBOBOX, [this, combobox, initial_selection](wxCommandEvent& event) {
+        const int selected = event.GetSelection();
+        if (selected == wxNOT_FOUND || selected == initial_selection)
             return;
 
-        if (std::string(e.GetString().mb_str()) != app_config->get(param)) {
-            {
-                //check if the project has changed
-                if (wxGetApp().plater()->is_project_dirty()) {
-                    auto result = MessageDialog(static_cast<wxWindow*>(this), _L("The current project has unsaved changes, save it before continue?"),
-                        wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Save"), wxYES_NO | wxCANCEL | wxYES_DEFAULT | wxCENTRE).ShowModal();
-
-                    if (result == wxID_YES) {
-                        wxGetApp().plater()->save_project();
-                    }
-                }
-
-
-                // the dialog needs to be destroyed before the call to switch_language()
-                // or sometimes the application crashes into wxDialogBase() destructor
-                // so we put it into an inner scope
-                MessageDialog msg_wingow(nullptr, _L("Switching the language requires application restart.\n") + "\n" + _L("Do you want to continue?"),
-                                         _L("Language selection"), wxICON_QUESTION | wxOK | wxCANCEL);
-                if (msg_wingow.ShowModal() == wxID_CANCEL) {
-                    combobox->SetSelection(m_current_language_selected);
-                    return;
-                }
-            }
-
-            auto check = [this](bool yes_or_no) {
-                // if (yes_or_no)
-                //    return true;
-                int act_btns = ActionButtons::SAVE;
-                return wxGetApp().check_and_keep_current_preset_changes(_L("Switching application language"),
-                                                                        _L("Switching application language while some presets are modified."), act_btns);
-            };
-
-            m_current_language_selected = combobox->GetSelection();
-            if (m_current_language_selected >= 0 && m_current_language_selected < vlist.size()) {
-                app_config->set(param, vlist[m_current_language_selected]->CanonicalName.ToUTF8().data());
-                BOOST_LOG_TRIVIAL(warning) << "m_current_language_selected=" << vlist[m_current_language_selected]->CanonicalName.ToUTF8().data();   
-                boost::log::core::get()->flush();
-                wxGetApp().load_language(vlist[m_current_language_selected]->CanonicalName, false);
+        // The dropdown sends its selection before dismissing. Once it closes,
+        // use the normal confirmation so all pending changes share one restart.
+        CallAfter([this, combobox, selected] {
+            if (IsModal() && IsShown() && !m_ending_modal && combobox->GetSelection() == selected)
                 Close();
-                // Reparent(nullptr);
-                GetParent()->RemoveChild(this);
-                wxGetApp().recreate_GUI(_L("Changing application language"));
-            }
-        }
-
-        e.Skip();
+        });
     });
 
+    m_sizer_combox->AddSpacer(gap);
+    m_sizer_combox->Add(combobox, 0, wxALIGN_CENTER, 0);
     return m_sizer_combox;
 }
 
@@ -297,7 +460,6 @@ wxBoxSizer *PreferencesDialog::create_item_region_combobox(wxString title, wxWin
 
     auto combobox = new ::ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, DESIGN_COMMON_INPUT_SIZE, 0, nullptr, wxCB_READONLY);
     combobox->SetFont(::Label::Body_13);
-    combobox->GetDropDown().SetFont(::Label::Body_13);
 
     m_sizer_combox->AddSpacer(FromDIP(LAYOUT_COMMON_INTERVAL));
     m_sizer_combox->Add(combobox, 0, wxALIGN_CENTER, 0);
@@ -363,6 +525,7 @@ wxBoxSizer *PreferencesDialog::create_item_region_combobox(wxString title, wxWin
         // region and refresh the cached machine list, otherwise the add-printer tree keeps
         // the previous region's series until the next restart.
         wxGetApp().refresh_machine_list_for_region();
+        NotifyAIChatRegionChanged();
 
         #ifdef __APPLE__
             this->notify_preferences_changed();
@@ -394,7 +557,6 @@ wxBoxSizer *PreferencesDialog::create_item_loglevel_combobox(wxString title, wxW
 
     auto                            combobox = new ::ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, DESIGN_COMBOBOX_SIZE, 0, nullptr, wxCB_READONLY);
     combobox->SetFont(::Label::Body_13);
-    combobox->GetDropDown().SetFont(::Label::Body_13);
 
     std::vector<wxString>::iterator iter;
     for (iter = vlist.begin(); iter != vlist.end(); iter++) { combobox->Append(*iter); }
@@ -435,7 +597,6 @@ wxBoxSizer *PreferencesDialog::create_item_multiple_combobox(
 
    auto combobox_left = new ::ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, DESIGN_COMBOBOX_SIZE, 0, nullptr, wxCB_READONLY);
    combobox_left->SetFont(::Label::Body_13);
-   combobox_left->GetDropDown().SetFont(::Label::Body_13);
 
 
    for (iter = vlista.begin(); iter != vlista.end(); iter++) { combobox_left->Append(*iter); }
@@ -450,7 +611,6 @@ wxBoxSizer *PreferencesDialog::create_item_multiple_combobox(
 
    auto combobox_right = new ::ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, DESIGN_COMBOBOX_SIZE, 0, nullptr, wxCB_READONLY);
    combobox_right->SetFont(::Label::Body_13);
-   combobox_right->GetDropDown().SetFont(::Label::Body_13);
 
    for (iter = vlistb.begin(); iter != vlistb.end(); iter++) { combobox_right->Append(*iter); }
    combobox_right->SetValue(std::string(params[1].mb_str()));
@@ -679,33 +839,66 @@ wxBoxSizer* PreferencesDialog::create_item_darkmode_checkbox(wxString title, wxW
     m_sizer_checkbox->Add(checkbox, 0, wxALIGN_CENTER, 0);
     m_sizer_checkbox->Add(0, 0, 0, wxEXPAND | wxLEFT, 8);
 
-    //// save config
+#ifdef __linux__
+    // Use the shared restart prompt. Applying a theme to a live GTK frame
+    // leaves cached panel colours out of sync with its native widgets.
+    checkbox->SetValue(wxGetApp().dark_mode());
+    auto read = [checkbox]() -> std::string { return checkbox->GetValue() ? "1" : "0"; };
+    m_restart_options.push_back({param, title, read(), read});
+    set_restart_label(checkbox_title, title, 450);
+    checkbox_title->SetMinSize(wxSize(FromDIP(450), checkbox_title->GetMinSize().y));
+#else
     checkbox->Bind(wxEVT_TOGGLEBUTTON, [this, checkbox, param](wxCommandEvent& e) {
-        app_config->set(param, checkbox->GetValue() ? "1" : "0");
+        const bool dark = checkbox->GetValue();
+        app_config->set(param, dark ? "1" : "0");
         app_config->save();
         wxGetApp().Update_dark_mode_flag();
-        
-        
-// 
-//         //dark mode
+
+        SimpleEvent evt = SimpleEvent(EVT_GLCANVAS_COLOR_MODE_CHANGED);
 #ifdef _MSW_DARK_MODE
-        wxGetApp().force_colors_update();
-        wxGetApp().update_ui_from_settings();
-        set_dark_mode();
+        {
+            wxWindowUpdateLocker dlg_lock(this);
+            std::unique_ptr<wxWindowUpdateLocker> main_lock;
+            if (wxGetApp().mainframe)
+                main_lock = std::make_unique<wxWindowUpdateLocker>(wxGetApp().mainframe);
+
+            wxGetApp().force_colors_update();
+            wxGetApp().update_ui_from_settings();
+            // Update 3D OpenGL canvases and ImGui theme synchronously before thawing
+            // so the 3D scene and native UI flip in the same paint pass.
+            if (auto* plater = wxGetApp().plater())
+                plater->ProcessWindowEvent(evt);
+            // Run after update_ui_from_settings() so update_dark_children_ui(mainframe)
+            // does not re-invert PreferencesDialog labels back to dark text in dark mode.
+            set_dark_mode();
+        }
+#ifdef __WXMSW__
+        if (wxGetApp().mainframe) {
+            ::RedrawWindow(wxGetApp().mainframe->GetHandle(), nullptr, nullptr,
+                           RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        }
+#endif
+        RefreshDialogChrome();
+#ifdef __WXMSW__
+        ::RedrawWindow(GetHandle(), nullptr, nullptr,
+                       RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+#endif
 #endif
 #ifdef CUSTOMIZED
-        Slic3r::CxBuildInfo::setDarkMode(checkbox->GetValue());
+        Slic3r::CxBuildInfo::setDarkMode(dark);
         std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
         SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
 #endif
-        //DM::AppMgr::Ins().SystemThemeChanged();
-        SimpleEvent evt = SimpleEvent(EVT_GLCANVAS_COLOR_MODE_CHANGED);
-        wxPostEvent(wxGetApp().plater(), evt);
-        CallAfter([this,checkbox] {
-            wxGetApp().send_app_message(std::string("dark_mode|") + (checkbox->GetValue() ? "1" : "0"),true);
-         });
-        e.Skip();
+#ifndef _MSW_DARK_MODE
+        if (auto* plater = wxGetApp().plater())
+            wxPostEvent(plater, evt);
+#endif
+        CallAfter([dark] {
+            wxGetApp().send_app_message(std::string("dark_mode|") + (dark ? "1" : "0"), true);
         });
+        e.Skip();
+    });
+#endif
 
     checkbox->SetToolTip(tooltip);
     return m_sizer_checkbox;
@@ -752,20 +945,197 @@ wxBoxSizer* PreferencesDialog::create_item_zoom_to_mouse_checkbox(wxString title
     return m_sizer_checkbox;
 }
 
+static wxColour paint_hint_colour()
+{
+    return wxGetApp().dark_mode() ? wxColour("#8AB9F6") : wxColour("#2967A9");
+}
+
+static wxColour paint_unavailable_colour()
+{
+    return wxGetApp().dark_mode() ? wxColour("#F4BB6A") : wxColour("#98530A");
+}
+
+static wxBitmap paint_hint_icon(wxWindow* parent, bool unavailable)
+{
+    // Preserve the icon's antialiased alpha and the current window DPI.
+    const wxBitmap source = create_scaled_bitmap(unavailable ? "more_info" : "model_time", parent, 14);
+    wxImage image = source.ConvertToImage();
+    const wxColour colour = unavailable ? paint_unavailable_colour() : paint_hint_colour();
+    image.SetRGB(wxRect(image.GetSize()), colour.Red(), colour.Green(), colour.Blue());
+    wxBitmap tinted(image);
+    tinted.SetScaleFactor(source.GetScaleFactor());
+    return tinted;
+}
+
+#if defined(__APPLE__) || defined(__WXMSW__)
+struct PaintUnavailableHint {
+    wxString summary;
+    wxString detail;
+};
+
+#ifdef __APPLE__
+static MacPaintIssue mac_paint_preference_issue(GLCanvas3D* canvas)
+{
+    if (Test::enable_test && Test::gpu_paint_preference_issue != MacPaintIssue::None)
+        return Test::gpu_paint_preference_issue;
+    if (!gpu_paint_environment_allows_acceleration()) return MacPaintIssue::Environment;
+    if (!canvas || !canvas->make_current_for_postinit()) return MacPaintIssue::NoContext;
+    if (gpu_paint_current_driver_blocked()) return MacPaintIssue::BlockedDriver;
+    return paint_compute::metal_preference_issue();
+}
+
+static PaintUnavailableHint mac_paint_hint(MacPaintIssue issue)
+{
+    switch (issue) {
+    case MacPaintIssue::SystemVersion:
+        return {_L("Requires macOS 15.0 or later"), _L("If your Mac supports it, update macOS and try again.")};
+    case MacPaintIssue::BuildSdk:
+        return {_L("Update Creality Print to use GPU painting"), _L("This build lacks Metal support for GPU painting.")};
+    case MacPaintIssue::Environment:
+        return {_L("Disabled by the launch environment"), _L("Check CREALITY_GPU_PAINT and restart Creality Print.")};
+    case MacPaintIssue::NoContext:
+        return {_L("3D view not ready. Try again shortly."), _L("Return to Prepare, then reopen Preferences.")};
+    case MacPaintIssue::NoDevice:
+        return {_L("No Metal device available"), _L("GPU painting requires a compatible Metal device and OpenGL 3.2.")};
+    case MacPaintIssue::OpenGLVersion:
+        return {_L("Requires OpenGL 3.2"), _L("GPU painting requires a compatible Metal device and OpenGL 3.2.")};
+    case MacPaintIssue::MissingInterface:
+        return {_L("Required graphics features unavailable"), _L("GPU painting requires a compatible Metal device and OpenGL 3.2.")};
+    case MacPaintIssue::BlockedDriver:
+        return {_L("Incompatible graphics driver"), _L("Check for macOS updates and restart Creality Print.")};
+    case MacPaintIssue::ShaderLibrary:
+    case MacPaintIssue::ShaderFunction:
+    case MacPaintIssue::Pipeline:
+    case MacPaintIssue::ClearPipeline:
+        return {_L("GPU shader initialization failed"), _L("Check for macOS updates and restart Creality Print.")};
+    case MacPaintIssue::CommandQueue:
+        return {_L("GPU initialization failed"), _L("Check for macOS updates and restart Creality Print.")};
+    case MacPaintIssue::WorkgroupSize:
+    case MacPaintIssue::BufferLength:
+    case MacPaintIssue::ComputeLimits:
+        return {_L("Insufficient GPU compute resources"), {}};
+    default:
+        return {_L("GPU acceleration unavailable"), {}};
+    }
+}
+
+#else
+static PaintUnavailableHint windows_paint_hint(WindowsPaintIssue issue)
+{
+    switch (issue) {
+    case WindowsPaintIssue::Environment:
+        return {_L("Disabled by the launch environment"), _L("Check CREALITY_GPU_PAINT and restart Creality Print.")};
+    case WindowsPaintIssue::NoContext:
+        return {_L("3D view not ready. Try again shortly."), _L("Return to Prepare, then reopen Preferences.")};
+    case WindowsPaintIssue::OpenGLVersion:
+        return {_L("Requires OpenGL 4.3"), _L("Update your graphics driver and restart Creality Print.")};
+    case WindowsPaintIssue::BlockedDriver:
+        return {_L("Incompatible graphics driver"),
+                _L("NVIDIA driver 385.69 is incompatible with the Quadro P1000.") + "\n" +
+                _L("Update your graphics driver and restart Creality Print.")};
+    case WindowsPaintIssue::MissingInterface:
+        return {_L("Required graphics features unavailable"), _L("Update your graphics driver and restart Creality Print.")};
+    case WindowsPaintIssue::ComputeLimits:
+        return {_L("Insufficient GPU compute resources"), {}};
+    default:
+        return {_L("GPU acceleration unavailable"), {}};
+    }
+}
+#endif
+
+static void add_unavailable_paint_hint(wxWindow* parent, wxBoxSizer* row, const wxString& summary, const wxString& tooltip)
+{
+    auto* icon = new wxStaticBitmap(parent, wxID_ANY, paint_hint_icon(parent, true));
+    icon->SetName("preferences.gpu_paint_info");
+    icon->SetToolTip(tooltip);
+    auto* text = new wxStaticText(parent, wxID_ANY, summary, wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+    text->SetName("preferences.gpu_paint_unavailable");
+    text->SetFont(::Label::Body_12);
+    text->SetForegroundColour(paint_unavailable_colour());
+    text->SetToolTip(tooltip);
+    // Keep the title and reason on one line, even with long translations.
+    text->SetMinSize(wxSize(0, -1));
+    row->Add(icon, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, parent->FromDIP(4));
+    row->Add(text, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, parent->FromDIP(5));
+}
+#endif
+
+static wxString pending_paint_hint(Plater& plater, GLCanvas3D& canvas)
+{
+    if (!plater.is_view3D_shown() || !plater.IsShownOnScreen())
+        return _L("Applies on return to Prepare");
+
+    auto& tools = canvas.get_gizmos_manager();
+    if (tools.is_paint_gizmo() || tools.get_current_type() == GLGizmosManager::SimplePaint)
+        return _L("Applies in Prepare after painting");
+    if (tools.get_current_type() != GLGizmosManager::Undefined)
+        return _L("Applies after editing");
+    return _L("Applies when the current task finishes");
+}
+
 void PreferencesDialog::set_dark_mode()
 {
 #ifdef __WINDOWS__
 #ifdef _MSW_DARK_MODE
-    NppDarkMode::SetDarkExplorerTheme(this->GetHWND());
-    NppDarkMode::SetDarkTitleBar(this->GetHWND());
+    wxWindowUpdateLocker no_updates(this);
     wxGetApp().UpdateDlgDarkUI(this);
-    SetActiveWindow(wxGetApp().mainframe->GetHWND());
-    SetActiveWindow(GetHWND());
+
+    const bool dark = wxGetApp().dark_mode();
+    const wxColour surface = DialogStyle::Surface();
+    const wxColour text_colour = DialogStyle::Text();
+    const wxColour muted_colour = dark ? wxColour("#818183") : wxColour("#6B6B6B");
+    const wxColour link_colour = dark ? wxColour("#4287FF") : wxColour("#387DFF");
+
+    SetBackgroundColour(surface);
+    m_scrolledWindow->SetBackgroundColour(surface);
+    if (m_scrollbar) {
+        m_scrollbar->SetBackgroundColour(surface);
+        m_scrollbar->Refresh(false);
+    }
+
+    auto refresh_subtree = [&](auto&& self, wxWindow* win) -> void {
+        if (!win)
+            return;
+        if (auto* text = dynamic_cast<wxStaticText*>(win)) {
+            text->SetForegroundColour(text->GetName() == "preferences.gpu_paint_pending" ? paint_hint_colour() :
+                                      text->GetName() == "preferences.gpu_paint_unavailable" ? paint_unavailable_colour() :
+                                      text->GetName() == "preferences.muted_label" ? muted_colour : text_colour);
+            text->SetBackgroundColour(surface);
+            text->Refresh(false);
+        } else if (auto* icon = dynamic_cast<wxStaticBitmap*>(win); icon &&
+                   (icon->GetName() == "preferences.gpu_paint_clock" || icon->GetName() == "preferences.gpu_paint_info")) {
+            icon->SetBitmap(paint_hint_icon(icon, icon->GetName() == "preferences.gpu_paint_info"));
+            icon->SetBackgroundColour(surface);
+        } else if (auto* link = dynamic_cast<wxHyperlinkCtrl*>(win)) {
+            link->SetBackgroundColour(surface);
+            link->SetNormalColour(link_colour);
+            link->SetHoverColour(link_colour);
+            link->SetVisitedColour(link_colour);
+            link->Refresh(false);
+        } else if (dynamic_cast<StyledRadioButton*>(win)) {
+            win->SetForegroundColour(text_colour);
+            win->SetBackgroundColour(surface);
+            win->Refresh(false);
+        } else if (win->GetName() == "preferences.surface_panel") {
+            win->SetBackgroundColour(surface);
+            win->Refresh(false);
+        }
+        for (wxWindow* child : win->GetChildren())
+            self(self, child);
+    };
+
+    for (wxWindow* page : m_scrolledWindow->GetChildren()) {
+        page->SetBackgroundColour(surface);
+        page->Refresh(false);
+        refresh_subtree(refresh_subtree, page);
+    }
+    RefreshDialogChrome();
 #endif
 #endif
 }
 
-wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string param)
+wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *parent, wxString tooltip, int padding_left,
+                                                    std::string param, bool requires_restart)
 {
     wxBoxSizer *m_sizer_checkbox  = new wxBoxSizer(wxHORIZONTAL);
 
@@ -781,17 +1151,129 @@ wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *pa
     checkbox_title->SetForegroundColour(DESIGN_GRAY900_COLOR);
     checkbox_title->SetFont(::Label::Body_13);
 
+    if (requires_restart) {
+        auto read = [checkbox]() -> std::string { return checkbox->GetValue() ? "true" : "false"; };
+        m_restart_options.push_back({param, title, read(), read});
+
+        set_restart_label(checkbox_title, title, 450);
+        checkbox_title->SetToolTip(tooltip);
+        checkbox->SetToolTip(tooltip);
+        m_sizer_checkbox->Add(checkbox_title, 0, wxALIGN_CENTER_VERTICAL | wxALL, 3);
+        return m_sizer_checkbox;
+    }
+
     auto size = checkbox_title->GetTextExtent(title);
     checkbox_title->SetMinSize(wxSize(size.x + FromDIP(5), -1));
     checkbox_title->Wrap(-1);
-    m_sizer_checkbox->Add(checkbox_title, 0, wxALIGN_CENTER | wxALL, 3);
+    wxBoxSizer* paint_mode_hint = nullptr;
+#if defined(__APPLE__) || defined(__WXMSW__)
+    wxString unavailable_summary;
+#endif
+    if (param == "enable_gpu_paint") {
+        auto* plater = wxGetApp().plater();
+        auto* canvas = plater ? plater->get_current_canvas3D() : nullptr;
+#ifdef __APPLE__
+        const auto issue = paint_prewarm.allows_gpu() ? mac_paint_preference_issue(canvas) : MacPaintIssue::Unknown;
+        const bool supported = issue == MacPaintIssue::None;
+#else
+        GpuPaintAccelerationGate gate;
+        const bool allowed = gpu_paint_environment_allows_acceleration();
+        const bool context_ready = allowed && paint_prewarm.allows_gpu() && canvas && canvas->make_current_for_postinit();
+        const bool supported = context_ready && gate.device_supported();
+#endif
+        checkbox->SetName("preferences.enable_gpu_paint");
+        checkbox->SetValue(supported && app_config->get_bool(param));
+        checkbox->Enable(supported);
+        // Keep the label enabled: Windows embosses disabled static text instead
+        // of using our theme foreground. This gray has a dark-theme mapping.
+        if (!checkbox->IsEnabled()) {
+            checkbox_title->SetName("preferences.muted_label");
+            checkbox_title->SetForegroundColour(wxColour("#6B6B6B"));
+        }
+        if (!paint_prewarm.allows_gpu()) {
+            tooltip = paint_prewarm.state() == PaintPrewarm::State::Failed
+                ? _L("GPU painting failed to initialize. CPU painting will be used until you restart the application.")
+                : _L("GPU painting is being checked. CPU painting is available.");
+#if defined(__APPLE__) || defined(__WXMSW__)
+            unavailable_summary = tooltip;
+#endif
+        }
+#if defined(__APPLE__) || defined(__WXMSW__)
+        else if (!supported) {
+#ifdef __APPLE__
+            const auto hint = mac_paint_hint(issue);
+#else
+            // Query the device independently of the user's saved on/off choice.
+            // Never probe GL if the preferences dialog could not bind a context.
+            const auto issue = windows_paint_issue(allowed, context_ready ? gate.device_reason() : "no_current_context");
+            const auto hint = windows_paint_hint(issue);
+#endif
+            tooltip = hint.summary + "\n";
+            if (!hint.detail.empty()) tooltip += hint.detail + "\n";
+            tooltip += _L("You can still paint using the CPU.");
+            unavailable_summary = hint.summary;
+        }
+#else
+        else if (!allowed)
+            tooltip = _L("GPU-accelerated painting has been disabled by the environment.");
+        else if (!supported)
+            tooltip = _L("GPU-accelerated painting is unavailable on this system. CPU painting will be used.");
+#endif
+        else {
+            const wxString detail = _L("Setting saved. The new painting mode takes effect in Prepare when editing and other tasks are complete.");
+            auto* clock = new wxStaticBitmap(parent, wxID_ANY, paint_hint_icon(parent, false));
+            clock->SetName("preferences.gpu_paint_clock");
+            clock->SetToolTip(detail);
+            auto* hint = new wxStaticText(parent, wxID_ANY, pending_paint_hint(*plater, *canvas));
+            hint->SetName("preferences.gpu_paint_pending");
+            hint->SetFont(::Label::Body_12);
+            hint->SetForegroundColour(paint_hint_colour());
+            hint->SetToolTip(detail);
+
+            paint_mode_hint = new wxBoxSizer(wxHORIZONTAL);
+            paint_mode_hint->Add(clock, 0, wxALIGN_CENTER_VERTICAL);
+            paint_mode_hint->Add(hint, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(5));
+            paint_mode_hint->ShowItems(checkbox->GetValue() != gpu_paint_acceleration_enabled());
+
+            // Wrap the clock and text as a unit below the title. The checkbox
+            // stays aligned with the first line even for a long translation.
+            auto* labels = new wxWrapSizer(wxHORIZONTAL, wxREMOVE_LEADING_SPACES);
+            auto* first_line = new wxBoxSizer(wxHORIZONTAL);
+            first_line->SetMinSize(-1, checkbox->GetEffectiveMinSize().y);
+            first_line->Add(checkbox_title, 0, wxALIGN_CENTER_VERTICAL);
+            labels->Add(first_line, 0, wxALIGN_CENTER_VERTICAL);
+            labels->AddSpacer(FromDIP(7)); // Title already includes 5 DIP of trailing space.
+            labels->Add(paint_mode_hint, 0, wxALIGN_CENTER_VERTICAL);
+            m_sizer_checkbox->GetItem(checkbox)->SetFlag(wxALIGN_TOP);
+            m_sizer_checkbox->Add(labels, 1, wxEXPAND | wxLEFT, 3);
+
+            // The nested wrap sizer learns its width during layout. Measure
+            // it before the panel's normal size handler computes row heights.
+            parent->Bind(wxEVT_SIZE, [parent, hint](wxSizeEvent& event) {
+                if (hint->IsShown())
+                    parent->Layout();
+                event.Skip();
+            });
+        }
+        checkbox_title->SetToolTip(tooltip);
+        // Capability only controls availability. Never overwrite a saved user
+        // choice because this device (or its current context) is unsupported.
+    }
+
+    if (!paint_mode_hint)
+        m_sizer_checkbox->Add(checkbox_title, 0, wxALIGN_CENTER | wxALL, 3);
+#if defined(__APPLE__) || defined(__WXMSW__)
+    if (!unavailable_summary.empty())
+        add_unavailable_paint_hint(parent, m_sizer_checkbox, unavailable_summary, tooltip);
+#endif
 
     if (param == "user_exp") {
-        wxPanel* panel = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, 0);
-        //panel->SetBackgroundColour(DESIGN_GRAY400_COLOR); // 设置面板背景颜色
+        auto* panel = new wxPanel(parent, wxID_ANY);
+        panel->SetName("preferences.surface_panel");
         bool     is_dark = Slic3r::GUI::wxGetApp().dark_mode();
-        wxColour color   = is_dark ? wxColor("#4b4b4d") : wxColour(255, 255, 255);
+        wxColour color   = DialogStyle::Surface();
         wxColour textColor = is_dark ? wxColor("#4287FF") : wxColour("#387DFF");
+        panel->SetBackgroundColour(color);
 
         wxString text = _L("(Content of the collected data)");
         std::string default_url = "https://wiki.creality.com/en/software/6-0/privacy";
@@ -842,9 +1324,29 @@ wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *pa
 
 
      //// save config
-    checkbox->Bind(wxEVT_TOGGLEBUTTON, [this, checkbox, param](wxCommandEvent &e) {
+    checkbox->Bind(wxEVT_TOGGLEBUTTON, [this, checkbox, param, paint_mode_hint](wxCommandEvent &e) {
+        if (param == "enable_gpu_paint" && !checkbox->IsEnabled())
+            return;
+        if (param == "enable_gpu_paint") {
+            auto* plater = wxGetApp().plater();
+            wxString error;
+            if (!plater || !plater->change_gpu_paint_mode(checkbox->GetValue(), this, error)) {
+                checkbox->SetValue(app_config->get_bool(param));
+                if (!error.empty())
+                    MessageDialog(this, error, _L("GPU-accelerated painting"), wxOK | wxICON_WARNING).ShowModal();
+                return;
+            }
+        }
         app_config->set_bool(param, checkbox->GetValue());
+        if (param == RemotePrint::LanPrinterProxy::config_key)
+            RemotePrint::LanPrinterProxy::bypass.store(checkbox->GetValue());
         app_config->save();
+        if (paint_mode_hint) {
+            paint_mode_hint->ShowItems(checkbox->GetValue() != gpu_paint_acceleration_enabled());
+            checkbox->GetParent()->Layout();
+            m_scrolledWindow->Layout();
+            m_scrolledWindow->FitInside();
+        }
 
         // if (param == "staff_pick_switch") {
         //     bool pbool = app_config->get("staff_pick_switch") == "true";
@@ -941,70 +1443,6 @@ wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *pa
             }
         }
 
-		if (param == "enable_lod") {
-            if (wxGetApp().plater()->is_project_dirty()) {
-                auto result = MessageDialog(static_cast<wxWindow*>(this),
-                                            _L("The current project has unsaved changes, save it before continue?"),
-                                            wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Save"), wxYES_NO | wxYES_DEFAULT | wxCENTRE)
-                                  .ShowModal();
-                if (result == wxID_YES) {
-                    wxGetApp().plater()->save_project();
-                }
-            }
-            MessageDialog msg_wingow(nullptr,
-                                     _L("Please note that the model show will undergo certain changes at small pixels case.\nEnabled LOD "
-                                        "requires application restart.") +
-                                         "\n" + _L("Do you want to continue?"),
-                                     _L("Enable LOD"), wxYES | wxYES_DEFAULT | wxCANCEL | wxCENTRE);
-            if (msg_wingow.ShowModal() == wxID_YES) {
-                Close();
-                GetParent()->RemoveChild(this);
-                wxGetApp().recreate_GUI(_L("Enable LOD"));
-            } else {
-                checkbox->SetValue(!checkbox->GetValue());
-                app_config->set_bool(param, checkbox->GetValue());
-                app_config->save();
-            }
-        }
-
-		if (param == "enable_preview_lod") {
-            
-            MessageDialog msg_wingow(nullptr,
-                                     _L("Please note that the Gcode show will undergo certain changes at small pixels case.\nEnabled LOD "
-                                        "requires application restart.") +
-                                         "\n" + _L("Do you want to continue?"),
-                                     _L("Enable LOD"), wxYES | wxYES_DEFAULT | wxCANCEL | wxCENTRE);
-            if (msg_wingow.ShowModal() == wxID_YES) {
-                Close();
-                GetParent()->RemoveChild(this);
-                wxGetApp().recreate_GUI(_L("Enable LOD"));
-
-            } else {
-                checkbox->SetValue(!checkbox->GetValue());
-                app_config->set_bool(param, checkbox->GetValue());
-                app_config->save();
-            }
-        }
-		
-		
-		if (param == "enable_preview_mem_optimize") {
-            MessageDialog msg_wingow(nullptr,
-                                     _L("Please note that the Gcode show will undergo certain changes at small pixels case.\nMemory-Optimized Preview "
-                                        "requires application restart.") +
-                                         "\n" + _L("Do you want to continue?"),
-                                     _L("Enable"), wxYES | wxYES_DEFAULT | wxCANCEL | wxCENTRE);
-            if (msg_wingow.ShowModal() == wxID_YES) {
-                Close();
-                GetParent()->RemoveChild(this);
-                wxGetApp().recreate_GUI(_L("Enable"));
-
-            } else {
-                checkbox->SetValue(!checkbox->GetValue());
-                app_config->set_bool(param, checkbox->GetValue());
-                app_config->save();
-            }
-        }
-
         e.Skip();
     });
 
@@ -1030,30 +1468,20 @@ wxBoxSizer* PreferencesDialog::create_item_button(
     m_staticTextPath->Wrap(-1);
     m_staticTextPath->SetToolTip(tooltip);
 
-    auto m_button_download = new Button(parent, title2);
-
-    StateColor abort_bg(std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Disabled), std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed),
-                        std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered), std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Enabled),
-                        std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal));
-    m_button_download->SetBackgroundColor(abort_bg);
-    StateColor abort_bd(std::pair<wxColour, int>(wxColour(144, 144, 144), StateColor::Disabled), std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Enabled));
-    m_button_download->SetBorderColor(abort_bd);
-    StateColor abort_text(std::pair<wxColour, int>(wxColour(144, 144, 144), StateColor::Disabled), std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Enabled));
-    m_button_download->SetTextColor(abort_text);
-    m_button_download->SetFont(Label::Body_10);
-    m_button_download->SetMinSize(wxSize(FromDIP(58), FromDIP(22)));
-    m_button_download->SetSize(wxSize(FromDIP(58), FromDIP(22)));
-    m_button_download->SetCornerRadius(FromDIP(12));
-    m_button_download->SetToolTip(tooltip2);
-
-    m_button_download->Bind(wxEVT_BUTTON, [this, onclick](auto &e) { onclick(); });
+    auto* button = new Button(parent, title2);
+    DialogStyle::StyleAction(*button);
+    const wxSize label_size = button->GetTextExtent(title2);
+    button->SetMinSize(wxSize(std::max(FromDIP(58), label_size.x + FromDIP(24)),
+                              std::max(FromDIP(28), label_size.y + FromDIP(8))));
+    button->SetToolTip(tooltip2);
+    button->Bind(wxEVT_BUTTON, [onclick](wxCommandEvent&) { onclick(); });
 
     if (button_on_left) {
-        m_sizer_checkbox->Add(m_button_download, 0, wxALL, FromDIP(5));
+        m_sizer_checkbox->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
         m_sizer_checkbox->Add(m_staticTextPath, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
     } else {
         m_sizer_checkbox->Add(m_staticTextPath, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
-        m_sizer_checkbox->Add(m_button_download, 0, wxALL, FromDIP(5));
+        m_sizer_checkbox->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
     }
 
     return m_sizer_checkbox;
@@ -1075,10 +1503,11 @@ wxBoxSizer* PreferencesDialog ::create_item_downloads(wxWindow* parent)
     download_title->SetFont(::Label::Body_13);
     download_title->Wrap(-1);
 
-     wxString download_path = wxString::FromUTF8(app_config->get("download_path"));
-    //wxString download_path = wxString::FromUTF8(fs::path(data_dir()).append("cloud_download_data").string());
+    wxString download_path = wxString::FromUTF8(app_config->get("download_path"));
     item_panel->Bind(wxEVT_LEFT_DOWN, [this, item_panel](auto& e) {
-        wxString defaultPath = item_panel->GetLabel();
+        // Recheck in case the directory was removed while Preferences was open.
+        const auto path = wxGetApp().resolve_download_path();
+        const wxString defaultPath = path.empty() ? wxGetHomeDir() : wxString::FromUTF8(path);
         wxDirDialog dialog(this, _L("Choose Download Directory"), defaultPath, wxDD_NEW_DIR_BUTTON);
 
         if (dialog.ShowModal() == wxID_OK) {
@@ -1090,6 +1519,10 @@ wxBoxSizer* PreferencesDialog ::create_item_downloads(wxWindow* parent)
             {
                 app_config->set("download_path", user_down_path);
                 wxGetApp().reinit_downloader();
+                if (wxGetApp().mainframe) {
+                    if (auto* library = wxGetApp().mainframe->get_modellibrary_view())
+                        library->UpdateDownloadDirectory();
+                }
             }
             
 
@@ -1231,20 +1664,22 @@ wxBoxSizer* PreferencesDialog::create_item_role_radiobutton(wxString title, wxWi
     checkbox_title->SetForegroundColour(wxGetApp().dark_mode() ? DESIGN_GRAY300_LIGTH_COLOR : DESIGN_GRAY300_DARK_COLOR);
     checkbox_title->SetFont(::Label::Body_13);
     boxsizer->Add(checkbox_title, 0, wxALIGN_CENTER | wxALL, 3);
-    auto basic_radio = new wxRadioButton(parent, wxID_ANY, _L("Basic"), wxDefaultPosition, wxDefaultSize, wxRB_GROUP);
+    auto basic_radio = new StyledRadioButton(parent, _L("Basic"), wxRB_GROUP);
     basic_radio->SetValue(app_config->get("role_type") == "0");
-    basic_radio->SetFont(::Label::Body_13);
     basic_radio->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent& event) {
         app_config->set("role_type", "0");
         Slic3r::GUI::wxGetApp().save_mode(comSimple, !app_config->has("user_mode"));
     });
-    auto professional_radio = new wxRadioButton(parent, wxID_ANY, _L("Professional"), wxDefaultPosition, wxDefaultSize);
+    auto professional_radio = new StyledRadioButton(parent, _L("Professional"));
     professional_radio->SetValue(app_config->get("role_type") == "1");
-    professional_radio->SetFont(::Label::Body_13);
     professional_radio->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent& event) {
         app_config->set("role_type", "1");
         Slic3r::GUI::wxGetApp().save_mode(comAdvanced, !app_config->has("user_mode"));
     });
+#ifdef __WXGTK__
+    basic_radio->SetForegroundColour(checkbox_title->GetForegroundColour());
+    professional_radio->SetForegroundColour(checkbox_title->GetForegroundColour());
+#endif
     boxsizer->AddSpacer(FromDIP(LAYOUT_COMMON_INTERVAL));
     boxsizer->Add(basic_radio, 0, wxALIGN_CENTER, 0);
     boxsizer->AddSpacer(FromDIP(LAYOUT_COMMON_INTERVAL));
@@ -1260,20 +1695,23 @@ wxBoxSizer* PreferencesDialog::create_default_page_radiobutton(wxString title, w
     checkbox_title->SetForegroundColour(wxGetApp().dark_mode() ? DESIGN_GRAY300_LIGTH_COLOR : DESIGN_GRAY300_DARK_COLOR);
     checkbox_title->SetFont(::Label::Body_13);
     boxsizer->Add(checkbox_title, 0, wxALIGN_CENTER | wxALL, 3);
-    auto basic_radio = new wxRadioButton(parent, wxID_ANY, _L("Home"), wxDefaultPosition, wxSize(FromDIP(75), -1), wxRB_GROUP);
+    // Keep the minimum column width while allowing longer translations and larger fonts.
+    auto basic_radio = new StyledRadioButton(parent, _L("Home"), wxRB_GROUP, 75);
     basic_radio->SetValue(app_config->get("default_page") == "0");
-    basic_radio->SetFont(::Label::Body_13);
     basic_radio->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent& event) {
         app_config->set("default_page", "0");
         //Slic3r::GUI::wxGetApp().save_mode(comSimple, !app_config->has("default_page"));
     });
-    auto professional_radio = new wxRadioButton(parent, wxID_ANY, _L("Prepare"), wxDefaultPosition, wxSize(FromDIP(75), -1));
+    auto professional_radio = new StyledRadioButton(parent, _L("Prepare"), 0, 75);
     professional_radio->SetValue(app_config->get("default_page") == "1");
-    professional_radio->SetFont(::Label::Body_13);
     professional_radio->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent& event) {
         app_config->set("default_page", "1");
         //Slic3r::GUI::wxGetApp().save_mode(comAdvanced, !app_config->has("default_page"));
     });
+#ifdef __WXGTK__
+    basic_radio->SetForegroundColour(checkbox_title->GetForegroundColour());
+    professional_radio->SetForegroundColour(checkbox_title->GetForegroundColour());
+#endif
     boxsizer->AddSpacer(FromDIP(LAYOUT_COMMON_INTERVAL));
     boxsizer->Add(basic_radio, 0, wxALIGN_CENTER, 0);
     boxsizer->AddSpacer(FromDIP(LAYOUT_COMMON_INTERVAL));
@@ -1282,9 +1720,14 @@ wxBoxSizer* PreferencesDialog::create_default_page_radiobutton(wxString title, w
 }
 
 PreferencesDialog::PreferencesDialog(wxWindow *parent, wxWindowID id, const wxString &title, const wxPoint &pos, const wxSize &size, long style)
-    : DPIDialog(parent, id, _L("Preferences"), pos, size, style)
+#ifdef __linux__
+    // Resizable so large fonts can be accommodated (GitHub #440).
+    : StyledDialog(parent, id, _L("Preferences"), pos, size, style | wxRESIZE_BORDER)
+#else
+    : StyledDialog(parent, id, _L("Preferences"), pos, size, style)
+#endif
 {
-    SetBackgroundColour(*wxWHITE);
+    SetBackgroundColour(DialogStyle::Surface());
     create();
     wxGetApp().UpdateDlgDarkUI(this); 
     Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
@@ -1319,7 +1762,9 @@ PreferencesDialog::PreferencesDialog(wxWindow *parent, wxWindowID id, const wxSt
             app_config->set("role_type", "1");
             //Slic3r::GUI::wxGetApp().save_mode(comDevelop);
             Slic3r::GUI::wxGetApp().openDevelopMode(true);
+            return;
         }
+        evt.Skip();
     });
 }
 
@@ -1335,15 +1780,18 @@ void PreferencesDialog::create()
 
     auto main_sizer = new wxBoxSizer(wxVERTICAL);
 
-    m_scrolledWindow = new MyscrolledWindow(this, wxID_ANY, wxDefaultPosition, {FromDIP(560), FromDIP(500)}, wxVSCROLL);
-    m_scrolledWindow->SetScrollRate(5, 5);
+#ifdef __linux__
+    const long scrolled_style = wxVSCROLL | wxHSCROLL;
+#elif defined(__WXMSW__)
+    const long scrolled_style = wxVSCROLL | wxCLIP_CHILDREN;
+#else
+    const long scrolled_style = wxVSCROLL;
+#endif
+    auto* scrolled = new PreferencesScrolledWindow(this, FromDIP(wxSize(560, 500)), scrolled_style);
+    m_scrolledWindow = scrolled;
+    m_scrolledWindow->SetBackgroundColour(DialogStyle::Surface());
 
     m_sizer_body = new wxBoxSizer(wxVERTICAL);
-
-    auto m_top_line = new wxPanel(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxSize(DESIGN_RESOUTION_PREFERENCES.x, 1), wxTAB_TRAVERSAL);
-    m_top_line->SetBackgroundColour(DESIGN_GRAY400_COLOR);
-
-    m_sizer_body->Add(m_top_line, 0, wxEXPAND, 0);
 
     auto general_page = create_general_page();
 #if !BBL_RELEASE_TO_PUBLIC
@@ -1358,16 +1806,44 @@ void PreferencesDialog::create()
 #endif
     m_sizer_body->Add(0, 0, 0, wxBOTTOM, FromDIP(28));
     m_scrolledWindow->SetSizer(m_sizer_body);
+#ifdef __linux__
+    sync_row_label_widths(m_scrolledWindow);
+#endif
     m_scrolledWindow->SetVirtualSize(m_sizer_body->GetMinSize());
 
+#ifdef __WXMSW__
+    auto* scrolling_row = new wxBoxSizer(wxHORIZONTAL);
+    m_scrollbar = new wxWindow(this, wxID_ANY);
+    m_scrollbar->SetBackgroundColour(DialogStyle::Surface());
+    m_scrollbar->SetMinSize(wxSize(FromDIP(12), -1));
+    scrolling_row->Add(m_scrolledWindow, 1, wxEXPAND);
+    scrolling_row->Add(m_scrollbar, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(8));
+    scrolled->AttachPreferencesScrollbar(m_scrollbar);
+    main_sizer->Add(scrolling_row, 1, wxEXPAND);
+#else
     main_sizer->Add(m_scrolledWindow, 1, wxEXPAND);
+#endif
 
-    SetSizer(main_sizer);
+    SetDialogContentSizer(main_sizer);
+#ifdef __linux__
+    {
+        // Size the scrolled area to the content width, kept inside the display work area (GitHub #440).
+        const wxSize content = m_sizer_body->GetMinSize();
+        const int    vscroll = wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, this);
+        const wxRect area    = wxDisplay(GetParent() ? GetParent() : static_cast<wxWindow*>(this)).GetClientArea();
+        const int    width   = std::min(std::max(FromDIP(560), content.x + std::max(vscroll, 0)), area.GetWidth() * 9 / 10);
+        const int    height  = std::min(FromDIP(500), area.GetHeight() * 85 / 100);
+        m_scrolledWindow->SetMinSize(wxSize(width, height));
+    }
+    Layout();
+    Fit();
+#else
     Layout();
     Fit();
     int screen_height = wxGetDisplaySize().GetY();
     if (this->GetSize().GetY() > screen_height)
         this->SetSize(this->GetSize().GetX() + FromDIP(40), screen_height * 4 / 5);
+#endif
 
     CenterOnParent();
     wxPoint start_pos = this->GetPosition();
@@ -1411,8 +1887,10 @@ void PreferencesDialog::Split(const std::string &src, const std::string &separat
 
 wxWindow* PreferencesDialog::create_general_page()
 {
-    auto page = new wxWindow(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxDefaultSize);
-    page->SetBackgroundColour(*wxWHITE);
+    // Keep tab traversal enabled through every parent of the privacy link.
+    // Otherwise DefDlgProc can loop while saving focus on Windows deactivation.
+    auto* page = new wxPanel(m_scrolledWindow, wxID_ANY);
+    page->SetBackgroundColour(DialogStyle::Surface());
     wxBoxSizer *sizer_page = new wxBoxSizer(wxVERTICAL);
 
     // auto title_general_settings = create_item_title(_L("General Settings"), page, _L("General Settings"));
@@ -1494,22 +1972,31 @@ wxWindow* PreferencesDialog::create_general_page()
     auto item_step_import_setting    = create_item_checkbox(_L("Display Step Import Setting Dialog"), page, _L("Display Step Import Setting Dialog"), 50,
                                                   "enable_step_mesh_setting");
     
+    auto enable_gpu_paint_settings =
+        create_item_checkbox(_L("GPU-accelerated painting"), page,
+            _L("On supported devices with sufficient system memory and GPU memory, GPU acceleration can speed up color, support, seam and fuzzy skin painting. When disabled, painting uses the CPU.") + "\n\n" +
+            _L("Changes take effect in Prepare when no editing tool is active. No restart is required."),
+            50, "enable_gpu_paint");
+
     auto enable_lod_settings =
         create_item_checkbox(_L("Improve preparation rendering performance by lod"), page,
-                             _L("Improved rendering performance under the scene of multiple plates and many models."), 50, "enable_lod");
+                             _L("Improved rendering performance under the scene of multiple plates and many models."), 50, "enable_lod", true);
 
 	auto enable_preview_lod_settings =
         create_item_checkbox(_L("Improve preview rendering performance by lod"), page,
-                             _L("Improved rendering performance under the scene of multiple plates and many models."), 50, "enable_preview_lod");
+                             _L("Improved rendering performance under the scene of multiple plates and many models."), 50, "enable_preview_lod", true);
 
+    auto remove_moire_settings = create_item_checkbox(_L("Remove moire"), page,
+        _L("Reduce moire patterns in G-code preview. When enabled, this takes priority over preview LOD."),
+        50, "remove_moire", true);
 
 	auto enable_preview_mem_optimize =
         create_item_checkbox(_L("Memory-Optimized Preview"), page,
-                             _L("Enabling this will significantly reduce memory and VRAM usage on the preview page, improving operation smoothness with large models or complex scenes. Please note: This mode may introduce very minor visual artifacts and is best suited for performance-focused scenarios."), 50, "enable_preview_mem_optimize");
+                             _L("Enabling this will significantly reduce memory and VRAM usage on the preview page, improving operation smoothness with large models or complex scenes. Please note: This mode may introduce very minor visual artifacts and is best suited for performance-focused scenarios."), 50, "enable_preview_mem_optimize", true);
 
 	auto  enable_advanced_gcode_viewer = create_item_checkbox(_L("Enable advanced Gcode preview"), page,
         _L("Enable advanced Gcode preview."), 50,
-        "enable_advanced_gcode_viewer");
+        "enable_advanced_gcode_viewer", true);
 
 
     //item_user_exp->
@@ -1522,14 +2009,25 @@ wxWindow* PreferencesDialog::create_general_page()
     });
 
     auto item_arrange = create_item_arrange_checkbox(_L("Automatically Layout on Model File Import"), page, 50, "is_arrange");
-    //dark mode
-#ifdef _WIN32
+#ifdef __linux__
+    auto item_darkmode = create_item_darkmode_checkbox(_L("Enable Dark mode"), page, _L("Enable Dark mode"), 50, "linux_dark_mode");
+#elif defined(_WIN32)
     // auto title_darkmode = create_item_title(_L("Dark Mode"), page, _L("Dark Mode"));
     auto item_darkmode = create_item_darkmode_checkbox(_L("Enable Dark mode"), page,_L("Enable Dark mode"), 50, "dark_color_mode");
 #endif
 
-    auto item_easymode = create_item_easymode_checkbox(_L("Enable Easy mode"), page,_L("Enable Easy mode"), 50, "easy_print_mode");
-
+    std::vector<wxString> assembly_preview_options = {_L("Auto"), _L("Open"), _L("Close")};
+    auto item_assembly_preview = create_item_combobox(_L("Display overview"), page, _L("Display overview"),
+                                                      "enable_assemble_view_preview", assembly_preview_options,
+                                                      {"Auto", "Open", "Close"},
+                                                      [](int) {
+                                                          if (auto* plater = wxGetApp().plater()) {
+                                                              if (GLCanvas3D* canvas = plater->get_view3D_canvas3D()) {
+                                                                  canvas->set_as_dirty();
+                                                                  canvas->request_extra_frame();
+                                                              }
+                                                          }
+                                                      });
     auto item_zoom_to_mouse = create_item_zoom_to_mouse_checkbox(_L("Zoom to mouse position"), page,_L("Zoom to mouse position"), 50, "zoom_to_mouse");
 #if CUSTOM_CXCLOUD
     auto item_default_page = create_default_page_radiobutton(_L("Default Page"), page);
@@ -1545,14 +2043,11 @@ wxWindow* PreferencesDialog::create_general_page()
 #endif
     sizer_page->AddSpacer(FromDIP(20));
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     // sizer_page->Add(title_darkmode, 0, wxTOP | wxEXPAND, FromDIP(20));
     sizer_page->Add(item_darkmode, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));
 #endif
-
-    sizer_page->Add(item_easymode, 0, wxTOP, FromDIP(3));
-    sizer_page->AddSpacer(FromDIP(5));
 
     sizer_page->Add(item_zoom_to_mouse, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));
@@ -1570,10 +2065,16 @@ wxWindow* PreferencesDialog::create_general_page()
     sizer_page->Add(item_user_exp, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));
 #endif
+    sizer_page->Add(enable_gpu_paint_settings, 0, wxEXPAND | wxTOP, FromDIP(3));
+    sizer_page->AddSpacer(FromDIP(5));
+
     sizer_page->Add(enable_lod_settings, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));
 
 	sizer_page->Add(enable_preview_lod_settings, 0, wxTOP, FromDIP(3));
+    sizer_page->AddSpacer(FromDIP(5));
+
+    sizer_page->Add(remove_moire_settings, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));
 
 	sizer_page->Add(enable_preview_mem_optimize, 0, wxTOP, FromDIP(3));
@@ -1588,6 +2089,12 @@ wxWindow* PreferencesDialog::create_general_page()
     sizer_page->Add(item_save_presets, 0, wxTOP, FromDIP(3));
     sizer_page->AddSpacer(FromDIP(5));
     sizer_page->Add(item_save_choise, 0, wxTOP, FromDIP(3));
+    sizer_page->AddSpacer(FromDIP(5));
+    sizer_page->Add(item_assembly_preview, 0, wxTOP, FromDIP(3));
+    sizer_page->AddSpacer(FromDIP(5));
+    sizer_page->Add(create_item_checkbox(_L("Bypass proxy for LAN printers"), page,
+        _L("Connect directly to LAN printers. Turn this off to use your proxy settings."), 50,
+        RemotePrint::LanPrinterProxy::config_key), 0, wxTOP, FromDIP(3));
 
     page->SetSizer(sizer_page);
     page->Fit();
@@ -1669,7 +2176,7 @@ void PreferencesDialog::create_shortcuts_page()
 wxWindow* PreferencesDialog::create_debug_page()
 {
     auto page = new wxWindow(m_scrolledWindow, wxID_ANY);
-    page->SetBackgroundColour(*wxWHITE);
+    page->SetBackgroundColour(DialogStyle::Surface());
 
     m_internal_developer_mode_def = app_config->get("internal_developer_mode");
     m_backup_interval_def = app_config->get("backup_interval");
@@ -1897,38 +2404,5 @@ void PreferencesDialog::notify_sync_user_preset_changed()
     }
 }
 
-wxBoxSizer* PreferencesDialog::create_item_easymode_checkbox(wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string param)
-{
-    wxBoxSizer* sizer_checkbox = new wxBoxSizer(wxHORIZONTAL);
-
-    sizer_checkbox->Add(0, 0, 0, wxEXPAND | wxLEFT, 23);
-
-    auto checkbox_title = new wxStaticText(parent, wxID_ANY, title, wxDefaultPosition, wxSize(FromDIP(200), -1), 0);
-    checkbox_title->SetForegroundColour(wxGetApp().dark_mode() ? DESIGN_GRAY300_LIGTH_COLOR : DESIGN_GRAY300_DARK_COLOR);
-    checkbox_title->SetFont(::Label::Body_13);
-
-    checkbox_title->Wrap(-1);
-    sizer_checkbox->Add(checkbox_title, 0, wxALIGN_CENTER | wxALL, 3);
-
-    auto checkbox = new ::CheckBox(parent);
-    checkbox->SetValue((app_config->get(param) == "1") ? true : false);
-    m_easy_mode_checkbox = checkbox;
-
-    sizer_checkbox->AddSpacer(FromDIP(LAYOUT_COMMON_INTERVAL));
-
-    sizer_checkbox->Add(checkbox, 0, wxALIGN_CENTER, 0);
-    sizer_checkbox->Add(0, 0, 0, wxEXPAND | wxLEFT, 8);
-
-    //// save config
-    checkbox->Bind(wxEVT_TOGGLEBUTTON, [this, checkbox, param](wxCommandEvent& e) {
-        app_config->set(param, checkbox->GetValue() ? "1" : "0");
-        app_config->save();
-        wxGetApp().Update_easy_mode_flag();
-        checkbox->SetValue((app_config->get(param) == "1") ? true : false);
-    });
-
-    checkbox->SetToolTip(tooltip);
-    return sizer_checkbox;
-}
 
 }} // namespace Slic3r::GUI

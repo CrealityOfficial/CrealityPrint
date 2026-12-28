@@ -1,0 +1,184 @@
+{
+  "schema_version": "ai_parameter_calculation_source.v1",
+  "implementation": "C++17",
+  "protocol": "local-compute.v3",
+  "algorithm_version": "geometry-cpp-20261119-staged-r12-ledger",
+  "algorithm_version_policy": "record_only",
+  "delivery_scope": "independent local calculation, scheduling, JSON interfaces and native adapters; no cloud AI, fusion, chat or printing",
+  "migration_from_commit": "28add1af54d7435a03e4ddf6f74ea60cded7a2fa",
+  "dependencies": [
+    "Eigen",
+    "CGAL",
+    "TBB",
+    "Clipper2",
+    "OpenSSL",
+    "Boost.Filesystem"
+  ],
+  "runtime_python_required": false,
+  "files": [
+    {
+      "path": ".gitattributes",
+      "sha256": "33028627dc7a450a0e03bf31e7935cf59ef3057f5315e7070c78cd3f80b94609"
+    },
+    {
+      "path": ".gitignore",
+      "sha256": "0e697397d6084c1ba7a2ccc88b7b19d6bdcedae2a40764b56b42ff9ec44411fc"
+    },
+    {
+      "path": "CMakeLists.txt",
+      "sha256": "220e37bb6d4d5404963b88c148f492077b38082b2fdc6216d1bd9da66e9f97a1"
+    },
+    {
+      "path": "native/CMakeLists.txt",
+      "sha256": "b9889e874572f5635d124cd04d2f98951ed50dff8c0516b58fe3d25094ad24bb"
+    },
+    {
+      "path": "native/assets/light_support_evidence.json",
+      "sha256": "d549c4fa850689aad11b02536fae8bae14d9730f037f33882182ade522ab1d5c"
+    },
+    {
+      "path": "native/assets/mesh_analysis.v1.json",
+      "sha256": "084883997dcb27d320768a0993dd7a2d8d6cd3c8a62ceafda4788004a360ce7f"
+    },
+    {
+      "path": "native/assets/node_rules.v2.json",
+      "sha256": "83def45adaa02def1f390152cf80dc60627598c57131ff69d951f642b36b4ee5"
+    },
+    {
+      "path": "native/assets/slicer_filter_semantics.json",
+      "sha256": "df4948d20b5c16ad749818f126a42b205509ba7aabb25b5300a75a668bc8202e"
+    },
+    {
+      "path": "native/assets/support_rule_recommendation.v1.json",
+      "sha256": "26be3820a15a07abb3ea025eee99fa3abc6f2abb945fadab6523cb054d2d71fc"
+    },
+    {
+      "path": "native/include/parameter_recommendation/Contract.hpp",
+      "sha256": "2e91636622ac1ca641b81dc269a91cca89907feb750f89ed0a5803b217fa2790"
+    },
+    {
+      "path": "native/include/parameter_recommendation/EvidenceLedger.hpp",
+      "sha256": "d9516ef611ded15dc9d3be5d54293f83cfae1857d9314e1e42225d9e5f6015a0"
+    },
+    {
+      "path": "native/include/parameter_recommendation/Geometry.hpp",
+      "sha256": "300e44695d67cc591113d119973c05c758cb35c43ddd5a08267dbb186d64d2e2"
+    },
+    {
+      "path": "native/include/parameter_recommendation/Runtime.hpp",
+      "sha256": "7ec62b126ce9b8ccf0586f418d78e0bfd44c8c24b0b2ce5847f478d8db80fbe7"
+    },
+    {
+      "path": "native/src/BridgeCover.cpp",
+      "sha256": "82144959d1dc11f4cb28121d79cdd7e68fd3608b79f30b1c8de00e6eba8e63b3"
+    },
+    {
+      "path": "native/src/CircularExtension.cpp",
+      "sha256": "e96083b4ceb4e3de55b706fe080254de7874a51f86a8efff6726fbd08f32cfbc"
+    },
+    {
+      "path": "native/src/Contract.cpp",
+      "sha256": "1f95c377f79546d086ac964ecfe8b8acafa1e2ea4ee98e5dc7be0f846922c27e"
+    },
+    {
+      "path": "native/src/EvidenceLedger.cpp",
+      "sha256": "9133e6cc7bc0ac01e911377a6c7aaf06b6c4012be0354996e2d224d9566b4fe8"
+    },
+    {
+      "path": "native/src/GeometryAnalysis.cpp",
+      "sha256": "29c5fcaad11700b66e99df94aa0787e0e88e4155b664139f587cc9d98b332675"
+    },
+    {
+      "path": "native/src/GeometryFilters.cpp",
+      "sha256": "80f8e819c8b69f32453513eb0af01c2624fa5856805e423f52cf48d0f2b6e6c1"
+    },
+    {
+      "path": "native/src/LayerClosure.cpp",
+      "sha256": "a681e8a9c0ceeef7d5793c7fd4be87d7e8978f6e73e7957ac44411870f361799"
+    },
+    {
+      "path": "native/src/LayerSections.cpp",
+      "sha256": "6a57ded087c7eb86a9f1f21a1538de7485f8b23c096eb8b05884a2b5e9ca11a3"
+    },
+    {
+      "path": "native/src/Main.cpp",
+      "sha256": "5a98e97d324bb7bf9c651faf8a64c05c1876e126da959b236d2b0af9a00a44c2"
+    },
+    {
+      "path": "native/src/Mesh.cpp",
+      "sha256": "027749e21a2acac46170da7c593785ca6ef74ccc36eeebec5d2a7da50c09883d"
+    },
+    {
+      "path": "native/src/Recommendation.cpp",
+      "sha256": "27cbf4cce9fe9014ea38a2b95b2c85c5e514932c466e2be1262e8ef9b0af27c9"
+    },
+    {
+      "path": "native/src/RegionReview.cpp",
+      "sha256": "34f54d677b50c71210e7ca5f4695864e93910c2821235b99a7760848766d8ce4"
+    },
+    {
+      "path": "native/src/Runtime.cpp",
+      "sha256": "681c799d5ac2d13bb7aa9d907bfd1d684632a0e2724550ebc17c3f2b98a06b66"
+    },
+    {
+      "path": "native/src/Scheduling.cpp",
+      "sha256": "aef83ba3d66863254f93784bf2682839814c219c36069a92e90391e0b5123311"
+    },
+    {
+      "path": "native/src/SectionRepair.cpp",
+      "sha256": "f95c0bc6422ef42499fbadd9a67ee727ad12eaa1a30137d904d6f2123be14e97"
+    },
+    {
+      "path": "native/src/SpatialQueries.cpp",
+      "sha256": "b6b35d027bb6d97da730b9deacf3f3431edd4a3442d0b22aa1b4dbcc92b4b9f8"
+    },
+    {
+      "path": "native/src/TipRegions.cpp",
+      "sha256": "249378b59b82fada6442847e075d3e240cb01f4fa11c4dade0e789413506b9ba"
+    },
+    {
+      "path": "native/tests/ClientProbe.cpp",
+      "sha256": "41b65e4aa707ffc63911a852ef2554648b17c2c2e73f5722b2d4ce2f3678924b"
+    },
+    {
+      "path": "native/tests/EdgeIndexTests.cpp",
+      "sha256": "9e1b95bf56111985cd424485f98bf61af3f59e4fe24073aa4116031ce5fef49e"
+    },
+    {
+      "path": "native/tests/EvidenceLedgerTests.cpp",
+      "sha256": "957a726038d7f1c211b19883dd5bcf2ed1d8fd9f888a6d6bc07fc8612606a027"
+    },
+    {
+      "path": "native/tests/EvidenceProbe.cpp",
+      "sha256": "65960dc7d011490304f19615ec2cd5e0e8946e71b7a396da2c19646b850ab5f7"
+    },
+    {
+      "path": "native/tests/FixtureMesh.hpp",
+      "sha256": "624496a939318edb733f24c4e8ae8399c8320e91115e1334607a2844e8231dc9"
+    },
+    {
+      "path": "native/tests/GeometryProbe.cpp",
+      "sha256": "f65199bf939ecb0f75d9b7fde09421cad80c733a8e7f1f7d76e4f500f3f3e082"
+    },
+    {
+      "path": "native/tests/NativeTests.cpp",
+      "sha256": "29bd0100100da9a8abe193a392a6f0567fe2d16176f1010583885161329005d8"
+    },
+    {
+      "path": "native/tests/RetentionRegressionTests.cpp",
+      "sha256": "74b89e6cf48d7bd4ea883bf9b9ba98e02186adf95b208e1ca6fb406d5cac56fc"
+    },
+    {
+      "path": "native/tests/SectionRegressionTests.cpp",
+      "sha256": "340c5d17de6f2cdf63d10ba71d97736e6b810ba90c16046d88b5147439acf9b6"
+    },
+    {
+      "path": "tests/native_adapter.cpp",
+      "sha256": "8caa4a83cadcef79f5a7c0afc3fb3c094f93841a1f754e168ed5135c2a8cecb4"
+    },
+    {
+      "path": "tests/native_link_support.cpp",
+      "sha256": "22ff43d5d6104ba04c98ffd149fd4aa67807ba78e5b5be4def36f8fe4f305b8a"
+    }
+  ]
+}

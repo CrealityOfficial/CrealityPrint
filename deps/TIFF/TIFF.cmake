@@ -1,3 +1,12 @@
+# LERC codec pulls libLerc.a (C++) into the C-only tools/test executables,
+# which the C compiler driver will not link. GNU only: on clang/libc++
+# platforms (macOS) -lstdc++ is not a supported runtime name.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(_tiff_link_stdcpp -DCMAKE_EXE_LINKER_FLAGS=-lstdc++)
+else ()
+    set(_tiff_link_stdcpp)
+endif ()
+
 find_package(OpenGL QUIET REQUIRED)
 
 set(_tiff_bundled_codec_args "")
@@ -26,6 +35,7 @@ if (APPLE)
             -Djbig:BOOL=OFF
             -Dzstd:BOOL=OFF
             -Dpixarlog:BOOL=OFF
+            ${_tiff_link_stdcpp}
     )
 else()
     orcaslicer_add_cmake_project(TIFF
@@ -41,6 +51,7 @@ else()
             -Djbig:BOOL=OFF
             -Dzstd:BOOL=OFF
             -Dpixarlog:BOOL=OFF
+            ${_tiff_link_stdcpp}
     )
 
 endif()

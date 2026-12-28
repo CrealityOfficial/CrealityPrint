@@ -11,6 +11,8 @@
 
 #include <numeric>
 #include <unordered_set>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <boost/range/adaptor/reversed.hpp>
 
 //#define AVOID_CROSSING_PERIMETERS_DEBUG_OUTPUT
@@ -500,13 +502,35 @@ static float get_perimeter_spacing(const Layer &layer)
     return perimeter_spacing;
 }
 
+// Prepared multi-object export must use its immutable geometry scene, not the
+// live source layers from which differently thick bands were derived.
+static std::vector<const PrintObject *> external_objects(const Layer &layer,
+                                                        const std::vector<const PrintObject *> &prepared)
+{
+    if (!prepared.empty()) return prepared;
+    std::vector<const PrintObject *> objects;
+    for (const PrintObject *object : layer.object()->print()->objects()) objects.push_back(object);
+    return objects;
+}
+
+static const Layer *external_layer_at_z(const PrintObject &object, double print_z, bool prepared)
+{
+    if (!prepared) return object.get_layer_at_printz(print_z, EPSILON);
+    // Different objects may have different fine grids. Use the slice containing
+    // this execution Z; an exact top-Z lookup would silently omit their holes.
+    const auto &layers = object.layers();
+    const auto found = std::lower_bound(layers.begin(), layers.end(), print_z - EPSILON,
+        [](const Layer *candidate, double z) { return candidate->print_z < z; });
+    return found != layers.end() && (*found)->bottom_z() <= print_z + EPSILON ? *found : nullptr;
+}
+
 // called by get_boundary_external()
-static float get_perimeter_spacing_external(const Layer &layer)
+static float get_perimeter_spacing_external(const Layer &layer, const std::vector<const PrintObject *> &objects, bool prepared)
 {
     size_t regions_count     = 0;
     float  perimeter_spacing = 0.f;
-    for (const PrintObject *object : layer.object()->print()->objects())
-        if (const Layer *l = object->get_layer_at_printz(layer.print_z, EPSILON); l)
+    for (const PrintObject *object : objects)
+        if (const Layer *l = external_layer_at_z(*object, layer.print_z, prepared); l)
             for (const LayerRegion *layer_region : l->regions())
                 if (layer_region != nullptr && ! layer_region->slices.empty()) {
                     perimeter_spacing += layer_region->flow(frPerimeter).scaled_spacing();
@@ -832,7 +856,8 @@ static std::vector<float> contour_distance(const EdgeGrid::Grid     &grid,
                                     const size_t              contour_idx,
                                     const Polygon            &polygon,
                                     double                    compensation,
-                                    double                    search_radius)
+                                    double                    search_radius,
+                                    bool                      parallel_points)
 {
     assert(! polygon.empty());
     assert(polygon.size() >= 2);
@@ -960,15 +985,24 @@ static std::vector<float> contour_distance(const EdgeGrid::Grid     &grid,
                 Vec2d        v       = (pt_next - pt_this).cast<double>();
                 return cross2(v, pt - pt_this.cast<double>()) > 0.;
             }
-        } visitor(grid, contour_idx, poly_distances, 0.5 * compensation * M_PI, search_radius);
+        };
 
-        out.reserve(polygon.size());
-        Point radius_vector(search_radius, search_radius);
-        for (const Point &pt : polygon.points) {
-            visitor.init(polygon.points, pt);
-            grid.visit_cells_intersecting_box(BoundingBox(pt - radius_vector, pt + radius_vector), visitor);
-            out.emplace_back(float(visitor.found ? std::min(visitor.distance, search_radius) : search_radius));
-        }
+        // Workers share only the immutable grid and write disjoint output slots.
+        out.resize(polygon.size());
+        const Point radius_vector(search_radius, search_radius);
+        const auto calculate_range = [&](const tbb::blocked_range<size_t>& range) {
+            Visitor visitor(grid, contour_idx, poly_distances, 0.5 * compensation * M_PI, search_radius);
+            for (size_t i = range.begin(); i != range.end(); ++i) {
+                const Point& pt = polygon.points[i];
+                visitor.init(polygon.points, pt);
+                grid.visit_cells_intersecting_box(BoundingBox(pt - radius_vector, pt + radius_vector), visitor);
+                out[i] = float(visitor.found ? std::min(visitor.distance, search_radius) : search_radius);
+            }
+        };
+        if (parallel_points && polygon.size() >= 4096)
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, polygon.size(), 256), calculate_range);
+        else
+            calculate_range(tbb::blocked_range<size_t>(0, polygon.size()));
     }
 
     return out;
@@ -982,13 +1016,22 @@ static ExPolygons inner_offset(const ExPolygons &ex_polygons, double offset)
     ExPolygons                ex_poly_result           = ex_polygons;
     resample_expolygons(ex_poly_result, offset / 2, scaled<double>(0.5));
 
-    for (ExPolygon &ex_poly : ex_poly_result) {
+    size_t point_count = 0;
+    for (const ExPolygon& ex_poly : ex_poly_result) {
+        point_count += ex_poly.contour.size();
+        for (const Polygon& hole : ex_poly.holes)
+            point_count += hole.size();
+    }
+    // Keep small inputs serial and avoid nested polygon/point parallelism.
+    const bool parallel_polygons = ex_poly_result.size() > 1 && point_count >= 4096;
+    const auto process_polygon = [&](size_t index) {
+        ExPolygon& ex_poly = ex_poly_result[index];
         BoundingBox bbox(get_extents(ex_poly));
         bbox.offset(SCALED_EPSILON);
 
         // Filter out expolygons smaller than 0.1mm^2
         if (Vec2d bbox_size = bbox.size().cast<double>(); bbox_size.x() * bbox_size.y() < Slic3r::sqr(scale_(0.1f)))
-            continue;
+            return;
 
         for (const double &min_contour_width : min_contour_width_values) {
             const size_t min_contour_width_idx = &min_contour_width - &min_contour_width_values.front();
@@ -1006,7 +1049,8 @@ static ExPolygons inner_offset(const ExPolygons &ex_polygons, double offset)
             for (size_t idx_contour = 0; idx_contour <= ex_poly.holes.size(); ++idx_contour) {
                 const Polygon &poly = (idx_contour == 0) ? ex_poly.contour : ex_poly.holes[idx_contour - 1];
                 assert(poly.is_counter_clockwise() == (idx_contour == 0));
-                std::vector<float> distances = contour_distance(grid, ex_poly_distances[idx_contour], idx_contour, poly, offset, search_radius);
+                std::vector<float> distances = contour_distance(grid, ex_poly_distances[idx_contour], idx_contour, poly, offset, search_radius,
+                                                               !parallel_polygons);
                 for (float &distance : distances) {
                     if (distance < min_contour_width)
                         distance = 0.f;
@@ -1044,6 +1088,17 @@ static ExPolygons inner_offset(const ExPolygons &ex_polygons, double offset)
                 break;
             }
         }
+    };
+    if (parallel_polygons) {
+        // Each task owns one polygon; retries and tie-breaking stay sequential.
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, ex_poly_result.size(), 1),
+            [&](const tbb::blocked_range<size_t>& range) {
+                for (size_t i = range.begin(); i != range.end(); ++i)
+                    process_polygon(i);
+            });
+    } else {
+        for (size_t i = 0; i < ex_poly_result.size(); ++i)
+            process_polygon(i);
     }
     return ex_poly_result;
 }
@@ -1088,9 +1143,10 @@ static ExPolygons get_boundary(const Layer &layer)
 }
 
 // called by AvoidCrossingPerimeters::travel_to()
-static Polygons get_boundary_external(const Layer &layer)
+static Polygons get_boundary_external(const Layer &layer, const std::vector<const PrintObject *> &prepared)
 {
-    const float perimeter_spacing = get_perimeter_spacing_external(layer);
+    const auto objects = external_objects(layer, prepared);
+    const float perimeter_spacing = get_perimeter_spacing_external(layer, objects, !prepared.empty());
     const float perimeter_offset  = perimeter_spacing / 2.f;
     auto const *support_layer     = dynamic_cast<const SupportLayer *>(&layer);
     Polygons    boundary;
@@ -1098,12 +1154,12 @@ static Polygons get_boundary_external(const Layer &layer)
     ExPolygons  supports_boundary;
 #endif
     // Collect all holes for all printed objects and their instances, which will be printed at the same time as passed "layer".
-    for (const PrintObject *object : layer.object()->print()->objects()) {
+    for (const PrintObject *object : objects) {
         Polygons   holes_per_obj;
 #ifdef INCLUDE_SUPPORTS_IN_BOUNDARY
         ExPolygons supports_per_obj;
 #endif
-        if (const Layer *l = object->get_layer_at_printz(layer.print_z, EPSILON); l)
+        if (const Layer *l = external_layer_at_z(*object, layer.print_z, !prepared.empty()); l)
             for (const ExPolygon &island : l->lslices)
                 append(holes_per_obj, island.holes);
         if (support_layer) {
@@ -1197,7 +1253,7 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
     } else if(use_external) {
         // Initialize m_external only when exist any external travel for the current layer.
         if (m_external.boundaries.empty())
-            init_boundary(&m_external, get_boundary_external(*gcodegen.layer()));
+            init_boundary(&m_external, get_boundary_external(*gcodegen.layer(), m_external_objects));
 
         // Trim the travel line by the bounding box.
         if (!m_external.boundaries.empty() && Geometry::liang_barsky_line_clipping(startf, endf, m_external.bbox)) {
@@ -1244,10 +1300,12 @@ void AvoidCrossingPerimeters::init_layer(const Layer &layer)
 {
     m_internal.clear();
     m_external.clear();
+    const float perimeter_offset = -get_external_perimeter_width(layer) / float(2.);
+    if (m_cached_lslices_layer == &layer && m_cached_perimeter_offset == perimeter_offset)
+        return;
+    m_cached_lslices_layer = nullptr;
     m_lslices_offset.clear();
     m_lslices_offset_bboxes.clear();
-
-    float perimeter_offset = -get_external_perimeter_width(layer) / float(2.);
     m_lslices_offset        = offset_ex(layer.lslices, perimeter_offset);
 
     m_lslices_offset_bboxes.reserve(m_lslices_offset.size());
@@ -1259,6 +1317,8 @@ void AvoidCrossingPerimeters::init_layer(const Layer &layer)
 
     m_grid_lslices_offset.set_bbox(bbox_slice);
     m_grid_lslices_offset.create(m_lslices_offset, coord_t(scale_(1.)));
+    m_cached_perimeter_offset = perimeter_offset;
+    m_cached_lslices_layer = &layer;
 }
 
 #if 0
@@ -1586,17 +1646,18 @@ static ExPolygons get_boundary(const Layer &layer)
 }
 
 // called by AvoidCrossingPerimeters::init_layer()
-static ExPolygons get_boundary_external(const Layer &layer)
+static ExPolygons get_boundary_external(const Layer &layer, const std::vector<const PrintObject *> &prepared)
 {
-    const float perimeter_spacing = get_perimeter_spacing_external(layer);
+    const auto objects = external_objects(layer, prepared);
+    const float perimeter_spacing = get_perimeter_spacing_external(layer, objects, !prepared.empty());
     const float perimeter_offset  = perimeter_spacing / 2.f;
     ExPolygons  boundary;
     // Collect all polygons for all printed objects and their instances, which will be printed at the same time as passed "layer".
-    for (const PrintObject *object : layer.object()->print()->objects()) {
+    for (const PrintObject *object : objects) {
         ExPolygons polygons_per_obj;
         //FIXME with different layering, layers on other objects will not be found at this object's print_z.
         // Search an overlap of layers?
-        if (const Layer* l = object->get_layer_at_printz(layer.print_z, EPSILON); l)
+        if (const Layer* l = external_layer_at_z(*object, layer.print_z, !prepared.empty()); l)
             for (const LayerRegion *layer_region : l->regions())
                 for (const Surface &surface : layer_region->slices.surfaces)
                     polygons_per_obj.emplace_back(surface.expolygon);
@@ -1625,7 +1686,7 @@ void AvoidCrossingPerimeters::init_layer(const Layer &layer)
     m_external.boundaries.clear();
 
     m_internal.boundaries = to_polygons(get_boundary(layer));
-    m_external.boundaries = to_polygons(get_boundary_external(layer));
+    m_external.boundaries = to_polygons(get_boundary_external(layer, m_external_objects));
 
     BoundingBox bbox(get_extents(m_internal.boundaries));
     bbox.offset(SCALED_EPSILON);

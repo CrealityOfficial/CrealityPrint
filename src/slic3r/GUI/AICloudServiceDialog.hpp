@@ -18,6 +18,7 @@
 #include "Widgets/HoverBorderIcon.hpp"
 #include "Widgets/ProgressBar.hpp"
 #include "UnsavedChangesDialog.hpp"
+#include "Widgets/StyledDialog.hpp"
 
 namespace Slic3r {
 namespace GUI {
@@ -77,16 +78,12 @@ public:
     void updateData(const wxString& modelName, const wxString& beforProcessing, const wxString& afterProcessing);
 
 private:
-    wxString wrapText(const wxString& text, wxDC& dc, int maxWidth);
-    
-    wxBoxSizer* m_mainSizer = nullptr;
     wxStaticText* m_modelName = nullptr;
     wxStaticText* m_beforeProcessing = nullptr;
     wxStaticText* m_afterProcessing = nullptr;
-    int m_columnWidth = 0;
 };
 
-class AICloudService_ResultDialog : public DPIDialog
+class AICloudService_ResultDialog : public StyledDialog
 {
 public:
     AICloudService_ResultDialog(wxWindow* parent);
@@ -99,8 +96,6 @@ public:
     int  getDataCount(const std::list<CommWithAICloudService::STRespData>& datas);
 
 private:
-    void on_discard_btn_clicked(wxEvent&);
-    void on_apply_btn_clicked(wxEvent&);
     const ModelObject * getModelObjectBy3mfPartId(int partId);
     bool getModelObjectBy3mfPartId(int partId, std::vector<const ModelObject*>& vtMO);
     bool blockerModelFacets(int partId, const std::vector<int>& vtFacetIdx, std::function<void(int, int)> funProcessCb);
@@ -113,7 +108,7 @@ private:
     int m_dataCount = 0;
 };
 
-class AICloudService_ProgressDialog : public DPIDialog
+class AICloudService_ProgressDialog : public StyledDialog
 {
 public:
     AICloudService_ProgressDialog(wxWindow* parent);
@@ -145,7 +140,7 @@ private:
     int m_nStep = 0;
 };
 
-class AICloudService_QueueDialog : public DPIDialog
+class AICloudService_QueueDialog : public StyledDialog
 {
 public:
     AICloudService_QueueDialog(wxWindow* parent);
@@ -163,7 +158,7 @@ private:
     wxStaticText* m_queueText = nullptr;
 };
 
-class AICloudService_TipDialog : public DPIDialog
+class AICloudService_TipDialog : public StyledDialog
 {
 public:
     AICloudService_TipDialog(wxWindow* parent);

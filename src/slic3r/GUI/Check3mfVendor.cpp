@@ -3,17 +3,28 @@
 #include <thread>
 #include <algorithm>
 #include <cmath>
+#include <locale>
+#include <sstream>
 #include <boost/log/core.hpp>
+#include <boost/algorithm/string/join.hpp>
 #include "I18N.hpp"
+#include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
 #include "ParamsPanel.hpp"
 #include "Tab.hpp"
 #include "libslic3r/common_header/common_header.h"
-#include <expat.h>
+#include "libslic3r/Format/3mf.hpp"
 #include "PrinterPresetConfig.hpp"
+#include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/FlushVolCalc.hpp"
 #include "libslic3r/ModelObject.hpp"
+#include "libslic3r/ModelInstance.hpp"
+#include "libslic3r/ModelVolume.hpp"
+#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/PrintBase.hpp"
+#include "PartPlate.hpp"
+#include "slic3r/Utils/TestHelper.hpp"
 
 namespace Slic3r {
 namespace GUI {
@@ -30,23 +41,28 @@ void Check3mfVendor::updateCurPrinterType() {
     m_isCurPrinterProject = preset.is_project_embedded;
 }
 
-bool Check3mfVendor::check(const std::string& fileName, const std::string& printerSettingId, BusyCursor* busy)
+bool Check3mfVendor::check(const std::string& fileName, const std::string& printerSettingId, BusyCursor* busy, bool prompt_for_printer)
 {
-    bool bRet = false;
-    m_isCreality3mf = false;
-    bRet = isCreality3mf(fileName);
-    m_isCreality3mf = bRet;
-    if (!bRet) {
+    m_isCreality3mf = is_3mf_from_vendor(fileName, ThreeMFVendor::Creality);
+    if (!m_isCreality3mf) {
         m_bNeedSelectPrinterPreset = false;
         m_new_config_loaded.clear();
         m_process_config.clear();
         m_defaultProcess.clear();
+        if (!prompt_for_printer)
+            return false;
+
         if (busy != nullptr)
             busy->reset();
         ChoosePresetDlg dlg((wxWindow*)wxGetApp().mainframe, printerSettingId, m_isCurPrinterProject);
-        dlg.ShowModal();
+        const int answer = Test::confirm_import_printer ? wxID_OK : dlg.ShowModal();
         if (busy != nullptr)
             busy->set();
+        // DPIDialog returns 0 when unattended tests suppress the dialog.
+        // Use the preselected printer only if the dialog resolved a real preset.
+        const bool use_default = answer == 0 && !dlg.m_printerPresetName.empty();
+        if (answer != wxID_OK && !use_default)
+            throw CanceledException();
         m_bNeedSelectPrinterPreset = true;
         m_printerPresetName = dlg.m_printerPresetName;
         m_printerPresetIdx = dlg.m_printerPresetIdx;
@@ -54,7 +70,24 @@ bool Check3mfVendor::check(const std::string& fileName, const std::string& print
                                    << ": confirmed third-party 3mf printer preset=" << m_printerPresetName
                                    << ", combo_index=" << m_printerPresetIdx;
     }
-    return bRet;
+    return m_isCreality3mf;
+}
+
+// Resolve the confirmed local printer before import callbacks can save a generic
+// project default as its history. Match the plate choices in SidebarPrinter.
+static BedType import_bed_type(PresetBundle &bundle, Preset &printer)
+{
+    const auto *vendor = bundle.printers.get_preset_with_vendor_profile(printer).vendor;
+    const bool bbl = vendor && vendor->id == "BBL";
+    const bool creality = vendor && (vendor->id == "Creality" || vendor->id == "SPARKX");
+    if (wxGetApp().app_config && (bbl || printer.config.opt_bool("support_multi_bed_types"))) {
+        const auto saved = wxGetApp().app_config->get_printer_setting(printer.name, "curr_bed_type");
+        for (int id = btPC; id < btCount; ++id) {
+            if (saved == std::to_string(id) && id != (creality ? btEP : btER))
+                return static_cast<BedType>(id);
+        }
+    }
+    return printer.get_default_bed_type(&bundle);
 }
 
 bool Check3mfVendor::get3mfConfig(const DynamicPrintConfig& config_loaded, DynamicPrintConfig& new_config_loaded)
@@ -295,9 +328,398 @@ bool Check3mfVendor::get3mfConfig(const DynamicPrintConfig& config_loaded, Dynam
         new_config_loaded.optptr("print_settings_id", true)->set(&print_settings_id_opt);
 
         bRet = true;
+        new_config_loaded.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(
+            import_bed_type(*wxGetApp().preset_bundle, *printerPreset)));
         m_new_config_loaded = new_config_loaded;
     } while (0);
     return bRet;
+}
+
+namespace {
+
+// Only options with the same printing semantics on both machines belong to the imported process.
+bool portable_process_key(const std::string &key)
+{
+    static const std::set<std::string> keys {
+        "layer_height", "initial_layer_print_height", "wall_generator", "wall_loops", "detect_thin_wall",
+        "min_feature_size", "min_bead_width", "top_shell_layers", "bottom_shell_layers", "top_shell_thickness",
+        "bottom_shell_thickness", "top_surface_pattern", "bottom_surface_pattern", "top_surface_density",
+        "sparse_infill_density", "sparse_infill_pattern", "skeleton_infill_density", "minimum_skeleton_infill_density",
+        "skin_infill_density", "infill_direction", "enable_support", "support_type", "support_style",
+        "support_critical_regions_only", "support_on_build_plate_only", "support_threshold_angle",
+        "support_interface_top_layers", "support_interface_bottom_layers", "support_interface_spacing",
+        "support_top_z_distance", "support_bottom_z_distance", "support_object_xy_distance", "support_base_pattern",
+        "support_base_pattern_spacing", "brim_type", "brim_width", "brim_object_gap", "xy_hole_compensation",
+        "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed",
+        "top_surface_speed", "gap_infill_speed", "spiral_mode", "print_sequence"
+    };
+    return keys.count(key) != 0;
+}
+
+bool portable_process_range(const ConfigOption &option, const ConfigOptionDef &definition,
+                            const DynamicPrintConfig &printer)
+{
+    auto in_range = [&](double value) {
+        return std::isfinite(value) && value >= definition.min && value <= definition.max;
+    };
+    if (const auto *value = dynamic_cast<const ConfigOptionFloat *>(&option)) {
+        if (!in_range(value->value))
+            return false;
+        if (definition.opt_key == "layer_height" || definition.opt_key == "initial_layer_print_height") {
+            const auto *diameters = printer.option<ConfigOptionFloats>("nozzle_diameter");
+            if (diameters && !diameters->empty())
+                return std::any_of(diameters->values.begin(), diameters->values.end(), [&](double d) {
+                    return value->value >= multi_nozzle_min_layer_height(d, 0.) - EPSILON &&
+                           value->value <= multi_nozzle_max_layer_height(d, 0.) + EPSILON;
+                });
+        }
+    }
+    if (option.type() == coInt)
+        return in_range(option.getInt());
+    if (const auto *values = dynamic_cast<const ConfigOptionVector<double> *>(&option))
+        for (size_t i = 0; i < values->size(); ++i)
+            if (!values->is_nil(i) && !in_range(values->values[i]))
+                return false;
+    if (const auto *values = dynamic_cast<const ConfigOptionVector<FloatOrPercent> *>(&option))
+        for (size_t i = 0; i < values->size(); ++i)
+            if (!values->is_nil(i) && !in_range(values->values[i].value))
+                return false;
+    return true;
+}
+
+// Preserve sparse object/part/range overrides by matching drive/flow labels. A foreign row number
+// has no meaning in the target process. Unknown or conflicting rows are reported once to the caller.
+struct ForeignProcessImport {
+    const DynamicPrintConfig &printer, &process, &source;
+    const std::set<std::string> &substituted;
+    std::set<std::string> &skipped;
+
+    void copy(const std::string &key, const DynamicPrintConfig &from, DynamicPrintConfig &to, bool local) const
+    {
+        const auto *value = from.option(key);
+        const auto *definition = print_config_def.get(key);
+        const auto *base = process.option(key);
+        if (!portable_process_key(key) || substituted.count(key) || !value || !definition || !base ||
+            value->type() != base->type() || !portable_process_range(*value, *definition, printer)) {
+            skipped.insert(key);
+            return;
+        }
+        const auto *vector = dynamic_cast<const ConfigOptionVectorBase *>(value);
+        if (vector == nullptr || vector->size() == 1) {
+            if (!value->is_nil())
+                to.set_key_value(key, value->clone());
+            return;
+        }
+        const auto *source_rows = from.option<ConfigOptionStrings>("print_extruder_variant");
+        if (!source_rows)
+            source_rows = source.option<ConfigOptionStrings>("print_extruder_variant");
+        const auto *target_rows = process.option<ConfigOptionStrings>("print_nozzle_types");
+        const bool supports_sparse = value->type() == coFloats || value->type() == coInts || value->type() == coBools ||
+                                     value->type() == coPercents || value->type() == coFloatsOrPercents;
+        if (!supports_sparse || !source_rows || source_rows->size() != vector->size() || !target_rows || target_rows->empty() ||
+            nozzle_type_parameter_storage(NozzleParameterTable::Process, key) != NozzleTypeParameterStorage::Type) {
+            skipped.insert(key);
+            return;
+        }
+        std::unique_ptr<ConfigOption> result = local ? make_nil_local_process_parameter(value->type(), target_rows->size()) :
+                                                      std::unique_ptr<ConfigOption>(base->clone());
+        auto *projected = static_cast<ConfigOptionVectorBase *>(result.get());
+        projected->resize(target_rows->size());
+        const auto values = vector->vserialize();
+        std::map<size_t, std::string> transferred;
+        for (size_t i = 0; i < source_rows->size(); ++i) {
+            if (vector->is_nil(i))
+                continue;
+            const auto found = std::find(target_rows->values.begin(), target_rows->values.end(), source_rows->values[i]);
+            if (found == target_rows->values.end()) {
+                skipped.insert(key);
+                continue;
+            }
+            const size_t row = size_t(found - target_rows->values.begin());
+            auto inserted = transferred.emplace(row, values[i]);
+            if (!inserted.second && inserted.first->second != values[i]) {
+                skipped.insert(key);
+                return;
+            }
+            projected->set_at(value, row, i);
+        }
+        if (!transferred.empty()) {
+            if (local)
+                to.set_key_value("print_nozzle_types", target_rows->clone());
+            to.set_key_value(key, result.release());
+        }
+    }
+
+    void filter_local(ModelConfig &config) const
+    {
+        DynamicPrintConfig filtered;
+        for (const auto &key : config.keys()) {
+            if (key == "extruder" || key == "wall_filament" || key == "sparse_infill_filament" ||
+                key == "solid_infill_filament" || key == "support_filament" || key == "support_interface_filament")
+                filtered.set_key_value(key, config.option(key)->clone());
+            else if (!is_process_variant_selector(key) && key != "print_extruder_id")
+                copy(key, config.get(), filtered, true);
+        }
+        config.assign_config(std::move(filtered));
+    }
+};
+
+void convert_foreign_layout(const DynamicPrintConfig &source, const DynamicPrintConfig &printer,
+                            const PlateDataPtrs &plates, Model &model)
+{
+    const auto *target_area = printer.option<ConfigOptionPoints>("printable_area");
+    if (!target_area || target_area->size() < 3)
+        return;
+    const auto *source_area = source.option<ConfigOptionPoints>("printable_area");
+    if (plates.size() > 1 && (!source_area || source_area->size() < 3))
+        return;
+    const BoundingBoxf target_bounds(target_area->values);
+    const BoundingBoxf source_bounds = source_area && source_area->size() >= 3 ? BoundingBoxf(source_area->values) : target_bounds;
+    const auto *excluded = printer.option<ConfigOptionPoints>("bed_exclude_area");
+    const bool fit_to_rectangle = (!excluded || excluded->size() < 3) &&
+                                  BuildVolume(target_area->values, 0.).type() == BuildVolume_Type::Rectangle;
+    struct PlateGroup {
+        Vec2d source_origin, target_origin;
+        BoundingBoxf bounds;
+        std::vector<std::pair<ModelObject *, ModelInstance *>> instances;
+    };
+    std::vector<PlateGroup> groups(std::max<size_t>(1, plates.size()));
+    const int columns = compute_colum_count(int(groups.size()));
+    for (size_t p = 0; p < groups.size(); ++p) {
+        // Both slicers leave a 20% gap between adjacent plates.
+        const Vec2d grid(1.2 * (p % columns), -1.2 * (p / columns));
+        groups[p].source_origin = grid.cwiseProduct(source_bounds.size());
+        groups[p].target_origin = grid.cwiseProduct(target_bounds.size());
+    }
+    for (auto *object : model.objects) {
+        for (size_t i = 0; i < object->instances.size(); ++i) {
+            const BoundingBoxf3 box = object->instance_convex_hull_bounding_box(i);
+            PlateGroup *group = nullptr;
+            for (size_t p = 0; p < groups.size(); ++p) {
+                if (p < plates.size() && plates[p]) {
+                    const auto entry = plates[p]->obj_inst_map.find(object->from_loaded_id);
+                    if (entry != plates[p]->obj_inst_map.end() && entry->second.first == int(i)) {
+                        group = &groups[p];
+                        break;
+                    }
+                }
+                // Older archives can omit duplicate instances from the plate membership map.
+                if (box.defined && source_bounds.contains(box.center().head<2>() - groups[p].source_origin))
+                    group = &groups[p];
+            }
+            if (group) {
+                group->instances.emplace_back(object, object->instances[i]);
+                if (box.defined) {
+                    group->bounds.merge(Vec2d(box.min.head<2>() - group->source_origin));
+                    group->bounds.merge(Vec2d(box.max.head<2>() - group->source_origin));
+                }
+            }
+        }
+    }
+    for (const auto &group : groups) {
+        Vec2d shift = group.target_origin - group.source_origin;
+        if (fit_to_rectangle && group.bounds.defined && !target_bounds.contains(group.bounds) &&
+            (group.bounds.size().array() <= target_bounds.size().array()).all()) {
+            for (int axis = 0; axis < 2; ++axis) {
+                const double min_shift = target_bounds.min[axis] - group.bounds.min[axis];
+                const double max_shift = target_bounds.max[axis] - group.bounds.max[axis];
+                shift[axis] += std::clamp(0., min_shift, max_shift);
+            }
+        }
+        if (!shift.isZero(0.))
+            for (const auto &[object, instance] : group.instances) {
+                instance->set_offset(instance->get_offset() + to_3d(shift, 0.));
+                object->invalidate_bounding_box();
+            }
+    }
+}
+
+// A material may be used on several plates. Compare only assignments of plates using it;
+// a mixed-hotend machine can have several nozzle sizes on a single logical extruder.
+void resolve_foreign_diameters(DynamicPrintConfig &intent, const DynamicPrintConfig &source, const PlateDataPtrs &plates,
+                               const Model &model)
+{
+    if (!intent.has("filament_colour"))
+        intent.set_key_value("filament_colour", new ConfigOptionStrings());
+    auto &colours = intent.option<ConfigOptionStrings>("filament_colour")->values;
+    const auto *names = intent.option<ConfigOptionStrings>("filament_settings_id");
+    size_t count = std::max(colours.size(), names ? names->size() : size_t(0));
+    const auto *mixed = intent.option<ConfigOptionString>("mixed_filament_definitions");
+    std::vector<std::set<int>> used(plates.size());
+    for (const auto *object : model.objects) {
+        std::set<int> materials;
+        if (object->config.has("extruder"))
+            materials.insert(object->config.extruder());
+        for (const auto *volume : object->volumes) {
+            const auto ids = volume->get_extruders();
+            materials.insert(ids.begin(), ids.end());
+        }
+        if ((!mixed || mixed->value.empty()) && !materials.empty() && *materials.rbegin() > 0) {
+            if (size_t(*materials.rbegin()) >= CONST_FILAMENTS.size() && size_t(*materials.rbegin()) > count)
+                throw ConfigurationError("Unsupported filament number: " + std::to_string(*materials.rbegin()));
+            count = std::max(count, size_t(*materials.rbegin()));
+        }
+        for (size_t p = 0; p < plates.size(); ++p)
+            if (plates[p] && plates[p]->obj_inst_map.count(object->from_loaded_id))
+                used[p].insert(materials.begin(), materials.end());
+    }
+    colours.resize(count, "#FFFFFF");
+    if (!intent.has("filament_diameter_map"))
+        intent.set_key_value("filament_diameter_map", new ConfigOptionStrings());
+    auto &targets = intent.option<ConfigOptionStrings>("filament_diameter_map")->values;
+    targets.resize(count);
+    const auto *source_diameters = source.option<ConfigOptionFloats>("nozzle_diameter");
+    const auto *map = source.option<ConfigOptionInts>("filament_map");
+    auto uniform_diameter = [](const std::vector<double> &values) {
+        return !values.empty() && std::all_of(values.begin(), values.end(), [&](double d) {
+            return d > 0. && std::abs(d - values.front()) < EPSILON;
+        }) ? values.front() : 0.;
+    };
+    for (size_t slot = 0; slot < count; ++slot) {
+        if (!targets[slot].empty()) {
+            std::istringstream value(targets[slot]);
+            value.imbue(std::locale::classic());
+            double diameter = 0.;
+            if (!(value >> diameter) || !value.eof() || !std::isfinite(diameter) || diameter <= 0.)
+                targets[slot] = "unresolved";
+            continue;
+        }
+        const bool used_on_known_plate = std::any_of(used.begin(), used.end(), [&](const auto &ids) { return ids.count(int(slot + 1)); });
+        const int global = map && slot < map->size() ? map->values[slot] : 0;
+        std::set<double> candidates;
+        for (size_t p = 0; p < plates.size(); ++p) {
+            const auto *plate = plates[p];
+            if (!plate || (used_on_known_plate && !used[p].count(int(slot + 1))))
+                continue;
+            const int logical = slot < plate->source_filament_maps.size() && plate->source_filament_maps[slot] > 0 ?
+                plate->source_filament_maps[slot] : global;
+            if (const auto &inventory = plate->source_nozzles) {
+                const auto &by_slot = inventory->filament_diameters;
+                const auto &by_logical = inventory->logical_diameters;
+                if (slot < by_slot.size() && by_slot[slot] > 0.)
+                    candidates.insert(by_slot[slot]);
+                else if (logical > 0 && size_t(logical) <= by_logical.size())
+                    candidates.insert(by_logical[logical - 1]);
+                else
+                    candidates.insert(uniform_diameter(by_logical));
+            } else if (source_diameters && !source_diameters->empty()) {
+                // Without a source inventory there is no verified logical-to-physical ordering.
+                candidates.insert(uniform_diameter(source_diameters->values));
+            }
+        }
+        if (plates.empty() && source_diameters && !source_diameters->empty())
+            candidates.insert(uniform_diameter(source_diameters->values));
+        targets[slot] = candidates.size() == 1 && *candidates.begin() > 0. ?
+            ConfigOptionFloat(*candidates.begin()).serialize() : "unresolved";
+    }
+}
+
+wxString foreign_project_import_notice(const DynamicPrintConfig &intent, const std::vector<size_t> &unresolved_slots,
+                                       const std::set<std::string> &skipped)
+{
+    wxString notice;
+    if (!unresolved_slots.empty()) {
+        const auto *names = intent.option<ConfigOptionStrings>("filament_settings_id");
+        const auto *diameters = intent.option<ConfigOptionStrings>("filament_diameter_map");
+        wxArrayString slots;
+        for (size_t slot : unresolved_slots) {
+            wxString label = wxString::Format("%u", static_cast<unsigned>(slot + 1));
+            if (names && slot < names->size() && !names->values[slot].empty())
+                label += " " + from_u8(names->values[slot]);
+            if (diameters && slot < diameters->size()) {
+                const std::string &diameter = diameters->values[slot];
+                if (!diameter.empty() && diameter != "unresolved")
+                    label += " (" + from_u8(diameter) + " mm)";
+            }
+            slots.Add(label);
+        }
+        notice = wxString::Format(_L("Check the material and nozzle for these filament slots before slicing: %s"), wxJoin(slots, ',', '\0'));
+    }
+    if (!skipped.empty()) {
+        if (!notice.empty())
+            notice += "\n";
+        notice += wxString::Format(_L("The following process settings use local defaults: %s"), from_u8(boost::algorithm::join(skipped, ", ")));
+    }
+    return notice;
+}
+} // namespace
+
+std::unique_ptr<PresetBundle> Check3mfVendor::prepare_foreign_nozzle_project(
+    const DynamicPrintConfig &source, const PlateDataPtrs &plates, Model &model, const ConfigSubstitutionContext &substitutions,
+    wxString &notice)
+{
+    const PresetBundle &bundle = *wxGetApp().preset_bundle;
+    const Preset *printer = bundle.printers.find_preset(m_printerPresetName, false);
+    if (!printer || !has_nozzle_type_parameters(printer->config))
+        return nullptr;
+    const bool current = bundle.printers.get_selected_preset_name() == printer->name;
+    const DynamicPrintConfig &hardware = current ? bundle.printers.get_edited_preset().config : printer->config;
+    const auto *default_process = hardware.option<ConfigOptionString>("default_print_profile");
+    const Preset *process = current ? &bundle.prints.get_edited_preset() :
+        (default_process ? bundle.prints.find_preset(default_process->value, false) : nullptr);
+    if (!process || !has_nozzle_type_parameters(process->config))
+        throw ConfigurationError("Missing local process preset for " + printer->name);
+
+    DynamicPrintConfig intent, target;
+    for (const char *key : {"filament_settings_id", "filament_ids", "filament_type", "filament_colour", "filament_diameter",
+             "filament_diameter_map", "mixed_filament_definitions", "mixed_filament_gradient_mode",
+             "mixed_filament_height_lower_bound", "mixed_filament_height_upper_bound"})
+        if (const auto *option = source.option(key))
+            intent.set_key_value(key, option->clone());
+    resolve_foreign_diameters(intent, source, plates, model);
+    target.set_key_value("printer_settings_id", new ConfigOptionString(printer->name));
+    target.set_key_value("print_settings_id", new ConfigOptionString(process->name));
+    std::set<std::string> skipped, substituted(substitutions.unrecogized_keys.begin(), substitutions.unrecogized_keys.end());
+    for (const auto &substitution : substitutions.substitutions)
+        if (substitution.opt_def)
+            substituted.insert(substitution.opt_def->opt_key);
+    for (const auto *plate : plates) {
+        if (!plate || !plate->source_nozzles || plate->source_nozzles->untranslated_mixed_slots.empty())
+            continue;
+        auto &targets = intent.option<ConfigOptionStrings>("filament_diameter_map")->values;
+        for (size_t slot : plate->source_nozzles->untranslated_mixed_slots)
+            if (slot < targets.size())
+                targets[slot] = "unresolved";
+        skipped.insert("filament_mixed_components");
+        break;
+    }
+    ForeignProcessImport transfer{hardware, process->config, source, substituted, skipped};
+    if (const auto *diff = source.option<ConfigOptionStrings>("different_settings_to_system"); diff && !diff->empty()) {
+        // The first row belongs to the process. Other rows describe material and printer overrides.
+        std::vector<std::string> keys;
+        boost::split(keys, diff->values.front(), boost::is_any_of(";"), boost::token_compress_on);
+        if (std::find(keys.begin(), keys.end(), "enable_support") != keys.end() && source.has("support_type"))
+            keys.emplace_back("support_type");
+        for (const std::string &key : keys)
+            if (!key.empty())
+                transfer.copy(key, source, target, false);
+    }
+    std::vector<size_t> unresolved_slots;
+    auto prepared = bundle.prepare_foreign_nozzle_project(intent, target, unresolved_slots);
+    prepared->project_config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(
+        import_bed_type(*prepared, prepared->printers.get_edited_preset())));
+    for (const auto &material : model.materials)
+        transfer.filter_local(material.second->config);
+    for (auto *object : model.objects) {
+        transfer.filter_local(object->config);
+        for (auto *volume : object->volumes)
+            transfer.filter_local(volume->config);
+        for (auto &range : object->layer_config_ranges)
+            transfer.filter_local(range.second);
+    }
+    for (auto *plate : plates) {
+        if (!plate)
+            continue;
+        DynamicPrintConfig filtered;
+        for (const auto &key : plate->config.keys())
+            transfer.copy(key, plate->config, filtered, false);
+        plate->config = std::move(filtered);
+    }
+    convert_foreign_layout(source, hardware, plates, model);
+    notice = foreign_project_import_notice(intent, unresolved_slots, skipped);
+    m_bNeedSelectPrinterPreset = false;
+    m_vtPlateObject.clear();
+    return prepared;
 }
 
 bool Check3mfVendor::doSelectPrinterPreset()
@@ -348,10 +770,6 @@ bool Check3mfVendor::doSelectPrinterPreset()
 
 bool Check3mfVendor::isCreality3mf() {
     return m_isCreality3mf;
-}
-
-void Check3mfVendor::setCreality3mf(bool isCreality3mf) {
-    m_isCreality3mf = isCreality3mf;
 }
 
 void Check3mfVendor::updatePlateObject(const PlateDataPtrs& plate_data, const Slic3r::Model& model,
@@ -445,130 +863,64 @@ void Check3mfVendor::centerModelToPlate(View3D* view3D, Sidebar* sidebar)
     }
 }
 
-bool Check3mfVendor::isCreality3mf(const std::string& fileName)
+bool ChoosePresetDlg::confirm_project_printer(wxWindow* parent, const DynamicPrintConfig& config, const std::string& previous_model,
+                                               BusyCursor& busy, std::string& alternate)
 {
-    bool bRet = false;
+    alternate.clear();
+    const auto* saved = config.option<ConfigOptionString>("printer_settings_id");
+    if (!saved || saved->value.empty())
+        return true;
 
-    mz_zip_archive archive;
-    mz_zip_zero_struct(&archive);
-    do {
-        if (!open_zip_reader(&archive, fileName)) {
-            break;
-        }
-        // 1) Check whether Metadata/creality.config exists to mark it as Creality 3MF.
-        // 2) If not, check whether Creality appears in 3D/3dmodel.model.
-        const char* crealityConfig = "Metadata/creality.config";
-        int file_index = mz_zip_reader_locate_file(&archive, crealityConfig, nullptr, 0);
-        if (file_index < 0) {
-            if (!isCrealityIn3dModel(&archive)) {
-                break;
-            }
-        }
-        bRet = true;
-    } while (0);
-    close_zip_reader(&archive);
-
-    return bRet;
-}
-
-static bool isApplicationField = false;
-static void startTag(void* userData, const char* name, const char** atts)
-{
-    if (strcmp(name, "metadata") == 0) {
-        for (int i = 0; atts[i]; i += 2) {
-            if (strcmp(atts[i], "name") == 0 && strcmp(atts[i + 1], "Application") == 0) {
-                isApplicationField = true;
-            }
-        }
+    const auto& bundle = *wxGetApp().preset_bundle;
+    const auto& current = bundle.printers.get_edited_preset();
+    const auto* incoming = config.option<ConfigOptionString>("printer_model");
+    const auto* active = current.config.option<ConfigOptionString>("printer_model");
+    const std::string& before = previous_model.empty() && active ? active->value : previous_model;
+    if (incoming && !incoming->value.empty() && !before.empty()) {
+        if (incoming->value == before)
+            return true;
+    } else {
+        const auto* local = bundle.printers.find_preset(saved->value, false);
+        if (!local || bundle.printer_model_identity(*local) == bundle.printer_model_identity(current))
+            return true;
     }
-}
-static void endTag(void* userData, const char* name)
-{
-    if (strcmp(name, "metadata") == 0) {
-        if (isApplicationField) {
-            isApplicationField = false;
-        }
+
+    busy.reset();
+    ChoosePresetDlg dialog(parent, saved->value, false, true);
+    int result;
+    if (Test::enable_test && !test_project_printer.empty()) {
+        const auto& names = dialog.m_comboPresetNames;
+        result = std::find(names.begin(), names.end(), test_project_printer) != names.end() ? wxID_OK : wxID_CANCEL;
+        dialog.m_printerPresetName = test_project_printer;
+    } else {
+        result = dialog.ShowModal();
     }
-}
-static void characterData(void* userData, const XML_Char* s, int len)
-{
-    Check3mfVendor* data = (Check3mfVendor*) userData;
-    if (isApplicationField) {
-        std::string itemValue(s, len);
-        if (itemValue.find("Creality") != std::string::npos) {
-            //isCreality3mf = true;
-            data->setCreality3mf(true);
-        }
-    }
+    busy.set();
+    if (result == 0) // DPIDialog suppresses modal windows during unattended tests.
+        return true;
+    if (result != wxID_OK)
+        return false;
+    // The importer resolves embedded names and nozzle variants. Only override an explicit change.
+    if (dialog.m_printerPresetName != saved->value)
+        alternate = dialog.m_printerPresetName;
+    return true;
 }
 
-bool Check3mfVendor::isCrealityIn3dModel(mz_zip_archive* pArchive)
+ChoosePresetDlg::ChoosePresetDlg(wxWindow* parent, const std::string& printerSettingId, bool isCurPrinterProject, bool mismatch)
+    : StyledDialog(parent, wxID_ANY, mismatch ? _L("Printer model mismatch") : _L("Tips"),
+                   wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
 {
-    bool bRet = false;
-    isApplicationField = false;
-
-    const std::string model_file       = "3D/3dmodel.model";
-    int               model_file_index = mz_zip_reader_locate_file(pArchive, model_file.c_str(), nullptr, 0);
-    if (model_file_index != -1) {
-        int depth = 0;
-        XML_Parser m_parser;
-        do {
-            m_parser  = XML_ParserCreate(nullptr);
-            XML_SetUserData(m_parser, (void*)this);
-            XML_SetElementHandler(m_parser, startTag, endTag);
-            XML_SetCharacterDataHandler(m_parser, characterData);
-
-            mz_zip_archive_file_stat stat;
-            if (!mz_zip_reader_file_stat(pArchive, model_file_index, &stat))
-            break;
-
-            void* parser_buffer = XML_GetBuffer(m_parser, (int)stat.m_uncomp_size);
-            if (parser_buffer == nullptr)
-            break;
-
-            mz_bool res = mz_zip_reader_extract_file_to_mem(pArchive, stat.m_filename, parser_buffer, (size_t)stat.m_uncomp_size, 0);
-            if (res == 0)
-            break;
-
-            XML_ParseBuffer(m_parser, (int)stat.m_uncomp_size, 1);
-
-            bRet = m_isCreality3mf;
-        } while (0);
-        XML_ParserFree(m_parser);
-    }
-    return bRet;
-}
-
-ChoosePresetDlg::ChoosePresetDlg(wxWindow* parent, const std::string& printerSettingId, bool isCurPrinterProject)
-    : DPIDialog(parent ? parent : nullptr, wxID_ANY, _L("Tips"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
-{
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
-    this->SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
-
-    this->SetBackgroundColour(*wxWHITE);
-    const wxSize dialog_size(FromDIP(600), FromDIP(280));
-    const int    content_margin = FromDIP(40);
-    SetSize(dialog_size);
-    const int content_width = std::max(FromDIP(1), GetClientSize().x - 2 * content_margin);
-
-    wxBoxSizer* main_sizer = new wxBoxSizer(wxVERTICAL);
-    wxStaticText* tip = new wxStaticText(
-        this,
-        wxID_ANY,
-        _L("This project file is not from Creality Print. Please select the printer preset you want to use for slicing."),
-        wxDefaultPosition,
-        wxSize(content_width, FromDIP(52)),
-        wxST_NO_AUTORESIZE);
-    tip->SetMinSize(wxSize(content_width, std::max(FromDIP(52), tip->GetBestSize().y)));
-    tip->SetMaxSize(tip->GetMinSize());
-    main_sizer->AddSpacer(FromDIP(32));
-    main_sizer->Add(tip, 0, wxEXPAND | wxLEFT | wxRIGHT, content_margin);
+    const int margin = FromDIP(24);
+    auto* main_sizer = new wxBoxSizer(wxVERTICAL);
+    m_message = mismatch ?
+        _L("The printer model in the 3MF differs from the current one. Select a printer preset for slicing.\nThe preset saved in the 3MF is selected by default.") :
+        _L("This project file is not from Creality Print. Please select the printer preset you want to use for slicing.");
+    m_tip = new wxStaticText(this, wxID_ANY, m_message);
+    m_tip->SetForegroundColour(DialogStyle::Text());
+    main_sizer->Add(m_tip, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, margin);
     main_sizer->AddSpacer(FromDIP(16));
-    m_combo = new ::ComboBox(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(), 0, nullptr, wxCB_READONLY);
-    // Let the printer list extend beyond this small dialog, bounded by the screen.
+    m_combo = new ::ComboBox(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, 0, nullptr, wxCB_READONLY);
     m_combo->EnableAutoPopupDirection(false);
-    m_combo->SetMinSize(wxSize(content_width, FromDIP(40)));
-    m_combo->SetMaxSize(wxSize(content_width, FromDIP(40)));
     m_combo->Bind(wxEVT_COMBOBOX, &ChoosePresetDlg::OnComboboxSelected, this);
 
     const std::vector<std::string> sidebarItems = wxGetApp().plater()->sidebar_printer().texts_of_combo_printer();
@@ -614,13 +966,24 @@ ChoosePresetDlg::ChoosePresetDlg(wxWindow* parent, const std::string& printerSet
         }
 
         m_combo->AppendString(wxString::FromUTF8(item.c_str()));
+#ifndef __WXGTK__
+        // GTK tooltips can deactivate the modal dialog and dismiss its dropdown.
+        // DropDown still shows the full text for ellipsized rows.
         m_combo->SetItemTooltip(m_combo->GetCount() - 1, wxString::FromUTF8(item.c_str()));
+#endif
         m_comboPresetNames.emplace_back(preset != nullptr ? preset->name : std::string());
         if (i == sidebarSelection && preset != nullptr)
             currentPrinterPresetIdx = comboIdx;
     }
 
-    m_comboLastSelected = isCurPrinterProject ? firstCrealityPresetIdx : currentPrinterPresetIdx;
+    // A project-only printer may not exist in the sidebar until after import.
+    if (mismatch && defaultPrinterSettingId < 0) {
+        defaultPrinterSettingId = m_combo->GetCount();
+        m_combo->AppendString(wxString::FromUTF8(printerSettingId));
+        m_comboPresetNames.push_back(printerSettingId);
+    }
+    m_comboLastSelected = mismatch ? defaultPrinterSettingId :
+                          (isCurPrinterProject ? firstCrealityPresetIdx : currentPrinterPresetIdx);
     if (m_comboLastSelected < 0)
         m_comboLastSelected = defaultPrinterSettingId >= 0 ? defaultPrinterSettingId : firstCrealityPresetIdx;
     if (m_comboLastSelected < 0) {
@@ -637,34 +1000,35 @@ ChoosePresetDlg::ChoosePresetDlg(wxWindow* parent, const std::string& printerSet
         m_printerPresetName = m_comboPresetNames[m_comboLastSelected];
         m_printerPresetIdx  = m_comboLastSelected;
     }
+#ifndef __WXGTK__
     m_combo->SetToolTip(wxString::FromUTF8(m_printerPresetName));
-    main_sizer->Add(m_combo, 0, wxEXPAND | wxLEFT | wxRIGHT, content_margin);
-    Button* btnOk = new Button(this, _L("OK"));
-    StateColor btn_bg_green(std::pair<wxColour, int>(wxColour(21, 191, 89), StateColor::Pressed),
-                            std::pair<wxColour, int>(wxColour(21, 191, 89), StateColor::Hovered),
-                            std::pair<wxColour, int>(wxColour(21, 191, 89), StateColor::Normal));
-
-    btnOk->SetBackgroundColor(btn_bg_green);
-    btnOk->SetBorderColor(wxColour(255, 255, 255));
-    btnOk->SetTextColor(wxColour("#FFFFFE"));
-    btnOk->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
-    btnOk->SetMaxSize(wxSize(FromDIP(104), FromDIP(32)));
-    btnOk->Bind(wxEVT_LEFT_DOWN, &ChoosePresetDlg::OnOk, this);
-
-    main_sizer->AddSpacer(FromDIP(32));
-    main_sizer->Add(btnOk, 0, wxALIGN_CENTER_HORIZONTAL);
-
-    this->SetSizer(main_sizer);
-    wxGetApp().UpdateDlgDarkUI(this);
-    Fit();
-    SetSize(dialog_size);
-    SetMinSize(dialog_size);
-    SetMaxSize(dialog_size);
-    Layout();
+#endif
+    main_sizer->Add(m_combo, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, margin);
+    auto* confirm = AddConfirmFooter(*main_sizer, mismatch ? _L("Confirm") : _L("OK"), true);
+    confirm->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (!m_printerPresetName.empty())
+            EndModal(wxID_OK);
+    });
+    SetDialogContentSizer(main_sizer, true, HeaderSize::Compact);
+    on_dpi_changed(wxRect());
     CenterOnParent();
 }
 
-void ChoosePresetDlg::on_dpi_changed(const wxRect& suggested_rect) {}
+void ChoosePresetDlg::on_dpi_changed(const wxRect&)
+{
+    const int width = FromDIP(500);
+    m_tip->SetLabel(m_message);
+    m_tip->Wrap(width);
+    m_combo->SetMinSize(wxSize(width, FromDIP(32)));
+    RefreshDialogChrome();
+#ifdef __WXGTK__
+    // Fit the client area before GTK has measured the title bar.
+    GetSizer()->Fit(this);
+#else
+    Fit();
+#endif
+    Layout();
+}
 
 void ChoosePresetDlg::OnComboboxSelected(wxCommandEvent& evt)
 {
@@ -678,13 +1042,11 @@ void ChoosePresetDlg::OnComboboxSelected(wxCommandEvent& evt)
         m_comboLastSelected = selected_item;
         m_printerPresetName = m_comboPresetNames[selected_item];
         m_printerPresetIdx  = selected_item;
+#ifndef __WXGTK__
         m_combo->SetToolTip(wxString::FromUTF8(m_printerPresetName));
+#endif
     }
     evt.Skip();
-}
-
-void ChoosePresetDlg::OnOk(wxMouseEvent& event) {
-    EndModal(wxID_OK);
 }
 
 } // namespace GUI

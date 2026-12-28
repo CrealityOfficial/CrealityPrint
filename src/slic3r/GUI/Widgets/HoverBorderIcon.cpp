@@ -5,7 +5,18 @@
 #include <wx/gdicmn.h>
 #include <wx/app.h> // Add this line to include the header file for wxGetApp
 #include <wx/wx.h>
+#include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+
+static wxSize icon_control_size_in_dip(const wxWindow& window, const wxSize& size)
+{
+    wxSize dip_size = window.ToDIP(size);
+#ifdef __WXGTK3__
+    // The GTK3 patch applies text scaling in FromDIP(), while ToDIP() is the identity.
+    dip_size /= wxGTKGetTextScaleFactorForDIP();
+#endif
+    return dip_size;
+}
 
 BEGIN_EVENT_TABLE(HoverBorderIcon, wxPanel)
     EVT_PAINT(HoverBorderIcon::paintEvent)
@@ -53,12 +64,10 @@ void HoverBorderIcon::Create(wxWindow* parent, const wxString& text, const wxStr
                    std::make_pair(is_dark ? 0x4B4B4D : 0xFFFFFF, (int) StateColor::Normal)));
 
     state_handler.update_binds();
-    const int dip_w   = (size.GetWidth() > 0) ? ToDIP(size.GetWidth()) : -1;
-    const int dip_h   = (size.GetHeight() > 0) ? ToDIP(size.GetHeight()) : -1;
-    const int dip_min = (dip_w > 0 && dip_h > 0) ? std::min(dip_w, dip_h) : -1;
-    if (dip_w > 0 && dip_h > 0)
-        m_fixed_size_dip = wxSize(dip_w, dip_h);
+    const wxSize dip_size = icon_control_size_in_dip(*this, size);
+    const int dip_min = std::min(dip_size.x, dip_size.y);
     if (dip_min > 0) {
+        m_fixed_size_dip = dip_size;
         m_icon_size_or_scale = std::max(1, (int) std::lround(dip_min * m_icon_rel_scale));
     } else {
         m_icon_size_or_scale = 20;
@@ -95,9 +104,8 @@ void HoverBorderIcon::SetIconScaleFactor(double factor)
         factor = 0.1;
     m_icon_rel_scale = factor;
 
-    int dip_w  = ToDIP(GetSize().GetWidth());
-    int dip_h  = ToDIP(GetSize().GetHeight());
-    int dip_min = std::min(dip_w, dip_h);
+    const wxSize dip_size = icon_control_size_in_dip(*this, GetSize());
+    const int dip_min = std::min(dip_size.x, dip_size.y);
     if (dip_min > 0) {
         m_icon_size_or_scale = std::max(1, (int)std::lround(dip_min * m_icon_rel_scale));
     }
@@ -186,8 +194,7 @@ void HoverBorderIcon::msw_rescale()
     // Recalculate icon DIP size from the current (logical) size and recreate bitmaps.
     wxSize dip_size = m_fixed_size_dip;
     if (dip_size.GetWidth() <= 0 || dip_size.GetHeight() <= 0) {
-        const wxSize px = GetSize();
-        dip_size = wxSize(ToDIP(px.GetWidth()), ToDIP(px.GetHeight()));
+        dip_size = icon_control_size_in_dip(*this, GetSize());
     }
     const int dip_min = (dip_size.GetWidth() > 0 && dip_size.GetHeight() > 0) ? std::min(dip_size.GetWidth(), dip_size.GetHeight()) : -1;
     if (dip_min > 0)
@@ -227,7 +234,10 @@ void HoverBorderIcon::setDisableIcon(const wxString& disableIconName, int px_cnt
 void HoverBorderIcon::OnMouseMove(wxMouseEvent& event)
 {
     SetCursor(m_busy || !m_bSetEnable ? wxCURSOR_ARROW : wxCURSOR_HAND);
-    Refresh();
+    // Toolbar enter/leave and press/release handlers already invalidate the
+    // icon. Motion within it only needs to update the cursor.
+    if (!usesToolbarButtonFeedback())
+        Refresh();
     event.Skip();
 }
 
@@ -276,6 +286,7 @@ void HoverBorderIcon::render(wxDC& dc)
 
     if (m_bSetEnable) {
         StaticBox::render(dc);
+        renderToolbarButtonFeedback(dc);
         if (m_icon.bmp().IsOk()) {
             wxSize  szIcon = m_icon.GetBmpSize();
             wxPoint iconPt = {(size.x - szIcon.x)/2, (size.y - szIcon.y) / 2};
@@ -283,6 +294,8 @@ void HoverBorderIcon::render(wxDC& dc)
             dc.DrawBitmap(m_icon.bmp(), iconPt);
         }
     } else {
+        if (usesToolbarButtonFeedback())
+            Slic3r::GUI::paint_settings_panel_background(dc, *this);
         if (m_bmpDiableIcon.bmp().IsOk()) {
             wxSize  szIcon = m_bmpDiableIcon.GetBmpSize();
             wxPoint iconPt = {(size.x - szIcon.x)/2, (size.y - szIcon.y) / 2};

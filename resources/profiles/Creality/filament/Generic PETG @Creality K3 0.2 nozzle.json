@@ -1,0 +1,86 @@
+{
+    "alias": "Generic PETG",
+    "compatible_printers": [
+        "Creality K3 0.2 nozzle"
+    ],
+    "complete_print_exhaust_fan_speed": [
+        "80"
+    ],
+    "during_print_exhaust_fan_speed": [
+        "60"
+    ],
+    "eng_plate_temp": [
+        "70"
+    ],
+    "eng_plate_temp_initial_layer": [
+        "70"
+    ],
+    "fan_cooling_layer_time": [
+        "35"
+    ],
+    "fan_max_speed": [
+        "60"
+    ],
+    "filament_cost": [
+        "14"
+    ],
+    "filament_density": [
+        "1.27"
+    ],
+    "filament_deretraction_speed": [
+        "35"
+    ],
+    "filament_flow_ratio": [
+        "0.95"
+    ],
+    "filament_id": "00003",
+    "filament_max_volumetric_speed": [
+        "2"
+    ],
+    "filament_retract_before_wipe": [
+        "90%"
+    ],
+    "filament_retraction_length": [
+        "0.4"
+    ],
+    "filament_retraction_minimum_travel": [
+        "2"
+    ],
+    "filament_retraction_speed": [
+        "35"
+    ],
+    "filament_vendor": [
+        "Generic"
+    ],
+    "filament_wipe_distance": [
+        "1"
+    ],
+    "filament_z_hop_types": [
+        "Slope Lift"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_petg_k3",
+    "instantiation": "true",
+    "material_flow_temp_graph": "[[0.3,220],[0.4,220],[0.6,250]]",
+    "name": "Generic PETG @Creality K3 0.2 nozzle",
+    "nozzle_temperature": [
+        "245"
+    ],
+    "nozzle_temperature_initial_layer": [
+        "245"
+    ],
+    "overhang_fan_threshold": [
+        "25%"
+    ],
+    "pressure_advance": [
+        "0.3"
+    ],
+    "setting_id": "CPF-c7de64edb252006fcc742114b0f0146c",
+    "slow_down_layer_time": [
+        "16"
+    ],
+    "temperature_vitrification": [
+        "80"
+    ],
+    "type": "filament"
+}

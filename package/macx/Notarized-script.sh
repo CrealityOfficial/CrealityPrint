@@ -45,8 +45,8 @@ uploadFileAndNotarized() {
         if [[ "$t" != "" ]]; then
             echo "notarization done!"
             #4.公证注入到安装包中
-            xcrun stapler staple "$1"
-            # xcrun stapler staple "Great.dmg"
+            xcrun stapler staple "$APP_PATH" || return 1
+            xcrun stapler validate "$APP_PATH" || return 1
             echo "stapler done!"
             break
         fi
@@ -71,17 +71,6 @@ appNotarization() {
         #rm $ZIP_PATH
         return 1
     fi
-    # 删除原始的app
-    #rm -r "$APP_PATH"
-    
-    # 解压公证后的zip
-    #unzip "$ZIP_PATH" -d "$EXPORT_PATH"
-    # 对app进行stapler,uploadFileAndNotarized方法仅会对zip进行stapler
-    #xcrun stapler staple "$APP_PATH"
-
-    #NAME_APP_ZIP="$EXPORT_PATH/${TARGET}-${BUILDTIME}_Notarization.zip"
-
-    #mv "$ZIP_PATH" "$NAME_APP_ZIP"
     rm "$ZIP_PATH"
     echo "####### Archive and Notarization Script / appNotarization end #######"
     return 0

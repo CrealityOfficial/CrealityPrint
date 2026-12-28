@@ -30,7 +30,7 @@ namespace creality
 
     bool is_firmwaresoft_mm_printer_from_string(const std::string& printer_model);
     bool is_creality_k3_printer_from_string(const std::string& printer_model);
-    bool is_k2_series_printer_from_string(const std::string& printer_model);
+    void upgrade_k3_default_start_gcode(const std::string& printer_model, std::string& gcode);
 }
 
 #endif // MACHINE_VENDER_HPP

@@ -282,12 +282,14 @@ void init_and_process_print(std::initializer_list<TriangleMesh> meshes, Slic3r::
 
 std::string gcode(Print & print)
 {
-	boost::filesystem::path temp = boost::filesystem::unique_path();
+	boost::filesystem::path temp = boost::filesystem::current_path() / boost::filesystem::unique_path();
     print.set_status_silent();
     print.process();
     print.export_gcode(temp.string(), nullptr, nullptr);
+    print.wait_for_gcode_write();
     std::ifstream t(temp.string());
 	std::string str((std::istreambuf_iterator<char>(t)), std::istreambuf_iterator<char>());
+	t.close();
 	boost::nowide::remove(temp.string().c_str());
 	return str;
 }

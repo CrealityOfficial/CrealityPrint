@@ -2,8 +2,20 @@
 #define slic3r_ExtrusionEntityCollection_hpp_
 
 #include "ExtrusionEntity.hpp"
+#include <cstdint>
 
 namespace Slic3r {
+
+// Provenance is independent of ExtrusionRole: contacts, raft and interface-as-base
+// may all use erSupportMaterial. Only ordinary, pure body infill is eligible for
+// the first unified receiver planner. Unknown and Mixed must always fail closed.
+enum class SupportFlushPathSource : uint8_t {
+    Unknown, BodyInfill, BodyShell, TopContact, BottomContact, Interface,
+    InterfaceAsBase, BaseInterface, Raft, FirstLayerFlange, TreeBranch,
+    OrganicContour, Transition, Ironing, Mixed,
+    // Append new persisted values; never renumber the schema-1 sources above.
+    TreeBodyInfill, TreeBranchShell, TreeRepair
+};
 
 // Remove those items from extrusion_entities, that do not match role.
 // Do nothing if role is mixed.
@@ -30,19 +42,32 @@ public:
     ExtrusionEntitiesPtr entities;     // we own these entities
     bool no_sort;
 
+    // A non-negative value is an already-expanded 0-based physical tool. It is
+    // the only executable Texture Mapping routing metadata allowed downstream.
+    int texture_mapping_extruder_override;
     std::pair<int, int> loop_node_range;
-    ExtrusionEntityCollection(): no_sort(false) {}
-    ExtrusionEntityCollection(const ExtrusionEntityCollection &other) : no_sort(other.no_sort), is_reverse(other.is_reverse), loop_node_range(other.loop_node_range) { this->append(other.entities); }
+    ExtrusionEntityCollection(): no_sort(false), texture_mapping_extruder_override(-1) {}
+    ExtrusionEntityCollection(const ExtrusionEntityCollection &other) : no_sort(other.no_sort), texture_mapping_extruder_override(other.texture_mapping_extruder_override), is_reverse(other.is_reverse), loop_node_range(other.loop_node_range) {
+        this->append(other.entities);
+        if (other.m_support_flush_sources.size() == other.entities.size())
+            m_support_flush_sources = other.m_support_flush_sources;
+    }
     ExtrusionEntityCollection(ExtrusionEntityCollection&& other)
-        : entities(std::move(other.entities)), no_sort(other.no_sort), is_reverse(other.is_reverse), loop_node_range(other.loop_node_range) {}
+        : entities(std::move(other.entities)), no_sort(other.no_sort), texture_mapping_extruder_override(other.texture_mapping_extruder_override), is_reverse(other.is_reverse), loop_node_range(other.loop_node_range),
+          m_support_flush_sources(std::move(other.m_support_flush_sources)) {}
     explicit ExtrusionEntityCollection(const ExtrusionPaths &paths);
     ExtrusionEntityCollection& operator=(const ExtrusionEntityCollection &other);
     ExtrusionEntityCollection& operator=(ExtrusionEntityCollection &&other)
     {
+        if (this == &other)
+            return *this;
+        clear();
         this->entities = std::move(other.entities);
         this->no_sort  = other.no_sort;
+        this->texture_mapping_extruder_override = other.texture_mapping_extruder_override;
         is_reverse     = other.is_reverse;
         loop_node_range = other.loop_node_range;
+        m_support_flush_sources = std::move(other.m_support_flush_sources);
         return *this;
     }
     ~ExtrusionEntityCollection() { clear(); }
@@ -88,38 +113,59 @@ public:
     }
     void set_reverse() override { is_reverse = false; }
     bool empty() const { return this->entities.empty(); }
+    // Lazy metadata for DIRECT children, including paths, multipaths and existing
+    // ordered collections. No wrappers are added, so tags cannot change geometry,
+    // hierarchy or legacy output order. Direct mutations of entities must retag
+    // the result; a missing or size-mismatched sidecar is always read as Unknown.
+    SupportFlushPathSource support_flush_source(size_t entity_index) const noexcept {
+        return entity_index < entities.size() && m_support_flush_sources.size() == entities.size() ?
+            m_support_flush_sources[entity_index] : SupportFlushPathSource::Unknown;
+    }
+    bool has_support_flush_source(SupportFlushPathSource source) const noexcept;
+    void set_support_flush_source(size_t first, size_t last, SupportFlushPathSource source);
     void clear();
     void swap (ExtrusionEntityCollection &c);
-    void append(const ExtrusionEntity &entity) { this->entities.emplace_back(entity.clone()); }
-    void append(ExtrusionEntity &&entity) { this->entities.emplace_back(entity.clone_move()); }
+    void append(const ExtrusionEntity &entity) { prepare_support_flush_sources(); this->entities.emplace_back(entity.clone()); extend_support_flush_sources(); }
+    void append(const ExtrusionEntity &entity, SupportFlushPathSource source) {
+        const size_t first = entities.size(); this->append(entity); this->set_support_flush_source(first, entities.size(), source);
+    }
+    void append(ExtrusionEntity &&entity) { prepare_support_flush_sources(); this->entities.emplace_back(entity.clone_move()); extend_support_flush_sources(); }
     void append(const ExtrusionEntitiesPtr &entities) {
+        prepare_support_flush_sources();
         this->entities.reserve(this->entities.size() + entities.size());
         for (const ExtrusionEntity *ptr : entities)
             this->entities.emplace_back(ptr->clone());
+        extend_support_flush_sources();
     }
     void append(ExtrusionEntitiesPtr &&src) {
+        prepare_support_flush_sources();
         if (entities.empty())
             entities = std::move(src);
         else {
             std::move(std::begin(src), std::end(src), std::back_inserter(entities));
             src.clear();
         }
+        extend_support_flush_sources();
     }
+    void append(ExtrusionEntitiesPtr &&src, const std::vector<SupportFlushPathSource> &sources);
     void append(const ExtrusionPaths &paths) {
+        prepare_support_flush_sources();
         this->entities.reserve(this->entities.size() + paths.size());
         for (const ExtrusionPath &path : paths)
             this->entities.emplace_back(path.clone());
+        extend_support_flush_sources();
     }
     void append(ExtrusionPaths &&paths) {
+        prepare_support_flush_sources();
         this->entities.reserve(this->entities.size() + paths.size());
         for (ExtrusionPath &path : paths)
             this->entities.emplace_back(new ExtrusionPath(std::move(path)));
+        extend_support_flush_sources();
     }
     void replace(size_t i, const ExtrusionEntity &entity);
     void remove(size_t i);
     static ExtrusionEntityCollection chained_path_from(const ExtrusionEntitiesPtr &extrusion_entities, const Point &start_near, ExtrusionRole role = erMixed);
-    ExtrusionEntityCollection chained_path_from(const Point &start_near, ExtrusionRole role = erMixed) const 
-    	{ return this->no_sort ? *this : chained_path_from(this->entities, start_near, role); }
+    ExtrusionEntityCollection chained_path_from(const Point &start_near, ExtrusionRole role = erMixed) const;
     void reverse() override;
     const Point& first_point() const override { return this->entities.front()->first_point(); }
     const Point& last_point() const override { return this->entities.back()->last_point(); }
@@ -159,6 +205,16 @@ public:
     double length() const override;
 private:
     bool is_reverse{true};
+    // Model collections normally carry no support metadata and allocate nothing.
+    std::vector<SupportFlushPathSource> m_support_flush_sources;
+    void prepare_support_flush_sources() {
+        if (!m_support_flush_sources.empty() && m_support_flush_sources.size() != entities.size())
+            m_support_flush_sources.assign(entities.size(), SupportFlushPathSource::Unknown);
+    }
+    void extend_support_flush_sources() {
+        if (!m_support_flush_sources.empty())
+            m_support_flush_sources.resize(entities.size(), SupportFlushPathSource::Unknown);
+    }
 };
 
 } // namespace Slic3r

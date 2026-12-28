@@ -43,7 +43,7 @@ class Migration(unittest.TestCase):
         (root / "user/default/machine" / (name + ".info")).write_bytes(b"setting_id = 123\nsync_info = update\n")
         return root
     def run_tool(self, ok=True):
-        args = [str(EXE), str(self.target), str(self.resources), "7.3.0"]
+        args = [str(EXE), str(self.target), str(self.resources), self.target.name.split()[0] + ".0"]
         if self.target.name.endswith(" Alpha"):
             args.append("alpha")
         p = subprocess.run(args,
@@ -61,6 +61,48 @@ class Migration(unittest.TestCase):
         self.assertEqual(self.report()["source_application_version"], "7.2.2.5483")
         self.assertEqual(self.report()["valid_presets"], 1)
         self.assertFalse((self.target / "migration/cloud-sync-hold.json").exists())
+    def test_80_upgrade_preserves_73_and_does_not_reimport(self):
+        self.target = self.root / "8.0"
+        self.source(name="Older")
+        source = self.source("7.3", "8.0.0.6896", "Current")
+        put(source / "filament_mixing/recipe.json", {"name": "mix"})
+        before = hashes(source)
+        self.run_tool()
+        self.assertEqual(hashes(self.target / "user"), hashes(source / "user"))
+        self.assertEqual(hashes(self.target / "filament_mixing"), hashes(source / "filament_mixing"))
+        self.assertEqual((self.target / "Creality.conf").read_bytes(), (source / "Creality.conf").read_bytes())
+        manifest = json.loads((self.target / "migration/manifest.json").read_text())
+        self.assertEqual((manifest["source_directory"], manifest["target_data_version"]), ("7.3", "8.0"))
+        put(self.target / "filament_mixing/recipe.json", {"name": "edited"})
+        after = hashes(self.target)
+        self.run_tool()
+        self.assertEqual(after, hashes(self.target))
+        self.assertEqual(before, hashes(source))
+
+    def test_80_alpha_uses_only_alpha_sources(self):
+        self.target = self.root / "8.0 Alpha"
+        self.source("7.3", "7.3.0", "Release")
+        source = self.source("7.0 Alpha", "7.2.0", "Alpha")
+        self.run_tool()
+        self.assertEqual(hashes(self.target / "user"), hashes(source / "user"))
+
+    def test_80_alpha_prefers_73_alpha(self):
+        self.target = self.root / "8.0 Alpha"
+        self.source("7.3", "7.3.0", "Release")
+        self.source("7.0 Alpha", "7.0.0", "Older Alpha")
+        source = self.source("7.3 Alpha", "8.0.0.6896", "Current Alpha")
+        self.run_tool()
+        self.assertEqual(hashes(self.target / "user"), hashes(source / "user"))
+
+    def test_80_fallback_recovers_73_user_files(self):
+        self.target = self.root / "8.0"
+        source = self.source("7.3", "7.3.0")
+        self.source(name="Older")
+        (self.resources / "profiles/Creality.json").unlink()
+        self.run_tool(False)
+        self.assertEqual(hashes(self.target / "user"), hashes(source / "user"))
+        self.assertTrue((self.target / "migration/user-fallback.json").exists())
+
     def test_60_direct(self):
         self.source("6.0", "6.3.0.1000")
         self.run_tool()

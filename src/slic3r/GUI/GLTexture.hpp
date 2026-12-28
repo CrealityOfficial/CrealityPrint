@@ -12,6 +12,7 @@
 #include "RenderEnums.hpp"
 
 class wxImage;
+class wxRect;
 
 namespace Slic3r {
 namespace GUI {
@@ -107,7 +108,7 @@ namespace GUI {
 
 		// for buffer texture
         uint32_t m_buffer_id{UINT32_MAX};
-        uint32_t m_buffer_size{0};
+        size_t m_buffer_size{0};
         // end for buffer texture
 
     public:
@@ -116,17 +117,20 @@ namespace GUI {
 
         bool load_from_png_svg_file(const std::string& filename, bool use_mipmaps=true, bool compress=false
             , bool apply_anisotropy=false, unsigned int max_size_px=0);
-        bool load_from_png_file_half(const std::string& filename,
+        bool load_from_file_half(const std::string& filename,
                                                 int                half_top,
                                                 bool  use_mipmaps = true,
                                                 ECompressionType   compression_type = ECompressionType::None,
                                                 bool               apply_anisotropy = false);
-        bool load_from_png_file(const std::string& filename, bool use_mipmaps, ECompressionType compression_type, bool apply_anisotropy);
+        bool load_from_png_file(const std::string& filename, bool use_mipmaps, ECompressionType compression_type, bool apply_anisotropy,
+                                wxRect* visible_bounds = nullptr);
         bool load_from_svg_file(const std::string& filename, bool use_mipmaps, bool compress
-            , bool apply_anisotropy, unsigned int max_size_px = 0);
+            , bool apply_anisotropy, unsigned int max_size_px = 0, unsigned int target_height_px = 0);
 
         //BBS load GLTexture from raw pixel data
-        bool load_from_raw_data(std::vector<unsigned char> data, unsigned int w, unsigned int h, bool apply_anisotropy = false);
+        bool load_from_raw_data(const std::vector<unsigned char>& data, unsigned int w, unsigned int h,
+                                bool apply_anisotropy = false, bool use_mipmaps = true);
+        void copy_framebuffer_region(int x, int y, int width, int height);
         // meanings of states: (std::pair<int, bool>)
         // first field (int):
         // 0 -> no changes
@@ -140,7 +144,10 @@ namespace GUI {
                                                   const std::vector<std::string>&          border_filenames,
                                                   const std::vector<std::pair<int, bool>>& states,
                                                   unsigned int                             sprite_size_px,
-                                                  bool                                     compress);
+                                                  bool                                     compress,
+                                                  const wxColour&                          neutral_tint = wxColour(),
+                                                  const wxColour&                          disabled_tint = wxColour(),
+                                                  float                                    svg_viewport = 0.0f);
         
         
         void reset(bool bReleaseByCaller = false);
@@ -149,7 +156,8 @@ namespace GUI {
         int m_original_height;
 
         bool generate_texture_from_text(const std::string& text_str, wxFont& font, int& ww, int& hh, int &hl, wxColor background = *wxBLACK, wxColor foreground = *wxWHITE);
-        bool generate_from_text(const std::string& text_str, wxFont& font, wxColor background = *wxBLACK, wxColor foreground = *wxWHITE);
+        bool generate_from_text(const std::string& text_str, wxFont& font, wxColor background = *wxBLACK,
+                                wxColor foreground = *wxWHITE, bool use_mipmaps = false);
         bool generate_from_text_string(const std::string& text_str, wxFont& font, wxColor background = *wxBLACK, wxColor foreground = *wxWHITE);
 
         unsigned int get_id() const { return m_id; }
@@ -193,6 +201,7 @@ namespace GUI {
             std::shared_ptr<PixelBufferDescriptor>& tpPixelBufferDesc) const;
 
         bool set_buffer(const std::vector<float>& t_buffer);
+        bool set_buffer_range(size_t capacity_floats, size_t offset_floats, const std::vector<float>& data);
 
         bool valid() const noexcept { return m_id != INVAILD_ID; }
         bool vaild() { return m_id != INVAILD_ID; }
@@ -203,8 +212,9 @@ namespace GUI {
         static constexpr unsigned int INVAILD_ID = 0;
     private:
         bool load_from_png(
-            const std::string& filename, bool use_mipmaps, ECompressionType compression_type, bool apply_anisotropy, wxImage* cache = nullptr);
-        bool load_from_svg(const std::string& filename, bool use_mipmaps, bool compress, bool apply_anisotropy, unsigned int max_size_px);
+            const std::string& filename, bool use_mipmaps, ECompressionType compression_type, bool apply_anisotropy, wxImage* cache = nullptr,
+            wxRect* visible_bounds = nullptr);
+        bool load_from_svg(const std::string& filename, bool use_mipmaps, bool compress, bool apply_anisotropy, unsigned int max_size_px, unsigned int target_height_px = 0, bool bottom_half_only = false);
 
         friend class Compressor;
     };

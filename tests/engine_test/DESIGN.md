@@ -4,22 +4,27 @@
 
 ## 设计目标
 
-当前系统解决三个相互关联、但判定目标不同的问题：
+测试框架与测试案例包分离。框架维护通用入口、采集协议、比较规则和报告；案例包维护 `manifest.json`、`inputs/` 与 `baselines/`。仓库的 `develop-case-packs` 只是默认案例包，不是框架对具体模型的硬编码依赖；外部包通过 `--case-pack` 选择。
 
-1. **指纹回归**：判断最终 G-code 或指定切片模块的正式输出是否发生变化。
-2. **性能回归**：在输入条件一致时，判断指定观察区间是否发生不可接受的性能回退。
-3. **稳定性分析**：重复执行同一切片任务，寻找同一份代码产生不同结果的不确定性来源。
+框架以两项回归能力为核心：
+
+1. **性能回归**：在输入和测量条件可比时，判断声明的主要阶段是否发生不可接受的性能回退。
+2. **模块回归**：先比较模块输入，再比较模块输出，当前支持支撑、墙、填充。
+
+**G-code 对比、稳定性分析、多核分析、GUI 资源统计**是辅助能力，用于解释差异、调查不确定性或分析资源使用，不默认作为核心回归门禁。资源辅助功能可维护自己的资源均值基线，但不替代阶段性能基线。
 
 系统把“正式判定依据”和“内部诊断信息”分开：
 
-- G-code 指纹和模块输入/输出指纹属于正式契约，可以决定回归是否通过。
-- `path.*` 等内部指纹只负责定位，不单独导致正式回归失败。
+- 模块输入/输出指纹属于正式正确性契约。项目不再维护G-code固定基线；G-code指纹、跨轮稳定性与两文件对比仅作为按需定位工具，差异不自动等于缺陷。
+- 模块正式基线统一存于每个案例的`<案例名>.module-baseline.json`（`schema_version: 2`），共同输入条件位于顶层，各模块的输入/输出指纹位于`modules.support/wall/infill`。未来增加模块沿用分组，不另建每模块文件。
+- 更新单个模块时保留其他模块；共同输入条件发生变化且存在其他模块时拒绝局部更新，避免保留失效基线。缺少指定模块应明确报告缺失，不视为通过。
+- 支撑中间`path.*`诊断指纹已清理；支撑、墙、填充只保留模块输入/输出正式契约，不再建立内部诊断指纹基线。
 - Tracy 内部区间可以帮助解释耗时变化，但只有 manifest 中配置的性能指标决定性能回归结果。
 
 ## 总体数据流
 
 ```text
-main.py / stability.py
+main.py / stability.py / scalability.py
         │
         │ 组织案例、工作目录和命令行
         ▼
@@ -45,15 +50,17 @@ CrealityPrint 不读取 Python 基线，也不在 C++ 内部决定回归是否�
 
 ### Python 层
 
-- `main.py`：正式自动化入口，解析 G-code、模块和性能基线/回归命令。
-- `fingerprint.py`：启动指纹切片、计算 G-code 指纹、拆分模块与内部诊断报告、比较基线。
+- `main.py`：核心性能、模块回归入口；另外分发按需 G-code 对比和资源辅助命令。
+- `fingerprint.py`：启动指纹切片、计算 G-code 指纹、提取模块输入/输出正式契约、比较基线。
 - `performance.py`：执行输入预检、预热、Tracy 捕获、CSV 导出、统计汇总及性能基线比较。
 - `stability.py`：重复切片、保存每轮快照，并进行无基线或固定基线稳定性分析。
+- `scalability.py`：以不同 TBB 并行度复用性能采集流程，汇总加速比和并行效率。
 - `common.py`：manifest、路径、JSON、输入条件和 SHA-256 等公共能力。
+- `gui_resources.py`、`resource_baseline.py`、`resource_windows.py`、`resources.py`、`xlsx_report.py`：GUI 资源统计、可选资源基线和 Excel 辅助报告，不纳入核心模块或性能基线。
 
 ### CLI 层
 
-- `src/CrealityPrint.cpp`：只负责识别是否存在 `--cli`，然后进入 GUI 或 CLI。
+- `src/CrealityPrint.cpp`：应用入口选择 GUI/CLI，并管理 CLI 诊断采集的连接及关闭生命周期。
 - `src/slic3r/CLI/CLI.cpp`：CLI 参数解析、帮助输出和主命令分发。
 - `src/slic3r/CLI/SliceCommand.cpp`：切片命令实现、诊断 Session 生命周期、盘和对象绑定、输出文件保存。
 
@@ -65,14 +72,16 @@ CrealityPrint 不读取 Python 基线，也不在 C++ 内部决定回归是否�
 - `Report.*`：线程安全地收集指纹样本，稳定排序后输出 JSON。
 - `Hasher.*`：提供整数、浮点数、字节串和基础几何数据的确定性哈希。
 - `Fingerprint.*`：定义业务数据如何转换成指纹，并提供 `Diagnostics::fingerprint(...)` 入口。
+- `LayerModuleFingerprint.*`：墙、填充的只读输入/输出序列化与调用边界；复用准备缓存的填充重执行也必须形成完整配对。
 - `Performance.*`：提供 RAII 性能区间 `Diagnostics::performance(...)`，当前使用 Tracy 实现。
+- `CliProfiler.hpp`：CLI 正式采样的 Tracy 连接门禁和排空关闭，不改变 GUI 生命周期。
 
 ## 如何参与开发
 
 第一次参与开发时，建议先从下面的调用链理解系统：
 
 ```text
-main.py / stability.py
+main.py / stability.py / scalability.py
     → fingerprint.py / performance.py
     → CrealityPrint.exe --cli
     → CLI::dispatch_command
@@ -92,11 +101,11 @@ main.py / stability.py
 | 修改性能统计或阈值规则 | `performance.py` | manifest 配置、报告 schema |
 | 修改稳定性实验和分析输出 | `stability.py` | `run-*.result.json`、无基线与固定基线两种模式 |
 | 新增 CLI 参数 | `PrintConfig.cpp`、`SliceCommand.cpp` | `CLI.cpp` 帮助、Python 命令拼装、本文档 |
-| 新增一种业务数据指纹 | `Diagnostics/Fingerprint.*` | `Hasher.*` 是否已有基础类型支持 |
+| 新增一种业务数据指纹 | `Diagnostics/Fingerprint.*`、`LayerModuleFingerprint.*` | `Hasher.*` 是否已有基础类型支持 |
 | 新增内部指纹观察点 | 对应切片算法调用位置 | 分组路径、顺序语义、采集成本 |
 | 新增性能观察区间 | 对应切片算法调用位置 | 生命周期边界、manifest 是否作为正式指标 |
-| 新增模块回归 | 模块边界、`Fingerprint.*`、`main.py` | manifest、基线文件名、输入可比性 |
-| 新增测试案例 | `baseline/*.3mf`、`manifest.json` | 盘号、CLI 参数、模块及性能声明 |
+| 新增模块回归 | 模块边界、指纹序列化、`main.py` | manifest、统一模块分组、输入可比性 |
+| 新增测试案例 | 案例包的 `inputs/*.3mf`、`manifest.json` | 盘号、CLI 参数、模块及性能声明；不修改通用执行器 |
 
 ### 推荐开发闭环
 
@@ -106,16 +115,16 @@ main.py / stability.py
 2. 如果正在治理非确定性，先用 `stability.py` 建立修改前的复现结果。
 3. 修改算法代码；诊断观察点只添加到能够缩小问题范围的位置。
 4. 再运行模块测试。输入应保持一致，输出是否允许变化由本次需求决定。
-5. 如果修改可能影响最终路径，再运行相关 G-code 回归。
+5. 如果需要定位最终路径变化，再按需运行 G-code 对比，差异本身不自动判为缺陷。
 6. 如果目标是性能优化，先用 Tracy 分析确认热点，再运行性能采集进行前后对比。
 7. 只有确认输出变化正确、性能比较条件一致后，才更新需要变化的正式基线。
-8. 提交时同时包含必要代码、案例、基线和文档，不提交临时工作目录或调查日志。
+8. 提交必要代码和文档后，基于确定的代码提交生成并审核基线，再单独提交案例包基线；不提交临时工作目录或调查日志。
 
 ### 正式契约与诊断数据
 
 开发时首先判断新增数据属于哪一类：
 
-- **正式结果**：能够直接表达最终 G-code 或模块边界的正确性，可以进入正式基线并决定测试结果。
+- **模块契约**：表达指定模块的有效输入和输出，进入统一模块基线，不等于整份 G-code 的正确性证明。
 - **诊断数据**：用于解释正式结果为什么变化，只写入内部诊断报告，不应单独阻止代码迭代。
 - **性能数据**：只有明确写入 `performance.metrics` 的区间才是正式性能指标；其他 Tracy Zone 只是分析线索。
 
@@ -145,6 +154,10 @@ main.py / stability.py
 
 只有评审确认变化符合需求后才运行对应的 `record` 命令。不要让 CI 自动覆盖正式基线。
 
+`baseline-provenance.json` 仅记录基线生成所基于的代码提交，不再累计文件哈希、构建清单或实验历史。新建基线先提交代码，再构建、采集、审核，最后提交基线。若不同基线来源不同，应分别记录，不能用“当前 HEAD”替代真实来源。
+
+普通核心回归缺少基线时明确跳过；全部跳过是未执行，不是通过。离线基线覆盖检查在完全没有模块基线时跳过，一旦已有模块基线则严格检查完整性。CI 若要求完整覆盖，还需检查汇总中的跳过项，而不只检查退出码。
+
 ### 提交前检查
 
 根据改动范围选择检查项：
@@ -157,17 +170,20 @@ python .\tests\engine_test\stability.py --help
 # 支撑模块正确性
 python .\tests\engine_test\main.py module-test `
   --module support `
-  --work-dir F:\dev\support-module-verify
+  --work-dir E:\CodexTemp\2026-12-10\engine-test\support
 
-# 完整 G-code 正确性
-python .\tests\engine_test\main.py gcode-test `
-  --work-dir F:\dev\gcode-verify
+# 按需比较已有 G-code（不属于提交门禁，也不证明完整正确性）
+python .\tests\engine_test\main.py gcode-compare `
+  --reference E:\CodexTemp\2026-12-10\gcode-check\before.gcode `
+  --candidate E:\CodexTemp\2026-12-10\gcode-check\after.gcode
 
 # 文本和补丁格式
 git diff --check
 ```
 
 性能测试耗时较长，只在性能实现、观察点或相关算法变化时运行。稳定性分析也不是每次提交的固定步骤，只在怀疑结果不确定或验证确定性修复时使用。
+
+示例中的临时目录日期替换为运行当天的 Asia/Shanghai 日期；每个任务使用独立子目录。实验构建、采样和诊断文件统一位于 E 盘任务目录，主构建不得引用实验头文件或库，环境调整只作用于实验子进程。
 
 ## CrealityPrint CLI 模式
 
@@ -189,10 +205,10 @@ CrealityPrint.exe --cli [参数] --slice <盘号> <输入文件>...
 ```powershell
 .\build_Release\src\RelWithDebInfo\CrealityPrint.exe `
   --cli `
-  --slice 0 `
-  --outputdir F:\dev\slice-output `
+  --slice 1 `
+  --outputdir E:\CodexTemp\2026-12-10\slice-check\output `
   --need-gcode-file `
-  .\tests\engine_test\baseline\simple-box.3mf
+  .\tests\engine_test\develop-case-packs\inputs\multi-plate.3mf
 ```
 
 ### 输出与诊断参数
@@ -203,19 +219,20 @@ CrealityPrint.exe --cli [参数] --slice <盘号> <输入文件>...
 | `--need-gcode-file` | 在输出目录保留 `plate_N.gcode`；不传时允许切片器使用临时 G-code。 |
 | `--diagnostics fingerprint` | 启用指纹采集，并在输出目录写出 `fingerprint-report.json`。 |
 | `--diagnostics performance` | 允许 CLI 的 Tracy 性能观察点工作；实际记录还需要 Capture 或 Profiler 连接。 |
+| `--diagnostics-threads <数量>` | 仅在性能诊断模式下限制整次 CLI 切片的 TBB 并行度；不传时不限制。 |
 
-`--diagnostics` 和 `--need-gcode-file` 都要求 `--outputdir`。诊断模式是单值参数，一次切片只能选择 `fingerprint` 或 `performance`。
+`--diagnostics` 和 `--need-gcode-file` 都要求 `--outputdir`。诊断模式是单值参数，一次切片只能选择 `fingerprint` 或 `performance`。`--diagnostics-threads` 只能与 `--diagnostics performance` 一起使用，其 `tbb::global_control` 生命周期覆盖完整的切片命令。
 
 直接采集 G-code 和指纹：
 
 ```powershell
 .\build_Release\src\RelWithDebInfo\CrealityPrint.exe `
   --cli `
-  --outputdir F:\dev\regression-work-dir\single-run `
+  --outputdir E:\CodexTemp\2026-12-10\fingerprint-check\single-run `
   --diagnostics fingerprint `
   --need-gcode-file `
-  --slice 0 `
-  .\tests\engine_test\baseline\simple-box.3mf
+  --slice 1 `
+  .\tests\engine_test\develop-case-packs\inputs\multi-plate.3mf
 ```
 
 直接运行 exe 只产生本次切片产物，不读取基线，也不执行回归比较。Python 工具负责建立、读取和比较基线。
@@ -256,6 +273,8 @@ CrealityPrint.exe --cli [参数] --slice <盘号> <输入文件>...
 
 - 3MF：命令行打印配置覆盖 > 项目内设置。
 - STL/OBJ：命令行打印配置覆盖 > `--load-settings` / `--load-filaments` 预设。
+
+3MF 加载后的项目显式热床和冲刷矩阵不得被 GUI 初始化回调或预设刷新覆盖，缺失值仍使用正常解析的默认配置；用户后续主动修改仍有效。`no-wipe-tower` 第一盘已实测 GUI 与无配置覆盖 CLI 导出的 664 项全局配置一致；这不是所有案例或对象/区域内存配置完全等价的证明。该案例只保留 `--allow-newer-file`，不再以 manifest 固定 17 项项目配置。
 
 当前二进制输出的帮助是参数列表的权威来源：
 
@@ -300,7 +319,7 @@ G-code 指纹在 Python 层从实际 `plate_N.gcode` 计算，包含：
 
 规范化不会删除行。时间戳、切片耗时、UUID 等已知易变注释会被替换成固定占位符，因此仍能保留真实行号。总体指纹变化后，逐行指纹通过序列对齐报告插入、删除和替换的行号范围，不保存行正文。
 
-G-code 指纹是最终结果契约。它会受到墙、填充、支撑、路径规划和后处理等整个切片链条的共同影响。
+G-code 指纹是辅助对比数据，不是项目默认正式契约。它受墙、填充、支撑、路径规划和后处理等整个链条共同影响；存在差异需要解释，不能直接归因为某个模块错误。
 
 ### 模块指纹
 
@@ -320,21 +339,14 @@ module.<module>.output
 
 模块测试先比较输入。输入不同表示测试条件不等价，结果为 `INCOMPARABLE`；只有输入相同才比较输出并判定 `PASS` 或 `FAIL`。
 
-### 内部诊断指纹
+### 指纹采样身份
 
-除 `module.*` 外的指纹属于内部诊断信息，通常使用类似下面的分组路径：
-
-```text
-path.support.tree.dropped_nodes
-path.support.organic.areas
-```
-
-路径名称用于组织和对齐数据，但不强制映射到固定的四层报告结构。算法作者在最有定位价值的位置选择完整、稳定的分组路径。
+当前保留支撑、墙、填充各自的模块输入/输出正式指纹。树节点、影响区域等中间诊断指纹及其独立基线已移除；稳定性采集仍可保存模块指纹报告，未来如有定位需要再显式增加观察点。
 
 同一路径可以包含多个采样：
 
 - `object_id`：盘内对象编号。
-- `sample_id`：观察点定义的稳定样本标识，可以代表层、循环项、分组或其他业务概念。
+- `sample_id`：观察点定义的稳定样本标识；墙、填充模块使用每对象的调用序号，常规生成、缓存准备后的再生成、无塔重建均需正确配对。
 - `sequence_index`：该对象在该路径上的实际采集顺序。
 - `fingerprint`：该样本的数据指纹。
 
@@ -349,16 +361,7 @@ Hasher 能区分数据加入顺序。业务指纹需要明确选择：
 
 这种规范化只能消除无业务意义的伪差异，不能掩盖会影响最终输出的顺序变化。
 
-## 正式回归判定
-
-### G-code 回归
-
-1. 比较 3MF SHA-256、盘号和额外 CLI 参数等输入条件。
-2. 比较输出 G-code 文件集合。
-3. 比较每个文件的总体指纹。
-4. 失败时使用逐行指纹定位变化行号，并显示内部诊断指纹差异。
-
-内部诊断指纹变化不会单独导致 G-code 回归失败。
+## 核心模块回归判定
 
 ### 模块回归
 
@@ -366,11 +369,14 @@ Hasher 能区分数据加入顺序。业务指纹需要明确选择：
 2. 输入不同则为 `INCOMPARABLE`。
 3. 输入相同后比较 `module.<name>.output`。
 4. 输出不同为 `FAIL`，相同为 `PASS`。
-5. 失败时显示内部诊断指纹差异。
 
-模块命令不要求生成 G-code，因此墙、填充或 G-code 后处理变化不会污染支撑模块结果。
+模块命令不要求保留 G-code。其他阶段若改变模块实际依赖的上游数据，仍会反映为输入变化；不能因为按模块比较就认为墙、填充变化绝不影响支撑。
 
 ## 性能采集与回归
+
+CLI诊断生命周期由`Diagnostics/CliProfiler.hpp`管理：捕获进程启动后，正式采样通过子进程环境显式要求真实连接门禁；CLI切片返回或异常展开时，在DLL卸载之前请求Tracy排空并关闭。连接/关闭均有界等待，不在算法计时区间内。普通预热不等待捕获器，GUI不走该生命周期；未启用诊断的构建保持无Tracy实现。
+
+Python采集为每次连接分配独立本机端口，检查连接和关闭确认，并保留各attempt的失败证据。阶段计时子进程关闭Tracy系统级采样，采集协议进入性能上下文比较；新旧协议不混比，也不自动更新已有基线。
 
 ### 性能观察点
 
@@ -381,6 +387,10 @@ auto scope = Diagnostics::performance("path.support.total", object);
 ```
 
 对象创建时开始 Tracy Zone，离开作用域或显式调用 `end()` 时结束。当前 `path.support.total` 覆盖完整的 `_generate_support_material()`，作为支撑模块总耗时指标。
+
+正式性能报告支持 `path.slice.process`、`path.gcode.export`、`path.support.total`、`path.wall.total`、`path.infill.total` 五个主要阶段。墙、填充、支撑属于 process 内部，不能再与 process 相加；内部细项不另建长期性能基线。
+
+`path.engine.total` 由同轮 process 与 export 相加后统计，不作为独立埋点或持久化基线字段，不等于完整 CLI 墙钟；禁止直接相加两个阶段的中位数。实际回归指标和容差由案例包 manifest 声明，不因报告能显示某项就自动增加门禁。
 
 ### CLI 与 GUI 的启用规则
 
@@ -402,11 +412,13 @@ Tracy 同一时刻应只有一个接收端。自动性能回归运行时不应�
 
 ### 性能测试流程
 
+性能切片子进程默认设置 `TRACY_NO_DBGHELP_INIT_LOAD=1`，避免 Tracy 在切片期间批量预加载驱动和进程模块符号，产生额外的 CPU 与文件系统负载。阶段 Zone 和耗时采集仍然保留，符号可按需加载。该设置通过子进程的独立环境传递，不修改 Python 父进程、GUI 或手动启动的 Tracy Profiler；预热与正式采样使用相同设置。其他 Tracy 设置、线程数和 CPU 亲和性不因此改变。对比历史性能数据时，需要注意此前可能使用了不同的符号初始化设置。
+
 每个案例依次执行：
 
-1. 用指纹模式单独采集模块输入，确认性能样本对应相同业务输入；该进程不进入性能统计。
+1. 需要模块上下文时，用指纹模式单独采集模块输入；该进程不进入性能统计。默认支撑案例做支撑输入预检，无支撑案例不要求不存在的支撑指纹。
 2. 自动执行一次预热，降低冷启动对正式样本的影响。
-3. 执行 manifest 指定次数的正式 Tracy 捕获。
+3. 执行 `--count` 指定次数的正式 Tracy 捕获，默认五次；次数不写入 manifest。
 4. 从每轮 Trace 中提取配置的 Zone。
 5. 汇总中位数、MAD、最小值和最大值。
 6. 检查构建、CPU、输入条件和模块输入指纹是否可比较。
@@ -422,18 +434,36 @@ max(absolute_ms, baseline_median_ms × relative)
 
 只有当前中位数相对基线增加超过允许量才失败；性能提升不会失败。
 
-## 稳定性分析
+## 辅助能力
+
+### G-code 对比
+
+`main.py gcode-compare` 直接比较两份已有文件，不切片、不读写项目固定基线；保留运动、挤出、速度、风扇、圆弧、M73 和配置差异，只归一化已列出的易变生成信息。输出变化行范围，差异不自动等于算法错误。
+
+`gcode-record/gcode-test` 仅按需用于显式指定的外部诊断包快照。该模式先比较输入身份、输出文件集合和规范化总体指纹，再用逐行指纹定位变化；不恢复项目 G-code 固定基线，也不升级为核心回归门禁。
+
+### 多核分析
+
+`scalability.py` 复用性能采集，对不同 TBB 并行度计算加速比和并行效率。支持支撑、墙、填充，默认 1/2/4/8/16、每档三次正式采样，并要求单线程参考。它不是核心性能基线的自动更新器，也不等同于控制所有第三方库的线程或 CPU 亲和性。
+
+### GUI 资源统计
+
+`resource-test --collect-only` 统计 GUI 切片过程的 CPU、内存、GPU 并生成 Excel；`resource-record/resource-test` 可维护独立的 `.resource-baseline.json`，比较资源均值。资源使用率不是算法阶段耗时，不替代核心性能或模块回归。
+
+资源辅助入口保留 `--input`、`--manifest`、`--baseline-dir` 等参数；核心回归使用 `--case-pack`。不得将“框架与案例包分离”误读为资源接口已自动迁移。资源输出仍必须位于 E 盘当天任务目录，具体操作见资源测试使用说明。
+
+### 稳定性分析
 
 稳定性分析复用同一套 G-code 和内部指纹采集，但不属于正式回归入口。
 
-### 无基线模式
+#### 无基线模式
 
 - 重复运行同一个案例，各轮直接互比。
 - 第一个成功轮次仅作为差异展示的参考，不代表正确答案。
 - 统计 G-code 出现多少种结果、哪些轮次相同，以及哪些内部指纹路径或样本不稳定。
 - 适合尚未具备稳定基线时治理非确定性。
 
-### 固定基线模式
+#### 固定基线模式
 
 - 每轮分别与指定 G-code 基线比较。
 - 汇总失败次数、变化行号和高频变化的内部指纹路径。
@@ -486,4 +516,16 @@ max(absolute_ms, baseline_median_ms × relative)
 - 最终 G-code 是否按预期变化；
 - 性能比较条件是否仍然一致。
 
-确认变化合理后，再分别更新需要变化的模块、G-code 或性能基线。
+确认变化合理后，再分别更新需要变化的模块或性能基线。外部 G-code 诊断快照、资源辅助基线只按需更新，不是项目核心基线。
+
+## 墙与填充边界（wall-contract-v1 / infill-contract-v2）
+
+填充输入采集当前算法实际使用的 `uses_native_single_filament_skin` 判定，不恢复或模拟已删除的旧表皮禁用接口。该输入语义更新后使用 `infill-contract-v2`，不能将旧契约指纹直接视为同条件的新基线。
+
+`Diagnostics/LayerModuleFingerprint.cpp`负责值序列化，`PrintObject.cpp`仅调用只读边界采集器。墙输入在切层完成、墙算法实际开始前；墙输出在所有墙工作及连续性处理结束后。填充输入在准备填充前，输出在熨烫完成后；无塔LockedZag重规划另外形成一次输入/输出对。若准备阶段使用缓存但填充/熨烫被重新执行，则在填充实际开始前补采准备后的输入，使用`prepared-infill-input-v1`阶段标记；已有未闭合输入时不重复散列。Report按盘、对象和模块检查配对并分配调用ID，不依赖对象线程完成顺序；重复、交叠、缺失输出仍报告错误，不以忽略错误的方式兼容缓存流程。
+
+输入覆盖有效配置、切层参数、层/区域/表面、纹理与混色源数据，以及算法实际读取的运行时控制。输出覆盖有序挤出实体树及附属几何、挤出参数与路径元数据。新的实体子类拒绝退化为“只有几何”的散列；未知类型必须扩展显式序列化并验证变量变化能被捕捉。Fuzzy Skin与Lightning的隐藏随机状态当前无法作为确定性输入捕获，因此明确拒绝记录而不偷偷改变随机种子。
+
+配置键集合按`module_contract_sources.py`审阅的调用闭包维护；这不是自动证明所有C++数据依赖的工具。新增配置别名、外部运行时控制或算法分支时，必须同步审阅、做针对性诊断验证，并按需升级契约版本。不要将整个配置无差别散列来掩盖依赖遗漏，否则纯导出脚本改变也会错误地使墙/填充输入失效。当前不新增`tests/fff_print`下的模块指纹或项目配置单元测试文件。
+
+`path.wall.total`是原生墙阶段。`path.infill.total`不是一个跨越支撑/等待的首尾计时器，而是各盘填充准备、生成、熨烫和重建区间的并集。常规三阶段必须具备相同的盘/对象覆盖，重建可选；缺阶段不伪造总项。原始分段用于聚合，性能基线只保留主要阶段；跨对象工作量另外使用sum。正确性采集与性能采集分开，不把指纹计算开销当作算法性能。

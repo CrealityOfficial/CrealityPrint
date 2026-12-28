@@ -95,9 +95,9 @@ echo -n "Creating Appimage for distribution..."
 #{
     pushd package
     chmod +x ../build_appimage.sh
-    ../build_appimage.sh
+    ../build_appimage.sh || exit $?
     popd
-    mv package/"@SLIC3R_APP_NAME@-V@CREALITYPRINT_VERSION@-x86_64-@PROJECT_VERSION_EXTRA@.AppImage" "@SLIC3R_APP_NAME@-V@CREALITYPRINT_VERSION@-x86_64-@PROJECT_VERSION_EXTRA@.AppImage"
+    mv package/"@SLIC3R_APP_NAME@-V@CREALITYPRINT_VERSION@-x86_64-@PROJECT_VERSION_EXTRA@.AppImage" "@SLIC3R_APP_NAME@-V@CREALITYPRINT_VERSION@-x86_64-@PROJECT_VERSION_EXTRA@.AppImage" || exit $?
 #} &> $ROOT/Build.log # Capture all command output
 echo "done"
 fi

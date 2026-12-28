@@ -17,6 +17,8 @@ namespace GUI {
 class MachineListDownloader
 {
 public:
+    static constexpr char official_engine_version[] = "3.0.0";
+
     // Blocking. Safe to call from a worker thread: all headers are attached per
     // request instead of through Http::set_extra_headers().
     // Returns true only when a non-empty list was written to disk.

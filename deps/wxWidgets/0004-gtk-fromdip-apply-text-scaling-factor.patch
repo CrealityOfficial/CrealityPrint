@@ -1,0 +1,80 @@
+diff --git a/include/wx/window.h b/include/wx/window.h
+index 389d201..4954bd0 100644
+--- a/include/wx/window.h
++++ b/include/wx/window.h
+@@ -175,6 +175,10 @@ extern WXDLLIMPEXP_DATA_BASE(wxList) wxPendingDelete;
+ // temporarily switches event handlers).
+ // ----------------------------------------------------------------------------
+ 
++// CrealityPrint: GTK text scale factor used by FromDIP (GitHub #440/#516/#589);
++// implemented in src/gtk/window.cpp.
++extern double wxGTKGetTextScaleFactorForDIP();
++
+ class WXDLLIMPEXP_CORE wxWindowBase : public wxEvtHandler
+ {
+ public:
+@@ -1045,7 +1049,13 @@ public:
+ #ifdef wxHAS_DPI_INDEPENDENT_PIXELS
+     static wxSize FromDIP(const wxSize& sz, const wxWindowBase* WXUNUSED(w))
+     {
++#ifdef __WXGTK3__
++        const double dpiTextScale = wxGTKGetTextScaleFactorForDIP();
++        return wxSize(static_cast<int>(sz.x * dpiTextScale + (sz.x >= 0 ? 0.5 : -0.5)),
++                      static_cast<int>(sz.y * dpiTextScale + (sz.y >= 0 ? 0.5 : -0.5)));
++#else
+         return sz;
++#endif // __WXGTK3__
+     }
+ #else
+     static wxSize FromDIP(const wxSize& sz, const wxWindowBase* w);
+diff --git a/src/gtk/window.cpp b/src/gtk/window.cpp
+index 783d2f0..c66d7cf 100644
+--- a/src/gtk/window.cpp
++++ b/src/gtk/window.cpp
+@@ -4943,11 +4943,45 @@ double wxWindowGTK::GetContentScaleFactor() const
+     return scaleFactor;
+ }
+ 
++// CrealityPrint: GTK text scaling (XSETTINGS gtk-xft-dpi, fed by GNOME text-scaling
++// factor / GDK_DPI_SCALE) sizes the fonts but GTK3 on X11 does not scale the
++// toolkit pixel values, so FromDIP() is an identity there and fixed-DIP controls
++// truncate/misalign with scaled fonts (CrealityPrint GitHub #440/#516/#589).
++// Provide the text scale factor for the DIP conversions.
++extern double wxGTKGetTextScaleFactorForDIP();
++
++double wxGTKGetTextScaleFactorForDIP()
++{
++    if (GtkSettings* settings = gtk_settings_get_default())
++    {
++        gint xft_dpi = -1;
++        g_object_get(settings, "gtk-xft-dpi", &xft_dpi, nullptr);
++        if (xft_dpi > 0)
++            return static_cast<double>(xft_dpi) / (96.0 * 1024.0);
++    }
++    return 1.0;
++}
++
+ double wxWindowGTK::GetDPIScaleFactor() const
+ {
+     // Under GTK 3 DPI scale factor is the same as content scale factor, while
+     // under GTK 2 both are always 1, so they're still the same.
+-    return GetContentScaleFactor();
++    double factor = GetContentScaleFactor();
++
++    // CrealityPrint: GDK/XSETTINGS text scaling (which sizes the fonts) was not
++    // reflected here, so FromDIP()-sized controls didn't grow with the fonts at
++    // GDK_DPI_SCALE/text-scaling-factor != 1 (CrealityPrint GitHub #440/#516/#589
++    // family). Account for gtk-xft-dpi, which is what Pango uses for font sizes:
++    // it is 96*1024 by default (factor 1) and scales with the text scaling.
++    if (GtkSettings* settings = gtk_settings_get_default())
++    {
++        gint xft_dpi = -1;
++        g_object_get(settings, "gtk-xft-dpi", &xft_dpi, nullptr);
++        if (xft_dpi > 0)
++            factor *= static_cast<double>(xft_dpi) / (96.0 * 1024.0);
++    }
++
++    return factor;
+ }
+ 
+ void wxWindowGTK::GTKDisableFocusOutEvent()

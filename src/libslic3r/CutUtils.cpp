@@ -53,7 +53,8 @@ static void add_cut_volume(TriangleMesh& mesh, ModelObject* object, const ModelV
                            const Transform3d& cut_matrix, const std::string& suffix = {},
                            ModelVolumeType type = ModelVolumeType::MODEL_PART,
                            const std::vector<int>* src_faces = nullptr,
-                           const Transform3d* destination_to_source = nullptr)
+                           const Transform3d* destination_to_source = nullptr,
+                           PaintReprojectRefinement refinement = PaintReprojectRefinement::LegacyAdaptive)
 {
     if (mesh.empty())
         return;
@@ -76,7 +77,7 @@ static void add_cut_volume(TriangleMesh& mesh, ModelObject* object, const ModelV
         // before mapping destination vertices into the source-volume frame.
         const Transform3d dts_centered =
             (*destination_to_source) * Eigen::Translation3d(vol->source.mesh_offset);
-        if (!reproject_paint(*src_volume, *vol, *src_faces, dts_centered))
+        if (!reproject_paint(*src_volume, *vol, *src_faces, dts_centered, nullptr, nullptr, refinement))
             BOOST_LOG_TRIVIAL(warning) << "Paint reprojection was canceled unexpectedly";
     }
 }
@@ -214,14 +215,20 @@ static void process_solid_part_cut(ModelVolume* volume, const Transform3d& insta
     process_volume_cut(volume, instance_matrix, cut_matrix, attributes, upper_mesh, lower_mesh,
                        &upper_src_faces, &lower_src_faces, &destination_to_source);
 
+    // Only callers that explicitly requested canonical-source preservation may
+    // change the new fragment grammar; every ordinary CPU/CLI Cut stays adaptive.
+    const PaintReprojectRefinement refinement = attributes.has(ModelObjectCutAttribute::PreserveCanonicalPaint)
+        ? PaintReprojectRefinement::PreserveCanonicalSource
+        : PaintReprojectRefinement::LegacyAdaptive;
+
     // Add required cut parts to the objects
 
     if (attributes.has(ModelObjectCutAttribute::KeepAsParts)) {
         add_cut_volume(upper_mesh, upper, volume, cut_matrix, "_A", ModelVolumeType::MODEL_PART,
-                       &upper_src_faces, &destination_to_source);
+                       &upper_src_faces, &destination_to_source, refinement);
         if (!lower_mesh.empty()) {
             add_cut_volume(lower_mesh, upper, volume, cut_matrix, "_B", ModelVolumeType::MODEL_PART,
-                           &lower_src_faces, &destination_to_source);
+                           &lower_src_faces, &destination_to_source, refinement);
             upper->volumes.back()->cut_info.is_from_upper = false;
         }
         return;
@@ -229,11 +236,11 @@ static void process_solid_part_cut(ModelVolume* volume, const Transform3d& insta
 
     if (attributes.has(ModelObjectCutAttribute::KeepUpper))
         add_cut_volume(upper_mesh, upper, volume, cut_matrix, {}, ModelVolumeType::MODEL_PART,
-                       &upper_src_faces, &destination_to_source);
+                       &upper_src_faces, &destination_to_source, refinement);
 
     if (attributes.has(ModelObjectCutAttribute::KeepLower) && !lower_mesh.empty())
         add_cut_volume(lower_mesh, lower, volume, cut_matrix, {}, ModelVolumeType::MODEL_PART,
-                       &lower_src_faces, &destination_to_source);
+                       &lower_src_faces, &destination_to_source, refinement);
 }
 
 static void reset_instance_transformation(ModelObject* object, size_t src_instance_idx, 
@@ -675,7 +682,13 @@ const ModelObjectPtrs& Cut::perform_with_groove(const Groove& groove, const Tran
 
     auto cut = [this, add_volumes_from_cut]
                 (ModelObject* object, const Transform3d& cut_matrix, const ModelObjectCutAttribute add_volumes_attribute, Model& tmp_model_for_cut) {
-        Cut cut(object, m_instance, cut_matrix);
+        // Every groove stage re-triangulates the preceding result. Propagate
+        // the opt-in instead of silently reverting its later cuts to adaptive.
+        ModelObjectCutAttributes attributes = ModelObjectCutAttribute::KeepUpper |
+            ModelObjectCutAttribute::KeepLower | ModelObjectCutAttribute::KeepAsParts;
+        if (m_attributes.has(ModelObjectCutAttribute::PreserveCanonicalPaint))
+            attributes |= ModelObjectCutAttribute::PreserveCanonicalPaint;
+        Cut cut(object, m_instance, cut_matrix, attributes);
 
         tmp_model_for_cut = Model();
         tmp_model_for_cut.add_object(*cut.perform_with_plane().front());

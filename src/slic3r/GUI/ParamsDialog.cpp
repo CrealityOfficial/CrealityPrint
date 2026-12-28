@@ -4,6 +4,20 @@
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
 #include "Tab.hpp"
+#include "Widgets/DialogOutline.hpp"
+#ifdef __WXOSX__
+#include "Search.hpp"
+#include "Widgets/ComboBox.hpp"
+#endif
+#include <wx/dcbuffer.h>
+#include <wx/graphics.h>
+#include <wx/scopeguard.h>
+#include <wx/wupdlock.h>
+#ifdef __WXMSW__
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <algorithm>
+#endif
 
 #include "libslic3r/Utils.hpp"
 
@@ -21,7 +35,7 @@ static wxRect get_display_client_area(wxWindow* window) {
 }
 static wxSize get_params_dialog_default_size(wxWindow* window)
 {
-    return window->FromDIP(wxSize(1300, 650));
+    return window->FromDIP(wxSize(1039, wxGetApp().dark_mode() ? 712 : 711));
 }
 static void adjust_dialog_in_screen(DPIDialog* dialog, int max_dip_w = 0, int max_dip_h = 0) {
     wxRect screen_rect = get_display_client_area(dialog);
@@ -56,30 +70,120 @@ static void apply_params_dialog_size(DPIDialog* dialog)
     dialog->SetSizeHints(wxDefaultSize, wxDefaultSize);
     dialog->SetMinSize(wxDefaultSize);
     dialog->SetSize(get_params_dialog_default_size(dialog));
-    adjust_dialog_in_screen(dialog, 1300, 650);
+    adjust_dialog_in_screen(dialog);
 }
+
+
 ParamsDialog::ParamsDialog(wxWindow * parent)
-	: DPIDialog(parent, wxID_ANY,  "", wxDefaultPosition,
-		wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxRESIZE_BORDER)
+    : DPIDialog(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+#ifdef __WXOSX__
+        wxCAPTION | wxCLOSE_BOX |
+#endif
+        wxRESIZE_BORDER | wxCLIP_CHILDREN)
 {
-	m_panel = new ParamsPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBK_LEFT | wxTAB_TRAVERSAL);
-	auto* topsizer = new wxBoxSizer(wxVERTICAL);
-	topsizer->Add(m_panel, 1, wxALL | wxEXPAND, 0, NULL);
+#ifdef __WXOSX__
+    // On macOS these lists capture the mouse but leave keyboard focus in
+    // the editor. Dismiss the list before DPIDialog handles Escape.
+    Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& event) {
+        if (!IsEscapeKey(event)) {
+            event.Skip();
+            return;
+        }
+        auto* captured = wxWindow::GetCapture();
+        if (auto* search = dynamic_cast<Search::SearchDialog*>(captured))
+            search->Die();
+        else if (dynamic_cast<DropDown*>(captured))
+            ComboBox::DismissActiveDropDown();
+        else if (captured)
+            event.DoAllowNextEvent();
+        else
+            Close();
+    });
+#else
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
+#ifdef __WXMSW__
+    // Let Windows activate this owned dialog with the app, without giving
+    // the dialog its own taskbar button.
+    const HWND hwnd = GetHandle();
+    const LONG_PTR extended_style = ::GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    ::SetWindowLongPtr(hwnd, GWL_EXSTYLE, extended_style & ~(WS_EX_APPWINDOW | WS_EX_TOOLWINDOW));
+    if (parent && ::GetWindow(hwnd, GW_OWNER) != parent->GetHandle())
+        ::SetWindowLongPtr(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(parent->GetHandle()));
+
+    // The whole frame, including the border, is painted in the client area.
+    const DWMNCRENDERINGPOLICY policy = DWMNCRP_DISABLED;
+    ::DwmSetWindowAttribute(GetHandle(), DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
+    const COLORREF no_border = 0xfffffffe; // DWMWA_COLOR_NONE
+    ::DwmSetWindowAttribute(GetHandle(), DWMWA_BORDER_COLOR, &no_border, sizeof(no_border));
+    const BOOL disable_transitions = TRUE;
+    ::DwmSetWindowAttribute(GetHandle(), DWMWA_TRANSITIONS_FORCEDISABLED, &disable_transitions, sizeof(disable_transitions));
+    hide_dialog_size_grip(hwnd);
+    m_outline = std::make_shared<PresetDialogOutline>(*this);
+    Bind(wxEVT_MOVE, [outline = m_outline](wxMoveEvent& event) {
+        outline->sync(wxGetApp().dark_mode());
+        event.Skip();
+    });
+#endif
+    Bind(wxEVT_PAINT, [this](wxPaintEvent&) {
+#ifdef __WXMSW__
+        wxPaintDC dc(this);
+#else
+        wxAutoBufferedPaintDC dc(this);
+#endif
+        const bool dark = wxGetApp().dark_mode();
+        const wxRect bounds = GetClientRect();
+        if (bounds.IsEmpty())
+            return;
+        const wxColour top = preset_dialog_border(dark, true);
+        const wxColour bottom = preset_dialog_border(dark, false);
+#ifdef __WXMSW__
+        // The window and panel clip the two edges of this gradient border.
+        dc.GradientFillLinear(bounds, top, bottom, wxSOUTH);
+#else
+        dc.SetBackground(wxBrush(wxColour(dark ? "#20242A" : "#F4F5F9")));
+        dc.Clear();
+        if (std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::Create(dc)); gc) {
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            gc->SetBrush(gc->CreateLinearGradientBrush(0, 0, 0, bounds.height, top, bottom));
+            gc->DrawRoundedRectangle(0, 0, bounds.width, bounds.height, FromDIP(preset_dialog_corner_radius));
+        }
+#endif
+    });
+#endif
+    m_panel = new ParamsPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBK_LEFT | wxTAB_TRAVERSAL);
+#ifdef __WXMSW__
+    // Keep the title and footer surfaces inside the curved one-DIP frame.
+    m_panel->Bind(wxEVT_SIZE, [this, previous_size = wxSize{}, previous_radius = 0](wxSizeEvent& event) mutable {
+        const wxSize size = m_panel->GetSize();
+        const int radius = FromDIP(preset_dialog_corner_radius) - FromDIP(1);
+        if ((size != previous_size || radius != previous_radius) &&
+            PresetDialogOutline::clip_panel(*m_panel, size, radius)) {
+            previous_size = size;
+            previous_radius = radius;
+        }
+        event.Skip();
+    });
+#endif
+    auto* topsizer = new wxBoxSizer(wxVERTICAL);
+#ifdef __WXOSX__
+    // AppKit supplies the complete rounded frame, title and shadow.
+    topsizer->Add(m_panel, 1, wxEXPAND);
+#else
+    topsizer->Add(m_panel, 1, wxALL | wxEXPAND, FromDIP(1));
+#endif
 	SetSizer(topsizer);
 	Layout();
-    apply_params_dialog_size(this);
-	Center();
-    adjust_dialog_in_screen(this, 1300, 650);
-    Bind(wxEVT_SHOW, [this](auto &event) {
-        if (IsShown()) {
-#ifndef __linux__
-            m_winDisabler = new wxWindowDisabler(this);
-#endif
-        } else {
-            delete m_winDisabler;
-            m_winDisabler = nullptr;
+#ifdef __WXMSW__
+    Bind(wxEVT_SHOW, [this, outline = m_outline](wxShowEvent& event) {
+        const bool visible = event.IsShown();
+        outline->set_visible(visible);
+        if (visible && !outline->sync(wxGetApp().dark_mode())) {
+            // Native show notifications can arrive before the dialog is visible.
+            CallAfter([outline] { outline->sync(wxGetApp().dark_mode()); });
         }
+        event.Skip();
     });
+#endif
 	Bind(wxEVT_CLOSE_WINDOW, [this](auto& event) {
 #if 0
 		auto tab = dynamic_cast<Tab *>(m_panel->get_current_tab());
@@ -109,22 +213,105 @@ ParamsDialog::ParamsDialog(wxWindow * parent)
         wxGetApp().sidebar().finish_param_edit();
     });
 
-    //wxGetApp().UpdateDlgDarkUI(this);
-    Bind(wxEVT_SIZE, [this](auto& event) {
-        Refresh();
-        event.Skip(true);
-        });
+    Bind(wxEVT_SIZE, [this
+#ifdef __WXMSW__
+        , outline = m_outline
+#endif
+    ](wxSizeEvent& event) {
+#ifdef __WXMSW__
+        if (!outline->sync(wxGetApp().dark_mode())) {
+            const wxSize size = GetSize();
+            const int diameter = 2 * FromDIP(preset_dialog_corner_radius);
+            if ((size != m_rounded_size || diameter != m_rounded_diameter) &&
+                set_preset_dialog_region(*this, size, diameter)) {
+                m_rounded_size = size;
+                m_rounded_diameter = diameter;
+            }
+        } else {
+            m_rounded_size = {};
+        }
+#endif
+        Refresh(false);
+        event.Skip();
+    });
+    apply_params_dialog_size(this);
 }
 
-void ParamsDialog::Popup()
+ParamsDialog::~ParamsDialog()
 {
-    wxGetApp().UpdateDlgDarkUI(this);
-#ifdef __WIN32__
-    Reparent(wxGetApp().mainframe);
+#ifdef __WXMSW__
+    m_outline->set_visible(false);
 #endif
-    apply_params_dialog_size(this);
-    Center();
-    adjust_dialog_in_screen(this, 1300, 650);
+}
+
+#ifdef __WXMSW__
+WXLRESULT ParamsDialog::MSWWindowProc(WXUINT message, WXWPARAM wparam, WXLPARAM lparam)
+{
+    if (message == WM_ACTIVATEAPP && wparam && IsShown()) {
+        CallAfter([this] {
+            const HWND hwnd = GetHandle();
+            const HWND owner = ::GetWindow(hwnd, GW_OWNER);
+            // If the shell brought back the disabled owner, restore its open
+            // editor. Leave a nested modal dialog in control of activation.
+            if (!IsShown() || !IsEnabled() || !owner || ::IsIconic(owner) ||
+                ::GetForegroundWindow() != owner)
+                return;
+            if (::IsIconic(hwnd))
+                ::ShowWindow(hwnd, SW_RESTORE);
+            else if (!::IsWindowVisible(hwnd))
+                ::ShowWindow(hwnd, SW_SHOW);
+            ::SetActiveWindow(hwnd);
+        });
+    }
+    if (message == WM_NCCALCSIZE || message == WM_NCPAINT)
+        return 0;
+    if (message == WM_NCACTIVATE && !::IsIconic(GetHandle())) {
+        // wxWidgets can call its native frame painter directly when an owned
+        // popup takes activation. This dialog paints its frame in the client area.
+        return TRUE;
+    }
+    if (message == WM_NCHITTEST) {
+        const wxPoint point = ScreenToClient(wxPoint(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)));
+        const wxSize size = GetClientSize();
+        const int edge = FromDIP(6);
+        const int corner = FromDIP(preset_dialog_corner_radius);
+        if (point.x < edge || point.x >= size.x - edge || point.y < edge || point.y >= size.y - edge) {
+            // The square at the very tip of each corner is clipped away.
+            if (point.x < corner && point.y < corner) return HTTOPLEFT;
+            if (point.x >= size.x - corner && point.y < corner) return HTTOPRIGHT;
+            if (point.x < corner && point.y >= size.y - corner) return HTBOTTOMLEFT;
+            if (point.x >= size.x - corner && point.y >= size.y - corner) return HTBOTTOMRIGHT;
+            if (point.x < edge) return HTLEFT;
+            if (point.x >= size.x - edge) return HTRIGHT;
+            return point.y < edge ? HTTOP : HTBOTTOM;
+        }
+    }
+    return DPIDialog::MSWWindowProc(message, wparam, lparam);
+}
+#endif
+
+bool ParamsDialog::Popup(const std::function<bool()>& prepare)
+{
+    if (m_preparing)
+        return false;
+    m_preparing = true;
+    wxON_BLOCK_EXIT_SET(m_preparing, false);
+    const wxColour chrome(wxGetApp().dark_mode() ? "#20242A" : "#FAFAFD");
+    if (GetBackgroundColour() != chrome) {
+        wxGetApp().UpdateDarkUIWin(this);
+        SetBackgroundColour(chrome);
+        m_panel->refresh_preset_editor_theme();
+    }
+    if (prepare && !prepare())
+        return false;
+    if (!IsShown()) {
+        Center();
+        if (m_dpi_change_pending) {
+            apply_pending_dpi_change();
+            Center(); // The first position used the previous monitor's size.
+        }
+        adjust_dialog_in_screen(this);
+    }
     if (m_panel && m_panel->get_current_tab()) {
         bool just_edit = false;
         if (!m_editing_filament_id.empty()) just_edit = true;
@@ -138,33 +325,82 @@ void ParamsDialog::Popup()
         if (auto* printer_tab = dynamic_cast<TabPrinter*>(tab))
             printer_tab->refresh_nozzle_variant_ui(true);
     }
+    Layout();
+    m_panel->Layout();
     Show();
-    adjust_dialog_in_screen(this, 1300, 650);
+    return true;
+}
+
+bool ParamsDialog::Show(bool show)
+{
+    if (show == IsShown())
+        return false;
+    if (!show) {
+#ifdef __WXMSW__
+        m_outline->set_visible(false);
+#endif
+        return DPIDialog::Show(false);
+    }
+
+#ifdef __WXMSW__
+    const HWND hwnd = GetHandle();
+    bool shown;
+    {
+        const BOOL cloak = TRUE;
+        const bool cloaked = SUCCEEDED(::DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)));
+        Slic3r::ScopeGuard reveal([hwnd, cloaked] {
+            if (cloaked) {
+                const BOOL uncloak = FALSE;
+                ::DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+            }
+        });
+
+        m_outline->set_visible(true);
+        shown = DPIDialog::Show(true);
+        if (IsShown()) {
+            ::RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            ::GdiFlush();
+        }
+    }
+    if (IsShown())
+        m_outline->reveal_shadow();
+    const HWND owner = ::GetWindow(hwnd, GW_OWNER);
+    if (IsShown() && IsEnabled() && owner && ::GetForegroundWindow() == owner)
+        ::SetActiveWindow(hwnd);
+#else
+    const bool shown = DPIDialog::Show(true);
+#endif
+    return shown;
 }
 
 void ParamsDialog::on_dpi_changed(const wxRect &suggested_rect)
 {
-    if (m_panel == nullptr)
+    if (!m_panel || m_dpi_change_pending)
         return;
 
-    // Windows delivers WM_DPICHANGED before all child HWNDs have adopted the
-    // destination DPI. Rescaling here and again in CallAfter() makes fields feed
-    // intermediate physical sizes back into their min sizes. Do one final,
-    // idempotent pass after the native DPI transition has completed.
-    CallAfter([this]() {
-        if (m_panel == nullptr)
-            return;
+    // Child HWNDs may still have their old DPI during WM_DPICHANGED. For an
+    // open editor wait until the move finishes. Popup can finish this same
+    // update sooner, once Center() has returned and before the first paint.
+    m_dpi_change_pending = true;
+    CallAfter(&ParamsDialog::apply_pending_dpi_change);
+}
 
-        Freeze();
-        m_panel->msw_rescale();
-        m_panel->InvalidateBestSize();
-        m_panel->Layout();
-        Layout();
-        apply_params_dialog_size(this);
-        SendSizeEvent();
-        Refresh();
-        Thaw();
-    });
+void ParamsDialog::apply_pending_dpi_change()
+{
+    if (!m_dpi_change_pending)
+        return;
+    m_dpi_change_pending = false;
+
+    wxWindowUpdateLocker locker(this);
+    GetSizer()->GetItem(m_panel)->SetBorder(FromDIP(1));
+    m_panel->msw_rescale();
+    m_panel->InvalidateBestSize();
+    m_panel->Layout();
+    Layout();
+    apply_params_dialog_size(this);
+    SendSizeEvent();
+    m_panel->SendSizeEvent();
+    Refresh();
 }
 
 PrinterDialog::PrinterDialog(wxWindow* parent)
@@ -173,15 +409,6 @@ PrinterDialog::PrinterDialog(wxWindow* parent)
 {
     Layout();
     Center();
-    Bind(wxEVT_SHOW, [this](auto& event) {
-        if (IsShown()) {
-            m_winDisabler = new wxWindowDisabler(this);
-        }
-        else {
-            delete m_winDisabler;
-            m_winDisabler = nullptr;
-        }
-        });
     Bind(wxEVT_CLOSE_WINDOW, [this](auto& event) {
 
         Hide();
@@ -382,15 +609,6 @@ CusDialog::CusDialog(wxWindow* parent, wxWindowID id,
 
     Layout();
     Center();
-    Bind(wxEVT_SHOW, [this](auto& event) {
-        if (IsShown()) {
-            m_winDisabler = new wxWindowDisabler(this);
-        }
-        else {
-            delete m_winDisabler;
-            m_winDisabler = nullptr;
-        }
-        });
     Bind(wxEVT_CLOSE_WINDOW, [this](auto& event) {
         Hide();
         });

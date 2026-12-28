@@ -2,6 +2,8 @@
 #include "nlohmann/json.hpp"
 #include "../AppUtils.hpp"
 #include "../data/DataCenter.hpp"
+#include "../data/CfsDeviceChanges.hpp"
+#include "../AppMgr.hpp"
 #include "../../GUI.hpp"
 #include "../PrinterMgr.hpp"
 #include "Http.hpp"
@@ -10,6 +12,7 @@
 #include "slic3r/GUI/MainFrame.hpp"
 #include "../AccountDeviceMgr.hpp"
 #include "../Device/LanDeviceProbe.hpp"
+#include "../Device/LanPrinterProxy.hpp"
 #include "slic3r/GUI/print_manage/RemotePrinterManager.hpp"
 #include "slic3r/GUI/print_manage/Utils.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
@@ -210,6 +213,18 @@ namespace DM {
             return true;
             });
 
+        this->Handler({"user_filament_add"}, [](wxWebView* browse, const std::string&, nlohmann::json&, const std::string cmd) {
+            Apps libraries;
+            AppMgr::Ins().GetAppsByName("FilamentMgrView", libraries);
+            for (const auto& app : libraries) {
+                if (app.browser == browse) {
+                    wxGetApp().track_usage_event(cmd, {{"entry", "filament_library"}});
+                    return true;
+                }
+            }
+            return false;
+        });
+
         this->Handler({"get_system_id"}, [](wxWebView* browse, const std::string& data, nlohmann::json& json_data, const std::string cmd) {
             nlohmann::json commandJson;
             commandJson["command"] = "get_system_id";
@@ -232,9 +247,21 @@ namespace DM {
 
         // form device, real time update of the data
         this->Handler({ "update_devices" }, [this](wxWebView* browse, const std::string& data, nlohmann::json& json_data, const std::string cmd) {
+            const auto previous = cfs_device_snapshot(DM::DataCenter::Ins().get_data());
+            const auto next = cfs_device_snapshot(json_data);
             DM::DataCenter::Ins().update_data(json_data);
             AnalyticsDataUploadManager::getInstance().triggerUploadTasks(AnalyticsUploadTiming::ON_SOFTWARE_LAUNCH,
                 {AnalyticsDataEventType::ANALYTICS_PRINTER_BINDING_SNAPSHOT});
+            if (previous.devices != next.devices) {
+                nlohmann::json notification = {
+                    {"command", "cfs_devices_changed"},
+                    {"data", {{"cloudChanged", previous.cloud_devices != next.cloud_devices}}}
+                };
+                Apps apps;
+                AppMgr::Ins().GetAppsByName("FilamentMgrView", apps);
+                for (const auto& app : apps)
+                    AppUtils::PostMsg(app.browser, notification);
+            }
             Slic3r::GUI::NotifyAIChatDeviceStatusChanged();
             
             // 7.1.0版本先屏蔽此事件上报
@@ -424,8 +451,9 @@ namespace DM {
                     BOOST_LOG_TRIVIAL(warning) << "Encrypted WebRTC signaling failed; retrying without encryption: "
                                                << fallback_url;
                     try {
-                        Http::post(fallback_url)
-                            .timeout_connect(10)
+                        auto http = Http::post(fallback_url);
+                        RemotePrint::LanPrinterProxy::apply(http);
+                        http.timeout_connect(10)
                             .timeout_max(15)
                             .header("Content-Type", "plain/text")
                             .set_post_body(e)
@@ -462,6 +490,7 @@ namespace DM {
 
                 try {
                     Http http = Http::post(url);
+                    RemotePrint::LanPrinterProxy::apply(http);
                     http.timeout_connect(10)
                         .timeout_max(15)
                         .header("Content-Type", "plain/text")

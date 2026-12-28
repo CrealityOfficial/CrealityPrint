@@ -10,11 +10,11 @@
 #include "wxExtensions.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PrintConfig.hpp"
-#include <wx/srchctrl.h>
 
 class wxListBox;
 class wxTextCtrl;
-class ScalableButton;
+class wxScrolledWindow;
+class TextInput;
 
 namespace Slic3r {
 
@@ -29,11 +29,12 @@ class ParamsViewCtrl;
 class EditGCodeDialog : public DPIDialog
 {
     ParamsViewCtrl*   m_params_list   {nullptr};
-    ScalableButton*   m_add_btn       {nullptr};
+    Button*           m_add_btn       {nullptr};
     wxTextCtrl*       m_gcode_editor  {nullptr};
+    wxScrolledWindow* m_help          {nullptr};
     wxStaticText*     m_param_label   {nullptr};
     wxStaticText*     m_param_description {nullptr};
-    wxSearchCtrl*     m_search_bar   {nullptr};
+    TextInput*        m_search_bar    {nullptr};
 
     ReadOnlySlicingStatesConfigDef  cgp_ro_slicing_states_config_def;
     ReadWriteSlicingStatesConfigDef cgp_rw_slicing_states_config_def;
@@ -59,14 +60,16 @@ public:
     void bind_list_and_button();
 
 protected:
-    std::unordered_map<int, Button *> m_button_list;
-
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_sys_color_changed() override;
 
     void selection_changed(wxDataViewEvent& evt);
 
-    wxBoxSizer* create_btn_sizer(long flags);
+private:
+    void update_appearance();
+    void update_search_icon();
+    void update_selection();
+    bool m_has_search = false;
 };
 
 

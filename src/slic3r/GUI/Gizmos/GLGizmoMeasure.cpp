@@ -11,6 +11,7 @@
 #include "libslic3r/ModelInstance.hpp"
 
 #include <imgui/imgui_internal.h>
+#include "slic3r/GUI/Widgets/ImGuiDialogStyle.hpp"
 
 #include <numeric>
 
@@ -327,10 +328,10 @@ bool GLGizmoMeasure::on_mouse(const wxMouseEvent &mouse_event)
                 if (m_hover_id == SEL_SPHERE_1_ID) {
                     if (m_selected_features.first.is_center)
                         // mouse is hovering over a selected center
-                        item = { true, m_selected_features.first.source, { Measure::SurfaceFeature(get_feature_offset(*m_selected_features.first.source)) } };
+                        item = { true, m_selected_features.first.source, { Measure::SurfaceFeature(get_feature_offset(*m_selected_features.first.source)) }, m_selected_features.first.volume_cache_idx };
                     else if (is_feature_with_center(*m_selected_features.first.feature))
                         // mouse is hovering over a unselected center
-                        item = { true, m_selected_features.first.feature, { Measure::SurfaceFeature(get_feature_offset(*m_selected_features.first.feature)) } };
+                        item = { true, m_selected_features.first.feature, { Measure::SurfaceFeature(get_feature_offset(*m_selected_features.first.feature)) }, m_selected_features.first.volume_cache_idx };
                     else
                         // mouse is hovering over a point
                         item = m_selected_features.first;
@@ -338,10 +339,10 @@ bool GLGizmoMeasure::on_mouse(const wxMouseEvent &mouse_event)
                 else if (m_hover_id == SEL_SPHERE_2_ID) {
                     if (m_selected_features.second.is_center)
                         // mouse is hovering over a selected center
-                        item = { true, m_selected_features.second.source, { Measure::SurfaceFeature(get_feature_offset(*m_selected_features.second.source)) } };
+                        item = { true, m_selected_features.second.source, { Measure::SurfaceFeature(get_feature_offset(*m_selected_features.second.source)) }, m_selected_features.second.volume_cache_idx };
                     else if (is_feature_with_center(*m_selected_features.second.feature))
                         // mouse is hovering over a center
-                        item = { true, m_selected_features.second.feature, { Measure::SurfaceFeature(get_feature_offset(*m_selected_features.second.feature)) } };
+                        item = { true, m_selected_features.second.feature, { Measure::SurfaceFeature(get_feature_offset(*m_selected_features.second.feature)) }, m_selected_features.second.volume_cache_idx };
                     else
                         // mouse is hovering over a point
                         item = m_selected_features.second;
@@ -349,8 +350,8 @@ bool GLGizmoMeasure::on_mouse(const wxMouseEvent &mouse_event)
                 else {
                     switch (m_mode)
                     {
-                    case EMode::FeatureSelection: { item = { false, m_curr_feature, m_curr_feature }; break; }
-                    case EMode::PointSelection:   { item = { false, m_curr_feature, Measure::SurfaceFeature(*m_curr_point_on_feature_position) }; break; }
+                    case EMode::FeatureSelection: { item = { false, m_curr_feature, m_curr_feature, m_curr_volume_cache_idx }; break; }
+                    case EMode::PointSelection:   { item = { false, m_curr_feature, Measure::SurfaceFeature(*m_curr_point_on_feature_position), m_curr_volume_cache_idx }; break; }
                     }
                 }
                 return item;
@@ -583,7 +584,7 @@ bool GLGizmoMeasure::on_is_activable() const
     if (selection.is_wipe_tower()) {
         return false; 
     }
-    if (wxGetApp().plater()->canvas3D()->get_canvas_type() == GLCanvas3D::ECanvasType::CanvasAssembleView) {
+    if (m_parent.get_canvas_type() == GLCanvas3D::ECanvasType::CanvasAssembleView) {
         if (abs(m_parent.get_explosion_ratio() - 1.0f) < 1e-2 && selection.volumes_count() > 0) {
             return true;
         }
@@ -617,6 +618,15 @@ void GLGizmoMeasure::on_render()
     Vec3f normal_on_model;
     size_t model_facet_idx;
     const bool mouse_on_object = m_raycaster->unproject_on_mesh(m_mouse_pos, Transform3d::Identity(), camera, position_on_model, normal_on_model, nullptr, &model_facet_idx);
+    m_curr_volume_cache_idx = size_t(-1);
+    if (mouse_on_object) {
+        for (size_t i = 0; i < m_volumes_cache.size(); ++i) {
+            if (model_facet_idx >= m_volumes_cache[i].facet_begin && model_facet_idx < m_volumes_cache[i].facet_end) {
+                m_curr_volume_cache_idx = i;
+                break;
+            }
+        }
+    }
     const bool is_hovering_on_feature = m_mode == EMode::PointSelection && m_hover_id != -1;
 
     auto update_circle = [this, inv_zoom]() {
@@ -1118,6 +1128,7 @@ void GLGizmoMeasure::update_if_needed()
     const Selection::IndicesList& idxs = selection.get_volume_idxs();
     std::vector<VolumeCacheItem> volumes_cache;
     volumes_cache.reserve(idxs.size());
+    size_t facet_cursor = 0;
     for (unsigned int idx : idxs) {
         const GLVolume* v = selection.get_volume(idx);
         const int volume_idx = v->volume_idx();
@@ -1127,11 +1138,23 @@ void GLGizmoMeasure::update_if_needed()
         const ModelObject* obj = selection.get_model()->objects[v->object_idx()];
         const ModelInstance* inst = obj->instances[v->instance_idx()];
         const ModelVolume* vol = obj->volumes[volume_idx];
+        const bool in_assembly_view = m_parent.get_canvas_type() == GLCanvas3D::ECanvasType::CanvasAssembleView;
+        const Transform3d instance_trafo = in_assembly_view ? inst->get_assemble_transformation().get_matrix() : inst->get_matrix();
+        const Transform3d volume_trafo = in_assembly_view ? vol->get_assemble_transformation().get_matrix() : vol->get_matrix();
+        // In the assembly view the live GLVolume transform is the authoritative
+        // rendered pose. It may already contain a gizmo rotation which has not
+        // yet been synchronized back to the model's assembly transformations.
+        const Transform3d world_trafo = in_assembly_view ? v->world_matrix() :
+            Geometry::translation_transform(selection.get_first_volume()->get_sla_shift_z() * Vec3d::UnitZ()) *
+                instance_trafo * volume_trafo;
+        const size_t facet_end = facet_cursor + vol->mesh().its.indices.size();
         const VolumeCacheItem item = {
             obj, inst, vol,
-            Geometry::translation_transform(selection.get_first_volume()->get_sla_shift_z() * Vec3d::UnitZ()) * inst->get_matrix() * vol->get_matrix()
+            world_trafo,
+            facet_cursor, facet_end, v->object_idx(), v->instance_idx(), volume_idx
         };
         volumes_cache.emplace_back(item);
+        facet_cursor = facet_end;
     }
 
     if (m_state != On || volumes_cache.empty())
@@ -1292,11 +1315,11 @@ void GLGizmoMeasure::render_dimensioning()
         if (m_editing_distance && !ImGui::IsPopupOpen("distance_popup"))
             ImGui::OpenPopup("distance_popup");
 
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 1.0f, 1.0f });
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, { 4.0f, 0.0f });
-        if (ImGui::BeginPopupModal("distance_popup", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration)) {
+        const float scale = m_parent.get_scale();
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12 * scale, 10 * scale));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * scale, 4 * scale));
+        if (const ImGuiDialogStyle style{scale, "distance_popup"};
+            style.Begin(ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration)) {
             auto perform_scale = [this](double new_value, double old_value) {
                 if (new_value == old_value || new_value <= 0.0)
                     return;
@@ -1417,7 +1440,7 @@ void GLGizmoMeasure::render_dimensioning()
             ImGuiWrapper::pop_cancel_button_style();
             ImGui::EndPopup();
         }
-        ImGui::PopStyleVar(4);
+        ImGui::PopStyleVar(2);
         ImGuiWrapper::pop_common_window_style();
     };
 
@@ -1869,6 +1892,8 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
 
     GizmoImguiBegin(get_name(false), ImGuiWrapper::TOOLBAR_WINDOW_FLAGS);
 
+    on_render_mode_controls();
+
     float caption_max    = 0.f;
     float total_text_max = 0.f;
     for (const auto &t : std::array<std::string, 4>{"feature_selection", "point_selection", "reset", "unselect"}) {
@@ -2005,8 +2030,7 @@ void GLGizmoMeasure::on_render_input_window(float x, float y, float bottom_limit
     ImGui::Separator();
 
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 10.0f));
-    float get_cur_y = ImGui::GetContentRegionMax().y + ImGui::GetFrameHeight() + y;
-    show_tooltip_information(caption_max, x, get_cur_y);
+    show_tooltip_information();
 
     float f_scale =m_parent.get_gizmos_manager().get_layout_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f * f_scale));
@@ -2060,31 +2084,13 @@ void GLGizmoMeasure::update_measurement_result()
         m_measurement_result = Measure::get_measurement(*m_selected_features.first.feature, Measure::SurfaceFeature(std::get<0>(m_selected_features.first.feature->get_circle())), m_measuring.get());
 }
 
-void GLGizmoMeasure::show_tooltip_information(float caption_max, float x, float y)
+void GLGizmoMeasure::show_tooltip_information()
 {
-    ImTextureID normal_id = m_parent.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_TOOLTIP);
-    ImTextureID hover_id  = m_parent.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_TOOLTIP_HOVER);
-
-    caption_max += m_imgui->calc_text_size(std::string_view{": "}).x + 35.f;
-
-    float  scale       = m_parent.get_scale();
-    ImVec2 button_size = ImVec2(25 * scale, 25 * scale); // ORCA: Use exact resolution will prevent blur on icon
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 0, 0 }); // ORCA: Dont add padding
-    ImGui::ImageButton3(normal_id, hover_id, button_size);
-
-    if (ImGui::IsItemHovered()) {
-        ImGui::BeginTooltip2(ImVec2(x, y));
-        auto draw_text_with_caption = [this, &caption_max](const wxString &caption, const wxString &text) {
-            m_imgui->text_colored(ImGuiWrapper::COL_ACTIVE, caption);
-            ImGui::SameLine(caption_max);
-            m_imgui->text_colored(ImGuiWrapper::COL_WINDOW_BG, text);
-        };
-
-        for (const auto &t : std::array<std::string, 4>{"feature_selection", "point_selection", "reset", "unselect"}) draw_text_with_caption(m_desc.at(t + "_caption") + ": ", m_desc.at(t));
-        ImGui::EndTooltip();
-    }
-    ImGui::PopStyleVar(2);
+    const char* tip_items[] = {"feature_selection", "point_selection", "reset", "unselect"};
+    GLGizmosManager::ShortcutHelpRows rows;
+    for (const auto& item : tip_items)
+        rows.emplace_back(m_desc.at(std::string(item) + "_caption"), m_desc.at(item));
+    m_parent.get_gizmos_manager().render_shortcut_help(rows);
 }
 
 } // namespace GUI

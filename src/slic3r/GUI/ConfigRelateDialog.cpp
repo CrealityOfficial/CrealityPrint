@@ -1,4 +1,7 @@
 #include "ConfigRelateDialog.hpp"
+#include "Widgets/DialogRaster.hpp"
+#include "Widgets/DialogScroll.hpp"
+#include "ParamsPanel.hpp"
 #include "OptionsGroup.hpp"
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
@@ -19,6 +22,19 @@
 #include "Widgets/CheckBox.hpp"
 #include "Widgets/ComboBox.hpp"
 #include "Widgets/RadioBox.hpp"
+#include "Widgets/PopupListStyle.hpp"
+#include "Widgets/ScrolledWindow.hpp"
+#include "Widgets/TabCtrl.hpp"
+#include "Widgets/SwitchButton.hpp"
+#include <algorithm>
+#include <chrono>
+#include <set>
+#include <wx/dataview.h>
+#include <wx/dcbuffer.h>
+#include <utility>
+#include <wx/control.h>
+#include <wx/dcclient.h>
+#include <wx/display.h>
 #include "Widgets/TextInput.hpp"
 #include "Widgets/TextInputCtrl.hpp"
 #include "Widgets/TextDisplay.hpp"
@@ -29,7 +45,6 @@
 #include <wx/string.h>
 
 #include <wx/notebook.h>
-#include <wx/listctrl.h>
 #include <wx/treectrl.h>
 #include <wx/button.h>
 #include <wx/listbook.h>
@@ -53,14 +68,12 @@
 #include "CommunicateWithCXCloud.hpp"
 
 namespace ConfigRelateGUI {
+    namespace DialogStyle = Slic3r::GUI::DialogStyle;
+    namespace PopupListStyle = Slic3r::GUI::PopupListStyle;
     static wxColour green = wxColour("#17CC5F");
     static wxColour white = wxColour("#FFFFFF");
-    static wxSize   windowSize = wxSize(1112, 734);
-    static wxSize   contentSize = wxSize(1112, 706);
-    static wxSize   treeSize    = wxSize(250, 600);
-    static wxSize   rightTabSize = wxSize(800, 600);
-    static wxSize   rightTabContentSize     = wxSize(800, 577);
-    static wxSize   listSize     = wxSize(800 + 4, 511 + 4 - 50);
+    static const wxSize windowSize(1112, 734);
+    static const wxSize minimumWindowSize(900, 600);
 
     static void setFont(wxWindow* win, int size);
     static wxSize scaleSize(wxWindow* win, const wxSize& size)
@@ -68,43 +81,10 @@ namespace ConfigRelateGUI {
         return win ? win->FromDIP(size) : size;
     }
 
-    static int scalePx(wxWindow* win, int value)
-    {
-        return win ? win->FromDIP(value) : value;
-    }
-
-    class _TreeView : public wxDataViewTreeCtrl
-    {
-    public:
-        _TreeView(wxWindow* parent)
-            : wxDataViewTreeCtrl(parent, wxID_ANY, wxDefaultPosition, scaleSize(parent, treeSize), wxDV_NO_HEADER | wxBORDER_SIMPLE)
-        {
-            SetMinSize(wxSize(scalePx(this, 180), -1));
-            Bind(wxEVT_DATAVIEW_ITEM_EDITING_STARTED, [=](wxDataViewEvent& e) {
-                wxDataViewColumn* c2 = GetCurrentColumn();
-                if (c2) {
-                    wxDataViewRenderer* renderer = c2->GetRenderer();
-                    renderer->SetMode(wxDATAVIEW_CELL_INERT);
-                    renderer->CancelEditing();
-                }
-            });
-        }
-
-        void sync()
-        {
-            wxDataViewColumn* c2 = GetCurrentColumn();
-            if (c2) {
-                wxDataViewRenderer* renderer = c2->GetRenderer();
-                renderer->SetMode(wxDATAVIEW_CELL_INERT);
-                renderer->CancelEditing();
-            }
-        }
-    };
-
     class _CheckBox : public wxCheckBox
     {
     public:
-        _CheckBox(wxWindow* parent, const std::string& text) : wxCheckBox(parent, wxID_ANY, text) 
+        _CheckBox(wxWindow* parent, const wxString& text) : wxCheckBox(parent, wxID_ANY, text) 
         {
             SetSize(scaleSize(parent, wxSize(400, 24)));
             setFont(this, 12);
@@ -130,134 +110,42 @@ namespace ConfigRelateGUI {
             SetBorderWidth(0);
 
 
-            m_checkedColor = StateColor(std::pair<wxColour, int>(green, StateColor::Pressed),
-                                        std::pair<wxColour, int>(green, StateColor::Hovered),
-                                        std::pair<wxColour, int>(green, StateColor::Normal));
-
-        }
-
-        void setChecked(bool checked)
-        { 
-            SetBackgroundColor(checked ? m_checkedColor : m_defaultColor);
-
-        }
-
-        void setFixedSize(const wxSize& size)
-        {
-            SetMinSize(size);
-            SetMaxSize(size);
-            SetSize(size);
-            InvalidateBestSize();
-            Layout();
-            Refresh();
         }
 
     private:
         StateColor m_defaultColor;
-        StateColor m_checkedColor;
     };
-    
-    using SelectedChangedFunc = std::function<void(int)>; 
-    class _Tab : public wxWindow
+
+    using SelectedChangedFunc = std::function<void(int)>;
+    class _Tab : public TabCtrl
     {
     public:
-        _Tab(wxWindow* parent, wxSize size = wxSize(100, 26)) : wxWindow(parent, wxID_ANY)
-        { 
-            m_tabSizeDIP = size;
-            SetBackgroundColour(wxColour(*wxWHITE));
-
-            m_sizer = new wxBoxSizer(wxHORIZONTAL);
-            Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& e) {
-                rescale();
-                e.Skip();
-            });
-        }
-
-        _Button* appendTab(wxString text) { 
-            _Button* tabButton = new _Button(this, text, scaleSize(this, m_tabSizeDIP));
-            tabButton->SetFont(::Label::Body_14);
-            tabButton->SetCornerRadius(0);
-            m_sizer->Add(tabButton, 0, wxEXPAND);
-            SetSizerAndFit(m_sizer);
-
-            m_tabButtons.push_back(tabButton);
-            tabButton->Bind(wxEVT_LEFT_DOWN, [=](wxMouseEvent& e) { onSelectedChanged(tabButton); });
-
-            //SetSize(wxSize(m_tabSize.GetWidth() * m_tabButtons.size(), m_tabSize.GetHeight()));
-
-            return tabButton;
+        _Tab(wxWindow* parent, const std::vector<wxString>& options)
+            : TabCtrl(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE, true)
+        {
+            for (const auto& label : options)
+                AppendItem(label);
+            rescale();
         }
 
         void bind(SelectedChangedFunc func)
-        { 
-            m_func = func;
+        {
+            Bind(wxEVT_TAB_SEL_CHANGED, [this, func = std::move(func)](wxCommandEvent& event) {
+                const int index = event.GetInt();
+                if (event.GetEventObject() == this && index >= 0 && index < static_cast<int>(GetCount()))
+                    func(index);
+                else
+                    event.Skip();
+            });
         }
 
         void rescale()
         {
-            const wxSize tabSize = scaleSize(this, m_tabSizeDIP);
-            for (_Button* tabButton : m_tabButtons) {
-                tabButton->setFixedSize(tabSize);
-                tabButton->SetFont(::Label::Body_14);
-            }
-            SetMinSize(wxSize(tabSize.GetWidth() * static_cast<int>(m_tabButtons.size()), tabSize.GetHeight()));
-            InvalidateBestSize();
-            Layout();
-            Fit();
-            if (GetParent())
-                GetParent()->Layout();
-            Refresh();
+            Rescale();
+            SetMinSize(wxSize(GetPreferredTabWidth(), FromDIP(32)));
         }
 
-        void select(int index)
-        {
-            if (index < 0 || index >= m_tabButtons.size())
-                return;
-
-            for (int i = 0, count = m_tabButtons.size(); i < count; ++i) {
-                if (i == index) {
-                    m_tabButtons[i]->setChecked(true);
-                    m_currentIndex = i;
-                    if (m_func)
-                        m_func(m_currentIndex);
-                } else {
-                    m_tabButtons[i]->setChecked(false);
-                }
-            }
-        }
-
-    private:
-        void onSelectedChanged(_Button* tabButton) {
-            m_currentIndex = -1;
-            int selected = -1;
-            for (int i = 0, count = m_tabButtons.size(); i < count; ++i)
-            {
-                if (m_tabButtons[i] != tabButton) {
-                    m_tabButtons[i]->setChecked(false);
-                } else {
-                    m_currentIndex = i;
-                    selected       = i;
-                }
-            }
-            if (m_currentIndex >= 0)
-            {
-                m_tabButtons[m_currentIndex]->setChecked(true);
-                if (m_func)
-                    m_func(m_currentIndex);
-            }
-
-            Refresh();
-            Update();
-        }
-
-    private:
-        SelectedChangedFunc m_func{ NULL };
-
-        std::vector<_Button*> m_tabButtons;
-        wxSizer*              m_sizer;
-
-        int m_currentIndex{0};
-        wxSize m_tabSizeDIP;
+        void select(int index) { SelectItem(index); }
     };
 
     static void rescaleTabs(wxWindow* window)
@@ -270,434 +158,627 @@ namespace ConfigRelateGUI {
             rescaleTabs(child);
     }
 
-    class _ListItem : public wxListItem
+    // All relationship pages use the same surfaces and spacing.
+    static wxPanel* make_panel(wxWindow* parent, const wxColour& colour = DialogStyle::Surface())
     {
-    public:
-        _ListItem() : wxListItem() {
+        auto* panel = new wxPanel(parent);
+        panel->SetBackgroundColour(colour);
+        panel->SetForegroundColour(DialogStyle::Text());
+        return panel;
+    }
 
+    static void paint_background(wxDC& dc, wxWindow& window, const wxColour& fallback)
+    {
+        if (!Slic3r::GUI::paint_settings_panel_background(dc, window)) {
+            dc.SetBackground(wxBrush(fallback));
+            dc.Clear();
         }
+    }
 
-    public:
-        bool isSystem;
-        bool isSingle;
+    static wxPanel* make_parameter_pane(wxWindow* parent)
+    {
+        auto* pane = make_panel(parent);
+        pane->SetName("preset_editor_parameter_surface");
+        Slic3r::GUI::bind_settings_panel_background(*pane);
+        pane->Bind(wxEVT_SIZE, [pane](wxSizeEvent& event) {
+            pane->Refresh();
+            event.Skip();
+        });
+        return pane;
+    }
 
-    };
+    static wxPanel* make_divider(wxWindow* parent, bool vertical = false)
+    {
+        auto* line = make_panel(parent, DialogStyle::Divider());
+        const int thickness = parent->FromDIP(1);
+        line->SetMinSize(vertical ? wxSize(thickness, -1) : wxSize(-1, thickness));
+        return line;
+    }
 
-    class _Panel : public wxPanel
+    static Button* add_footer_action(wxPanel* footer, const wxString& label, bool primary)
+    {
+        auto* button = new Button(footer, label);
+        DialogStyle::StyleAction(*button, primary);
+        button->SetPaddingSize(footer->FromDIP(wxSize(10, 0)));
+        button->SetMinSize(footer->FromDIP(DialogStyle::action_size_dip()));
+        auto* actions = footer->GetSizer();
+        actions->Insert(actions->GetItemCount() - 1, button, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, footer->FromDIP(8));
+        return button;
+    }
+
+    static wxPanel* make_footer(wxWindow* parent)
+    {
+        auto* footer = make_panel(parent, DialogStyle::Chrome());
+        DialogStyle::StyleFooter(*footer);
+        auto* actions = new wxBoxSizer(wxHORIZONTAL);
+        actions->AddStretchSpacer();
+        actions->AddSpacer(footer->FromDIP(12));
+        DialogStyle::SetFooterActions(*footer, actions);
+        return footer;
+    }
+
+    static void add_filter(wxBoxSizer& fields, wxStaticText& label, wxWindow& field, int proportion = 1, int min_width = 76)
+    {
+        if (fields.GetItemCount() > 0)
+            fields.AddSpacer(label.FromDIP(16));
+        label.SetFont(::Label::Body_14);
+        label.SetForegroundColour(DialogStyle::Text());
+        fields.Add(&label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, label.FromDIP(8));
+        field.SetMinSize(wxSize(field.FromDIP(min_width), field.GetMinSize().y));
+        fields.Add(&field, proportion, wxALIGN_CENTER_VERTICAL);
+    }
+
+    static void layout_filters(wxPanel& panel, wxSizer* fields)
+    {
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        row->Add(fields, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, panel.FromDIP(16));
+        panel.SetSizer(row);
+    }
+
+    class RelationshipRows : public Slic3r::GUI::SettingsScrolledWindow
     {
     public:
-        _Panel(wxWindow*      parent,
-               wxWindowID     winId = -1,
-               const wxPoint& pos   = wxDefaultPosition,
-               const wxSize&  size  = wxDefaultSize,
-               long           style = 2621440L)
-            : wxPanel(parent, winId, pos, size, style)
+        enum class Group { None, Open, Closed };
+        struct Row {
+            wxString name;
+            wxString type;
+            int depth = 0;
+            Group group = Group::None;
+        };
+
+        RelationshipRows(wxWindow* parent, wxWindow* track, const wxColour& background)
+            : SettingsScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                     wxVSCROLL | wxBORDER_NONE | wxWANTS_CHARS)
+            , m_track(track)
+            , m_background(background)
         {
-            bool is_dark = wxGetApp().dark_mode();
-            SetBackgroundColour(is_dark ? wxColour("#4B4B4D") : wxColour("#FFFFFF"));
-        }
-    };
+            SetBackgroundColour(background);
+            SetBackgroundStyle(wxBG_STYLE_PAINT);
+            SetScrollRate(0, 1);
+            AttachScrollbar(track, 1, true);
+            ShowScrollbars(wxSHOW_SB_NEVER, wxSHOW_SB_NEVER);
+            rescale();
 
-    class _Book : public wxToolbook
-    {
-    public:
-        _Book(wxWindow*      parent,
-              wxWindowID     winId = -1,
-              const wxPoint& pos   = wxDefaultPosition,
-              const wxSize&  size  = wxDefaultSize,
-              long           style = 2621440L)
-            : wxToolbook(parent, winId, pos, size, style)
+            const auto wheel = [this](wxMouseEvent& event) {
+                if (!HandlePixelScrollWheel(event))
+                    event.Skip();
+            };
+            Bind(wxEVT_MOUSEWHEEL, wheel);
+            track->Bind(wxEVT_MOUSEWHEEL, wheel);
+            Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& event) {
+                event.Skip();
+                rescale();
+            });
+            Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+                RefreshScrollbar();
+                event.Skip();
+            });
+            Bind(wxEVT_PAINT, [this](wxPaintEvent&) { paint(); });
+            Bind(wxEVT_MOTION, [this](wxMouseEvent& event) {
+                updateHover(event.GetPosition());
+                event.Skip();
+            });
+            Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent& event) {
+                updateHover(wxPoint(-1, -1));
+                event.Skip();
+            });
+            Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& event) {
+                SetFocus();
+                const int index = rowAt(event.GetPosition());
+                if (index < 0)
+                    return;
+                if (on_disclosure && m_rows[index].group != Group::None &&
+                    event.GetX() < nameOffset(m_rows[index])) {
+                    on_disclosure(index);
+                } else {
+                    activate(index);
+                }
+            });
+            Bind(wxEVT_LEFT_DCLICK, [this](wxMouseEvent& event) {
+                const int index = rowAt(event.GetPosition());
+                if (on_disclosure && index >= 0 && m_rows[index].group != Group::None &&
+                    event.GetX() >= nameOffset(m_rows[index]))
+                    on_disclosure(index);
+            });
+            Bind(wxEVT_CHAR, &RelationshipRows::onKey, this);
+        }
+
+        void setRows(std::vector<Row> rows, bool reset_scroll = true)
         {
-            // The page tabs are rendered by the custom _Tab control, so the
-            // wxToolbook toolbar never displays icons. On macOS, leaving icons
-            // enabled makes wxToolbook build an alternate image for radio
-            // tools even when the page has no bitmap, which can dereference an
-            // invalid wxBitmapRefData during AddPage().
-            wxToolBarBase* toolBar = GetToolBar();
-            toolBar->SetWindowStyleFlag(toolBar->GetWindowStyleFlag() | wxTB_NOICONS);
-
-            bool is_dark = wxGetApp().dark_mode();
-            SetBackgroundColour(is_dark ? wxColour("#4B4B4D") : wxColour("#FFFFFF"));
+            m_rows = std::move(rows);
+            m_selection = -1;
+            m_hover = -1;
+            m_search.clear();
+            UnsetToolTip();
+            Layout();
+            SetVirtualSize(0, int(m_rows.size()) * rowHeight());
+            if (reset_scroll)
+                Scroll(-1, 0);
+            RefreshScrollbar();
+            Refresh(false);
         }
-    };
 
-    class _ListView : public wxListCtrl
-    {
-    public:
-        
-        //_ListView(wxWindow*      parent) : wxListCtrl(parent, wxID_ANY, wxDefaultPosition, listSize, wxLC_REPORT | wxLC_NO_HEADER) 
-         _ListView(wxWindow * parent, wxWindow* mirror_window)
-             : wxListCtrl(parent, wxID_ANY, wxDefaultPosition, scaleSize(parent, listSize), wxLC_REPORT | wxLC_HRULES | wxLC_VRULES | wxLC_NO_HEADER | wxNO_BORDER)
+        int selectedIndex() const { return m_selection; }
+
+        void selectRow(int index, bool reveal = true)
         {
-            //SetWindowStyleFlag(GetWindowStyleFlag() & ~(wxLC_HRULES | wxLC_VRULES));
-
-            long style = GetWindowStyle();
-            style &= ~wxHSCROLL;
-            SetWindowStyle(style);
-
-#ifndef __linux__ || __APPLE__
-            Bind(wxEVT_PAINT, &_ListView::OnPaint, this);
-#endif
-            Bind(wxEVT_MOTION, &_ListView::OnMouseMove, this);
-
-            Bind(wxEVT_LEAVE_WINDOW, &_ListView::OnMouseLeave, this);
-
-            //mirror_window->Bind(wxEVT_MOVE, &_ListView::onParentMove, this);
-            mirror_window->Bind(wxEVT_SIZE, &_ListView::onParentResize, this);
-
+            m_selection = index;
+            const int top = index * rowHeight();
+            const int bottom = top + rowHeight();
+            const int scroll = GetViewStart().y;
+            const int height = GetClientSize().y;
+            if (reveal && index >= 0 && height > 0) {
+                if (top < scroll)
+                    Scroll(-1, top);
+                else if (bottom > scroll + height)
+                    Scroll(-1, bottom - height);
+            }
+            Refresh(false);
         }
 
-         void onParentResize(wxSizeEvent& event) 
-         { 
-             auto size   = event.GetSize();
-             int  width  = size.GetWidth();
-             int  height = size.GetHeight();
+        static int nameColumnWidth(int width) { return width * 3 / 5; }
 
-             SetSize(width, height);
-             updateColumns(width);
-             Refresh();
-         }
+        static wxColour secondaryText()
+        {
+            return wxColour(Slic3r::GUI::wxGetApp().dark_mode() ? "#B2BAC6" : "#687386");
+        }
+
+        static void drawLabel(wxDC& dc, const wxString& label, const wxRect& cell)
+        {
+            if (cell.width <= 0)
+                return;
+            const wxString text = wxControl::Ellipsize(label, dc, wxELLIPSIZE_MIDDLE, cell.width);
+            dc.DrawText(text, cell.x, cell.y + (cell.height - dc.GetTextExtent(text).y) / 2);
+        }
+
+        std::function<void(int)> on_selection;
+        std::function<void(int)> on_disclosure;
+
+    protected:
+        void ScrollWindow(int dx, int dy, const wxRect* rect) override
+        {
+            if (dy != 0) {
+                m_hover = -1;
+                UnsetToolTip();
+            }
+            SettingsScrolledWindow::ScrollWindow(dx, dy, rect);
+        }
 
     private:
-        int m_hoverRow = -1;
-        wxColour m_hoverBgColour    = green; 
-        bool is_dark = Slic3r::GUI::wxGetApp().dark_mode();
-        wxColour m_normalBGColour = is_dark ? wxColour("#4E4E52") : wxColour("#FFFFFF");//wxColour("#4E4E52");
-        wxColour m_singleBGColour   = is_dark ?  wxColour("#474749") : wxColour("#F4F4F4");
-        wxColour m_userTextColour = green;
-        wxColour m_systemTextColour = is_dark ? white : wxColour("#000000");
-        int m_nameColumnWidth = 0;
-        int m_lastListWidth = 0;
+        int rowHeight() const { return FromDIP(38); }
 
-        void OnMouseLeave(wxMouseEvent& event) { 
-            m_hoverRow = -1;
+        int rowAt(const wxPoint& point) const
+        {
+            if (!GetClientRect().Contains(point))
+                return -1;
+            const int index = (point.y + GetViewStart().y) / rowHeight();
+            return index < int(m_rows.size()) ? index : -1;
         }
 
-        void updateColumns(int width)
+        int nameOffset(const Row& row) const
         {
-            const int min_type_width = scalePx(this, 160);
-            const int max_name_width = std::max(scalePx(this, 220), width - min_type_width);
-            m_nameColumnWidth = std::min(std::max(width * 3 / 5, scalePx(this, 260)), max_name_width);
+            return FromDIP((Slic3r::GUI::preset_parameter_surface(this) ? 8 : 12) +
+                           12 * row.depth + (row.group == Group::None ? 0 : 12));
+        }
 
-            if (GetColumnCount() >= 2 && m_lastListWidth != width) {
-                SetColumnWidth(0, m_nameColumnWidth);
-                SetColumnWidth(1, std::max(min_type_width, width - m_nameColumnWidth));
-                m_lastListWidth = width;
+        int nameWidth(const Row& row, int width) const
+        {
+            const int end = row.type.empty() ? width : nameColumnWidth(width);
+            return end - nameOffset(row) - FromDIP(12);
+        }
+
+        wxFont rowFont(const Row& row) const
+        {
+            return row.group == Group::None ? GetFont() : ::Label::Body_12;
+        }
+
+        void rescale()
+        {
+            wxFont font = ::Label::Body_14;
+            if (!Slic3r::GUI::wxGetApp().dark_mode())
+                font.SetWeight(wxFONTWEIGHT_MEDIUM);
+            SetFont(font);
+            m_track->SetMinSize(wxSize(FromDIP(8), -1));
+            m_track->SetBackgroundColour(m_background);
+            SetVirtualSize(0, int(m_rows.size()) * rowHeight());
+            RefreshScrollbar();
+            Refresh(false);
+        }
+
+        void updateHover(const wxPoint& point)
+        {
+            const int index = rowAt(point);
+            if (index == m_hover)
+                return;
+            m_hover = index;
+            UnsetToolTip();
+            if (index >= 0) {
+                const auto& row = m_rows[index];
+                wxClientDC dc(this);
+                dc.SetFont(rowFont(row));
+                if (dc.GetTextExtent(row.name).x > nameWidth(row, GetClientSize().x))
+                    SetToolTip(row.name);
+            }
+            Refresh(false);
+        }
+
+        void activate(int index)
+        {
+            if (index < 0 || index >= int(m_rows.size()) || index == m_selection)
+                return;
+            selectRow(index);
+            if (on_selection)
+                on_selection(index);
+        }
+
+        void onKey(wxKeyEvent& event)
+        {
+            const int count = int(m_rows.size());
+            if (count == 0) {
+                event.Skip();
+                return;
+            }
+            const int page = std::max(1, GetClientSize().y / rowHeight());
+            int index = m_selection;
+            switch (event.GetKeyCode()) {
+            case WXK_UP:       index = m_selection < 0 ? count - 1 : m_selection - 1; break;
+            case WXK_DOWN:     index = m_selection + 1; break;
+            case WXK_PAGEUP:   index = m_selection - page; break;
+            case WXK_PAGEDOWN: index = m_selection + page; break;
+            case WXK_HOME:     index = 0; break;
+            case WXK_END:      index = count - 1; break;
+            default:
+                if (!search(event))
+                    event.Skip();
+                return;
+            }
+            m_search.clear();
+            activate(std::clamp(index, 0, count - 1));
+        }
+
+        bool search(wxKeyEvent& event)
+        {
+            const auto character = event.GetUnicodeKey();
+            if (event.ControlDown() || event.AltDown() || character <= WXK_SPACE)
+                return false;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - m_last_search > std::chrono::seconds(1))
+                m_search.clear();
+            const int start = m_search.empty() ? m_selection + 1 : std::max(0, m_selection);
+            m_last_search = now;
+            m_search += wxUniChar(character);
+            const wxString prefix = m_search.Lower();
+            const int count = int(m_rows.size());
+            for (int offset = 0; offset < count; ++offset) {
+                const int index = (start + offset) % count;
+                if (m_rows[index].name.Lower().StartsWith(prefix)) {
+                    activate(index);
+                    break;
+                }
+            }
+            return true;
+        }
+
+        void drawDisclosure(wxDC& dc, const Row& row, const wxRect& bounds)
+        {
+            const int x = nameOffset(row) - FromDIP(8);
+            const int y = bounds.y + bounds.height / 2;
+            const int radius = FromDIP(3);
+            wxPoint points[] = {{x - radius, y - radius / 2}, {x, y + radius / 2}, {x + radius, y - radius / 2}};
+            if (row.group == Group::Closed) {
+                for (auto& point : points)
+                    point = wxPoint(x + (point.y - y), y + (point.x - x));
+            }
+            dc.SetPen(wxPen(dc.GetTextForeground()));
+            dc.DrawLines(3, points);
+        }
+
+        void paint()
+        {
+            wxAutoBufferedPaintDC dc(this);
+            paint_background(dc, *this, m_background);
+            dc.SetBackgroundMode(wxTRANSPARENT);
+            const auto size = GetClientSize();
+            const int height = rowHeight(), scroll = GetViewStart().y;
+            const int first = scroll / height;
+            const int last = std::min(int(m_rows.size()), (scroll + size.y + height - 1) / height);
+            const bool dark = Slic3r::GUI::wxGetApp().dark_mode();
+            const wxColour selected_text("#1FCA63");
+            for (int i = first; i < last; ++i) {
+                const auto& row = m_rows[i];
+                const int y = i * height - scroll;
+                const bool selected = i == m_selection;
+                if (selected || i == m_hover) {
+                    const wxColour colour = dark ? wxColour(selected ? "#203B32" : "#2D3238") :
+                        selected ? wxColour(31, 202, 99, 36) : wxColour(0, 0, 0, 15);
+                    wxRect highlight(0, y, size.x, height);
+                    highlight.Deflate(FromDIP(8), FromDIP(2));
+                    if (!highlight.IsEmpty())
+                        PopupListStyle::PaintRow(dc, *this, highlight, colour);
+                }
+
+                dc.SetFont(rowFont(row));
+                dc.SetTextForeground(selected ? selected_text : row.group == Group::None ? DialogStyle::Text() : secondaryText());
+                if (row.group != Group::None)
+                    drawDisclosure(dc, row, wxRect(0, y, size.x, height));
+                drawLabel(dc, row.name, wxRect(nameOffset(row), y, nameWidth(row, size.x), height));
+                if (!row.type.empty()) {
+                    const int split = nameColumnWidth(size.x);
+                    dc.SetTextForeground(selected ? selected_text : secondaryText());
+                    drawLabel(dc, row.type, wxRect(split + FromDIP(8), y, size.x - split - FromDIP(16), height));
+                }
             }
         }
 
-        void drawClippedText(wxDC& dc, const wxString& text, const wxRect& rect)
+        wxWindow* m_track;
+        wxColour m_background;
+        std::vector<Row> m_rows;
+        int m_selection = -1;
+        int m_hover = -1;
+        wxString m_search;
+        std::chrono::steady_clock::time_point m_last_search;
+    };
+
+    class _TreeView final : public RelationshipRows
+    {
+    public:
+        _TreeView(wxWindow* parent, wxWindow* track)
+            : RelationshipRows(parent, track, DialogStyle::Sidebar())
         {
-            dc.SetClippingRegion(rect);
-            dc.DrawText(text, rect.GetLeft(), rect.GetTop() + std::max(0, (rect.GetHeight() - dc.GetCharHeight()) / 2));
-            dc.DestroyClippingRegion();
+            on_selection = [this](int) { notifySelection(); };
+            on_disclosure = [this](int index) { toggle(m_items[index]); };
+            Bind(wxEVT_CHAR, &_TreeView::onTreeKey, this);
         }
 
-        void OnPaint(wxPaintEvent& event)
+        void DeleteAllItems()
         {
-            wxPaintDC dc(this);
-            updateColumns(GetClientSize().GetWidth());
-            //wxCoord   x, y, w, h;
-            ////dc.GetClippingBox(&x, &y, &w, &h);
-            wxRect clientRect = GetClientRect();
-            //dc.SetClippingRegion(clientRect);
-            //dc.GetClippingBox(&x, &y, &w, &h);
-           
-            dc.SetBrush(wxBrush(m_normalBGColour));
-            dc.SetPen(wxPen(m_normalBGColour));
-            dc.DrawRectangle(clientRect);
-
-            bool firstLine = true;
-            for (int row = 0; row < m_nameItems.size(); row++) {
-                _ListItem nameItem = m_nameItems[row];
-                _ListItem typeItem = m_typeItems[row];
-                //GetItem(item);
-                wxRect itemRect;
-                GetItemRect(row, itemRect);
-                bool isHovered = row == m_hoverRow;
-                if (isHovered) {
-                    dc.SetBrush(wxBrush(m_hoverBgColour));
-                    dc.SetPen(wxPen(m_hoverBgColour));
-                    dc.DrawRectangle(itemRect);
-                } else if (!nameItem.isSingle) {
-                    dc.SetBrush(wxBrush(m_singleBGColour));
-                    dc.SetPen(wxPen(m_singleBGColour));
-                    dc.DrawRectangle(itemRect);
-                }
-
-                for (int col = 0; col < 2; col++) {
-                    _ListItem item = col ? typeItem : nameItem;
-                    if (item.isSystem)
-                        dc.SetTextForeground(m_systemTextColour);
-                    else
-                        dc.SetTextForeground(m_userTextColour);
-
-                    if (isHovered)
-                        dc.SetTextForeground(white);
-
-                    const int horizontal_padding = scalePx(this, 16);
-                    const int column_gap = scalePx(this, 8);
-                    if (col == 0) {
-                        wxRect textRect(itemRect.GetLeft() + horizontal_padding,
-                                        itemRect.GetTop(),
-                                        std::max(0, m_nameColumnWidth - horizontal_padding - column_gap),
-                                        itemRect.GetHeight());
-                        drawClippedText(dc, GetItemText(row, col), textRect);
-                    } else {
-                        wxRect textRect(itemRect.GetLeft() + m_nameColumnWidth + horizontal_padding,
-                                        itemRect.GetTop(),
-                                        std::max(0, clientRect.GetWidth() - m_nameColumnWidth - horizontal_padding * 2),
-                                        itemRect.GetHeight());
-                        drawClippedText(dc, item.isSystem ? _L("System Preset") : _L("User Preset"), textRect);
-                    }
-                }
-
-                dc.SetPen(wxPen(wxColour("#6E6E72")));
-                if (firstLine)
-                {
-                    firstLine = false;
-                    dc.DrawLine(itemRect.GetLeftTop(), itemRect.GetRightTop());
-                }
-                dc.DrawLine(itemRect.GetLeftBottom(), itemRect.GetRightBottom());
-            }
-
-            dc.SetPen(wxPen(wxColour("#6E6E72")));
-
-            dc.DrawLine(clientRect.GetLeftBottom(), clientRect.GetLeftTop());
-            dc.DrawLine(clientRect.GetRightBottom(), clientRect.GetRightTop());
+            m_store.DeleteAllItems();
+            m_items.clear();
+            m_expanded.clear();
+            setRows({});
         }
 
-        void OnMouseMove(wxMouseEvent& event)
+        void DeleteItem(const wxDataViewItem& item)
         {
-            int x, y;
-            event.GetPosition(&x, &y);
-            int  flag;
-            long itemIndex = HitTest(wxPoint(x, y), flag);
-            int  origin_hover_row = m_hoverRow;
-            if (itemIndex != -1) {
-                if (GetItemState(itemIndex, wxLIST_STATE_SELECTED) == 0) {
-                    _ListItem item = m_nameItems[itemIndex];
-                    m_hoverRow      = itemIndex;
-                    //GetItem
+            m_expanded.erase(item.GetID());
+            m_store.DeleteItem(item);
+        }
 
-                }
-            } else {
-                m_hoverRow = -1;
+        wxDataViewItem AppendContainer(const wxDataViewItem& parent, const wxString& text)
+        {
+            return m_store.AppendContainer(parent, text);
+        }
+
+        wxDataViewItem AppendItem(const wxDataViewItem& parent, const wxString& text)
+        {
+            return m_store.AppendItem(parent, text);
+        }
+
+        wxString GetItemText(const wxDataViewItem& item) const
+        {
+            return item.IsOk() ? m_store.GetItemText(item) : wxString();
+        }
+
+        void Expand(const wxDataViewItem& item) { m_expanded.insert(item.GetID()); }
+
+        wxDataViewItem GetSelection() const
+        {
+            const int index = selectedIndex();
+            return index < 0 ? wxDataViewItem() : m_items[index];
+        }
+
+        void Select(const wxDataViewItem& item, bool reveal = true)
+        {
+            const auto found = std::find(m_items.begin(), m_items.end(), item);
+            selectRow(found == m_items.end() ? -1 : int(found - m_items.begin()), reveal);
+        }
+
+        void rebuild()
+        {
+            m_items.clear();
+            std::vector<Row> rows;
+            appendVisible(wxDataViewItem(), 0, rows);
+            setRows(std::move(rows), false);
+        }
+
+        std::function<void()> on_changed;
+
+    private:
+        void appendVisible(const wxDataViewItem& parent, int depth, std::vector<Row>& rows)
+        {
+            wxDataViewItemArray children;
+            m_store.GetChildren(parent, children);
+            for (const auto& child : children) {
+                const bool container = m_store.IsContainer(child);
+                const bool open = container && m_expanded.count(child.GetID()) != 0;
+                rows.push_back({m_store.GetItemText(child), wxEmptyString, depth,
+                                container ? (open ? Group::Open : Group::Closed) : Group::None});
+                m_items.push_back(child);
+                if (open)
+                    appendVisible(child, depth + 1, rows);
             }
+        }
 
-            if (m_hoverRow != origin_hover_row)
-            {
-                auto size = GetSize();
-                if (m_hoverRow != -1) 
-                {
-                    wxRect itemRect;
-                    GetItemRect(m_hoverRow, itemRect);
-                    itemRect.SetWidth(size.GetWidth());
-                    Refresh(true, &itemRect);
-                } 
-                if (origin_hover_row != -1) 
-                {
-                    wxRect itemRect;
-                    GetItemRect(origin_hover_row, itemRect);
-                    itemRect.SetWidth(size.GetWidth());
-                    Refresh(true, &itemRect);
-                }
+        void notifySelection()
+        {
+            if (on_changed)
+                on_changed();
+        }
+
+        void toggle(wxDataViewItem item)
+        {
+            const auto old_selection = GetSelection();
+            if (!m_expanded.erase(item.GetID()))
+                Expand(item);
+            rebuild();
+            if (old_selection.IsOk()) {
+                Select(old_selection, false);
+                if (!GetSelection().IsOk())
+                    Select(item, false);
             }
+            if (GetSelection() != old_selection)
+                notifySelection();
+        }
 
+        void onTreeKey(wxKeyEvent& event)
+        {
+            const auto item = GetSelection();
+            if (!item.IsOk()) {
+                event.Skip();
+                return;
+            }
+            const bool container = m_store.IsContainer(item);
+            const bool open = m_expanded.count(item.GetID()) != 0;
+            switch (event.GetKeyCode()) {
+            case WXK_LEFT:
+                if (open)
+                    toggle(item);
+                else if (const auto parent = m_store.GetParent(item); parent.IsOk()) {
+                    Select(parent);
+                    notifySelection();
+                }
+                return;
+            case WXK_RIGHT:
+                if (container && !open)
+                    toggle(item);
+                else if (container && m_store.GetChildCount(item) > 0) {
+                    Select(m_store.GetNthChild(item, 0));
+                    notifySelection();
+                }
+                return;
+            case WXK_RETURN:
+            case WXK_SPACE:
+                if (container) {
+                    toggle(item);
+                    return;
+                }
+                break;
+            default:
+                break;
+            }
             event.Skip();
         }
 
-        virtual int GetColumnWidth(int col) const override
-        {
-            const int width = this->GetRect().GetWidth();
-            if (col == 0)
-                return m_nameColumnWidth > 0 ? m_nameColumnWidth : width;
-            return m_nameColumnWidth > 0 ? std::max(0, width - m_nameColumnWidth) : width;
-        }
+        wxDataViewTreeStore m_store;
+        std::vector<wxDataViewItem> m_items;
+        std::set<void*> m_expanded;
+    };
 
+    static void layout_rows(wxPanel* panel, wxWindow* rows, wxWindow* track)
+    {
+        auto* layout = new wxBoxSizer(wxHORIZONTAL);
+        layout->Add(rows, 1, wxEXPAND);
+        layout->Add(track, 0, wxEXPAND | wxRIGHT, panel->FromDIP(4));
+        panel->SetSizer(layout);
+    }
+
+    static _TreeView* make_tree(wxWindow* parent)
+    {
+        auto* panel = make_panel(parent, DialogStyle::Sidebar());
+        panel->SetMinSize(wxSize(parent->FromDIP(251), -1));
+        auto* track = new wxWindow(panel, wxID_ANY);
+        auto* rows = new _TreeView(panel, track);
+        layout_rows(panel, rows, track);
+        return rows;
+    }
+
+    class _ListWidget : public wxPanel
+    {
     public:
-        void insertNameItem(_ListItem item)
+        _ListWidget(wxWindow* parent, const wxString& name_title) : wxPanel(parent)
         {
-#ifdef __linux__
-            item.SetColumn(0);
-            if (item.isSystem)
-                item.SetTextColour(m_systemTextColour);
-            else 
-                item.SetTextColour(m_userTextColour);
+            SetBackgroundColour(DialogStyle::Surface());
+            auto* header = make_panel(this);
+            header->SetMinSize(wxSize(-1, FromDIP(32)));
+            header->SetBackgroundStyle(wxBG_STYLE_PAINT);
 
-            if (item.isSingle)
-                item.SetBackgroundColour(m_singleBGColour);
-            else 
-                item.SetBackgroundColour(m_normalBGColour);
-#endif 
-            int col = InsertItem(item);
-            m_nameItems.insert(m_nameItems.begin(), item); 
+            auto* body = make_panel(this);
+            Slic3r::GUI::bind_settings_panel_background(*body);
+            auto* track = new wxWindow(body, wxID_ANY);
+            m_list = new RelationshipRows(body, track, DialogStyle::Surface());
+            layout_rows(body, m_list, track);
+
+            header->Bind(wxEVT_PAINT, [this, header, name_title](wxPaintEvent&) {
+                wxAutoBufferedPaintDC dc(header);
+                paint_background(dc, *header, DialogStyle::Surface());
+                dc.SetFont(::Label::Body_14);
+                dc.SetTextForeground(DialogStyle::Text());
+                const int width = m_list->GetClientSize().x;
+                const int height = header->GetClientSize().y;
+                const int split = RelationshipRows::nameColumnWidth(width);
+                const int inset = FromDIP(8), gap = FromDIP(16);
+                RelationshipRows::drawLabel(dc, name_title, wxRect(inset, 0, split - gap, height));
+                RelationshipRows::drawLabel(dc, _L("Preset Type"), wxRect(split + inset, 0, width - split - gap, height));
+            });
+
+            auto* layout = new wxBoxSizer(wxVERTICAL);
+            layout->Add(header, 0, wxEXPAND);
+            layout->Add(make_divider(this), 0, wxEXPAND);
+            layout->Add(body, 1, wxEXPAND);
+            SetSizer(layout);
         }
 
-        void insertTypeItem(_ListItem item)
+        void setPresets(const std::vector<std::pair<bool, std::string>>& presets = {})
         {
-#ifdef __linux__
-            item.SetColumn(1);
-            if (item.isSystem)
-                item.SetTextColour(m_systemTextColour);
-            else 
-                item.SetTextColour(m_userTextColour);
-
-            if (item.isSingle)
-                item.SetBackgroundColour(m_singleBGColour);
-            else 
-                item.SetBackgroundColour(m_normalBGColour);
-#endif 
-            SetItem(item);
-            m_typeItems.insert(m_typeItems.begin(), item); 
-        }
-
-        void init(const std::string& title1, const std::string& title2)
-        {
-            ClearAll();
-            InsertColumn(0, title1);
-            InsertColumn(1, title2);
-            m_lastListWidth = 0;
-            updateColumns(GetClientSize().GetWidth());
-            //SetColumnWidth(0, 570);
-            //SetColumnWidth(1, GetSize().GetWidth() - 580);
-
-            m_nameItems.clear();
-            m_typeItems.clear();
+            std::vector<RelationshipRows::Row> rows;
+            rows.reserve(presets.size());
+            const wxString system_type = _L("System Preset"), user_type = _L("User Preset");
+            for (const bool system : {true, false})
+                for (const auto& preset : presets)
+                    if (preset.first == system)
+                        rows.push_back({Slic3r::GUI::from_u8(preset.second), system ? system_type : user_type});
+            m_list->setRows(std::move(rows));
         }
 
     private:
-        std::vector<_ListItem>  m_nameItems;
-        std::vector<_ListItem> m_typeItems;
+        RelationshipRows* m_list;
     };
 
-    class DrawBorderBox : public StaticBox
+    static void layout_relationship_columns(wxPanel& body, _TreeView& tree, wxPanel& pane)
     {
-    public:
-        DrawBorderBox(wxWindow* parent,
-                                    wxWindowID id    = wxID_ANY,
-                                  const wxPoint&              pos   = wxDefaultPosition,
-                                  const wxSize&               size  = wxDefaultSize,
-                                  long                        style = 0)
-            : StaticBox(parent, id, pos, size, style)
-        { 
-            SetBorderWidth(0);
-            Bind(wxEVT_PAINT, &DrawBorderBox::OnPaint, this);
-        }
+        auto* columns = new wxBoxSizer(wxHORIZONTAL);
+        columns->Add(tree.GetParent(), 0, wxEXPAND);
+        columns->Add(make_divider(&body, true), 0, wxEXPAND);
+        columns->Add(&pane, 1, wxEXPAND);
+        body.SetSizer(columns);
+    }
 
-    public:
-        void OnPaint(wxPaintEvent& event)
-        {
-            wxPaintDC dc(this);
-            StaticBox::doRender(dc);
-
-            dc.SetPen(wxPen(wxColour("#6E6E72"), 1));
-
-            wxRect rect = GetRect();
-            dc.DrawLine(rect.GetLeftBottom(), rect.GetLeftTop());
-            dc.DrawLine(rect.GetLeftTop(), rect.GetRightTop());
-            dc.DrawLine(rect.GetRightTop(), rect.GetRightBottom());
-            //if (topEnable)
-            dc.DrawLine(rect.GetRightBottom(), rect.GetLeftBottom());
-        }
-
-        bool topEnable{true};
-
-    };
-
-    class _ListWidget : public DrawBorderBox
+    static void layout_relationship_tabs(wxPanel& pane, _Tab& tab, wxSimplebook& book)
     {
-    public:
-        _ListWidget(wxWindow* parent) : DrawBorderBox(parent) 
-        { 
-            bool is_dark = Slic3r::GUI::wxGetApp().dark_mode();
-            SetBackgroundColor(is_dark ? wxColour("#474749") : wxColour("#ffffff"));
-
-            wxBoxSizer* main_sizer = new wxBoxSizer(wxVERTICAL);
-
-            { /* header */
-                StaticBox* header = new StaticBox(this, wxID_ANY, wxDefaultPosition, scaleSize(this, wxSize(798, 37)));
-                const wxColour header_bg = is_dark ? wxColour("#474749") : wxColour("#ffffff");
-                header->SetBackgroundColour(header_bg);
-                header->SetBorderWidth(0);
-                header->SetMinSize(wxSize(-1, scalePx(this, 37)));
-                header->SetCornerRadius(0);
-
-                wxBoxSizer* header_sizer = new wxBoxSizer(wxHORIZONTAL);
-
-                bool is_dark = wxGetApp().dark_mode();
-                m_header1 = new wxStaticText(header, wxID_ANY, "");
-                m_header1->SetFont(::Label::Body_14);
-                m_header1->SetBackgroundColour(header_bg);
-
-                m_header2 = new wxStaticText(header, wxID_ANY, "");
-                m_header2->SetFont(::Label::Body_14);
-                m_header2->SetBackgroundColour(header_bg);
-
-                header_sizer->AddStretchSpacer();
-                header_sizer->Add(m_header1, 1, wxALL | wxALIGN_CENTER, 5);
-                header_sizer->AddStretchSpacer();
-                header_sizer->Add(m_header2, 1, wxALL | wxALIGN_CENTER, 5);
-                header_sizer->AddStretchSpacer();
-                header->SetSizer(header_sizer);
-
-                main_sizer->Add(header, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, 1);
-            }
-
-            {   /* body */
-                ConfigRelateGUI::_Panel* list_panel = new ConfigRelateGUI::_Panel(this); 
-                main_sizer->Add(list_panel, 1, wxEXPAND | wxTOP);
-
-                m_listView = new _ListView(list_panel, list_panel);
-            }
-
-            {    /* footer */
-                DrawBorderBox* footer = new DrawBorderBox(this, wxID_ANY,
-                                                          wxDefaultPosition,
-                                                          wxSize(-1, scalePx(this, 2)));
-                //DrawBorderBox* footer = new DrawBorderBox(this, wxID_ANY);
-                // footer->topEnable     = false;
-                footer->SetBackgroundColor(wxColour("#6E6E72"));
-                main_sizer->Add(footer, 0, wxEXPAND | wxALL, 0);
-            }
-            SetSizer(main_sizer);
-        }
-
-        void insertNameItem(_ListItem item) { 
-            m_listView->insertNameItem(item);
-        }
-
-        void insertTypeItem(_ListItem item) { 
-            m_listView->insertTypeItem(item);
-        }
-
-        void init(const std::string& title1, const std::string& title2) { 
-            m_listView->init(title1, title2);
-            m_header1->SetLabelText(title1);
-            m_header2->SetLabelText(title2);
-        }
-
-    private:
-        wxStaticText* m_header1;
-        wxStaticText* m_header2;
-        _ListView* m_listView;
-    };
+        Slic3r::GUI::bind_settings_panel_background(book);
+        auto* layout = new wxBoxSizer(wxVERTICAL);
+        layout->AddSpacer(pane.FromDIP(12));
+        layout->Add(&tab, 0, wxEXPAND | wxLEFT | wxRIGHT, pane.FromDIP(16));
+        layout->AddSpacer(pane.FromDIP(8));
+        layout->Add(&book, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pane.FromDIP(16));
+        pane.SetSizer(layout);
+    }
 
     static void setFont(wxWindow* win, int size)
     {
         win->SetFont(::Label::Body_12);
     }
 
-    static void initListItem(_ListItem& item, wxString text, bool isSingle, bool isSystem, int col)
-    {
-        item.m_mask = wxLIST_MASK_TEXT;
-        item.SetTextColour(isSystem ? (wxGetApp().dark_mode() ? white : wxColour("#000000")) : green);
-        item.SetText(text);
-        item.SetColumn(col);
-        item.SetId(isSystem ? 1 : 0);
-        item.isSingle = isSingle;
-        item.isSystem = isSystem;
-    }
 
 }
 
@@ -1183,22 +1264,27 @@ public:
 
     std::string getPrinterModel(Preset preset)
     {
-        //return preset.get_printer_type(m_preset_bundle);
-        const ConfigOptionVectorBase* vec     = static_cast<const ConfigOptionVectorBase*>(preset.config.option("printer_model"));
-        if (vec == NULL)
-            return preset.get_printer_type(m_preset_bundle);
+        const ConfigOption* opt = preset.config.option("printer_model");
+        if (opt == nullptr)
+            return preset.get_current_printer_type(m_preset_bundle);
 
-        if (vec->is_vector()) 
-        {
-            auto models = vec->vserialize();
-            if (models.empty())
-                return preset.get_printer_type(m_preset_bundle);
-            else
-                return models[0];
+        if (const auto* str_opt = dynamic_cast<const ConfigOptionString*>(opt)) {
+            if (!str_opt->value.empty())
+                return str_opt->value;
+            return preset.get_current_printer_type(m_preset_bundle);
         }
-        else 
-            return vec->serialize();
-        
+
+        if (opt->is_vector()) {
+            if (const auto* vec = dynamic_cast<const ConfigOptionVectorBase*>(opt)) {
+                auto models = vec->vserialize();
+                if (!models.empty() && !models[0].empty())
+                    return models[0];
+            }
+            return preset.get_current_printer_type(m_preset_bundle);
+        }
+
+        std::string value = opt->serialize();
+        return value.empty() ? preset.get_current_printer_type(m_preset_bundle) : value;
     }
 
     std::vector<std::string> getDimensions(const Preset& preset)
@@ -1335,7 +1421,8 @@ public:
             std::vector<std::string> dims     = getDimensions(preset);
 
             m_printerBrands.insert(brand);
-            m_models.insert(model);
+            if (!model.empty())
+                m_models.insert(model);
             for (auto d : dims)
                 m_dims.insert(d);
 
@@ -1682,10 +1769,10 @@ public:
 class CheckDialog : public DPIDialog
 {
 public:
-    CheckDialog(wxWindow* parent, std::string title)
+    CheckDialog(wxWindow* parent, const wxString& title)
         : DPIDialog(parent,
                     wxID_ANY,
-                    title.c_str(),
+                    title,
                     wxDefaultPosition,
                     parent ? parent->FromDIP(wxSize(600, 275)) : wxSize(600, 275),
                     /*wxCAPTION*/ wxDEFAULT_DIALOG_STYLE)
@@ -1713,275 +1800,253 @@ protected:
 
 };
 
-class CopyRelateDialog : public CheckDialog
+class CopyRelateDialog : public StyledDialog
 {
 public:
-    CopyRelateDialog(wxWindow* parent, std::string title, std::string targetPrinter, Slic3r::GUI::RelateBundle* bundle)
-        : CheckDialog(parent, title)
+    CopyRelateDialog(wxWindow* parent, const wxString& title, const std::string& targetPrinter, RelateBundle* bundle)
+        : StyledDialog(parent, wxID_ANY, title, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+        , m_targetPrinter(targetPrinter)
+        , m_bundle(bundle)
     {
-        m_bundle        = bundle;
-        m_targetPrinter = targetPrinter;
-        initUI();
-    }
+        auto* layout = new wxBoxSizer(wxVERTICAL);
+        auto* body = make_panel(this);
+        auto* form = new wxFlexGridSizer(2, FromDIP(8), FromDIP(16));
+        form->AddGrowableCol(1);
 
-    const std::vector<std::string> selected() 
-    { 
-        std::vector<std::string> selections;
-        for (int i = 0, count = m_checkList.size(); i < count; ++i) 
-        {
-            if (m_checkList[i]->IsChecked())
-                selections.push_back(m_checkNames[i]);
-        }
-        return selections;
-    }
+        auto* printerLabel = new wxStaticText(body, wxID_ANY, L"打印机选择");
+        printerLabel->SetFont(::Label::Body_14);
+        printerLabel->SetForegroundColour(DialogStyle::Text());
+        m_printerBox = new ComboBox(body, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                   FromDIP(wxSize(350, 28)), 0, nullptr, wxCB_READONLY);
+        m_printerBox->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { loadSelections(); });
+        form->Add(printerLabel, 0, wxALIGN_CENTER_VERTICAL);
+        form->Add(m_printerBox, 0, wxEXPAND);
 
-private:
-    void initUI()
-    {
-        SetFont(::Label::Body_12);
-        SetBackgroundColour(*wxWHITE);
+        auto* options = make_panel(body);
+        m_checkWindow = new SettingsScrolledWindow(options, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                                    wxVSCROLL | wxBORDER_NONE | wxTAB_TRAVERSAL);
+        m_checkWindow->SetBackgroundColour(DialogStyle::Surface());
+        m_checkWindow->SetSizer(new wxBoxSizer(wxVERTICAL));
+        m_checkTrack = new wxWindow(options, wxID_ANY);
+        m_checkTrack->SetBackgroundColour(DialogStyle::Surface());
+        m_checkWindow->AttachScrollbar(m_checkTrack, 1, true, SettingsScrolledWindow::ScrollBackground::Solid);
+        layout_rows(options, m_checkWindow, m_checkTrack);
+        form->AddSpacer(0);
+        form->Add(options, 0, wxEXPAND);
+        form->AddGrowableRow(1);
 
-        wxBoxSizer* winSizer = new wxBoxSizer(wxVERTICAL);
+        auto* bodySizer = new wxBoxSizer(wxVERTICAL);
+        bodySizer->Add(form, 1, wxEXPAND | wxALL, FromDIP(16));
+        body->SetSizer(bodySizer);
+        layout->Add(body, 1, wxEXPAND);
 
-        {
-            wxBoxSizer* mainSizer = new wxBoxSizer(wxHORIZONTAL);
+        auto* footer = make_panel(this, DialogStyle::Chrome());
+        DialogStyle::StyleFooter(*footer);
+        auto* actions = new wxBoxSizer(wxHORIZONTAL);
+        actions->AddStretchSpacer();
+        auto* cancel = new Button(footer, _L("Cancel"), wxEmptyString, 0, 0, wxID_CANCEL);
+        auto* confirm = new Button(footer, _L("Confirm"), wxEmptyString, 0, 0, wxID_OK);
+        DialogStyle::StyleAction(*cancel);
+        DialogStyle::StyleAction(*confirm, true);
+        actions->Add(cancel, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+        actions->Add(confirm, 0, wxALIGN_CENTER_VERTICAL);
+        DialogStyle::SetFooterActions(*footer, actions, 12);
+        layout->Add(footer, 0, wxEXPAND);
 
-            // 打印机选择
-            wxStaticText* printerLabel = new wxStaticText(this, wxID_ANY, L"打印机选择", wxDefaultPosition, wxSize(80, 28), wxALIGN_CENTER);
-            mainSizer->Add(printerLabel, 1, wxALIGN_CENTER_HORIZONTAL | wxTOP, 5);
-
-            {
-                wxBoxSizer* rightSizer = new wxBoxSizer(wxVERTICAL);
-
-                {
-                    m_printerBox = new ComboBox(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(390, 28), 0, nullptr, wxCB_READONLY);
-                    setFont(m_printerBox, 12);
-                    rightSizer->Add(m_printerBox, 0, wxLEFT | wxTOP, 0);
-
-                    m_printerBox->Bind(wxEVT_COMBOBOX, [=](auto& e) { loadSelections(); });
-                }
-
-                {
-                    m_checkWindow = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxSize(430, 100));
-                    m_checkWindow->SetScrollbars(20, 20, 50, 50);
-                    m_checkWindow->SetVirtualSize(390, 118);
-
-                    rightSizer->Add(m_checkWindow, 0, wxTOP, 10);
-                }
-                mainSizer->Add(rightSizer, 1, wxRIGHT | wxTOP, 0);
-            }
-            winSizer->Add(mainSizer, 0, wxRIGHT | wxTOP, FromDIP(30));
-        }
-
-        {
-            // 按钮
-            wxBoxSizer* btnSizer     = new wxBoxSizer(wxHORIZONTAL);
-            _Button*    okButton     = new _Button(this, _L("Confirm"), scaleSize(this, wxSize(120, 24)));
-            _Button*    cancelButton = new _Button(this, _L("Cancel"), scaleSize(this, wxSize(120, 24)));
-
-            okButton->Bind(wxEVT_LEFT_DOWN, [=](wxMouseEvent& e) { onOk(); });
-            cancelButton->Bind(wxEVT_LEFT_DOWN, [=](wxMouseEvent& e) { onCancel(); });
-
-            btnSizer->Add(okButton, 1, wxALL, FromDIP(10));
-            btnSizer->Add(cancelButton, 1, wxALL, FromDIP(10));
-            winSizer->Add(btnSizer, 0, wxALIGN_CENTER_HORIZONTAL | wxBOTTOM, 0);
-        }
-        SetSizer(winSizer);
-
+        m_actions = {cancel, confirm};
+        SetDialogContentSizer(layout, true, HeaderSize::Compact);
+        SetAffirmativeId(wxID_OK);
+        SetEscapeId(wxID_CANCEL);
+        SetDefaultItem(confirm);
+        confirm->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
+        cancel->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_CANCEL); });
+        Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
+            if (IsModal())
+                EndModal(wxID_CANCEL);
+            else
+                event.Skip();
+        });
         wxGetApp().UpdateDlgDarkUI(this);
+    }
+
+    bool isOk() const { return GetReturnCode() == wxID_OK; }
+
+    std::vector<std::string> selected() const
+    {
+        std::vector<std::string> selections;
+        for (size_t i = 0; i < m_checkList.size(); ++i)
+            if (m_checkList[i]->GetValue())
+                selections.push_back(m_checkNames[i]);
+        return selections;
     }
 
 protected:
     void loadModels()
     {
-        auto& mcs = m_bundle->m_modelCategorys;
-        for (auto pair : mcs)
-        {
-            const std::string& name = pair.first;
-            const RelateBundle::ModelCategory& mc   = pair.second;
-
-            if (std::find(mc.childModels.begin(), mc.childModels.end(), m_targetPrinter) != mc.childModels.end())
+        for (const auto& [name, category] : m_bundle->m_modelCategorys) {
+            if (std::find(category.childModels.begin(), category.childModels.end(), m_targetPrinter) != category.childModels.end())
                 continue;
 
-            if (!checkValid(mc))
-                continue;
-
-            wxString wxName(name.c_str());
-            m_printerBox->Append(wxName);
-
-            if (m_printerBox->GetTextLabel().empty())
-                m_printerBox->SetSelection(0);
+            const auto& related = getRelated(category);
+            if (std::any_of(related.begin(), related.end(), [](const RelateBundle::Item& item) { return !item.isSystem; }))
+                m_printerBox->Append(from_u8(name));
         }
+        if (m_printerBox->GetCount() > 0)
+            m_printerBox->SetSelection(0);
     }
 
-    bool checkValid(const RelateBundle::ModelCategory& mc) 
+    void setSelections(std::vector<std::string> names)
     {
-        std::vector<RelateBundle::Item> related = getRelated(mc);
+        m_checkWindow->Scroll(0, 0);
+        auto* options = m_checkWindow->GetSizer();
+        options->Clear(true);
+        m_checkList.clear();
+        m_checkNames = std::move(names);
+        m_checkList.reserve(m_checkNames.size());
 
-        bool valid = false;
-        for (auto& item : related) {
-            if (!item.isSystem) {
-                valid = true;
-                break;
-            }
+        for (const auto& name : m_checkNames) {
+            const wxString label = from_u8(name);
+            auto* checkbox = new ::CheckBox(m_checkWindow);
+            checkbox->SetFont(::Label::Body_13);
+            checkbox->SetLabel(label);
+            checkbox->SetParameterSwitch();
+            checkbox->SetToolTip(label);
+            checkbox->Bind(wxEVT_SIZE, [checkbox, label](wxSizeEvent& event) {
+                wxClientDC dc(checkbox);
+                dc.SetFont(checkbox->GetFont());
+                const int width = std::max(0, event.GetSize().x - checkbox->FromDIP(22));
+                checkbox->SetLabel(wxControl::Ellipsize(label, dc, wxELLIPSIZE_MIDDLE, width));
+                event.Skip();
+            });
+            options->Add(checkbox, 0, wxEXPAND);
+            m_checkList.push_back(checkbox);
         }
-        return valid;
+        on_dpi_changed(wxRect());
     }
 
-    virtual std::vector<RelateBundle::Item> getRelated(const RelateBundle::ModelCategory& mc) = 0;
-
-    virtual void loadSelections()
+    void on_dpi_changed(const wxRect&) override
     {
+        if (!m_checkWindow)
+            return;
+
+        m_printerBox->Rescale();
+        m_printerBox->SetMinSize(FromDIP(wxSize(350, 28)));
+        m_checkTrack->SetMinSize(wxSize(FromDIP(8), -1));
+        m_checkWindow->SetScrollRate(0, FromDIP(8));
+        const int rowHeight = FromDIP(28);
+        for (auto* checkbox : m_checkList)
+            checkbox->SetMinSize(wxSize(1, rowHeight));
+        for (auto* button : m_actions) {
+            button->SetPaddingSize(FromDIP(wxSize(10, 0)));
+            button->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
+        }
+        const int count = static_cast<int>(m_checkList.size());
+        m_checkWindow->SetMinSize(wxSize(-1, std::clamp(count, 1, 6) * rowHeight));
+        m_checkWindow->SetVirtualSize(0, count * rowHeight);
+        GetSizer()->SetSizeHints(this);
+        m_checkWindow->Layout();
+        m_checkWindow->RefreshScrollbar();
+        RefreshDialogChrome();
     }
 
-protected:
-    void on_dpi_changed(const wxRect& suggested_rect) override {}
+    virtual const std::vector<RelateBundle::Item>& getRelated(const RelateBundle::ModelCategory& category) const = 0;
+    virtual void loadSelections() = 0;
 
-protected:
-    std::string                m_targetPrinter;
-    Slic3r::GUI::RelateBundle* m_bundle;
+    std::string m_targetPrinter;
+    RelateBundle* m_bundle;
+    ComboBox* m_printerBox = nullptr;
 
-    ComboBox*                m_printerBox;
-    wxScrolledWindow*        m_checkWindow;
-    std::vector<_CheckBox*>  m_checkList;
+private:
+    SettingsScrolledWindow* m_checkWindow = nullptr;
+    wxWindow* m_checkTrack = nullptr;
+    std::vector<Button*> m_actions;
+    std::vector<::CheckBox*> m_checkList;
     std::vector<std::string> m_checkNames;
-
 };
 
 class CopyRelateFilamentDialog : public CopyRelateDialog
 {
 public:
-    CopyRelateFilamentDialog(wxWindow* parent, std::string title, std::string targetPrinter, Slic3r::GUI::RelateBundle* bundle)
+    CopyRelateFilamentDialog(wxWindow* parent, const wxString& title, const std::string& targetPrinter, RelateBundle* bundle)
         : CopyRelateDialog(parent, title, targetPrinter, bundle)
     {
         loadModels();
         loadSelections();
+        CenterOnParent();
     }
 
-    virtual std::vector<RelateBundle::Item> getRelated(const RelateBundle::ModelCategory& mc)
+    std::string getSelectedPrinter() { return into_u8(m_printerBox->GetStringSelection()); }
+
+private:
+    const std::vector<RelateBundle::Item>& getRelated(const RelateBundle::ModelCategory& category) const override
     {
-        return mc.materialItems;
+        return category.materialItems;
     }
 
-    virtual void loadSelections()
+    void loadSelections() override
     {
-        for (auto checkbox : m_checkList)
-            delete checkbox;
-        m_checkList.clear();
-        m_checkNames.clear();
-
-        std::string modelName = m_printerBox->GetTextLabel().ToStdString();
-        if (modelName.empty())
-            return;
-
-        auto& mcs = m_bundle->m_modelCategorys;
-        RelateBundle::ModelCategory targetMc;
-        bool                        found = false;
-        for (auto& pair : mcs) {
-            //const std::string&                 name = pair.first;
-            const RelateBundle::ModelCategory& mc = pair.second;
-            for (auto& name : mc.childModels) {
-                if (m_targetPrinter == name) {
-                    targetMc = mc;
-                    found    = true;
+        std::vector<std::string> names;
+        const std::string modelName = into_u8(m_printerBox->GetTextLabel());
+        const auto& models = m_bundle->m_modelCategorys;
+        const auto source = models.find(modelName);
+        if (source != models.end()) {
+            std::set<std::string> existing;
+            for (const auto& entry : models) {
+                const auto& category = entry.second;
+                if (std::find(category.childModels.begin(), category.childModels.end(), m_targetPrinter) != category.childModels.end()) {
+                    for (const auto& item : category.materialItems)
+                        existing.insert(item.name);
                     break;
                 }
             }
-            if (found)
-                break;
+            for (const auto& item : source->second.materialItems)
+                if (!item.isSystem && existing.find(item.name) == existing.end())
+                    names.push_back(item.name);
         }
-        std::set<std::string> exitsMaterials;
-        for (const RelateBundle::Item& item : targetMc.materialItems)
-        {
-            exitsMaterials.insert(item.name);
-        }
-
-        for (auto& pair : mcs) {
-            const std::string& name = pair.first;
-            const RelateBundle::ModelCategory& mc   = pair.second;
-            //if (!preset.is_visible)
-            //    continue;
-            if (name == modelName) {
-                int index = 0;
-                for (const RelateBundle::Item& item : mc.materialItems)
-                {
-                        if (item.isSystem)
-                            continue;
-
-                        if (exitsMaterials.find(item.name) != exitsMaterials.end())
-                            continue;
-
-                        _CheckBox* checkbox = new _CheckBox(m_checkWindow, from_u8(item.name).ToStdString());
-                        checkbox->SetPosition(wxPoint(0, index * 37 + 10));
-                        index++;
-                        m_checkList.push_back(checkbox);
-                        m_checkNames.push_back(item.name);
-                }
-                m_checkWindow->SetVirtualSize(390, index * 37 + 10);
-                break;
-            }
-        }
-    }
-
-    std::string getSelectedPrinter() { return m_printerBox->GetStringSelection().ToStdString();
+        setSelections(std::move(names));
     }
 };
 
 class CopyRelateTechnologyDialog : public CopyRelateDialog
 {
 public:
-    CopyRelateTechnologyDialog(wxWindow* parent, std::string title, std::string targetPrinter, Slic3r::GUI::RelateBundle* bundle)
+    CopyRelateTechnologyDialog(wxWindow* parent, const wxString& title, const std::string& targetPrinter, RelateBundle* bundle)
         : CopyRelateDialog(parent, title, targetPrinter, bundle)
     {
         loadModels();
         loadSelections();
+        CenterOnParent();
     }
 
-    virtual std::vector<RelateBundle::Item> getRelated(const RelateBundle::ModelCategory& mc)
+private:
+    const std::vector<RelateBundle::Item>& getRelated(const RelateBundle::ModelCategory& category) const override
     {
-        return mc.techniqueItems;
+        return category.techniqueItems;
     }
-    virtual void loadSelections()
+
+    void loadSelections() override
     {
-        for (auto checkbox : m_checkList)
-            delete checkbox;
-        m_checkList.clear();
-        m_checkNames.clear();
-
-        std::string modelName = m_printerBox->GetTextLabel().ToStdString();
-        if (modelName.empty())
-            return;
-
-        auto& mcs = m_bundle->m_modelCategorys;
-        for (auto& pair : mcs) {
-            const std::string&                 name = pair.first;
-            const RelateBundle::ModelCategory& mc   = pair.second;
-            // if (!preset.is_visible)
-            //     continue;
-            if (mc.name == modelName) {
-                int index = 0;
-                for (const RelateBundle::Item& item : mc.techniqueItems) {
-                    if (item.isSystem)
-                        continue;
-                    _CheckBox* checkbox = new _CheckBox(m_checkWindow, from_u8(item.name).ToStdString());
-                    checkbox->SetSize(wxSize(400, 20));
-                    // materialCheckBox1->SetValue(true);
-                    checkbox->SetPosition(wxPoint(0, index * 40));
-                    index++;
-                    m_checkList.push_back(checkbox);
-                    m_checkNames.push_back(item.name);
-                }
-                m_checkWindow->SetVirtualSize(390, index * 37 + 10);
+        std::vector<std::string> names;
+        const std::string modelName = into_u8(m_printerBox->GetTextLabel());
+        if (!modelName.empty()) {
+            for (const auto& entry : m_bundle->m_modelCategorys) {
+                const auto& category = entry.second;
+                if (category.name != modelName)
+                    continue;
+                for (const auto& item : category.techniqueItems)
+                    if (!item.isSystem)
+                        names.push_back(item.name);
                 break;
             }
         }
+        setSelections(std::move(names));
     }
 };
 
 class RelatePrinterDialog : public CheckDialog
 {
 public:
-    RelatePrinterDialog(wxWindow* parent, std::string title, std::string target, Slic3r::GUI::RelateBundle* bundle)
+    RelatePrinterDialog(wxWindow* parent, const wxString& title, std::string target, Slic3r::GUI::RelateBundle* bundle)
         : CheckDialog(parent, title)
     {
         SetFont(::Label::Body_12);
@@ -2037,7 +2102,7 @@ private:
                 wxBoxSizer* rightSizer = new wxBoxSizer(wxVERTICAL);
 
                 {
-                    m_checkWindow = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, scaleSize(this, wxSize(430, 138)));
+                    m_checkWindow = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, scaleSize(this, wxSize(430, 138)));
                     m_checkWindow->SetScrollbars(FromDIP(20), FromDIP(20), 50, 50);
                     m_checkWindow->SetVirtualSize(scaleSize(this, wxSize(390, 138)));
 
@@ -2067,7 +2132,7 @@ private:
                         if (!isAllRelated)
                             continue;
 
-                        _CheckBox* checkbox = new _CheckBox(m_checkWindow, from_u8(cName).ToStdString());
+                        _CheckBox* checkbox = new _CheckBox(m_checkWindow, from_u8(cName));
                         checkbox->SetSize(scaleSize(m_checkWindow, wxSize(400, 24)));
                         setFont(checkbox, 12);
                         // materialCheckBox1->SetValue(true);
@@ -2081,7 +2146,7 @@ private:
                     }
                     m_checkWindow->SetVirtualSize(scaleSize(m_checkWindow, wxSize(390, index * 37)));
                     // scrolledWin->SetSize(460, 108);
-                    rightSizer->Add(m_checkWindow, 0, wxLEFT, 0);
+                    rightSizer->Add(DialogStyle::ScrollArea(*m_checkWindow, true), 0, wxLEFT, 0);
                 }
                 mainSizer->Add(rightSizer, 1, wxRIGHT | wxTOP, 0);
             }
@@ -2139,7 +2204,7 @@ class _WarningTipsDialog : public CheckDialog
 {
 public:
     _WarningTipsDialog(wxWindow* parent, wxString text): 
-        CheckDialog(parent, _L("Warning").ToStdString()),
+        CheckDialog(parent, _L("Warning")),
         m_text(text)
     {
 // _L("The printers are from different vendors. Please check the parameters to avoid printing failure.")
@@ -2199,23 +2264,21 @@ private:
 class PrinterRelatePanel : public wxPanel
 {
 public:
-    PrinterRelatePanel(wxWindow* parent) : wxPanel(parent)
+    PrinterRelatePanel(wxWindow* parent, wxSimplebook& filters) : wxPanel(parent)
     {
-        SetBackgroundColour(*wxWHITE);
+        SetBackgroundColour(DialogStyle::Surface());
 
         wxBoxSizer* sizer       = new wxBoxSizer(wxVERTICAL);
 
-        ConfigRelateGUI::_Panel* filterPanel = new ConfigRelateGUI::_Panel(this);
+        auto* filterPanel = make_panel(&filters, DialogStyle::Chrome());
         initFilterPanel(filterPanel);
-        sizer->Add(filterPanel, 0, wxLEFT | wxBOTTOM | wxTOP, 10);
+        filters.AddPage(filterPanel, wxEmptyString);
 
-        wxPanel* middle_line = new wxPanel(this, wxID_ANY, wxDefaultPosition);
-        middle_line->SetBackgroundColour(DESIGN_GRAY400_COLOR);
-        sizer->Add(middle_line, 0, wxLEFT | wxRIGHT | wxEXPAND, 10);
-        
-        ConfigRelateGUI::_Panel* relatePanel = new ConfigRelateGUI::_Panel(this);
-        initRelatePanel(relatePanel, parent);
-        sizer->Add(relatePanel, 1,  wxALL | wxEXPAND, 10);
+        auto* relatePanel = make_panel(this);
+        auto* footer = make_footer(this);
+        initRelatePanel(relatePanel, parent, footer);
+        sizer->Add(relatePanel, 1, wxEXPAND);
+        sizer->Add(footer, 0, wxEXPAND);
 
         SetSizer(sizer);
     }
@@ -2223,7 +2286,7 @@ public:
     void loadBundle(RelateBundle* bundle)
     { 
         m_bundle = bundle;
-        _update();
+        _update(bundle->m_printers->get_selected_preset_name());
     }
 
     void selectTab(int index) { m_tab->select(index); }
@@ -2232,29 +2295,11 @@ public:
         wxDataViewItem selectedModel(std::string& name)
         {
             wxDataViewItem id = m_treeCtrl->GetSelection();
-            name = into_u8(m_treeCtrl->GetItemText(id).ToStdString());
+            name = into_u8(m_treeCtrl->GetItemText(id));
             return id;
         }
 
-        void select(const std::string& modelName)
-        {
-            for (auto id : m_userIds) 
-            {
-                if (into_u8(m_treeCtrl->GetItemText(id).ToStdString()) == modelName)
-                {
-                    m_treeCtrl->Select(id);
-                    return;
-                }
-            }
-            for (auto id : m_systemIds) {
-                if (into_u8(m_treeCtrl->GetItemText(id).ToStdString()) == modelName) {
-                    m_treeCtrl->Select(id);
-                    return;
-                }
-            }
-        }
-
-        void _update()
+        void _update(const std::string& preferredPrinter)
         {
             
             m_brandChoice->Clear();
@@ -2271,26 +2316,26 @@ public:
                 return;
 
             for (const std::string& b : m_bundle->m_printerBrands)
-                m_brandChoice->Append(b);
+                m_brandChoice->Append(from_u8(b));
             for (const std::string& m : m_bundle->m_models)
-                m_modelChoice->Append(m);
+                m_modelChoice->Append(from_u8(m));
             for (const std::string& d : m_bundle->m_dims)
-                m_nozzleChoice->Append(d + "mm");
+                m_nozzleChoice->Append(from_u8(d + "mm"));
             
-            _updateTree();
+            _updateTree(preferredPrinter);
         }
 
         void _syncOtherChoicesWithBrand()
         {
-            std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : m_brandChoice->GetTextLabel().ToStdString();
-            std::string specialModel = m_modelChoice->GetSelection() == 0 ? std::string("") : m_modelChoice->GetTextLabel().ToStdString();
+            std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : into_u8(m_brandChoice->GetTextLabel());
+            std::string specialModel = m_modelChoice->GetSelection() == 0 ? std::string("") : into_u8(m_modelChoice->GetTextLabel());
             m_modelChoice->Clear();
             m_modelChoice->Append(_L("all"));
             m_modelChoice->SetSelection(0);
 
             if (specialBrand.empty()) {
                 for (const std::string& m : m_bundle->m_models) {
-                    m_modelChoice->Append(m);
+                    m_modelChoice->Append(from_u8(m));
                     if (specialModel == m)
                         m_modelChoice->SetSelection(m_modelChoice->GetCount() - 1);
                 }
@@ -2308,7 +2353,7 @@ public:
                 {
                     for (auto& n : models) {
                         if (n == m.name) {
-                            m_modelChoice->Append(m.name);
+                            m_modelChoice->Append(from_u8(m.name));
                             if (specialModel == m.name)
                                 m_modelChoice->SetSelection(m_modelChoice->GetCount() - 1);
                             break;
@@ -2320,15 +2365,15 @@ public:
 
         void _syncOtherChoicesWithModel()
         {
-            std::string specialModel = m_modelChoice->GetSelection() == 0 ? std::string("") : m_modelChoice->GetTextLabel().ToStdString();
-            std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : m_brandChoice->GetTextLabel().ToStdString();
+            std::string specialModel = m_modelChoice->GetSelection() == 0 ? std::string("") : into_u8(m_modelChoice->GetTextLabel());
+            std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : into_u8(m_brandChoice->GetTextLabel());
             m_brandChoice->Clear();
             m_brandChoice->Append(_L("all"));
             m_brandChoice->SetSelection(0);
             if (specialModel.empty()) 
             {
                 for (const std::string& b : m_bundle->m_printerBrands) {
-                    m_brandChoice->Append(b);
+                    m_brandChoice->Append(from_u8(b));
                     if (specialBrand == b)
                         m_brandChoice->SetSelection(m_brandChoice->GetCount() - 1);
                 }
@@ -2359,26 +2404,24 @@ public:
                     }
                 }
                 if (isContain) {
-                    m_brandChoice->Append(pair.first);
+                    m_brandChoice->Append(from_u8(pair.first));
                     if (specialBrand == pair.first)
                         m_brandChoice->SetSelection(m_brandChoice->GetCount() - 1);
                 }
             }
         }
 
-        void _updateTree()
+        void _updateTree(const std::string& preferredPrinter = {})
         {
             m_binding = false;
             m_treeCtrl->DeleteAllItems();
-            m_userIds.clear();
-            m_systemIds.clear();
 
             if (!m_bundle)
                 return;
 
-            std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : m_brandChoice->GetTextLabel().ToStdString();
-            std::string specialModel = m_modelChoice->GetSelection() == 0 ? std::string("") : m_modelChoice->GetTextLabel().ToStdString();
-            std::string specialDim   = m_nozzleChoice->GetSelection() == 0 ? std::string("") : m_nozzleChoice->GetTextLabel().ToStdString();
+            std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : into_u8(m_brandChoice->GetTextLabel());
+            std::string specialModel = m_modelChoice->GetSelection() == 0 ? std::string("") : into_u8(m_modelChoice->GetTextLabel());
+            std::string specialDim   = m_nozzleChoice->GetSelection() == 0 ? std::string("") : into_u8(m_nozzleChoice->GetTextLabel());
             if (!specialDim.empty())
                 specialDim = specialDim.substr(0, specialDim.size() - 2);
             std::string filterName = into_u8(m_printerSearch->GetTextCtrl()->GetValue());
@@ -2390,10 +2433,9 @@ public:
             if (!pattern.empty())
                 pattern = pattern.append(std::string (".*"));
 
-            bool hasUserRoot   = false;
-            bool hasSystemRoot = false;
-            m_userPreset       = m_treeCtrl->AppendContainer(wxDataViewItem(nullptr), _L("User Preset"));
-            m_systemPreset     = m_treeCtrl->AppendContainer(wxDataViewItem(nullptr), _L("System Preset"));
+            wxDataViewItem firstUser, firstSystem, preferredItem;
+            const auto userRoot   = m_treeCtrl->AppendContainer(wxDataViewItem(), _L("User Preset"));
+            const auto systemRoot = m_treeCtrl->AppendContainer(wxDataViewItem(), _L("System Preset"));
             auto& ppresets = m_bundle->printerPresets();
             for (const Preset& preset : ppresets) {
                 if (!preset.is_visible || preset.is_project_embedded)
@@ -2441,37 +2483,28 @@ public:
                     } catch (const std::regex_error& e) {}
                 }
 
-                std::string str = from_u8(preset.name).ToStdString();
-                if (preset.is_system) {
-                    if (!hasSystemRoot) {
-                        hasSystemRoot  = true;
-                    }
-                    auto id = m_treeCtrl->AppendItem(m_systemPreset, str);
-                    m_systemIds.push_back(id);
-                } else {
-                    if (!hasUserRoot) {
-                        hasUserRoot = true;
-                    }
-                    auto id = m_treeCtrl->AppendItem(m_userPreset, str);
-                    m_userIds.push_back(id);
-                }
-
-                //m_treeCtrl->SetItemTextColour(,);
+                const auto item = m_treeCtrl->AppendItem(preset.is_system ? systemRoot : userRoot, from_u8(preset.name));
+                auto& first = preset.is_system ? firstSystem : firstUser;
+                if (!first.IsOk())
+                    first = item;
+                if (preset.name == preferredPrinter)
+                    preferredItem = item;
             }
-            if (hasSystemRoot) 
-                m_treeCtrl->Expand(m_systemPreset);
+            if (firstSystem.IsOk())
+                m_treeCtrl->Expand(systemRoot);
             else
-                m_treeCtrl->DeleteItem(m_systemPreset);
-            if (hasUserRoot)
-                m_treeCtrl->Expand(m_userPreset);
+                m_treeCtrl->DeleteItem(systemRoot);
+            if (firstUser.IsOk())
+                m_treeCtrl->Expand(userRoot);
             else
-                m_treeCtrl->DeleteItem(m_userPreset);
+                m_treeCtrl->DeleteItem(userRoot);
 
+            m_treeCtrl->rebuild();
             m_binding = true;
-            if (!m_userIds.empty())
-                m_treeCtrl->Select(m_userIds[0]);
-            else if (!m_systemIds.empty())
-                m_treeCtrl->Select(m_systemIds[0]);
+            if (preferredItem.IsOk())
+                m_treeCtrl->Select(preferredItem);
+            else
+                m_treeCtrl->Select(firstUser.IsOk() ? firstUser : firstSystem, false);
 
             _sync();
         }
@@ -2481,81 +2514,25 @@ public:
             if (!m_binding)
                 return;
 
-            m_materialListCtrl->init(_L("Filament presets name").ToStdString(), _L("Preset Type").ToStdString());
-            m_technologiesListCtrl->init(_L("Process presets name").ToStdString(), _L("Preset Type").ToStdString());
-
-            if (!m_bundle)
+            const auto id = m_treeCtrl->GetSelection();
+            if (!m_bundle || !id.IsOk()) {
+                m_materialListCtrl->setPresets();
+                m_technologiesListCtrl->setPresets();
+                m_addMaterialButton->Disable();
+                m_addProcessButton->Disable();
                 return;
-            auto id = m_treeCtrl->GetSelection();
-            std::string modelName(into_u8(m_treeCtrl->GetItemText(id).ToStdString()));
-
+            }
+            const std::string modelName = into_u8(m_treeCtrl->GetItemText(id));
             m_addMaterialButton->Enable(m_bundle->checkMaterialRelateValid(modelName));
             m_addProcessButton->Enable(m_bundle->checkProcessRelateValid(modelName));
-            
+
             std::vector<std::pair<bool, std::string>> relatedFilaments;
             m_bundle->getPrinterRelatedFilaments(modelName, relatedFilaments);
-            bool isSingle = true;
-            for (auto& pair : relatedFilaments) {
-                if (!pair.first)
-                    continue;
-                _ListItem nameItem;
-                initListItem(nameItem, from_u8(pair.second).ToStdString(), isSingle, true, 0);
-                m_materialListCtrl->insertNameItem(nameItem);
+            m_materialListCtrl->setPresets(relatedFilaments);
 
-                _ListItem typeItem;
-                initListItem(typeItem, "", isSingle, true, 1);
-                m_materialListCtrl->insertTypeItem(typeItem);
-
-                isSingle = !isSingle;
-            }
-            for (auto& pair : relatedFilaments) {
-                if (pair.first)
-                    continue;
-
-                _ListItem nameItem;
-                initListItem(nameItem, from_u8(pair.second).ToStdString(), isSingle, false, 0);
-                m_materialListCtrl->insertNameItem(nameItem);
-
-                _ListItem typeItem;
-                initListItem(typeItem, "", isSingle, false, 1);
-                m_materialListCtrl->insertTypeItem(typeItem);
-
-                isSingle = !isSingle;
-            }
-
-            isSingle = true;
             std::vector<std::pair<bool, std::string>> relatedTechnologies;
             m_bundle->getPrinterRelatedTechnologies(modelName, relatedTechnologies);
-            for (auto& pair : relatedTechnologies) {
-                if (!pair.first)
-                    continue;
-                _ListItem nameItem;
-                initListItem(nameItem, from_u8(pair.second).ToStdString(), isSingle, true, 0);
-                m_technologiesListCtrl->insertNameItem(nameItem);
-
-                _ListItem typeItem;
-                initListItem(typeItem, "", isSingle, true, 1);
-                m_technologiesListCtrl->insertTypeItem(typeItem);
-
-                isSingle = !isSingle;
-            }
-            for (auto& pair : relatedTechnologies) {
-                if (pair.first)
-                    continue;
-                _ListItem nameItem;
-                initListItem(nameItem, from_u8(pair.second).ToStdString(), isSingle, false, 0);
-                m_technologiesListCtrl->insertNameItem(nameItem);
-
-                _ListItem typeItem;
-                initListItem(typeItem, "", isSingle, false, 1);
-                m_technologiesListCtrl->insertTypeItem(typeItem);
-
-                isSingle = !isSingle;
-            }
-          
-            m_materialListCtrl->Refresh();
-            m_technologiesListCtrl->Refresh();
-            Update();
+            m_technologiesListCtrl->setPresets(relatedTechnologies);
         }
 
         void initFilterPanel(wxPanel* parent)
@@ -2572,8 +2549,7 @@ public:
                         _syncOtherChoicesWithBrand();
                     });
 
-                sizer->Add(brandLabel, 0, wxALL | wxALIGN_CENTER, 5);
-                sizer->Add(m_brandChoice, 0, wxALL | wxALIGN_CENTER, 5);
+                add_filter(*sizer, *brandLabel, *m_brandChoice);
             }
 
             {
@@ -2584,8 +2560,7 @@ public:
                     _syncOtherChoicesWithModel();
                     });
 
-                sizer->Add(modelLabel, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
-                sizer->Add(m_modelChoice, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+                add_filter(*sizer, *modelLabel, *m_modelChoice);
             }
 
             {
@@ -2593,29 +2568,24 @@ public:
                 m_nozzleChoice            = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, scaleSize(parent, wxSize(130, 28)), 0, nullptr,
                                                          wxCB_READONLY);
                 m_nozzleChoice->Bind(wxEVT_COMBOBOX, [=](auto& e) { _updateTree(); });
-                sizer->Add(nozzleLabel, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
-                sizer->Add(m_nozzleChoice, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+                add_filter(*sizer, *nozzleLabel, *m_nozzleChoice);
             }
 
             {
                 wxStaticText* printerLabel = new wxStaticText(parent, wxID_ANY, _L("Preset name"));
 
-                m_printerSearch = new ::TextInput(parent, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, scaleSize(parent, wxSize(124, 24)),
+                m_printerSearch = new ::TextInput(parent, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, scaleSize(parent, wxSize(152, 28)),
                                              wxTE_PROCESS_ENTER);
-                StateColor input_bg(std::pair<wxColour, int>(wxColour("#F0F0F1"), StateColor::Disabled),
-                                    std::pair<wxColour, int>(*wxWHITE, StateColor::Enabled));
-                m_printerSearch->SetBackgroundColor(input_bg);
 
                 m_printerSearch->GetTextCtrl()->Bind(wxEVT_TEXT, [=](wxCommandEvent& e) {
                     _updateTree();
                     });
  
                 m_printerSearch->Bind(wxEVT_COMBOBOX, [=](auto& e) { _updateTree(); });
-                sizer->Add(printerLabel, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
-                sizer->Add(m_printerSearch, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+                add_filter(*sizer, *printerLabel, *m_printerSearch, 2, 112);
             }
 
-            parent->SetSizer(sizer);
+            layout_filters(*parent, sizer);
         }
         void splitPrinterName(const std::string& printerName, std::string& printerNameAfter, std::string& nozzle)
         {
@@ -2627,50 +2597,35 @@ public:
                 printerNameAfter = printerName;
             }
         }
-        void initRelatePanel(wxPanel* parent, wxWindow* parentWindow)
+        void initRelatePanel(wxPanel* parent, wxWindow* parentWindow, wxPanel* footer)
         {
-            m_treeCtrl = new _TreeView(parent);
-            m_treeCtrl->Bind(wxEVT_DATAVIEW_SELECTION_CHANGED, [this](wxCommandEvent& e) { _sync(); });
+            m_treeCtrl = make_tree(parent);
+            m_treeCtrl->on_changed = [this] { _sync(); };
 
-            m_treeCtrl->SetMinSize(wxSize(FromDIP(200), -1)); // 最小尺寸，防止被压缩
-            m_treeCtrl->SetMaxSize(wxSize(FromDIP(300), -1)); // 最大尺寸，防止被拉伸
 
-            ConfigRelateGUI::_Panel* tabView  = new ConfigRelateGUI::_Panel(parent, wxID_ANY, wxDefaultPosition, scaleSize(parent, rightTabSize));
-            ConfigRelateGUI::_Book*  notebook = new ConfigRelateGUI::_Book(tabView, wxID_ANY);
-            m_toolbook              = notebook;
-            wxToolBarBase* toolBar  = notebook->GetToolBar();
-            toolBar->Hide();
-            _Tab* tab = new _Tab(tabView, wxSize(100, 26));
+            auto* tabView = make_parameter_pane(parent);
+            auto* notebook = new wxSimplebook(tabView, wxID_ANY);
+            notebook->SetBackgroundColour(DialogStyle::Surface());
+            auto* tab = new _Tab(tabView, { _L("Related Filament"), _L("Related Process") });
             m_tab     = tab;
 
-            wxBoxSizer* tabSizer = new wxBoxSizer(wxVERTICAL);
-            tabSizer->Add(tab, 0, wxLEFT | wxTOP);
-            tabSizer->Add(notebook, 1, wxTOP | wxEXPAND);
-            tabView->SetSizer(tabSizer);
-
-            tab->appendTab(_L("Related Filament"));
-            tab->appendTab(_L("Related Process"));
-            SelectedChangedFunc func = [notebook](int index) {
-                notebook->SetSelection(index);
-            };
-            tab->bind(func);
+            layout_relationship_tabs(*tabView, *tab, *notebook);
             {
-                ConfigRelateGUI::_Panel* relateMaterialPage = new ConfigRelateGUI::_Panel(notebook, wxID_ANY, wxDefaultPosition,
-                                                                                                     scaleSize(notebook, rightTabContentSize));
+                auto* relateMaterialPage = make_panel(notebook);
                 notebook->AddPage(relateMaterialPage, _L("Related Filament"));
 
-                m_materialListCtrl = new _ListWidget(relateMaterialPage);
-                m_addMaterialButton = new _Button(relateMaterialPage, _L("Add Related Filament"), wxSize(FromDIP(160),FromDIP(24)));
-                m_addMaterialButton->Bind(wxEVT_LEFT_DOWN, [=](wxMouseEvent& e) {
+                m_materialListCtrl = new _ListWidget(relateMaterialPage, _L("Filament presets name"));
+                m_addMaterialButton = add_footer_action(footer, _L("Add Related Filament"), true);
+                m_addMaterialButton->Bind(wxEVT_BUTTON, [=](wxCommandEvent&) {
                     std::string       targetPrinter;
                     wxDataViewItem      id    = selectedModel(targetPrinter);
-                    std::string       title = _L("Copy filament from other printers and relate to ").ToStdString() +
-                                        from_u8(targetPrinter).ToStdString();
+                    wxString          title = _L("Copy filament from other printers and relate to ") +
+                                        from_u8(targetPrinter);
                     CopyRelateFilamentDialog dlg(parentWindow, title, targetPrinter, m_bundle);
                     dlg.ShowModal();
 
                     if (dlg.isOk()) {
-                        auto& filaments = dlg.selected();
+                        const auto filaments = dlg.selected();
                         std::vector<std::string> printers;
                         printers.push_back(targetPrinter);
                         std::string selectedPrinter = dlg.getSelectedPrinter();
@@ -2691,39 +2646,33 @@ public:
 
                         if (done) {
                             m_bundle->relateFilament(targetPrinter, filaments);
-                            _update();
-                            select(targetPrinter);
-                            _sync();
+                            _update(targetPrinter);
                             CXCloudDataCenter::getInstance().setTokenInvalid(true);
                         } 
                     }
-                    m_addMaterialButton->SetValue(StateHandler::State::Enabled, StateHandler::State::Enabled);
-                    m_addMaterialButton->Update();
-                    m_addMaterialButton->Refresh();
                 });
 
                 wxBoxSizer* rmSizer = new wxBoxSizer(wxVERTICAL);  
 
-                rmSizer->Add(m_materialListCtrl, 1, wxEXPAND | wxBOTTOM, 21);
-                rmSizer->Add(m_addMaterialButton, 0, wxALIGN_CENTER | wxBOTTOM, 21);
+                rmSizer->Add(m_materialListCtrl, 1, wxEXPAND);
                 relateMaterialPage->SetSizer(rmSizer);
 
             }
             {
-                ConfigRelateGUI::_Panel* relateTechniquePage = new ConfigRelateGUI::_Panel(notebook);
+                auto* relateTechniquePage = make_panel(notebook);
                 notebook->AddPage(relateTechniquePage, _L("Related Print")); 
 
-                m_technologiesListCtrl = new _ListWidget(relateTechniquePage);
-                m_addProcessButton = new _Button(relateTechniquePage, _L("Add Related Process"), wxSize(FromDIP(160), FromDIP(24)));
-                m_addProcessButton->Bind(wxEVT_LEFT_DOWN, [=](wxMouseEvent& e) {
+                m_technologiesListCtrl = new _ListWidget(relateTechniquePage, _L("Process presets name"));
+                m_addProcessButton = add_footer_action(footer, _L("Add Related Process"), true);
+                m_addProcessButton->Bind(wxEVT_BUTTON, [=](wxCommandEvent&) {
                     std::string              targetPrinter;
                     wxDataViewItem             id    = selectedModel(targetPrinter);
-                    std::string                title = _L("Copy technologies from other printers to").ToStdString() + " " + from_u8(targetPrinter).ToStdString();
+                    wxString                   title = _L("Copy technologies from other printers to") + wxString(" ") + from_u8(targetPrinter);
                     CopyRelateTechnologyDialog dlg(parentWindow, title, targetPrinter, m_bundle);
                     dlg.ShowModal();
 
                     if (dlg.isOk()) {
-                        auto&                    processes = dlg.selected();
+                        const auto processes = dlg.selected();
                         std::vector<std::string> printers;
                         printers.push_back(targetPrinter);
                         bool done = m_bundle->isSameVendorProcess(printers, processes);
@@ -2737,35 +2686,26 @@ public:
 
                         if (done) {
                             m_bundle->relateTechnology(targetPrinter, processes);
-                            _update();
-                            select(targetPrinter);
-                            _sync();
+                            _update(targetPrinter);
                             CXCloudDataCenter::getInstance().setTokenInvalid(true);
                         }
                     }
 
-                    m_addProcessButton->SetValue(StateHandler::State::Enabled, StateHandler::State::Enabled);
-                    m_addProcessButton->Update();
-                    m_addProcessButton->Refresh();
                 });
 
-                wxBoxSizer* amSizer = new wxBoxSizer(wxHORIZONTAL);
-                amSizer->Add(m_addProcessButton, 0, wxALIGN_CENTER);
-
                 wxBoxSizer* rmSizer = new wxBoxSizer(wxVERTICAL);
-                rmSizer->Add(m_technologiesListCtrl, 1, wxEXPAND | wxBOTTOM, 21);
-                rmSizer->Add(m_addProcessButton, 0, wxALIGN_CENTER | wxBOTTOM, 21);
+                rmSizer->Add(m_technologiesListCtrl, 1, wxEXPAND);
                 relateTechniquePage->SetSizer(rmSizer);
             }
 
-            wxBoxSizer* pSizer = new wxBoxSizer(wxHORIZONTAL);
-            pSizer->Add(m_treeCtrl, 3, wxEXPAND | wxALL, 0);
-
-            //tabView
-            tab->SetPosition(wxPoint(0, 0));
-
-            pSizer->Add(tabView, 5, wxEXPAND | wxLEFT, 20);
-            parent->SetSizer(pSizer);
+            m_addProcessButton->Hide();
+            tab->bind([this, notebook, footer](int index) {
+                notebook->SetSelection(index);
+                m_addMaterialButton->Show(index == 0);
+                m_addProcessButton->Show(index == 1);
+                footer->Layout();
+            });
+            layout_relationship_columns(*parent, *m_treeCtrl, *tabView);
         }
 
     private:
@@ -2779,42 +2719,34 @@ public:
         ::TextInput* m_printerSearch;
 
         /* 参数显示区域 */
-        _TreeView*         m_treeCtrl;
-        wxDataViewItem              m_userPreset;
-        std::vector<wxDataViewItem> m_userIds;
-        wxDataViewItem              m_systemPreset;
-        wxDataViewColumn*           m_testColumn;
-        std::vector<wxDataViewItem> m_systemIds;
-        _Tab*                       m_tab;
+        _TreeView* m_treeCtrl;
+        _Tab*      m_tab;
 
         _ListWidget* m_materialListCtrl;
         _ListWidget* m_technologiesListCtrl;
-        ConfigRelateGUI::_Book* m_toolbook;
 
-        _Button* m_addMaterialButton;
-        _Button* m_addProcessButton;
+        Button* m_addMaterialButton;
+        Button* m_addProcessButton;
 
 };
 
 class MaterialRelatePanel : public wxPanel
 {
 public:
-    MaterialRelatePanel(wxWindow* parent) : wxPanel(parent)
+    MaterialRelatePanel(wxWindow* parent, wxSimplebook& filters) : wxPanel(parent)
     {
-        SetBackgroundColour(*wxWHITE);
+        SetBackgroundColour(DialogStyle::Surface());
         wxBoxSizer* sizer = new wxBoxSizer(wxVERTICAL);
 
-        ConfigRelateGUI::_Panel* filterPanel = new ConfigRelateGUI::_Panel(this);
+        auto* filterPanel = make_panel(&filters, DialogStyle::Chrome());
         initFilterPanel(filterPanel);
-        sizer->Add(filterPanel, 0, wxLEFT | wxBOTTOM | wxTOP, 10);
+        filters.AddPage(filterPanel, wxEmptyString);
 
-        wxPanel* middle_line = new wxPanel(this, wxID_ANY, wxDefaultPosition);
-        middle_line->SetBackgroundColour(DESIGN_GRAY400_COLOR);
-        sizer->Add(middle_line, 0, wxLEFT | wxRIGHT | wxEXPAND, 10);
-
-        ConfigRelateGUI::_Panel* relatePanel = new ConfigRelateGUI::_Panel(this);
-        initRelatePanel(relatePanel, parent);
-        sizer->Add(relatePanel, 1, wxALL | wxEXPAND, 10);
+        auto* relatePanel = make_panel(this);
+        auto* footer = make_footer(this);
+        initRelatePanel(relatePanel, parent, footer);
+        sizer->Add(relatePanel, 1, wxEXPAND);
+        sizer->Add(footer, 0, wxEXPAND);
 
         SetSizer(sizer);
     }
@@ -2831,14 +2763,14 @@ public:
     std::string selectedFilament()
     {
         auto        id = m_treeCtrl->GetSelection();
-        std::string filamentName = into_u8(m_treeCtrl->GetItemText(id).ToStdString());
+        std::string filamentName = into_u8(m_treeCtrl->GetItemText(id));
         return filamentName;
     }
 
     void select(const std::string& filamentName)
     {
         for (auto id : m_treeIds) {
-            if (into_u8(m_treeCtrl->GetItemText(id).ToStdString()) == filamentName) {
+            if (into_u8(m_treeCtrl->GetItemText(id)) == filamentName) {
                 m_treeCtrl->Select(id);
                 return;
             }
@@ -2859,24 +2791,24 @@ public:
 
 
         for (const std::string& b : m_bundle->m_filamentBrands)
-            m_brandChoice->Append(b);
+            m_brandChoice->Append(from_u8(b));
         for (const std::string& c : m_bundle->m_validCategorys)
-            m_categoryChoice->Append(c);
+            m_categoryChoice->Append(from_u8(c));
 
         _updateTree();
     }
 
     void _syncOtherChoicesWithBrand()
     {
-        std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : m_brandChoice->GetTextLabel().ToStdString();
-        std::string specialCategory = m_categoryChoice->GetSelection() == 0 ? std::string("") : m_categoryChoice->GetTextLabel().ToStdString();
+        std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : into_u8(m_brandChoice->GetTextLabel());
+        std::string specialCategory = m_categoryChoice->GetSelection() == 0 ? std::string("") : into_u8(m_categoryChoice->GetTextLabel());
         m_categoryChoice->Clear();
         m_categoryChoice->Append(_L("all"));
         m_categoryChoice->SetSelection(0);
 
         if (specialBrand.empty()) {
             for (const std::string& m : m_bundle->m_validCategorys) {
-                m_categoryChoice->Append(m);
+                m_categoryChoice->Append(from_u8(m));
                 if (specialCategory == m)
                     m_categoryChoice->SetSelection(m_categoryChoice->GetCount() - 1);
             }
@@ -2892,7 +2824,7 @@ public:
             for (auto& m : v.default_filaments) {
                 for (auto& n : filaments) {
                     if (n == m) {
-                        m_categoryChoice->Append(n);
+                        m_categoryChoice->Append(from_u8(n));
                         if (specialCategory == n)
                             m_categoryChoice->SetSelection(m_categoryChoice->GetCount() - 1);
                         break;
@@ -2905,14 +2837,14 @@ public:
     void _syncOtherChoicesWithFilament()
     {
         std::string specialCategory = m_categoryChoice->GetSelection() == 0 ? std::string("") :
-                                                                              m_categoryChoice->GetTextLabel().ToStdString();
-        std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : m_brandChoice->GetTextLabel().ToStdString();
+                                                                              into_u8(m_categoryChoice->GetTextLabel());
+        std::string specialBrand = m_brandChoice->GetSelection() == 0 ? std::string("") : into_u8(m_brandChoice->GetTextLabel());
         m_brandChoice->Clear();
         m_brandChoice->Append(_L("all"));
         m_brandChoice->SetSelection(0);
         if (specialCategory.empty()) {
             for (const std::string& b : m_bundle->m_printerBrands) {
-                m_brandChoice->Append(b);
+                m_brandChoice->Append(from_u8(b));
                 if (specialBrand == b)
                     m_brandChoice->SetSelection(m_brandChoice->GetCount() - 1);
             }
@@ -2940,7 +2872,7 @@ public:
                 }
             }
             if (isContain) {
-                m_brandChoice->Append(pair.first);
+                m_brandChoice->Append(from_u8(pair.first));
                 if (specialBrand == pair.first)
                     m_brandChoice->SetSelection(m_brandChoice->GetCount() - 1);
             }
@@ -2957,8 +2889,8 @@ public:
 
         m_binding                   = false;
 
-        std::string specialBrand    = m_brandChoice->GetSelection() == 0 ? std::string("") : m_brandChoice->GetTextLabel().ToStdString();
-        std::string specialCategory = m_categoryChoice->GetSelection() == 0 ? std::string("") : m_categoryChoice->GetTextLabel().ToStdString();
+        std::string specialBrand    = m_brandChoice->GetSelection() == 0 ? std::string("") : into_u8(m_brandChoice->GetTextLabel());
+        std::string specialCategory = m_categoryChoice->GetSelection() == 0 ? std::string("") : into_u8(m_categoryChoice->GetTextLabel());
         std::string filterName      = into_u8(m_printerSearch->GetTextCtrl()->GetValue());
         std::string pattern;
         for (int i = 0; i < filterName.size(); ++i) {
@@ -3005,13 +2937,13 @@ public:
 
                 if (!hasRoot) {
                     hasRoot                      = true;
-                    materialRoot = m_treeCtrl->AppendContainer(wxDataViewItem(nullptr), name);
+                    materialRoot = m_treeCtrl->AppendContainer(wxDataViewItem(nullptr), from_u8(name));
                     userPreset                   = m_treeCtrl->AppendContainer(materialRoot, _L("User Preset"));
                     systemPreset                 = m_treeCtrl->AppendContainer(materialRoot, _L("System Preset"));
                 }
 
                 wxDataViewItem id;
-                std::string    str = from_u8(preset.name).ToStdString();
+                wxString       str = from_u8(preset.name);
                 if (preset.isSystem) {
                     if (!hasSystemRoot) {
                         hasSystemRoot = true;
@@ -3039,9 +2971,10 @@ public:
                 m_treeCtrl->DeleteItem(systemPreset);
         }
 
+        m_treeCtrl->rebuild();
         m_binding = true;
         if (!m_treeIds.empty())
-            m_treeCtrl->Select(m_treeIds[0]);
+            m_treeCtrl->Select(m_treeIds[0], false);
 
         _sync();
     }
@@ -3051,73 +2984,28 @@ public:
          if (!m_binding)
             return;
 
-         m_printerListCtrl->init(_L("Printer Preset Name").ToStdString(), _L("Preset Type").ToStdString());
+        const auto id = m_treeCtrl->GetSelection();
+        if (m_bundle && id.IsOk()) {
+            const std::string name = into_u8(m_treeCtrl->GetItemText(id));
+            for (const auto& entry : m_bundle->m_materials) {
+                const auto& presets = entry.second;
+                const auto found = std::find_if(presets.begin(), presets.end(), [&name](const auto& preset) {
+                    return preset.name == name;
+                });
+                if (found == presets.end())
+                    continue;
 
-         if (!m_bundle)
-             return;
-         auto                         id = m_treeCtrl->GetSelection();
-         std::string                  materialName = into_u8(m_treeCtrl->GetItemText(id).ToStdString());
-         RelateBundle::MaterialPreset selectedPreset;
-         bool                         isFound = false;
-         for (auto& pair : m_bundle->m_materials) {
-             std::vector<RelateBundle::MaterialPreset>& presets = pair.second;
-
-            for (RelateBundle::MaterialPreset& preset : presets) {
-                 std::string u8Name = preset.name;
-                if (u8Name == materialName) {
-                    selectedPreset = preset;
-                    isFound        = true;
-                    break;
-                }
+                m_copyMaterialButton->Enable();
+                m_addPrinterButton->Enable(!found->isSystem);
+                std::vector<std::pair<bool, std::string>> relatedPrinters;
+                m_bundle->getFilamentsRelatedPrinters(found->name, relatedPrinters);
+                m_printerListCtrl->setPresets(relatedPrinters);
+                return;
             }
-            if (isFound)
-                break;
         }
-         if (!isFound)
-         {
-            m_copyMaterialButton->Enable(false);
-            m_addPrinterButton->Enable(false);
-            return;
-         }
-         m_copyMaterialButton->Enable(true);
-         m_addPrinterButton->Enable(!selectedPreset.isSystem);
-
-         std::vector<std::pair<bool, std::string>> relatedPrinters;
-         //for (auto& item : selectedPreset.relatedModels) {
-         //    relatedPrinters.push_back(std::pair<bool, std::string>(item.isSystem, item.name));
-         // }
-
-         m_bundle->getFilamentsRelatedPrinters(selectedPreset.name, relatedPrinters);
-        // int index = 0;
-         bool isSingle = true;
-         for (auto& pair : relatedPrinters) {
-             if (!pair.first)
-                 continue;
-
-             _ListItem nameItem;
-             initListItem(nameItem, from_u8(pair.second).ToStdString(), isSingle, true, 0);
-             m_printerListCtrl->insertNameItem(nameItem);
-
-             _ListItem typeItem;
-             initListItem(typeItem, "", isSingle, true, 1);
-             m_printerListCtrl->insertTypeItem(typeItem);
-
-             isSingle = !isSingle;
-         }
-         for (auto& pair : relatedPrinters) {
-             if (pair.first)
-                continue;
-
-             _ListItem nameItem;
-             initListItem(nameItem, from_u8(pair.second).ToStdString(), isSingle, false, 0);
-             m_printerListCtrl->insertNameItem(nameItem);
-
-             _ListItem typeItem;
-             initListItem(typeItem, "", isSingle, false, 1);
-             m_printerListCtrl->insertTypeItem(typeItem);
-
-             isSingle = !isSingle;
-         }
+        m_printerListCtrl->setPresets();
+        m_copyMaterialButton->Disable();
+        m_addPrinterButton->Disable();
     }
 
     void initFilterPanel(wxPanel* parent)
@@ -3131,8 +3019,7 @@ public:
                 // _syncOtherChoicesWithBrand();
             });
 
-            sizer->Add(brandLabel, 0, wxALL | wxALIGN_CENTER, 5);
-            sizer->Add(m_brandChoice, 0, wxALL | wxALIGN_CENTER, 5);
+            add_filter(*sizer, *brandLabel, *m_brandChoice);
         }
 
         {
@@ -3142,69 +3029,48 @@ public:
                 _updateTree();
                 // _syncOtherChoicesWithFilament();
             });
-            sizer->Add(modelLabel, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
-            sizer->Add(m_categoryChoice, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+            add_filter(*sizer, *modelLabel, *m_categoryChoice);
         }
 
 
             {
             wxStaticText* printerLabel = new wxStaticText(parent, wxID_ANY, _L("Preset name"));
 
-            m_printerSearch = new ::TextInput(parent, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, scaleSize(parent, wxSize(124, 24)),
+            m_printerSearch = new ::TextInput(parent, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, scaleSize(parent, wxSize(152, 28)),
                                               wxTE_PROCESS_ENTER);
-            StateColor input_bg(std::pair<wxColour, int>(wxColour("#F0F0F1"), StateColor::Disabled),
-                                std::pair<wxColour, int>(*wxWHITE, StateColor::Enabled));
-            m_printerSearch->SetBackgroundColor(input_bg);
 
             m_printerSearch->GetTextCtrl()->Bind(wxEVT_TEXT, [=](wxCommandEvent& e) { _updateTree(); });
             // m_printerSearch->GetTextCtrl()->Hide();
 
             m_printerSearch->Bind(wxEVT_COMBOBOX, [=](auto& e) { _updateTree(); });
-            sizer->Add(printerLabel, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
-            sizer->Add(m_printerSearch, 0, wxALL | wxALIGN_CENTER_VERTICAL, 5);
+            add_filter(*sizer, *printerLabel, *m_printerSearch, 2, 112);
         }
 
-        parent->SetSizer(sizer);
+        layout_filters(*parent, sizer);
     }
-    void initRelatePanel(wxPanel* parent, wxWindow* parentWindow)
+    void initRelatePanel(wxPanel* parent, wxWindow* parentWindow, wxPanel* footer)
     {
-        m_treeCtrl = new _TreeView(parent);
-        m_treeCtrl->Bind(wxEVT_DATAVIEW_SELECTION_CHANGED, [this](wxCommandEvent& e) 
-            { 
-                _sync(); 
-            });
+        m_treeCtrl = make_tree(parent);
+        m_treeCtrl->on_changed = [this] { _sync(); };
 
-        ConfigRelateGUI::_Panel* tabView = new ConfigRelateGUI::_Panel(parent, wxID_ANY, wxDefaultPosition, scaleSize(parent, rightTabSize));
-        tabView->SetBackgroundColour(wxColour(*wxWHITE));
-        ConfigRelateGUI::_Book* notebook = new ConfigRelateGUI::_Book(tabView, wxID_ANY);
-        m_toolbook             = notebook;
-        wxToolBarBase* toolBar  = notebook->GetToolBar();
-        toolBar->Hide();
-        _Tab* tab = new _Tab(tabView, wxSize(100, 26));
+        auto* tabView = make_parameter_pane(parent);
+        auto* notebook = new wxSimplebook(tabView, wxID_ANY);
+        notebook->SetBackgroundColour(DialogStyle::Surface());
+        auto* tab = new _Tab(tabView, { _L("Related Printer") });
         m_tab     = tab;
-        tab->appendTab(_L("Related Printer"));
 
-        wxBoxSizer* tabSizer = new wxBoxSizer(wxVERTICAL);
-        tabSizer->Add(tab, 0, wxLEFT | wxTOP);
-        tabSizer->Add(notebook, 1, wxTOP | wxEXPAND);
-        tabView->SetSizer(tabSizer);
-
-        SelectedChangedFunc func = [notebook](int index) {
-            notebook->SetSelection(index);
-        };
-        tab->bind(func);
+        layout_relationship_tabs(*tabView, *tab, *notebook);
+        tab->bind([notebook](int index) { notebook->SetSelection(index); });
         {
-            ConfigRelateGUI::_Panel* relatePrinterPage = new ConfigRelateGUI::_Panel(notebook);
+            auto* relatePrinterPage = make_panel(notebook);
             {
-                m_printerListCtrl = new _ListWidget(relatePrinterPage);
-                m_printerListCtrl->SetBackgroundColour(wxColour(*wxWHITE));
-
-                wxBoxSizer* btSizer = new wxBoxSizer(wxHORIZONTAL);
+                m_printerListCtrl = new _ListWidget(relatePrinterPage, _L("Printer Preset Name"));
                 {
-                    m_addPrinterButton = new _Button(relatePrinterPage, _L("Add Related Printer"), wxSize(FromDIP(160),FromDIP(28)));
-                    m_addPrinterButton->Bind(wxEVT_LEFT_DOWN, [=](wxMouseEvent& e) {
+                    m_copyMaterialButton = add_footer_action(footer, _L("Copy the filament to other printers"), false);
+                    m_addPrinterButton = add_footer_action(footer, _L("Add Related Printer"), true);
+                    m_addPrinterButton->Bind(wxEVT_BUTTON, [=](wxCommandEvent&) {
                         std::string         targetFilament = selectedFilament();
-                        std::string         title          = _L("Add Related Printer").ToStdString();
+                        wxString            title          = _L("Add Related Printer");
                         RelatePrinterDialog dlg(parentWindow, title, targetFilament, m_bundle);
                         dlg.ShowModal();
 
@@ -3231,15 +3097,11 @@ public:
                             } 
                         }
 
-                        m_addPrinterButton->SetValue(StateHandler::State::Enabled, StateHandler::State::Enabled);
-                        m_addPrinterButton->Update();
-                        m_addPrinterButton->Refresh();
                     });
 
-                    m_copyMaterialButton = new _Button(relatePrinterPage, _L("Copy the filament to other printers"), wxSize(FromDIP(160), FromDIP(28)));
-                    m_copyMaterialButton->Bind(wxEVT_LEFT_DOWN, [=](wxMouseEvent& e) {
+                    m_copyMaterialButton->Bind(wxEVT_BUTTON, [=](wxCommandEvent&) {
                         std::string         targetFilament = selectedFilament();
-                        std::string         title          = _L("Copy the filament to other printers").ToStdString();
+                        wxString            title          = _L("Copy the filament to other printers");
                         RelatePrinterDialog dlg(parentWindow, title, targetFilament, m_bundle);
                         dlg.ShowModal();
 
@@ -3252,30 +3114,16 @@ public:
                             CXCloudDataCenter::getInstance().setTokenInvalid(true);
                         }
 
-                        m_copyMaterialButton->SetValue(StateHandler::State::Enabled, StateHandler::State::Enabled);
-                        m_copyMaterialButton->Update();
-                        m_copyMaterialButton->Refresh();
                     });
-                    btSizer->Add(m_copyMaterialButton, 0, wxLEFT, 0);
-                    btSizer->Add(m_addPrinterButton, 0, wxLEFT, 20);
                 }
                 wxBoxSizer* rmSizer = new wxBoxSizer(wxVERTICAL);
-                rmSizer->Add(m_printerListCtrl, 1, wxEXPAND | wxBOTTOM, 21);
-                rmSizer->Add(btSizer, 0, wxALIGN_CENTER | wxBOTTOM, 21);
+                rmSizer->Add(m_printerListCtrl, 1, wxEXPAND);
                 relatePrinterPage->SetSizer(rmSizer);
             }
             notebook->AddPage(relatePrinterPage, _L("Related Printer"));
         }
 
-        //tab->SetPosition(wxPoint(0, 0));
-        //wxBoxSizer* tabSizer = new wxBoxSizer(wxVERTICAL);
-        //tabSizer->Add(notebook, 0, wxTOP, 22);
-        //tabView->SetSizer(tabSizer);
-
-        wxBoxSizer* pSizer = new wxBoxSizer(wxHORIZONTAL);
-        pSizer->Add(m_treeCtrl, 3, wxEXPAND | wxALL, 0);
-        pSizer->Add(tabView, 5, wxEXPAND | wxLEFT, 20);
-        parent->SetSizer(pSizer);
+        layout_relationship_columns(*parent, *m_treeCtrl, *tabView);
     }
 
 private:
@@ -3290,12 +3138,11 @@ private:
     /* 参数显示区域 */
     _TreeView*       m_treeCtrl;
     std::vector<wxDataViewItem> m_treeIds;
-    _Button*                    m_addPrinterButton; 
-    _Button*                    m_copyMaterialButton;
+    Button*                    m_addPrinterButton;
+    Button*                    m_copyMaterialButton;
     _Tab*                       m_tab;
 
     _ListWidget* m_printerListCtrl;
-    ConfigRelateGUI::_Book* m_toolbook;
 };
 
 class _MyscrolledWindow : public wxScrolledWindow {
@@ -3311,24 +3158,17 @@ public:
 
 void ConfigRelateDialog::set_dark_mode()
 {
-#ifdef __WINDOWS__
-#ifdef _MSW_DARK_MODE
-    NppDarkMode::SetDarkExplorerTheme(this->GetHWND());
-    NppDarkMode::SetDarkTitleBar(this->GetHWND());
     wxGetApp().UpdateDlgDarkUI(this);
-    SetActiveWindow(wxGetApp().mainframe->GetHWND());
-    SetActiveWindow(GetHWND());
-#endif
-#endif
+    SetBackgroundColour(DialogStyle::Surface());
+    RefreshDialogChrome();
 }
 
 ConfigRelateDialog::ConfigRelateDialog(wxWindow *parent, wxWindowID id, const wxString &title, const wxPoint &pos, const wxSize &size, long style)
-    : DPIDialog(parent, id, _L("Configuration Relationship Management"), pos,
-                parent ? parent->FromDIP(windowSize) : windowSize, style)
+    : StyledDialog(parent, id, _L("Configuration Relationship Management"), pos,
+                   parent ? parent->FromDIP(windowSize) : windowSize, style)
 {
-    SetBackgroundColour(*wxWHITE);
     create();
-    wxGetApp().UpdateDlgDarkUI(this);
+    set_dark_mode();
     Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
         try {
             NetworkAgent* agent = GUI::wxGetApp().getAgent();
@@ -3358,77 +3198,43 @@ void ConfigRelateDialog::create()
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
     SetSizeHints(wxDefaultSize, wxDefaultSize);
 
-    auto main_sizer = new wxBoxSizer(wxBOTH);
+    auto* navigation = make_panel(this, DialogStyle::Chrome());
+    auto* scope = make_preset_editor_scope_switch(navigation, _L("Printer"), _L("Filament"));
+    auto* filters = new wxSimplebook(navigation, wxID_ANY);
+    filters->SetBackgroundColour(DialogStyle::Chrome());
+    auto* navigation_row = new wxBoxSizer(wxHORIZONTAL);
+    navigation_row->Add(scope, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(PresetScopeLayout::left_margin));
+    navigation_row->AddSpacer(FromDIP(PresetScopeLayout::filter_gap));
+    navigation_row->Add(filters, 1, wxEXPAND);
+    navigation->SetMinSize(wxSize(-1, FromDIP(45)));
+    navigation->SetSizer(navigation_row);
 
-    auto m_top_line = new wxPanel(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(windowSize.x, 1)), wxTAB_TRAVERSAL);
-     m_top_line->SetBackgroundColour(DESIGN_GRAY400_COLOR);
-    main_sizer->Add(m_top_line, 0, wxEXPAND, 0);
+    auto* notebook = new wxSimplebook(this, wxID_ANY);
+    notebook->SetBackgroundColour(DialogStyle::Surface());
+    auto* printerPage = new PrinterRelatePanel(notebook, *filters);
+    auto* filamentPage = new MaterialRelatePanel(notebook, *filters);
+    notebook->AddPage(printerPage, _L("Printer"), true);
+    notebook->AddPage(filamentPage, _L("Filament"));
+    filamentPage->loadBundle(m_relateBundle);
 
-    ConfigRelateGUI::_Panel* tabView = new ConfigRelateGUI::_Panel(this, wxID_ANY, wxDefaultPosition, FromDIP(contentSize));
-    main_sizer->Add(tabView, 1, wxEXPAND);
-
-    ConfigRelateGUI::_Book* notebook = new ConfigRelateGUI::_Book(tabView, wxID_ANY);
-    wxToolBarBase* toolBar = notebook->GetToolBar();
-    toolBar->Hide();
-    _Tab* tab = new _Tab(tabView, wxSize(100, 30));
-    //tab->SetMinSize(wxSize(200, 30));
-    tab->appendTab(_L("Printer"));
-    tab->appendTab(_L("Filament"));
-    //{
-        PrinterRelatePanel* printerRelatePanel = new PrinterRelatePanel(notebook);
-        MaterialRelatePanel* materialRelatePanel = new MaterialRelatePanel(notebook);
-        notebook->AddPage(printerRelatePanel, _L("Printer"));
-        notebook->AddPage(materialRelatePanel, _L("Filament"));
-
-        printerRelatePanel->loadBundle(m_relateBundle);
-        materialRelatePanel->loadBundle(m_relateBundle);
-    //}
-    //tab->SetPosition(wxPoint(456, 0));
-    wxBoxSizer* tabSizer = new wxBoxSizer(wxVERTICAL);
-    tabSizer->Add(tab, 0, wxALIGN_CENTRE_HORIZONTAL | wxTOP, 10);
-    //tabSizer->Add(notebook, 0, wxTOP | wxEXPAND, FromDIP(26));
-    tabSizer->Add(notebook, 1, wxTOP | wxEXPAND, -5);
-    tabView->SetSizer(tabSizer);
-
-    SelectedChangedFunc func = [=](int index) {
-       notebook->SetSelection(index);
-    };
-    tab->bind(func);
-
-    SetSizer(main_sizer);
-    Layout();
-    Fit();
-
-    int screen_height = wxGetDisplaySize().GetY();
-    if (this->GetSize().GetY() > screen_height)
-        this->SetSize(this->GetSize().GetX() + FromDIP(40), screen_height * 4 / 5);
-
-    CenterOnParent();
-    wxPoint start_pos = this->GetPosition();
-    if (start_pos.y < 0) { this->SetPosition(wxPoint(start_pos.x, 0)); }
-
-    //select first
-    auto event = wxCommandEvent(EVT_PREFERENCES_SELECT_TAB);
-    event.SetInt(0);
-    event.SetEventObject(this);
-    wxPostEvent(this, event);
-
-    tab->select(1);
-    tab->select(0);
-    printerRelatePanel->selectTab(1);
-    printerRelatePanel->selectTab(0);
-    materialRelatePanel->selectTab(1);
-    materialRelatePanel->selectTab(0);
-    Refresh();
-    //Update();
-
-    this->SetMinSize(FromDIP(wxSize(900, 600)));
-
-    Bind(wxEVT_SIZE, [=](wxSizeEvent& evt) {
-        Layout();
-        Refresh();
+    scope->Bind(wxEVT_TOGGLEBUTTON, [filters, notebook](wxCommandEvent& event) {
+        ComboBox::DismissActiveDropDown();
+        const int index = event.IsChecked() ? 1 : 0;
+        filters->SetSelection(index);
+        notebook->SetSelection(index);
     });
+    printerPage->selectTab(0);
+    filamentPage->selectTab(0);
 
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    layout->Add(navigation, 0, wxEXPAND);
+    layout->Add(make_divider(this), 0, wxEXPAND);
+    layout->Add(notebook, 1, wxEXPAND);
+    SetDialogContentSizer(layout, true);
+    update_window_size();
+    // Reveal the active printer using the final viewport height.
+    printerPage->loadBundle(m_relateBundle);
+    CenterOnParent();
 }
 
 void ConfigRelateDialog::resetLayout()
@@ -3442,19 +3248,23 @@ ConfigRelateDialog::~ConfigRelateDialog()
     m_hash_selector.clear();
 }
 
-void ConfigRelateDialog::on_dpi_changed(const wxRect &suggested_rect)
+void ConfigRelateDialog::update_window_size(const wxSize& requested)
 {
-    SetMinSize(FromDIP(wxSize(900, 600)));
-    ConfigRelateGUI::rescaleTabs(this);
-
-    wxSize dlg_size = FromDIP(windowSize);
-    int screen_height = wxGetDisplaySize().GetY();
-    if (dlg_size.GetY() > screen_height)
-        dlg_size.Set(dlg_size.GetX() + FromDIP(40), screen_height * 4 / 5);
-    SetSize(dlg_size);
-
+    const auto* anchor = IsShown() || !GetParent() ? this : GetParent();
+    const int display = wxDisplay::GetFromWindow(anchor);
+    const wxSize available = wxDisplay(display == wxNOT_FOUND ? 0 : display).GetClientArea().GetSize();
+    const wxSize minimum = FromDIP(minimumWindowSize);
+    SetMinSize(wxSize(std::min(minimum.x, available.x), std::min(minimum.y, available.y)));
+    const wxSize target = requested.IsFullySpecified() ? requested : FromDIP(windowSize);
+    SetSize(wxSize(std::min(target.x, available.x), std::min(target.y, available.y)));
     Layout();
-    Refresh();
+}
+
+void ConfigRelateDialog::on_dpi_changed(const wxRect& suggested_rect)
+{
+    ConfigRelateGUI::rescaleTabs(this);
+    update_window_size(suggested_rect.GetSize());
+    RefreshDialogChrome();
 }
 
 void ConfigRelateDialog::Split(const std::string &src, const std::string &separator, std::vector<wxString> &dest)

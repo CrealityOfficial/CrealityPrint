@@ -6,6 +6,7 @@
 #include "libslic3r/Model.hpp"
 #include "libslic3r/ModelVolume.hpp"
 #include "libslic3r/ModelInstance.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 
 #include "GUI_Factories.hpp"
 #include "GUI_ObjectList.hpp"
@@ -31,6 +32,7 @@
 #include "wx/utils.h"
 #include "libslic3r/common_header/common_header.h"
 #include "FilamentPanel.h"
+#include "FilamentSelection.hpp"
 #include "libslic3r/FDM/MachineVender.hpp"
 namespace Slic3r
 {
@@ -53,11 +55,52 @@ static bool allow_support_enforcers()
     return !is_belt;
 }
 
-static int filaments_count()
+static int physical_filaments_count()
 {
-    if (wxGetApp().plater() == nullptr)
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr)
         return wxGetApp().filaments_cnt();
-    return int(wxGetApp().plater()->get_extruder_colors_from_plater_config().size());
+    return int(std::min(bundle->filament_presets.size(),
+                        size_t(kMaxPhysicalFilaments)));
+}
+
+static int structured_filaments_count()
+{
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr)
+        return wxGetApp().filaments_cnt();
+    const size_t num_physical = bundle->filament_presets.size();
+    const size_t num_mixed = bundle->mixed_filaments.public_virtual_span();
+    if (num_physical > kMaxPhysicalFilaments ||
+        num_mixed > kMaxPaintFilamentId - num_physical)
+        return int(std::min(num_physical, kMaxPhysicalFilaments));
+    // Generic assignments expose public mixed rows while retaining their IDs.
+    // Private inner-wall recipes and Texture channels are not selectable tools.
+    return int(num_physical + num_mixed);
+}
+
+static bool structured_filament_is_assignable(int filament_id_1based)
+{
+    if (filament_id_1based <= 0)
+        return true;
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr)
+        return filament_id_1based <= wxGetApp().filaments_cnt();
+
+    const size_t num_physical = bundle->filament_presets.size();
+    if (size_t(filament_id_1based) <= num_physical)
+        return true;
+    const MixedFilament *mixed =
+        bundle->mixed_filaments.mixed_filament_from_id(
+            unsigned(filament_id_1based), num_physical);
+    return mixed != nullptr && mixed->is_available(num_physical);
+}
+
+static bool filament_menu_item_visible(const int filament_id_1based)
+{
+    const auto *bundle = wxGetApp().preset_bundle;
+    return filament_id_1based == 0 || bundle == nullptr ||
+        is_user_visible_filament(unsigned(filament_id_1based), bundle->filament_presets.size(), bundle->mixed_filaments);
 }
 
 static wxString filament_menu_item_name(const int filament_id_1based)
@@ -74,9 +117,51 @@ static wxString filament_menu_item_name(const int filament_id_1based)
                         wxString::Format(_L("Filament %d"), filament_id_1based);
     }
 
+    const size_t mixed_count = wxGetApp().preset_bundle->mixed_filaments.virtual_count();
+    const size_t virtual_prefix = num_physical + mixed_count;
+    if (size_t(filament_id_1based) > virtual_prefix) {
+        const size_t texture_ordinal = size_t(filament_id_1based) - virtual_prefix;
+        wxString label = wxString::Format(_L("Texture Mapping %d"),
+                                          int(texture_ordinal));
+        const VirtualFilamentResolver resolver(
+            num_physical,
+            wxGetApp().preset_bundle->mixed_filaments,
+            wxGetApp().preset_bundle->texture_mapping);
+        const ResolvedVirtualFilament resolved =
+            resolver.resolve(static_cast<unsigned int>(filament_id_1based));
+        if (resolved.kind != VirtualFilamentKind::TextureMappingZone ||
+            resolved.status != VirtualFilamentStatus::Ready)
+            label << " (" << _L("unavailable") << ")";
+        return label;
+    }
+
     const auto *mixed = wxGetApp().preset_bundle->mixed_filaments.mixed_filament_from_id(unsigned(filament_id_1based), num_physical);
     if (mixed == nullptr)
         return wxString::Format(_L("Mixed %d"), filament_id_1based);
+    if (!mixed->is_available(num_physical))
+        return wxString::Format(_L("Mixed %d (%s)"),
+                                filament_id_1based,
+                                _L("unavailable"));
+    if (mixed->has_inner_wall_overrides()) {
+        const auto ordinals = private_inner_mix_ordinals(
+            num_physical, wxGetApp().preset_bundle->mixed_filaments);
+        wxString inner_numbers;
+        std::vector<unsigned int> seen;
+        for (unsigned int inner_id : mixed->inner_wall_filaments) {
+            if (inner_id == 0 || std::find(seen.begin(), seen.end(), inner_id) != seen.end())
+                continue;
+            seen.push_back(inner_id);
+            if (!inner_numbers.empty())
+                inner_numbers += " + ";
+            const auto ordinal = ordinals.find(inner_id);
+            inner_numbers += ordinal != ordinals.end()
+                ? wxString::Format("M%u", ordinal->second)
+                : wxString::Format("%u", inner_id);
+        }
+        const wxString walls = _L("Outer wall") + wxString::Format(" %u / ", mixed->component_a) +
+                               _L("Inner wall") + " " + inner_numbers;
+        return wxString::Format(_L("Mixed %d (%s)"), filament_id_1based, walls);
+    }
     if (!mixed->manual_pattern.empty())
         return wxString::Format(_L("Mixed %d (Pattern)"), filament_id_1based);
 
@@ -437,7 +522,7 @@ static void get_full_settings_hierarchy(FullSettingsHierarchy& settings_menu, co
 {
     auto options = SettingsFactory::get_options(is_part);
 
-    const int filaments_cnt = filaments_count();
+    const int filaments_cnt = physical_filaments_count();
 
     DynamicPrintConfig config;
     for (auto& option : options)
@@ -511,7 +596,7 @@ static void create_freq_settings_popupmenu(wxMenu* menu, const bool is_object_se
     // Add default settings bundles
     const SettingsFactory::Bundle& bundle = printer_technology() == ptFFF ? FREQ_SETTINGS_BUNDLE_FFF : FREQ_SETTINGS_BUNDLE_SLA;
 
-    const int filaments_cnt = filaments_count();
+    const int filaments_cnt = physical_filaments_count();
 
     for (auto& category : bundle) {
         if (is_improper_category(category.first, filaments_cnt, is_object_settings))
@@ -582,6 +667,44 @@ void MenuFactory::append_menu_item_set_visible(wxMenu* menu)
     append_menu_item(menu, wxID_ANY, has_one_shown ?_L("Hide") : _L("Show"), "",
         [has_one_shown](wxCommandEvent&) { plater()->set_selected_visible(!has_one_shown); }, "", nullptr,
         []() { return true; }, m_parent);
+}
+
+void MenuFactory::append_menu_items_assembly_steps(wxMenu* menu)
+{
+    GLCanvas3D* canvas = plater()->canvas3D();
+    if (canvas == nullptr)
+        return;
+
+    append_menu_item(menu, wxID_ANY, _L("Add to New Step"), "",
+        [](wxCommandEvent&) { plater()->canvas3D()->add_selected_to_new_assembly_step(); }, "", nullptr,
+        []() {
+            GLCanvas3D* current = plater()->canvas3D();
+            return current != nullptr && current->can_add_selected_to_assembly_step();
+        }, m_parent);
+
+    append_menu_item(menu, wxID_ANY, _L("Add to Current Step"), "",
+        [](wxCommandEvent&) { plater()->canvas3D()->add_selected_to_current_assembly_step(); }, "", nullptr,
+        []() {
+            GLCanvas3D* current = plater()->canvas3D();
+            return current != nullptr && current->can_add_selected_to_current_assembly_step();
+        }, m_parent);
+
+    wxMenu* step_menu = new wxMenu();
+    for (const auto& choice : canvas->assembly_step_choices()) {
+        const int node_idx = choice.first;
+        append_menu_item(step_menu, wxID_ANY, wxString::FromUTF8(choice.second.c_str()), "",
+            [node_idx](wxCommandEvent&) { plater()->canvas3D()->add_selected_to_assembly_step(node_idx); }, "", step_menu,
+            []() {
+                GLCanvas3D* current = plater()->canvas3D();
+                return current != nullptr && current->can_add_selected_to_assembly_step();
+            }, m_parent);
+    }
+    append_submenu(menu, step_menu, wxID_ANY, _L("Add to Existing Step"), "", "",
+        []() {
+            GLCanvas3D* current = plater()->canvas3D();
+            return current != nullptr && current->can_add_selected_to_assembly_step() &&
+                   !current->assembly_step_choices().empty();
+        }, m_parent);
 }
 
 void MenuFactory::append_menu_item_delete(wxMenu* menu)
@@ -1231,7 +1354,7 @@ void MenuFactory::append_menu_item_change_extruder(wxMenu* menu)
             menu->Destroy(item_id);
     }
 
-    const int filaments_cnt = filaments_count();
+    const int filaments_cnt = structured_filaments_count();
     if (filaments_cnt <= 1)
         return;
 
@@ -1253,7 +1376,10 @@ void MenuFactory::append_menu_item_change_extruder(wxMenu* menu)
 
     for (int i = 0; i <= filaments_cnt; i++)
     {
+        if (!filament_menu_item_visible(i))
+            continue;
         bool is_active_extruder = i == initial_extruder;
+        const bool is_assignable = structured_filament_is_assignable(i);
         int icon_idx = i == 0 ? 0 : i - 1;
 
         wxString item_name = filament_menu_item_name(i);
@@ -1265,11 +1391,15 @@ void MenuFactory::append_menu_item_change_extruder(wxMenu* menu)
         if (icon_idx >= 0 && icon_idx < icons.size()) {
             append_menu_item(
                 extruder_selection_menu, wxID_ANY, item_name, "", [i](wxCommandEvent &) { obj_list()->set_extruder_for_selected_items(i); }, *icons[icon_idx], menu,
-                [is_active_extruder]() { return !is_active_extruder; }, m_parent);
+                [is_active_extruder, is_assignable]() {
+                    return !is_active_extruder && is_assignable;
+                }, m_parent);
         } else {
             append_menu_item(
                 extruder_selection_menu, wxID_ANY, item_name, "", [i](wxCommandEvent &) { obj_list()->set_extruder_for_selected_items(i); }, "", menu,
-                [is_active_extruder]() { return !is_active_extruder; }, m_parent);
+                [is_active_extruder, is_assignable]() {
+                    return !is_active_extruder && is_assignable;
+                }, m_parent);
         }
     }
 
@@ -1282,49 +1412,16 @@ void MenuFactory::append_menu_item_scale_selection_to_fit_print_volume(wxMenu* m
         [](wxCommandEvent&) { plater()->scale_selection_to_fit_print_volume(); }, "", menu);
 }
 
-static void restore_default_print_option_if_present(ModelConfig& config, const std::string& key)
-{
-    const ConfigOptionDef* def = print_config_def.get(key);
-    if (def != nullptr && def->default_value)
-        config.set_key_value(key, def->default_value->clone());
-}
-
-static void apply_flush_into_skeleton_linked_options(ModelConfig& config, bool enabled)
-{
-    if (enabled) {
-        config.set_key_value("sparse_infill_pattern", new ConfigOptionEnum<InfillPattern>(ipLockedZag));
-        config.set_key_value("infill_lock_depth", new ConfigOptionFloat(0.0));
-    } else {
-        restore_default_print_option_if_present(config, "sparse_infill_pattern");
-        restore_default_print_option_if_present(config, "infill_lock_depth");
-    }
-}
-
-static bool current_printer_allows_flush_into_skeleton()
+static bool current_printer_in_plate_toolchange()
 {
     if (wxGetApp().preset_bundle == nullptr)
         return false;
-
-    const Preset& printer_preset = wxGetApp().preset_bundle->printers.get_edited_preset();
-    std::string printer_model = printer_preset.config.opt_string("printer_model");
-    if (printer_model.empty())
-        printer_model = printer_preset.name;
-    return creality::is_k2_series_printer_from_string(printer_model);
-}
-
-static bool object_config_bool_with_global_fallback(const ModelConfig& object_config, const DynamicPrintConfig& global_config, const std::string& key)
-{
-    const ConfigOption* option = object_config.option(key);
-    if (option == nullptr)
-        option = global_config.option(key);
-    return option != nullptr && option->getBool();
+    const auto& config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    return config.has("prime_tower_toolchange_at_start") && config.opt_bool("prime_tower_toolchange_at_start");
 }
 
 static bool has_any_flush_into_skeleton_enabled(bool current_enabled)
 {
-    if (!current_printer_allows_flush_into_skeleton())
-        return false;
-
     if (current_enabled)
         return true;
 
@@ -1346,12 +1443,13 @@ static bool has_any_flush_into_skeleton_enabled(bool current_enabled)
     return false;
 }
 
-static void sync_multicolor_method_to_flush_into_skeleton(bool enabled)
+static void sync_multicolor_method_to_flush_into_skeleton(bool enabled, bool no_tower)
 {
     if (wxGetApp().preset_bundle == nullptr)
         return;
 
-    const bool target_enabled = has_any_flush_into_skeleton_enabled(enabled);
+    const bool target_enabled = no_tower ||
+        (!current_printer_in_plate_toolchange() && has_any_flush_into_skeleton_enabled(enabled));
     DynamicPrintConfig& printer_config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
     ConfigOptionBool* multicolor_method = printer_config.option<ConfigOptionBool>("multicolor_method");
     if (multicolor_method == nullptr || multicolor_method->value == target_enabled)
@@ -1377,7 +1475,7 @@ void MenuFactory::append_menu_items_flush_options(wxMenu* menu)
     if (selection.get_object_idx() < 0)
         return;
     if (wxGetApp().plater()->get_partplate_list().get_curr_plate()->contains(selection.get_bounding_box())) {
-        auto plate_extruders = wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_extruders();
+        auto plate_extruders = wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_potential_physical_extruders();
         for (auto extruder : plate_extruders) {
             if (extruder != plate_extruders[0])
                 show_flush_option_menu = true;
@@ -1390,118 +1488,68 @@ void MenuFactory::append_menu_items_flush_options(wxMenu* menu)
     ModelConfig& select_object_config = object_list->object(selection.get_object_idx())->config;
 
     wxMenu* flush_options_menu = new wxMenu();
-    auto can_flush = [&global_config]() {
-        auto option = global_config.option("enable_prime_tower");
-        return option ? option->getBool() : false;
+    const auto effective_config = [&global_config, &select_object_config]() {
+        DynamicPrintConfig config = global_config;
+        if (auto* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate())
+            config.apply(*plate->config());
+        config.apply(select_object_config.get());
+        clear_no_tower_infill(config);
+        return config;
     };
-    auto can_flush_infill = [&select_object_config, &global_config]() {
-        const ConfigOption* prime_tower = global_config.option("enable_prime_tower");
-        return prime_tower != nullptr && prime_tower->getBool() &&
-            !object_config_bool_with_global_fallback(select_object_config, global_config, FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3]);
+    struct FlushMenuOption {
+        const char* key;
+        wxString label;
+        bool FlushOptionAvailability::*available;
     };
-    auto can_flush_objects = [&select_object_config, &global_config]() {
-        const ConfigOption* prime_tower = global_config.option("enable_prime_tower");
-        return prime_tower != nullptr && prime_tower->getBool() &&
-            !object_config_bool_with_global_fallback(select_object_config, global_config, FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3]);
+    const FlushMenuOption options[] = {
+        {"flush_into_infill", _L("Flush into objects' infill"), &FlushOptionAvailability::infill},
+        {"flush_into_objects", _L("Flush into this object"), &FlushOptionAvailability::objects},
+        {"flush_into_support", _L("Flush into objects' support"), &FlushOptionAvailability::support},
+        {"flush_into_skeleton", _L("Flush into objects' skeleton"), &FlushOptionAvailability::skeleton}
     };
-    auto can_flush_skeleton = [&select_object_config, &global_config]() {
-        const ConfigOption* prime_tower = global_config.option("enable_prime_tower");
-        return prime_tower != nullptr && prime_tower->getBool() &&
-            current_printer_allows_flush_into_skeleton() &&
-            !object_config_bool_with_global_fallback(select_object_config, global_config, FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]) &&
-            !object_config_bool_with_global_fallback(select_object_config, global_config, FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
-    };
-    append_menu_check_item(flush_options_menu, wxID_ANY, _L("Flush into objects' infill"), "",
-        [&select_object_config, &global_config](wxCommandEvent&) {
-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]);
-            if (!option) {
-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]);
-            }
-            const bool enabled = !option->getBool();
-            select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0], new ConfigOptionBool(enabled));
-            if (enabled) {
-                select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3], new ConfigOptionBool(false));
-                apply_flush_into_skeleton_linked_options(select_object_config, false);
-                sync_multicolor_method_to_flush_into_skeleton(false);
-            }
-            wxGetApp().obj_settings()->UpdateAndShow(true);
-        }, menu, can_flush_infill,
-        [&select_object_config, &global_config]() {
-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]);
-            if (!option) {
-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]);
-            }
-            return option->getBool();
-        }, m_parent);
-
-    append_menu_check_item(flush_options_menu, wxID_ANY, _L("Flush into this object"), "",
-        [&select_object_config, &global_config](wxCommandEvent&) {
-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
-            if (!option) {
-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
-            }
-            const bool enabled = !option->getBool();
-            select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1], new ConfigOptionBool(enabled));
-            if (enabled) {
-                select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3], new ConfigOptionBool(false));
-                apply_flush_into_skeleton_linked_options(select_object_config, false);
-                sync_multicolor_method_to_flush_into_skeleton(false);
-            }
-            wxGetApp().obj_settings()->UpdateAndShow(true);
-        }, menu, can_flush_objects,
-        [&select_object_config, &global_config]() {
-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
-            if (!option) {
-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]);
-            }
-            return option->getBool();
-        }, m_parent);
-
-    append_menu_check_item(flush_options_menu, wxID_ANY, _L("Flush into objects' support"), "",
-        [&select_object_config, &global_config](wxCommandEvent&) {
-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2]);
-            if (!option) {
-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2]);
-            }
-            select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2], new ConfigOptionBool(!option->getBool()));
-            wxGetApp().obj_settings()->UpdateAndShow(true);
-        }, menu, can_flush,
-        [&select_object_config, &global_config]() {
-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2]);
-            if (!option) {
-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][2]);
-            }
-            return option->getBool();
-        }, m_parent);
-
-    append_menu_check_item(flush_options_menu, wxID_ANY, _L("Flush into objects' skeleton"), "",
-        [&select_object_config, &global_config](wxCommandEvent&) {
-            if (!current_printer_allows_flush_into_skeleton() ||
-                object_config_bool_with_global_fallback(select_object_config, global_config, FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0]) ||
-                object_config_bool_with_global_fallback(select_object_config, global_config, FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1]))
-                return;
-
-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3]);
-            if (!option) {
-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3]);
-            }
-            const bool enabled = !option->getBool();
-            select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3], new ConfigOptionBool(enabled));
-            if (enabled) {
-                select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][0], new ConfigOptionBool(false));
-                select_object_config.set_key_value(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][1], new ConfigOptionBool(false));
-            }
-            apply_flush_into_skeleton_linked_options(select_object_config, enabled);
-            sync_multicolor_method_to_flush_into_skeleton(enabled);
-            wxGetApp().obj_settings()->UpdateAndShow(true);
-        }, menu, can_flush_skeleton,
-        [&select_object_config, &global_config]() {
-            const ConfigOption* option = select_object_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3]);
-            if (!option) {
-                option = global_config.option(FREQ_SETTINGS_BUNDLE_FFF["Flush options"][3]);
-            }
-            return option->getBool();
-        }, m_parent);
+    for (const auto& option : options) {
+        const std::string key = option.key;
+        const auto available = option.available;
+        const auto can_edit = [effective_config, available]() {
+            const auto fields = flush_option_availability(effective_config(), current_printer_in_plate_toolchange(),
+                wxGetApp().preset_bundle->filament_presets.size());
+            return fields.*available;
+        };
+        append_menu_check_item(flush_options_menu, wxID_ANY, option.label, "",
+            [&select_object_config, effective_config, can_edit, key](wxCommandEvent&) {
+                if (!can_edit())
+                    return;
+                const auto effective = effective_config();
+                const bool enabled = !effective.opt_bool(key);
+                const bool no_tower = no_tower_flush_capability(effective.opt_bool("enable_prime_tower"),
+                                                              current_printer_in_plate_toolchange());
+                wxGetApp().plater()->take_snapshot("Change flush options");
+                if (key == "flush_into_skeleton" &&
+                    use_no_tower_model_defaults(effective, current_printer_in_plate_toolchange())) {
+                    apply_no_tower_model_user_change(select_object_config, effective, key, enabled,
+                                                    prime_tower_system_config(wxGetApp().preset_bundle->prints), true);
+                    sync_multicolor_method_to_flush_into_skeleton(effective_config().opt_bool("flush_into_skeleton"), no_tower);
+                } else {
+                    select_object_config.set_key_value(key, new ConfigOptionBool(enabled));
+                    if (key == "flush_into_skeleton") {
+                        if (enabled) {
+                            select_object_config.set_key_value("flush_into_infill", new ConfigOptionBool(false));
+                            select_object_config.set_key_value("flush_into_objects", new ConfigOptionBool(false));
+                        }
+                        apply_flush_into_skeleton_linked_options(select_object_config,
+                            enabled || no_tower_model_structure_required(effective_config(), current_printer_in_plate_toolchange()));
+                        sync_multicolor_method_to_flush_into_skeleton(enabled, no_tower);
+                    } else if (enabled && (key == "flush_into_infill" || key == "flush_into_objects")) {
+                        select_object_config.set_key_value("flush_into_skeleton", new ConfigOptionBool(false));
+                        apply_flush_into_skeleton_linked_options(select_object_config,
+                            no_tower_model_structure_required(effective_config(), current_printer_in_plate_toolchange()));
+                        sync_multicolor_method_to_flush_into_skeleton(false, no_tower);
+                    }
+                }
+                wxGetApp().obj_settings()->UpdateAndShow(true);
+            }, menu, can_edit,
+            [effective_config, key]() { return effective_config().opt_bool(key); }, m_parent);
+    }
     size_t i = 0;
     for (auto node = menu->GetMenuItems().GetFirst(); node; node = node->GetNext())
     {
@@ -2042,6 +2090,11 @@ void MenuFactory::create_plate_menu()
             return !plate->get_objects().empty();
         }, m_parent);
 
+    // Pause controls must remain editable even when slicing failed.
+    append_menu_item(menu, wxID_ANY, _L("Delete Pause"), "",
+        [](wxCommandEvent&) { plater()->delete_plate_pause(); }, "", nullptr,
+        []() { return plater()->can_delete_plate_pause(); }, m_parent);
+
     // arrange objects on current plate
     append_menu_item(menu, wxID_ANY, _L("Arrange"), _L("arrange current plate"),
         [](wxCommandEvent&) {
@@ -2311,10 +2364,9 @@ wxMenu* MenuFactory::assemble_multi_selection_menu()
             return nullptr;
 
     wxMenu* menu = new MenuWithSeparators();
-    append_menu_item_set_visible(menu);
+    append_menu_items_assembly_steps(menu);
     //append_menu_item_fix_through_netfabb(menu);
     //append_menu_item_simplify(menu);
-    append_menu_item_delete(menu);
     menu->AppendSeparator();
     append_menu_item_change_extruder(menu);
     return menu;
@@ -2336,10 +2388,11 @@ wxMenu* MenuFactory::plate_menu()
 wxMenu* MenuFactory::assemble_object_menu()
 {
     wxMenu* menu = new MenuWithSeparators();
-    // Set Visible
-    append_menu_item_set_visible(menu);
-    // Delete
-    append_menu_item_delete(menu);
+    append_menu_items_assembly_steps(menu);
+    //// Set Visible
+    //append_menu_item_set_visible(menu);
+    //// Delete
+    //append_menu_item_delete(menu);
     //// Object Repair
     //append_menu_item_fix_through_netfabb(menu);
     //// Object Simplify
@@ -2357,8 +2410,9 @@ wxMenu* MenuFactory::assemble_part_menu()
 {
     wxMenu* menu = new MenuWithSeparators();
 
-    append_menu_item_set_visible(menu);
-    append_menu_item_delete(menu);
+    append_menu_items_assembly_steps(menu);
+    //append_menu_item_set_visible(menu);
+    //append_menu_item_delete(menu);
     //append_menu_item_simplify(menu);
     menu->AppendSeparator();
 
@@ -2496,7 +2550,7 @@ void MenuFactory::append_menu_item_change_filament(wxMenu* menu)
             menu->Destroy(item_id);
     }
 
-    int filaments_cnt = filaments_count();
+    int filaments_cnt = structured_filaments_count();
     if (filaments_cnt <= 1)
         return;
 
@@ -2545,9 +2599,12 @@ void MenuFactory::append_menu_item_change_filament(wxMenu* menu)
 
     for (int i = has_modifier ? 0 : 1; i <= filaments_cnt; i++)
     {
+        if (!filament_menu_item_visible(i))
+            continue;
         // BBS
         //bool is_active_extruder = i == initial_extruder;
         bool is_active_extruder = false;
+        const bool is_assignable = structured_filament_is_assignable(i);
 
         wxString item_name = filament_menu_item_name(i);
 
@@ -2560,6 +2617,7 @@ void MenuFactory::append_menu_item_change_filament(wxMenu* menu)
         if (i > 0 && icons[i - 1] && icons[i - 1]->IsOk())
             filament_item->SetBitmap(*icons[i - 1]);
         extruder_selection_menu->Append(filament_item);
+        filament_item->Enable(!is_active_extruder && is_assignable);
 
 #ifdef __WXMSW__
         menu->Bind(wxEVT_MENU, [i](wxCommandEvent&) {

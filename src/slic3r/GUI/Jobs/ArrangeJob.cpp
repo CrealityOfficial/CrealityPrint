@@ -93,6 +93,7 @@ void ArrangeJob::clear_input()
     params.nonprefered_regions.clear();
     m_selected.clear();
     m_unselected.clear();
+    m_pending_wipe_towers.clear();
     m_unprintable.clear();
     m_unprintable_instances.clear();
     m_locked.clear();
@@ -208,9 +209,10 @@ void ArrangeJob::prepare_selected(bool consider_lock) {
     // If the selection was empty arrange everything
     //if (m_selected.empty()) m_selected.swap(m_unselected);
     if (m_selected.empty()) {
-        if (!selected_is_locked)
+        // Arrange Selected must never fall back to moving the unselected objects.
+        if (!selected_is_locked && m_plater->get_prepare_state() != Job::JobPrepareState::PREPARE_STATE_EXTRA)
             m_selected.swap(m_unselected);
-        else {
+        else if (selected_is_locked) {
             m_plater->get_notification_manager()->push_notification(NotificationType::BBLPlateInfo,
                 NotificationManager::NotificationLevel::WarningNotificationLevel, into_u8(_L("All the selected objects are on the locked plate,\nWe can not do auto-arrange on these objects.")));
             }
@@ -330,7 +332,7 @@ void ArrangeJob::prepare_all() {
     plate_list.preprocess_exclude_areas(m_unselected, MAX_NUM_PLATES);
 }
 
-arrangement::ArrangePolygon estimate_wipe_tower_info(int plate_index, std::set<int>& extruder_ids)
+void ArrangeJob::queue_estimated_wipe_tower(int plate_index, int unlocked_index, const std::set<int>& extruder_ids)
 {
     PartPlateList& ppl = wxGetApp().plater()->get_partplate_list();
     const auto full_config = wxGetApp().preset_bundle->full_config();
@@ -338,11 +340,13 @@ arrangement::ArrangePolygon estimate_wipe_tower_info(int plate_index, std::set<i
     int plate_index_valid = std::min(plate_index, plate_count - 1);
 
     // we have to estimate the depth using the extruder number of all plates
-    int extruder_size = extruder_ids.size();
+    const std::vector<unsigned int> logical_ids(extruder_ids.begin(), extruder_ids.end());
+    const int extruder_size = int(wxGetApp().preset_bundle->mixed_filaments.expand_filament_usage(
+        logical_ids, wxGetApp().preset_bundle->filament_presets.size()).physical_filament_ids.size());
 
-    auto arrange_poly = ppl.get_plate(plate_index_valid)->estimate_wipe_tower_polygon(full_config, plate_index, extruder_size);
-    arrange_poly.bed_idx = plate_index;
-    return arrange_poly;
+    auto estimate = ppl.get_plate(plate_index_valid)->prepare_wipe_tower_polygon(full_config, plate_index, extruder_size);
+    m_pending_wipe_towers.emplace_back(m_unselected.size(), std::move(estimate));
+    m_unselected.emplace_back().bed_idx = unlocked_index;
 }
 
 // Prepare wipe tower state for arrange. The logic covers:
@@ -366,7 +370,7 @@ void ArrangeJob::prepare_wipe_tower()
     {
         PartPlateList& ppl = wxGetApp().plater()->get_partplate_list();
         for (int plate_id = 0; plate_id < ppl.get_plate_count(); ++plate_id) {
-            if (ppl.get_plate(plate_id)->get_extruders(true).size() > 1) {
+            if (ppl.get_plate(plate_id)->get_potential_physical_extruders(true).size() > 1) {
                 need_wipe_tower = true;
                 BOOST_LOG_TRIVIAL(info) << "arrange: need wipe tower because plate " << plate_id << " uses multiple role extruders";
                 break;
@@ -378,7 +382,9 @@ void ArrangeJob::prepare_wipe_tower()
     // need wipe tower if some object has multiple extruders (has paint-on colors or support material)
     for (const auto& item : m_selected) {
         std::set<int> obj_extruders;
-        obj_extruders.insert(item.extrude_ids.begin(), item.extrude_ids.end());
+        for (const int physical_id_1based : item.extrude_ids)
+            if (physical_id_1based > 0)
+                obj_extruders.insert(physical_id_1based);
         if (obj_extruders.size() > 1) {
             need_wipe_tower = true;
             BOOST_LOG_TRIVIAL(info) << "arrange: need wipe tower because object " << item.name << " has multiple extruders (has paint-on colors)";
@@ -391,7 +397,9 @@ void ArrangeJob::prepare_wipe_tower()
     if (params.allow_multi_materials_on_same_plate) {
         std::map<int, std::set<int>> bedTemp2extruderIds;
         for (const auto& item : m_selected)
-            for (auto id : item.extrude_ids) { bedTemp2extruderIds[item.bed_temp].insert(id); }
+            for (const int physical_id_1based : item.extrude_ids)
+                if (physical_id_1based > 0)
+                    bedTemp2extruderIds[item.bed_temp].insert(physical_id_1based);
         for (const auto& be : bedTemp2extruderIds) {
             if (be.second.size() > 1) {
                 need_wipe_tower = true;
@@ -403,17 +411,11 @@ void ArrangeJob::prepare_wipe_tower()
     BOOST_LOG_TRIVIAL(info) << "arrange: need_wipe_tower=" << need_wipe_tower;
 
 
-    ArrangePolygon    wipe_tower_ap;
-    wipe_tower_ap.name = "WipeTower";
-    wipe_tower_ap.is_virt_object = true;
-    wipe_tower_ap.is_wipe_tower = true;
-    const GLCanvas3D* canvas3D = static_cast<const GLCanvas3D*>(m_plater->canvas3D());
-
     std::set<int> extruder_ids;
     PartPlateList& ppl = wxGetApp().plater()->get_partplate_list();
     int plate_count = ppl.get_plate_count();
     if (!only_on_partplate) {
-        extruder_ids = ppl.get_extruders(true);
+        extruder_ids = ppl.get_potential_physical_extruders(true);
     }
 
     int bedid_unlocked = 0;
@@ -424,20 +426,18 @@ void ArrangeJob::prepare_wipe_tower()
             continue;
         if (auto wti = get_wipe_tower(*m_plater, bedid)) {
             // wipe tower is already there
-            wipe_tower_ap = get_wipetower_arrange_poly(&wti);
+            auto wipe_tower_ap = get_wipetower_arrange_poly(&wti);
             //wipe_tower_ap.bed_idx = bedid_unlocked;
             wipe_tower_ap.bed_idx = 0;
-            m_unselected.emplace_back(wipe_tower_ap);
+            m_unselected.emplace_back(std::move(wipe_tower_ap));
         }
         else if (need_wipe_tower) {
             if (only_on_partplate) {
-                auto plate_extruders = pl->get_extruders(true);
+                auto plate_extruders = pl->get_potential_physical_extruders(true);
                 extruder_ids.clear();
                 extruder_ids.insert(plate_extruders.begin(), plate_extruders.end());
             }
-            wipe_tower_ap = estimate_wipe_tower_info(bedid, extruder_ids);
-            wipe_tower_ap.bed_idx = bedid_unlocked;
-            m_unselected.emplace_back(wipe_tower_ap);
+            queue_estimated_wipe_tower(bedid, bedid_unlocked, extruder_ids);
         }
         bedid_unlocked++;
     }
@@ -466,7 +466,7 @@ void ArrangeJob::prepare_wipe_tower_ex(int plate_index)
 
     {
         PartPlateList& ppl = wxGetApp().plater()->get_partplate_list();
-        if (plate_index >= 0 && plate_index < ppl.get_plate_count() && ppl.get_plate(plate_index)->get_extruders(true).size() > 1) {
+        if (plate_index >= 0 && plate_index < ppl.get_plate_count() && ppl.get_plate(plate_index)->get_potential_physical_extruders(true).size() > 1) {
             need_wipe_tower = true;
             BOOST_LOG_TRIVIAL(info) << "arrange: need wipe tower because plate " << plate_index << " uses multiple role extruders";
         }
@@ -476,7 +476,9 @@ void ArrangeJob::prepare_wipe_tower_ex(int plate_index)
     // need wipe tower if some object has multiple extruders (has paint-on colors or support material)
     for (const auto& item : m_selected) {
         std::set<int> obj_extruders;
-        obj_extruders.insert(item.extrude_ids.begin(), item.extrude_ids.end());
+        for (const int physical_id_1based : item.extrude_ids)
+            if (physical_id_1based > 0)
+                obj_extruders.insert(physical_id_1based);
         if (obj_extruders.size() > 1) {
             need_wipe_tower = true;
             BOOST_LOG_TRIVIAL(info) << "arrange: need wipe tower because object " << item.name
@@ -490,8 +492,9 @@ void ArrangeJob::prepare_wipe_tower_ex(int plate_index)
     if (params.allow_multi_materials_on_same_plate) {
         std::map<int, std::set<int>> bedTemp2extruderIds;
         for (const auto& item : m_selected)
-            for (auto id : item.extrude_ids) {
-                bedTemp2extruderIds[item.bed_temp].insert(id);
+            for (const int physical_id_1based : item.extrude_ids) {
+                if (physical_id_1based > 0)
+                    bedTemp2extruderIds[item.bed_temp].insert(physical_id_1based);
             }
         for (const auto& be : bedTemp2extruderIds) {
             if (be.second.size() > 1) {
@@ -504,17 +507,11 @@ void ArrangeJob::prepare_wipe_tower_ex(int plate_index)
     }
     BOOST_LOG_TRIVIAL(info) << "arrange: need_wipe_tower=" << need_wipe_tower;
 
-    ArrangePolygon wipe_tower_ap;
-    wipe_tower_ap.name           = "WipeTower";
-    wipe_tower_ap.is_virt_object = true;
-    wipe_tower_ap.is_wipe_tower  = true;
-    const GLCanvas3D* canvas3D   = static_cast<const GLCanvas3D*>(m_plater->canvas3D());
-
     std::set<int>  extruder_ids;
     PartPlateList& ppl         = wxGetApp().plater()->get_partplate_list();
     int            plate_count = ppl.get_plate_count();
     if (!only_on_partplate) {
-        extruder_ids = ppl.get_extruders(true);
+        extruder_ids = ppl.get_potential_physical_extruders(true);
     }
 
     int bedid_unlocked = 0;
@@ -528,19 +525,17 @@ void ArrangeJob::prepare_wipe_tower_ex(int plate_index)
             continue;
         if (auto wti = get_wipe_tower(*m_plater, bedid)) {
             // wipe tower is already there
-            wipe_tower_ap = get_wipetower_arrange_poly(&wti);
+            auto wipe_tower_ap = get_wipetower_arrange_poly(&wti);
             // wipe_tower_ap.bed_idx = bedid_unlocked;
             wipe_tower_ap.bed_idx = 0;
-            m_unselected.emplace_back(wipe_tower_ap);
+            m_unselected.emplace_back(std::move(wipe_tower_ap));
         } else if (need_wipe_tower) {
             if (only_on_partplate) {
-                auto plate_extruders = pl->get_extruders(true);
+                auto plate_extruders = pl->get_potential_physical_extruders(true);
                 extruder_ids.clear();
                 extruder_ids.insert(plate_extruders.begin(), plate_extruders.end());
             }
-            wipe_tower_ap         = estimate_wipe_tower_info(bedid, extruder_ids);
-            wipe_tower_ap.bed_idx = bedid_unlocked;
-            m_unselected.emplace_back(wipe_tower_ap);
+            queue_estimated_wipe_tower(bedid, bedid_unlocked, extruder_ids);
         }
         bedid_unlocked++;
     }
@@ -711,7 +706,7 @@ void ArrangeJob::check_unprintable()
 #endif
             if (it->poly.area() < 0.001) {
                 auto msg = (boost::format(
-                    _utf8("Object %s has zero size and can't be arranged."))
+                    _u8L("Object %s has zero size and can't be arranged."))
                     % _utf8(it->name)).str();
                 m_plater->get_notification_manager()->push_notification(NotificationType::BBLPlateInfo,
                     NotificationManager::NotificationLevel::WarningNotificationLevel, msg);
@@ -728,7 +723,14 @@ void ArrangeJob::process(Ctl &ctl)
 {
     static const auto arrangestr = _u8L("Arranging");
    // ctl.update_status(0, arrangestr);
-    ctl.call_on_main_thread([this]{ prepare(); }).wait();;
+    ctl.call_on_main_thread([this]{ prepare(); }).wait();
+    for (const auto& [index, estimate] : m_pending_wipe_towers) {
+        if (ctl.was_canceled())
+            return;
+        auto obstacle = estimate();
+        obstacle.bed_idx = m_unselected[index].bed_idx;
+        m_unselected[index] = std::move(obstacle);
+    }
 
     auto & partplate_list = m_plater->get_partplate_list();
 
@@ -997,6 +999,13 @@ void ArrangeJob::finalize(bool canceled, std::exception_ptr &eptr) {
             plate_list.rebuild_plates_after_arrangement(!only_on_partplate, true);
         }
 
+        // Report the actual job scope before temporarily locked plates are unlocked.
+        if (on_plate_arranged) {
+            for (int i = 0; i < plate_list.get_plate_count(); ++i)
+                if ((!only_on_partplate || i == current_plate_index) && !plate_list.get_plate(i)->is_locked())
+                    on_plate_arranged(i);
+        }
+
         if (!m_uncompatible_plates.empty()) {
             int plate_count = plate_list.get_plate_count();
             for (int i : m_uncompatible_plates) {
@@ -1130,9 +1139,10 @@ void ArrangeJob::prepare_auto_convert_3mf_selected(bool consider_lock)
     // If the selection was empty arrange everything
     // if (m_selected.empty()) m_selected.swap(m_unselected);
     if (m_selected.empty()) {
-        if (!selected_is_locked)
+        // Arrange Selected must never fall back to moving the unselected objects.
+        if (!selected_is_locked && m_plater->get_prepare_state() != Job::JobPrepareState::PREPARE_STATE_EXTRA)
             m_selected.swap(m_unselected);
-        else {
+        else if (selected_is_locked) {
             m_plater->get_notification_manager()->push_notification(
                 NotificationType::BBLPlateInfo, NotificationManager::NotificationLevel::WarningNotificationLevel,
                 into_u8(_L("All the selected objects are on the locked plate,\nWe can not do auto-arrange on these objects.")));
@@ -1222,7 +1232,10 @@ arrangement::ArrangeParams init_arrange_params(Plater *p)
     PartPlate *    plate      = plate_list.get_curr_plate();
     bool plate_same_as_global = true;
     int state = p->get_prepare_state();
-    if (state == Job::JobPrepareState::PREPARE_STATE_MENU) {
+    // Selected arrangement (including AI auto-arrange) must honor the same plate
+    // print sequence as current-plate arrangement, rather than the global preset.
+    if (state == Job::JobPrepareState::PREPARE_STATE_MENU ||
+        state == Job::JobPrepareState::PREPARE_STATE_EXTRA) {
         params.is_seq_print       = plate->get_real_print_seq(&plate_same_as_global) == PrintSequence::ByObject;
         // if plate's print sequence is not the same as global, the settings.distance is no longer valid, we set it to auto
         if (!plate_same_as_global)

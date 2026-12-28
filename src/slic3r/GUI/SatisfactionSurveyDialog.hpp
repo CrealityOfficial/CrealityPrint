@@ -23,7 +23,7 @@ bool is_satisfaction_survey_url_from_origin(const std::string& url,
 // A deliberately thin host for the server-owned survey page.  The page owns
 // form rendering and submission; the desktop client receives lifecycle/layout
 // messages only and therefore never handles or logs the user's feedback/contact data.
-class SatisfactionSurveyDialog final : public DPIDialog
+class SatisfactionSurveyDialog final : public DPIWebDialog
 {
 public:
     using Callback = std::function<void()>;

@@ -2,15 +2,20 @@
 #define slic3r_Preferences_hpp_
 
 #include "GUI.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "GUI_Utils.hpp"
 
 #include <wx/window.h>
 #include <wx/simplebook.h>
 #include <wx/dialog.h>
+#include <wx/recguard.h>
 #include <wx/timer.h>
+#include <functional>
 #include <vector>
 #include <list>
 #include <map>
+#include <string>
+#include <utility>
 #include "Widgets/ComboBox.hpp"
 #include "Widgets/CheckBox.hpp"
 #include "Widgets/TextInput.hpp"
@@ -60,22 +65,33 @@ class TextInput;
 #define LAYOUT_COMMON_INTERVAL 90
 
 
-class PreferencesDialog : public DPIDialog
+class PreferencesDialog : public StyledDialog
 {
 private:
     AppConfig *app_config;
 
+    struct RestartOption {
+        std::string key;
+        wxString title;
+        std::string initial;
+        std::function<std::string()> read;
+    };
+    std::vector<RestartOption> m_restart_options;
+    std::map<std::string, std::string> m_confirmed_restart_preferences;
+    wxRecursionGuardFlag m_ending_modal{0};
+
 protected:
     wxBoxSizer *  m_sizer_body;
     wxScrolledWindow* m_scrolledWindow;
+    wxWindow* m_scrollbar = nullptr;
 
     // bool								m_settings_layout_changed {false};
     bool m_seq_top_layer_only_changed{false};
-    bool m_recreate_GUI{false};
 
 public:
     bool seq_top_layer_only_changed() const { return m_seq_top_layer_only_changed; }
-    bool recreate_GUI() const { return m_recreate_GUI; }
+    void EndModal(int retCode) override;
+    std::map<std::string, std::string> take_restart_preferences() { return std::move(m_confirmed_restart_preferences); }
     void on_dpi_changed(const wxRect &suggested_rect) override;
 
 public:
@@ -98,7 +114,6 @@ public:
     ::CheckBox * m_internal_developer_mode_ckeckbox = {nullptr};
     ::CheckBox * m_dark_mode_ckeckbox        = {nullptr};
     ::TextInput *m_backup_interval_textinput = {nullptr};
-    ::CheckBox * m_easy_mode_checkbox        = {nullptr};
 
     wxString m_developer_mode_def;
     wxString m_internal_developer_mode_def;
@@ -110,13 +125,16 @@ public:
     // ComboBoxSelectorList    m_comxbo_group;
 
     wxBoxSizer *create_item_title(wxString title, wxWindow *parent, wxString tooltip);
-    wxBoxSizer *create_item_combobox(wxString title, wxWindow *parent, wxString tooltip, std::string param, std::vector<wxString> vlist);
+    wxBoxSizer *create_item_combobox(wxString title, wxWindow *parent, wxString tooltip, std::string param,
+                                     const std::vector<wxString>& label_list,
+                                     const std::vector<std::string>& value_list = {},
+                                     std::function<void(int)> callback = {});
     wxBoxSizer *create_item_region_combobox(wxString title, wxWindow *parent, wxString tooltip, std::vector<wxString> vlist);
     wxBoxSizer *create_item_language_combobox(wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string param, std::vector<const wxLanguageInfo *> vlist);
     wxBoxSizer *create_item_loglevel_combobox(wxString title, wxWindow *parent, wxString tooltip, std::vector<wxString> vlist);
-    wxBoxSizer *create_item_checkbox(wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string param);
+    wxBoxSizer *create_item_checkbox(wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string param,
+                                     bool requires_restart = false);
     wxBoxSizer *create_item_darkmode_checkbox(wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string param);
-    wxBoxSizer *create_item_easymode_checkbox(wxString title, wxWindow *parent, wxString tooltip, int padding_left, std::string param);
     wxBoxSizer* create_item_arrange_checkbox(wxString title, wxWindow* parent, int padding_left, std::string param);
     wxBoxSizer* create_item_zoom_to_mouse_checkbox(wxString title, wxWindow* parent, wxString tooltip, int padding_left, std::string param);
 
@@ -147,7 +165,6 @@ public:
     void create_select_domain_widget();
 
     void Split(const std::string &src, const std::string &separator, std::vector<wxString> &dest);
-    int m_current_language_selected = {0};
 
 protected:
     void OnSelectTabel(wxCommandEvent &event);

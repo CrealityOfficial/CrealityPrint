@@ -1,7 +1,16 @@
 #include "TriangleSelector.hpp"
+#include "TriangleSelectorPreparation.hpp"
 #include "Model.hpp"
 #include "Geometry.hpp"
 #include "Utils.hpp"
+#include "PaintProfiling.hpp"
+#include <algorithm>
+#include <cstring>
+#include <queue>
+#include <stdexcept>
+#include <type_traits>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <boost/container/small_vector.hpp>
 #include <boost/log/trivial.hpp>
 
@@ -190,6 +199,7 @@ inline bool is_point_inside_triangle(const Vec3f &pt, const Vec3f &p1, const Vec
 
 int TriangleSelector::select_unsplit_triangle(const Vec3f &hit, int facet_idx, const Vec3i32 &neighbors) const
 {
+    ensure_state_materialized();
     assert(facet_idx < int(m_triangles.size()));
     const Triangle *tr = &m_triangles[facet_idx];
     if (!tr->valid())
@@ -223,6 +233,7 @@ int TriangleSelector::select_unsplit_triangle(const Vec3f &hit, int facet_idx, c
 
 int TriangleSelector::select_unsplit_triangle(const Vec3f &hit, int facet_idx) const
 {
+    ensure_state_materialized();
     assert(facet_idx < int(m_triangles.size()));
     if (!m_triangles[facet_idx].valid())
         return -1;
@@ -232,28 +243,212 @@ int TriangleSelector::select_unsplit_triangle(const Vec3f &hit, int facet_idx) c
     return this->select_unsplit_triangle(hit, facet_idx, neighbors);
 }
 
-void TriangleSelector::select_patch(int facet_start, std::unique_ptr<Cursor> &&cursor, EnforcerBlockerType new_state, const Transform3d& trafo_no_translate, bool triangle_splitting, float highlight_by_angle_deg)
+int TriangleSelector::select_unsplit_triangle_at_barycentric(const Vec3f& barycentric, int facet_idx) const
 {
+    if (facet_idx < 0 || facet_idx >= m_orig_size_indices || !barycentric.allFinite())
+        return -1;
+
+    Vec3d source_barycentric = barycentric.cast<double>();
+    source_barycentric.x() = std::max(0.0, source_barycentric.x());
+    source_barycentric.y() = std::max(0.0, source_barycentric.y());
+    source_barycentric.z() = std::max(0.0, source_barycentric.z());
+    const double sum = source_barycentric.sum();
+    if (sum <= 0.0)
+        return -1;
+    source_barycentric /= sum;
+
+    const std::array<Vec3d, 3> root_source_barycentric {
+        Vec3d(1.0, 0.0, 0.0),
+        Vec3d(0.0, 1.0, 0.0),
+        Vec3d(0.0, 0.0, 1.0)
+    };
+    return select_unsplit_triangle_at_barycentric_recursive(
+        facet_idx, source_barycentric, root_source_barycentric);
+}
+
+int TriangleSelector::select_unsplit_triangle_at_barycentric_recursive(
+    int facet_idx,
+    const Vec3d& source_barycentric,
+    const std::array<Vec3d, 3>& triangle_source_barycentric) const
+{
+    if (facet_idx < 0 || facet_idx >= int(m_triangles.size()))
+        return -1;
+
+    const Triangle& triangle = m_triangles[facet_idx];
+    if (!triangle.valid())
+        return -1;
+    if (!triangle.is_split())
+        return facet_idx;
+
+    // Every child vertex is either a parent vertex or a midpoint of one parent
+    // edge. Reconstructing those coordinates in the source-facet parameter
+    // domain avoids all dependence on the condition number of world geometry.
+    std::array<int, 6> vertex_ids { -1, -1, -1, -1, -1, -1 };
+    std::array<Vec3d, 6> vertex_source_barycentric;
+    size_t vertex_count = 3;
+    for (size_t vertex_idx = 0; vertex_idx < 3; ++vertex_idx) {
+        vertex_ids[vertex_idx] = triangle.verts_idxs[vertex_idx];
+        vertex_source_barycentric[vertex_idx] = triangle_source_barycentric[vertex_idx];
+    }
+
+    for (int edge_idx = 0; edge_idx < 3; ++edge_idx) {
+        const int next_edge_idx = next_idx_modulo(edge_idx, 3);
+        const int midpoint_idx = triangle_midpoint(
+            triangle, triangle.verts_idxs[edge_idx], triangle.verts_idxs[next_edge_idx]);
+        if (midpoint_idx < 0)
+            continue;
+
+        bool already_added = false;
+        for (size_t vertex_idx = 0; vertex_idx < vertex_count; ++vertex_idx)
+            already_added |= vertex_ids[vertex_idx] == midpoint_idx;
+        if (already_added)
+            continue;
+        if (vertex_count >= vertex_ids.size())
+            return -1;
+
+        vertex_ids[vertex_count] = midpoint_idx;
+        vertex_source_barycentric[vertex_count] =
+            0.5 * (triangle_source_barycentric[edge_idx] +
+                   triangle_source_barycentric[next_edge_idx]);
+        ++vertex_count;
+    }
+
+    auto point_inside_parameter_triangle = [&source_barycentric](const std::array<Vec3d, 3>& child) {
+        constexpr double kParameterEpsilon = 1.0e-12;
+        const Vec2d point(source_barycentric.y(), source_barycentric.z());
+        const Vec2d a(child[0].y(), child[0].z());
+        const Vec2d b(child[1].y(), child[1].z());
+        const Vec2d c(child[2].y(), child[2].z());
+        auto cross = [](const Vec2d& lhs, const Vec2d& rhs) {
+            return lhs.x() * rhs.y() - lhs.y() * rhs.x();
+        };
+
+        const double s0 = cross(b - a, point - a);
+        const double s1 = cross(c - b, point - b);
+        const double s2 = cross(a - c, point - c);
+        const bool has_negative = s0 < -kParameterEpsilon ||
+                                  s1 < -kParameterEpsilon ||
+                                  s2 < -kParameterEpsilon;
+        const bool has_positive = s0 > kParameterEpsilon ||
+                                  s1 > kParameterEpsilon ||
+                                  s2 > kParameterEpsilon;
+        return !(has_negative && has_positive);
+    };
+
+    const int child_count = triangle.number_of_split_sides() + 1;
+    for (int child_idx = 0; child_idx < child_count; ++child_idx) {
+        const int child_triangle_idx = triangle.children[child_idx];
+        if (child_triangle_idx < 0 || child_triangle_idx >= int(m_triangles.size()))
+            continue;
+
+        const Triangle& child_triangle = m_triangles[child_triangle_idx];
+        std::array<Vec3d, 3> child_source_barycentric;
+        bool child_geometry_valid = true;
+        for (size_t child_vertex_idx = 0; child_vertex_idx < 3; ++child_vertex_idx) {
+            const int child_vertex_id = child_triangle.verts_idxs[child_vertex_idx];
+            auto vertex_it = std::find(
+                vertex_ids.begin(), vertex_ids.begin() + static_cast<ptrdiff_t>(vertex_count), child_vertex_id);
+            if (vertex_it == vertex_ids.begin() + static_cast<ptrdiff_t>(vertex_count)) {
+                child_geometry_valid = false;
+                break;
+            }
+            const size_t source_idx = static_cast<size_t>(std::distance(vertex_ids.begin(), vertex_it));
+            child_source_barycentric[child_vertex_idx] = vertex_source_barycentric[source_idx];
+        }
+
+        if (!child_geometry_valid || !point_inside_parameter_triangle(child_source_barycentric))
+            continue;
+
+        const int selected = select_unsplit_triangle_at_barycentric_recursive(
+            child_triangle_idx, source_barycentric, child_source_barycentric);
+        if (selected >= 0)
+            return selected;
+    }
+
+    return -1;
+}
+
+void TriangleSelector::reset_last_paint_op_stats()
+{
+    m_paint_op_stats = {};
+}
+
+void TriangleSelector::clear_pending_changed_source_facets()
+{
+    ++m_pending_changed_source_facets_revision;
+    m_pending_paint_changed_source_facets.clear();
+    std::fill(m_pending_paint_changed_source_facet_mask.begin(), m_pending_paint_changed_source_facet_mask.end(), 0);
+    m_pending_render_changed_source_facets.clear();
+    std::fill(m_pending_render_changed_source_facet_mask.begin(), m_pending_render_changed_source_facet_mask.end(), 0);
+}
+
+void TriangleSelector::mark_pending_source_facet_changed(int facet_idx, std::vector<int>& pending_facets, std::vector<uint8_t>& pending_mask)
+{
+    if (facet_idx < 0 || facet_idx >= m_orig_size_indices)
+        return;
+
+    if (pending_mask.size() != static_cast<size_t>(m_orig_size_indices))
+        pending_mask.assign(static_cast<size_t>(m_orig_size_indices), 0);
+
+    if (pending_mask[static_cast<size_t>(facet_idx)] != 0)
+        return;
+
+    ++m_pending_changed_source_facets_revision;
+    pending_mask[static_cast<size_t>(facet_idx)] = 1;
+    pending_facets.emplace_back(facet_idx);
+}
+
+void TriangleSelector::mark_paint_source_facet_changed(int facet_idx)
+{
+    ++m_fill_region_revision;
+    mark_pending_source_facet_changed(facet_idx, m_pending_paint_changed_source_facets, m_pending_paint_changed_source_facet_mask);
+    mark_pending_source_facet_changed(facet_idx, m_pending_render_changed_source_facets, m_pending_render_changed_source_facet_mask);
+}
+
+void TriangleSelector::mark_render_source_facet_changed(int facet_idx)
+{
+    mark_pending_source_facet_changed(facet_idx, m_pending_render_changed_source_facets, m_pending_render_changed_source_facet_mask);
+}
+
+void TriangleSelector::consume_pending_source_facets(std::vector<int>& pending_facets, std::vector<uint8_t>& pending_mask, std::vector<int>& out_source_facets)
+{
+    ++m_pending_changed_source_facets_revision;
+    out_source_facets = std::move(pending_facets);
+    pending_facets.clear();
+    for (int facet_idx : out_source_facets)
+        if (facet_idx >= 0 && static_cast<size_t>(facet_idx) < pending_mask.size())
+            pending_mask[static_cast<size_t>(facet_idx)] = 0;
+
+    sort_remove_duplicates(out_source_facets);
+}
+
+void TriangleSelector::consume_pending_paint_changed_source_facets(std::vector<int>& out_source_facets)
+{
+    consume_pending_source_facets(m_pending_paint_changed_source_facets, m_pending_paint_changed_source_facet_mask, out_source_facets);
+}
+
+void TriangleSelector::consume_pending_render_changed_source_facets(std::vector<int>& out_source_facets)
+{
+    consume_pending_source_facets(m_pending_render_changed_source_facets, m_pending_render_changed_source_facet_mask, out_source_facets);
+}
+void TriangleSelector::select_patch(int facet_start, std::unique_ptr<Cursor> &&cursor, EnforcerBlockerType new_state, const Transform3d& trafo_no_translate, bool triangle_splitting, float highlight_by_angle_deg, bool red_refinement)
+{
+    ensure_state_materialized();
     assert(facet_start < m_orig_size_indices);
 
     // Save current cursor center, squared radius and camera direction, so we don't
     // have to pass it around.
     m_cursor = std::move(cursor);
 
-    // In case user changed cursor size since last time, update triangle edge limit.
-    // It is necessary to compare the internal radius in m_cursor! radius is in
-    // world coords and does not change after scaling.
-    if (m_old_cursor_radius_sqr != m_cursor->radius_sqr) {
-        // BBS: improve details for large cursor radius
-        TriangleSelector::HeightRange* hr_cursor = dynamic_cast<TriangleSelector::HeightRange*>(m_cursor.get());
-        if (hr_cursor == nullptr) {
-            set_edge_limit(std::min(std::sqrt(m_cursor->radius_sqr) / 5.f, 0.05f));
-            m_old_cursor_radius_sqr = m_cursor->radius_sqr;
-        }
-        else {
-            set_edge_limit(0.1);
-            m_old_cursor_radius_sqr = 0.1;
-        }
+    // Uniformly scaled cursors measure edges in mesh coordinates; otherwise they use world coordinates.
+    const float mesh_to_world_scale = m_cursor->uniform_scaling ? m_cursor->trafo.linear().col(0).norm() : 1.f;
+    const bool height_cursor = dynamic_cast<const TriangleSelector::HeightRange*>(m_cursor.get()) != nullptr;
+    const float edge_limit = height_cursor ? 0.1f :
+        std::min(std::sqrt(m_cursor->radius_sqr) / 5.f, 0.05f / mesh_to_world_scale);
+    // The same local radius may accompany a different scale or cursor type.
+    if (m_old_cursor_radius_sqr != m_cursor->radius_sqr || m_edge_limit_sqr != edge_limit * edge_limit) {
+        set_edge_limit(edge_limit);
+        m_old_cursor_radius_sqr = m_cursor->radius_sqr;
     }
 
     const float highlight_angle_limit = -cos(Geometry::deg2rad(highlight_by_angle_deg));
@@ -295,7 +490,7 @@ void TriangleSelector::select_patch(int facet_start, std::unique_ptr<Cursor> &&c
             Matrix3f     normal_matrix = static_cast<Matrix3f>(trafo_no_translate.matrix().block(0, 0, 3, 3).inverse().transpose().cast<float>());
             float        world_normal_z = (normal_matrix* facet_normal).normalized().z();
             if (!visited[facet] && (highlight_by_angle_deg == 0.f || world_normal_z < highlight_angle_limit)) {
-                if (select_triangle(facet, new_state, triangle_splitting)) {
+                if (select_triangle(facet, new_state, triangle_splitting, red_refinement)) {
                     // add neighboring facets to list to be processed later
                     for (int neighbor_idx : m_neighbors[facet])
                         if (neighbor_idx >= 0 && m_cursor->is_facet_visible(neighbor_idx, m_face_normals))
@@ -317,10 +512,923 @@ bool TriangleSelector::is_facet_clipped(int facet_idx, const ClippingPlane &clp)
     return false;
 }
 
+bool TriangleSelector::fill_region_cell_keys(const FillRegionGraph& graph,
+    uint64_t byte_budget, std::vector<SurfacePaintCellKey>& out) const
+{
+    ensure_state_materialized();
+    if (graph.revision != fill_region_revision() || graph.topology_revision != fill_region_topology_revision() ||
+        uint64_t(m_triangles.size()) * 4u + uint64_t(graph.facets.size()) * sizeof(SurfacePaintCellKey) > byte_budget)
+        return false;
+    try {
+        std::vector<uint32_t> index(m_triangles.size(), UINT32_MAX);
+        for (size_t i = 0; i < graph.facets.size(); ++i) {
+            const int facet = graph.facets[i];
+            if (facet < 0 || size_t(facet) >= index.size() || index[facet] != UINT32_MAX)
+                return false;
+            index[facet] = uint32_t(i);
+        }
+        std::vector<SurfacePaintCellKey> keys(graph.facets.size());
+        struct Pending { int facet; SurfacePaintCellKey key; };
+        std::vector<Pending> pending;
+        size_t found = 0;
+        for (int root = 0; root < m_orig_size_indices; ++root) {
+            pending.push_back({root, surface_paint_root_cell_key(uint32_t(root))});
+            while (!pending.empty()) {
+                const auto item = pending.back(); pending.pop_back();
+                if (item.facet < 0 || size_t(item.facet) >= m_triangles.size()) return false;
+                const auto& tr = m_triangles[item.facet];
+                if (!tr.valid()) return false;
+                if (!tr.is_split()) {
+                    if (index[item.facet] != UINT32_MAX) {
+                        keys[index[item.facet]] = item.key;
+                        ++found;
+                    }
+                    continue;
+                }
+                SurfacePaintSubdivision split;
+                if (!surface_paint_subdivision_from_selector(tr.number_of_split_sides(), tr.special_side(), split)) return false;
+                for (uint8_t child = 0; child < surface_paint_subdivision_child_count(split); ++child) {
+                    SurfacePaintCellKey key;
+                    const auto logical = SurfacePaintChild(child);
+                    if (!surface_paint_child_cell_key(item.key, logical, key)) return false;
+                    pending.push_back({tr.children[surface_paint_triangle_selector_child_index(logical)], key});
+                }
+            }
+        }
+        if (found != keys.size()) return false;
+        out = std::move(keys);
+        return true;
+    } catch (const std::bad_alloc&) { return false; }
+}
+
+bool TriangleSelector::query_surface_paint_cell_at_hit(const FillRegionSeed& seed,
+    SurfacePaintCellKey& out_key, EnforcerBlockerType& out_state, const char*& failure_stage) const
+{
+    SurfacePaintCellKey key;
+    const int leaf = select_region_seed_leaf(seed, failure_stage, &key);
+    if (leaf < 0)
+        return false;
+    out_key = key;
+    out_state = m_triangles[leaf].get_state();
+    return true;
+}
+
+// Region hit resolution stays in the original source-facet parameter domain.
+// Legacy CPU containment keeps its existing behavior. Only the visited path is
+// inspected here; connected Fill proves its complete forest before calling it.
+int TriangleSelector::select_region_seed_leaf(const FillRegionSeed& seed, const char*& failure_stage,
+    SurfacePaintCellKey* out_key) const
+{
+    failure_stage = "deferred_selector";
+    if (has_deferred_state() || m_source_geometry_deferred)
+        return -1;
+    failure_stage = "input_hit";
+    if (!seed.hit.allFinite())
+        return -1;
+    failure_stage = "source_facet";
+    if (seed.source_facet < 0 || seed.source_facet >= m_orig_size_indices ||
+        size_t(seed.source_facet) >= m_triangles.size() ||
+        size_t(m_orig_size_indices) != m_mesh.its.indices.size())
+        return -1;
+    failure_stage = "source_geometry";
+    const auto& root = m_triangles[seed.source_facet];
+    if (!root.valid() || root.source_triangle != seed.source_facet)
+        return -1;
+    for (int vertex : root.verts_idxs)
+        if (vertex < 0 || size_t(vertex) >= m_vertices.size() || !m_vertices[vertex].v.allFinite())
+            return -1;
+    const Vec3d a = m_vertices[root.verts_idxs[0]].v.cast<double>();
+    const Vec3d b = m_vertices[root.verts_idxs[1]].v.cast<double>();
+    const Vec3d c = m_vertices[root.verts_idxs[2]].v.cast<double>();
+    const Vec3d point = seed.hit.cast<double>();
+    const Vec3d e0 = b - a, e1 = c - a, original_delta = point - a;
+    const Vec3d normal = e0.cross(e1);
+    Eigen::Index axis = 0;
+    const double determinant = normal.cwiseAbs().maxCoeff(&axis);
+    if (!normal.allFinite() || determinant == 0.0)
+        return -1;
+    const int x = (int(axis) + 1) % 3, y = (int(axis) + 2) % 3;
+    const double denominator = normal[axis];
+    constexpr double roundoff = 16.0 * std::numeric_limits<double>::epsilon();
+    Vec3d hit_error;
+    for (int i = 0; i < 3; ++i) {
+        const float value = seed.hit[i];
+        const float below = std::nextafter(value, -std::numeric_limits<float>::infinity());
+        const float above = std::nextafter(value, std::numeric_limits<float>::infinity());
+        double ulp = 0.0;
+        if (std::isfinite(below)) ulp = std::max(ulp, double(value) - double(below));
+        if (std::isfinite(above)) ulp = std::max(ulp, double(above) - double(value));
+        const double scale = std::max({std::abs(point[i]), std::abs(a[i]), std::abs(b[i]), std::abs(c[i])});
+        hit_error[i] = 2.0 * ulp + roundoff * scale;
+    }
+    // Keep the legacy Gram test's orthogonal-projection semantics. The AABB
+    // raycaster quantizes t to float before constructing the final hit, so a
+    // new plane-distance gate would reject valid captured input. Bounds below
+    // still reject a projection genuinely outside the frozen source facet.
+    failure_stage = "source_plane";
+    const double normal_squared = normal.squaredNorm();
+    const double plane_parameter = original_delta.dot(normal) / normal_squared;
+    const Vec3d delta = original_delta - normal * plane_parameter;
+    if (!std::isfinite(plane_parameter) || !delta.allFinite())
+        return -1;
+    Vec3d projected_error = Vec3d::Zero();
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            const double coefficient = (i == j ? 1.0 : 0.0) - normal[i] * normal[j] / normal_squared;
+            projected_error[i] += std::abs(coefficient) * hit_error[j];
+        }
+        projected_error[i] += roundoff * (std::abs(original_delta[i]) + std::abs(normal[i] * plane_parameter));
+    }
+
+    const auto cross2 = [x, y](const Vec3d& lhs, const Vec3d& rhs) {
+        return lhs[x] * rhs[y] - lhs[y] * rhs[x];
+    };
+    const double v = cross2(delta, e1) / denominator;
+    const double w = cross2(e0, delta) / denominator;
+    Vec3d local(1.0 - v - w, v, w);
+    if (!local.allFinite()) {
+        failure_stage = "source_geometry";
+        return -1;
+    }
+    const double denominator_error = roundoff *
+        (std::abs(e0[x] * e1[y]) + std::abs(e0[y] * e1[x]));
+    const double v_error = (std::abs(e1[y]) * projected_error[x] + std::abs(e1[x]) * projected_error[y] +
+        roundoff * (std::abs(delta[x] * e1[y]) + std::abs(delta[y] * e1[x])) +
+        std::abs(v) * denominator_error) / determinant;
+    const double w_error = (std::abs(e0[x]) * projected_error[y] + std::abs(e0[y]) * projected_error[x] +
+        roundoff * (std::abs(e0[x] * delta[y]) + std::abs(e0[y] * delta[x])) +
+        std::abs(w) * denominator_error) / determinant;
+    // Admit at most the propagated two-hit-ULP/double-roundoff envelope, capped
+    // at one quarter of the finest supported barycentric grid interval. Inputs
+    // requiring more correction fail closed; no child-level epsilon is added.
+    constexpr double maximum_boundary_correction =
+        1.0 / (4.0 * double(uint64_t{1u} << kSurfacePaintMaxLevel));
+    const Vec3d tolerance(std::min(maximum_boundary_correction, v_error + w_error + roundoff),
+        std::min(maximum_boundary_correction, v_error), std::min(maximum_boundary_correction, w_error));
+    failure_stage = "source_bounds";
+    for (int i = 0; i < 3; ++i)
+        if (local[i] < -tolerance[i] || local[i] > 1.0 + tolerance[i])
+            return -1;
+    local = local.cwiseMax(0.0).cwiseMin(1.0);
+    local /= local.sum();
+
+    // Use the same dyadic child coordinates and closed-edge priority as
+    // surface_paint_lookup_cell_key. No absolute area epsilon is used: at the
+    // deepest level, 1e-12 area tolerance would cover 0.43% of a leaf's area.
+    failure_stage = "parameter_tree";
+    int facet = seed.source_facet;
+    SurfacePaintCellKey key = surface_paint_root_cell_key(uint32_t(seed.source_facet));
+    for (uint16_t depth = 0u;; ++depth) {
+        if (facet < 0 || size_t(facet) >= m_triangles.size() || !m_triangles[facet].valid())
+            return -1;
+        const auto& triangle = m_triangles[facet];
+        if (triangle.source_triangle != seed.source_facet)
+            return -1;
+        for (int vertex : triangle.verts_idxs)
+            if (vertex < 0 || size_t(vertex) >= m_vertices.size() || !m_vertices[vertex].v.allFinite())
+                return -1;
+        if (!triangle.is_split()) {
+            if (!surface_paint_state_code_is_valid(uint32_t(triangle.get_state()))) {
+                failure_stage = "invalid_state";
+                return -1;
+            }
+            if (out_key != nullptr) *out_key = key;
+            failure_stage = "none";
+            return facet;
+        }
+        SurfacePaintSubdivision split;
+        const auto sides = triangle.number_of_split_sides();
+        const auto special = triangle.special_side();
+        if (depth == kSurfacePaintMaxLevel || !surface_paint_subdivision_from_selector(sides, special, split))
+            return -1;
+        const double a = local[special], b = local[(special + 1) % 3], c = local[(special + 2) % 3];
+        SurfacePaintChild child;
+        if (sides == 1) {
+            if (b >= c) { child = SurfacePaintChild::Corner0; local = Vec3d(a, b - c, 2 * c); }
+            else { child = SurfacePaintChild::Corner1; local = Vec3d(2 * b, c - b, a); }
+        } else if (a >= .5) {
+            child = SurfacePaintChild::Corner0;
+            local = Vec3d(2 * a - 1, 2 * b, 2 * c);
+        } else if (sides == 2) {
+            if (a >= c) { child = SurfacePaintChild::Corner1; local = Vec3d(2 * (a - c), b - (a - c), 2 * c); }
+            else { child = SurfacePaintChild::Corner2; local = Vec3d(b, c - a, 2 * a); }
+        } else if (b >= .5) {
+            child = SurfacePaintChild::Corner1;
+            local = Vec3d(2 * a, 2 * b - 1, 2 * c);
+        } else if (c >= .5) {
+            child = SurfacePaintChild::Corner2;
+            local = Vec3d(2 * b, 2 * c - 1, 2 * a);
+        } else {
+            child = SurfacePaintChild::Center;
+            local = Vec3d(1 - 2 * c, 1 - 2 * a, 1 - 2 * b);
+        }
+        SurfacePaintCellKey child_key;
+        if (!surface_paint_child_cell_key(key, child, child_key))
+            return -1;
+        key = child_key;
+        facet = triangle.children[surface_paint_triangle_selector_child_index(child)];
+    }
+}
+
+// Follow one edge up to its opposite sibling or source half-edge. Whole
+// inherited edges keep their parameter interval; split edges map into the
+// first or second half. The depth bound makes every endpoint an exact integer.
+bool TriangleSelector::append_adaptive_edge_contacts(int facet, int edge, const std::vector<int>& parents,
+    std::vector<int>& touching, size_t max_triangles) const
+{
+    constexpr int width = 1 << kSurfacePaintMaxLevel;
+    int lo = 0, hi = width;
+    const auto corner = [&](int node, int vertex) {
+        const auto& v = m_triangles[node].verts_idxs;
+        for (int i = 0; i < 3; ++i)
+            if (v[i] == vertex) return i;
+        return -1;
+    };
+    for (;;) {
+        const auto& v = m_triangles[facet].verts_idxs;
+        const int a = v[edge], b = v[(edge + 1) % 3];
+        const int parent = parents[facet];
+        int opposite = -1, opposite_edge = -1;
+        bool reverse = true;
+        if (parent < 0) {
+            opposite = m_neighbors[facet][edge];
+            if (opposite < 0) return true; // Boundary.
+            if (opposite == facet) return false;
+            const auto& other = m_triangles[opposite].verts_idxs;
+            for (int i = 0; i < 3; ++i) {
+                if (m_neighbors[opposite][i] != facet) continue;
+                if (other[i] == b && other[(i + 1) % 3] == a) {
+                    opposite_edge = i;
+                    break;
+                }
+                if (other[i] == a && other[(i + 1) % 3] == b) {
+                    opposite_edge = i;
+                    reverse = false;
+                    break;
+                }
+            }
+            if (opposite_edge < 0) return false;
+        } else {
+            const auto& owner = m_triangles[parent];
+            for (int i = 0; i <= owner.number_of_split_sides(); ++i) {
+                const int sibling = owner.children[i];
+                if (sibling == facet) continue;
+                const int e = corner(sibling, b);
+                if (e >= 0 && m_triangles[sibling].verts_idxs[(e + 1) % 3] == a) {
+                    opposite = sibling;
+                    opposite_edge = e;
+                    break;
+                }
+            }
+            if (opposite < 0) {
+                const int start = corner(parent, a), end = corner(parent, b);
+                if (start < 0 && end < 0) return false;
+                edge = start >= 0 ? start : (end + 2) % 3;
+                if (start < 0 || end < 0) {
+                    const int offset = start < 0 ? width / 2 : 0;
+                    lo = offset + lo / 2;
+                    hi = offset + hi / 2;
+                }
+                facet = parent;
+                continue;
+            }
+        }
+        if (reverse) {
+            const int old_lo = lo;
+            lo = width - hi;
+            hi = width - old_lo;
+        }
+        facet = opposite;
+        edge = opposite_edge;
+        break;
+    }
+
+    // Descend only into intervals with strictly positive overlap. Children
+    // partition each boundary in the directed order of triangle_subtriangles.
+    struct Span { int facet, edge, begin, end; };
+    std::array<Span, kSurfacePaintMaxLevel + 1> stack;
+    size_t count = 1;
+    stack[0] = {facet, edge, 0, width};
+    while (count > 0) {
+        const auto span = stack[--count];
+        const auto& t = m_triangles[span.facet];
+        if (!t.is_split()) {
+            if (touching.size() == max_triangles) return false;
+            touching.push_back(span.facet);
+            continue;
+        }
+        const int a = t.verts_idxs[span.edge], b = t.verts_idxs[(span.edge + 1) % 3];
+        const auto children = triangle_subtriangles(t, a, b);
+        const int middle = children.second < 0 ? span.end : (span.begin + span.end) / 2;
+        if (children.second >= 0 && middle < hi) {
+            const int end = corner(children.second, b);
+            if (end < 0 || count == stack.size()) return false;
+            stack[count++] = {children.second, (end + 2) % 3, middle, span.end};
+        }
+        if (lo < middle) {
+            const int start = corner(children.first, a);
+            if (start < 0 || count == stack.size()) return false;
+            stack[count++] = {children.first, start, span.begin, middle};
+        }
+    }
+    return true;
+}
+
+bool TriangleSelector::build_fill_region_cells(const std::vector<FillRegionSeed>& seeds,
+    uint32_t target, float angle, uint64_t host_byte_budget, size_t max_cells,
+    std::vector<SurfacePaintCellKey>& out, FillRegionCellsReport& report,
+    const ClippingPlane& clipping) const
+{
+    report = {};
+    const uint64_t started = PaintProfiling::timestamp_us();
+    const auto finish = [&](bool ready, const char* reason) {
+        report.reason = reason;
+        report.total_us = PaintProfiling::timestamp_us() - started;
+        return ready;
+    };
+    const auto fail = [&](const char* reason) { return finish(false, reason); };
+    if (!surface_paint_state_code_is_valid(target) || !std::isfinite(angle))
+        return fail("invalid_input");
+    const bool clipping_active = clipping.is_active();
+    // Keep finite zero/nonunit normals and the strict float half-space test;
+    // normalizing or adding an epsilon would change the legacy bucket region.
+    if (clipping_active && (!clipping.normal.allFinite() || !std::isfinite(clipping.offset)))
+        return fail("invalid_clipping_plane");
+    if (seeds.empty()) {
+        report.seed_failure_stage = "empty_seeds";
+        return fail("invalid_seed");
+    }
+    // Materializing a deferred selector would mutate the source and can use an
+    // unbounded compatibility allocation. The caller must prove it exact first.
+    if (has_deferred_state() || m_source_geometry_deferred)
+        return fail("deferred_selector");
+    const size_t nodes = m_triangles.size();
+    if (m_orig_size_indices <= 0 || nodes >= size_t(INT_MAX) ||
+        size_t(m_orig_size_indices) > nodes ||
+        size_t(m_orig_size_indices) != m_mesh.its.indices.size() ||
+        m_neighbors.size() != size_t(m_orig_size_indices) ||
+        m_face_normals.size() != size_t(m_orig_size_indices))
+        return fail("invalid_topology");
+    for (size_t i = 0u; i < seeds.size(); ++i) {
+        const auto& seed = seeds[i];
+        if (seed.source_facet < 0 || seed.source_facet >= m_orig_size_indices || !seed.hit.allFinite()) {
+            report.failed_seed_index = i;
+            report.failed_seed_source_facet = seed.source_facet;
+            report.seed_failure_stage = seed.hit.allFinite() ? "source_facet" : "input_hit";
+            return fail("invalid_seed");
+        }
+    }
+
+    constexpr uint64_t fixed_workspace = 4096u;
+    constexpr uint64_t max_frontier_bytes = 64ull << 20;
+    struct ValidateFrame { int facet; uint8_t next; };
+    struct CompactFrame { int facet; uint8_t next; bool any; bool full; uint64_t count; };
+    struct EmitFrame { int facet; uint8_t next; SurfacePaintCellKey key; };
+    // Adaptive contact DFS adds at most one four-int span per level.
+    static_assert((sizeof(ValidateFrame) + sizeof(CompactFrame) + sizeof(EmitFrame) + 4u * sizeof(int)) *
+        (kSurfacePaintMaxLevel + 1u) < fixed_workspace);
+    const auto add_bytes = [](uint64_t a, uint64_t b) {
+        return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+    };
+    const auto multiply_bytes = [](uint64_t count, uint64_t stride) {
+        return stride != 0u && count > UINT64_MAX / stride ? UINT64_MAX : count * stride;
+    };
+    const auto admit = [&](uint64_t bytes) {
+        report.required_workspace_bytes = std::max(report.required_workspace_bytes, bytes);
+        if (bytes > host_byte_budget)
+            return false;
+        report.peak_workspace_bytes = std::max(report.peak_workspace_bytes, bytes);
+        return true;
+    };
+    report.previous_output_bytes = multiply_bytes(out.capacity(), sizeof(SurfacePaintCellKey));
+    const size_t words = (nodes + 63u) / 64u;
+    const uint64_t planned_bitmaps = multiply_bytes(words, 2u * sizeof(uint64_t));
+    const uint64_t planned_seed_leaves = multiply_bytes(seeds.size(), sizeof(int));
+    uint64_t retained = add_bytes(report.previous_output_bytes, fixed_workspace);
+    retained = add_bytes(add_bytes(retained, planned_bitmaps), planned_seed_leaves);
+    if (!admit(retained))
+        return fail("host_budget");
+    try {
+        std::vector<uint64_t> visited(words, 0u), selected(words, 0u);
+        std::vector<int> seed_leaves;
+        seed_leaves.reserve(seeds.size());
+        report.seed_leaf_bytes = multiply_bytes(seed_leaves.capacity(), sizeof(int));
+        report.bitmap_bytes = add_bytes(multiply_bytes(visited.capacity(), sizeof(uint64_t)),
+            multiply_bytes(selected.capacity(), sizeof(uint64_t)));
+        retained = add_bytes(add_bytes(report.previous_output_bytes, fixed_workspace),
+            add_bytes(report.bitmap_bytes, report.seed_leaf_bytes));
+        if (!admit(retained))
+            return fail("host_budget");
+        const auto marked = [](const std::vector<uint64_t>& bits, size_t index) {
+            return (bits[index / 64u] & (uint64_t{1u} << (index % 64u))) != 0u;
+        };
+        const auto mark = [](std::vector<uint64_t>& bits, size_t index) {
+            bits[index / 64u] |= uint64_t{1u} << (index % 64u);
+        };
+
+        // Validate the whole source forest before using either neighbor
+        // recursion. Reuse visited as a unique-parent/cycle proof, then clear it
+        // for the flood. Child ordinals are relative to this captured selector.
+        const uint64_t validation_started = PaintProfiling::timestamp_us();
+        bool adaptive = false;
+        std::array<ValidateFrame, kSurfacePaintMaxLevel + 1u> validation;
+        for (int root = 0; root < m_orig_size_indices; ++root) {
+            if (!m_face_normals[root].allFinite())
+                return fail("invalid_topology");
+            for (int neighbor : m_neighbors[root])
+                if (neighbor < -1 || neighbor >= m_orig_size_indices)
+                    return fail("invalid_topology");
+            size_t depth = 0u;
+            validation[0] = {root, 0u};
+            for (;;) {
+                auto& frame = validation[depth];
+                if (frame.next == 0u) {
+                    if (frame.facet < 0 || size_t(frame.facet) >= nodes ||
+                        marked(visited, size_t(frame.facet)))
+                        return fail("invalid_topology");
+                    const auto& triangle = m_triangles[frame.facet];
+                    if (!triangle.valid() || triangle.source_triangle != root)
+                        return fail("invalid_topology");
+                    mark(visited, size_t(frame.facet));
+                    for (int vertex : triangle.verts_idxs)
+                        if (vertex < 0 || size_t(vertex) >= m_vertices.size() || !m_vertices[vertex].v.allFinite())
+                            return fail("invalid_topology");
+                    if (!triangle.is_split()) {
+                        if (!surface_paint_state_code_is_valid(uint32_t(triangle.get_state())))
+                            return fail("invalid_state");
+                        if (depth == 0u)
+                            break;
+                        --depth;
+                        continue;
+                    }
+                    SurfacePaintSubdivision split;
+                    if (!surface_paint_subdivision_from_selector(triangle.number_of_split_sides(), triangle.special_side(), split))
+                        return fail("unsupported_split");
+                    adaptive |= split != SurfacePaintSubdivision::Red;
+                    if (depth == kSurfacePaintMaxLevel)
+                        return fail("unsupported_depth");
+                }
+                if (frame.next > m_triangles[frame.facet].number_of_split_sides()) {
+                    if (depth == 0u)
+                        break;
+                    --depth;
+                    continue;
+                }
+                const int child = m_triangles[frame.facet].children[frame.next++];
+                validation[++depth] = {child, 0u};
+            }
+        }
+        for (size_t i = 0u; i < nodes; ++i)
+            if (m_triangles[i].valid() && !marked(visited, i))
+                return fail("invalid_topology");
+        report.validation_us = PaintProfiling::timestamp_us() - validation_started;
+        std::fill(visited.begin(), visited.end(), 0u);
+        const uint64_t seed_resolution_started = PaintProfiling::timestamp_us();
+        bool changes_color = false;
+        for (size_t i = 0u; i < seeds.size(); ++i) {
+            const char* failure_stage = "none";
+            const int leaf = select_region_seed_leaf(seeds[i], failure_stage);
+            if (leaf < 0) {
+                report.seed_resolution_us = PaintProfiling::timestamp_us() - seed_resolution_started;
+                report.failed_seed_index = i;
+                report.failed_seed_source_facet = seeds[i].source_facet;
+                report.seed_failure_stage = failure_stage;
+                return fail("invalid_seed");
+            }
+            seed_leaves.push_back(leaf);
+            changes_color |= uint32_t(m_triangles[leaf].get_state()) != target;
+        }
+        report.seed_resolution_us = PaintProfiling::timestamp_us() - seed_resolution_started;
+        if (!changes_color) {
+            std::vector<SurfacePaintCellKey> empty;
+            out.swap(empty);
+            return finish(true, "no_change");
+        }
+
+        // These capacities are fixed independently of budget/hover failures.
+        // Every enqueue marks visited immediately, so duplicates use no slots.
+        // A midpoint edge at depth 16 can contain at most 2^16 leaf segments;
+        // reserve three edges plus the three propagated legacy neighbors.
+        const size_t frontier_capacity = size_t(std::min<uint64_t>(nodes, max_frontier_bytes / sizeof(uint32_t)));
+        const size_t touching_capacity = 3u * std::min<size_t>(nodes, size_t{1u} << kSurfacePaintMaxLevel) + 3u;
+        const uint64_t planned_neighbors = multiply_bytes(nodes, adaptive ? sizeof(int) : 2u * sizeof(Vec3i32));
+        const uint64_t planned_frontier = multiply_bytes(frontier_capacity, sizeof(uint32_t));
+        const uint64_t planned_touching = multiply_bytes(touching_capacity, sizeof(int));
+        if (!admit(add_bytes(add_bytes(add_bytes(retained, planned_neighbors), planned_frontier), planned_touching)))
+            return fail("host_budget");
+        {
+            const uint64_t neighbor_started = PaintProfiling::timestamp_us();
+            decltype(precompute_all_neighbors()) neighbor_tables;
+            std::vector<int> parents;
+            if (adaptive) {
+                parents.assign(nodes, -1);
+                for (size_t node = 0; node < nodes; ++node) {
+                    const auto& triangle = m_triangles[node];
+                    if (!triangle.valid() || !triangle.is_split()) continue;
+                    for (int child = 0; child <= triangle.number_of_split_sides(); ++child)
+                        parents[triangle.children[child]] = int(node);
+                }
+                report.neighbor_bytes = multiply_bytes(parents.capacity(), sizeof(int));
+            } else {
+                neighbor_tables = precompute_all_neighbors();
+                report.neighbor_bytes = add_bytes(multiply_bytes(neighbor_tables.first.capacity(), sizeof(Vec3i32)),
+                    multiply_bytes(neighbor_tables.second.capacity(), sizeof(Vec3i32)));
+            }
+            report.neighbor_build_us = PaintProfiling::timestamp_us() - neighbor_started;
+            std::vector<uint32_t> frontier(frontier_capacity);
+            std::vector<int> touching;
+            touching.reserve(touching_capacity);
+            report.frontier_peak_bytes = multiply_bytes(frontier.capacity(), sizeof(uint32_t));
+            const uint64_t live_bytes = add_bytes(add_bytes(add_bytes(retained, report.neighbor_bytes),
+                report.frontier_peak_bytes), multiply_bytes(touching.capacity(), sizeof(int)));
+            if (!admit(live_bytes))
+                return fail("host_budget");
+            const double angle_limit = (angle < 0.f ? -1. : cos(Geometry::deg2rad(angle))) - EPSILON;
+            size_t head = 0u, tail = 0u, pending = 0u;
+            const auto enqueue = [&](int facet) {
+                if (pending == frontier.size())
+                    return false;
+                mark(visited, size_t(facet));
+                mark(selected, size_t(facet));
+                frontier[tail] = uint32_t(facet);
+                tail = (tail + 1u) % frontier.size();
+                ++pending;
+                ++report.selected_leaves;
+                ++report.visited_leaves;
+                report.frontier_peak_nodes = std::max(report.frontier_peak_nodes, uint64_t(pending));
+                return true;
+            };
+            const uint64_t selection_started = PaintProfiling::timestamp_us();
+            for (const int leaf : seed_leaves) {
+                const uint32_t state = uint32_t(m_triangles[leaf].get_state());
+                if (state == target || marked(visited, size_t(leaf)))
+                    continue;
+                // Legacy bucket always admits the hit leaf, including one
+                // crossing the plane; clipping only filters its neighbors.
+                if (!enqueue(leaf))
+                    return fail("frontier_budget");
+                while (pending != 0u) {
+                    const int facet = int(frontier[head]);
+                    head = (head + 1u) % frontier.size();
+                    --pending;
+                    const auto& triangle = m_triangles[facet];
+                    touching.clear();
+                    if (adaptive) {
+                        for (int edge = 0; edge < 3; ++edge)
+                            if (!append_adaptive_edge_contacts(facet, edge, parents, touching, touching_capacity))
+                                return fail("touching_budget_or_topology");
+                    } else {
+                        for (int edge = 0; edge < 3; ++edge)
+                            if (!append_touching_subtriangles_bounded(neighbor_tables.first[facet](edge),
+                                    triangle.verts_idxs[(edge + 1) % 3], triangle.verts_idxs[edge],
+                                    touching, touching_capacity))
+                                return fail("touching_budget_or_topology");
+                        for (int neighbor : neighbor_tables.second[facet]) {
+                            if (neighbor < -1 || (neighbor >= 0 && size_t(neighbor) >= nodes))
+                                return fail("invalid_topology");
+                            if (neighbor >= 0 && !m_triangles[neighbor].is_split()) {
+                                if (touching.size() == touching_capacity)
+                                    return fail("touching_budget_or_topology");
+                                touching.push_back(neighbor);
+                            }
+                        }
+                    }
+                    for (int neighbor : touching) {
+                        if (neighbor < 0 || size_t(neighbor) >= nodes ||
+                            !m_triangles[neighbor].valid() || m_triangles[neighbor].is_split())
+                            return fail("invalid_topology");
+                        if (marked(visited, size_t(neighbor)) || uint32_t(m_triangles[neighbor].get_state()) != state)
+                            continue;
+                        if (clipping_active && is_facet_clipped(neighbor, clipping)) {
+                            ++report.clipped_neighbor_rejections;
+                            continue;
+                        }
+                        const auto& other = m_triangles[neighbor];
+                        if (angle >= -EPSILON && std::clamp(m_face_normals[other.source_triangle].dot(
+                                m_face_normals[triangle.source_triangle]), 0.f, 1.f) < angle_limit)
+                            continue;
+                        if (!enqueue(neighbor))
+                            return fail("frontier_budget");
+                    }
+                }
+            }
+            report.selection_us = PaintProfiling::timestamp_us() - selection_started;
+        } // Release both neighbor tables, the FIFO and touching scratch first.
+
+        // First pass proves complete selected subtrees and counts the FINAL
+        // output. A large all-selected subtree never transiently hits max_cells.
+        const uint64_t compaction_started = PaintProfiling::timestamp_us();
+        std::array<CompactFrame, kSurfacePaintMaxLevel + 1u> compact;
+        uint64_t output_count = 0u;
+        for (int root = 0; root < m_orig_size_indices; ++root) {
+            size_t depth = 0u;
+            compact[0] = {root, 0u, false, true, 0u};
+            for (;;) {
+                auto& frame = compact[depth];
+                const auto& triangle = m_triangles[frame.facet];
+                if (triangle.is_split() && frame.next <= triangle.number_of_split_sides()) {
+                    const int child = triangle.children[frame.next++];
+                    compact[++depth] = {child, 0u, false, true, 0u};
+                    continue;
+                }
+                if (!triangle.is_split()) {
+                    frame.full = frame.any = marked(selected, size_t(frame.facet));
+                    frame.count = frame.any ? 1u : 0u;
+                } else {
+                    if (frame.full) {
+                        mark(selected, size_t(frame.facet));
+                        frame.count = 1u;
+                    }
+                    if (frame.any)
+                        mark(visited, size_t(frame.facet));
+                }
+                const auto completed = frame;
+                if (depth == 0u) {
+                    output_count += completed.count;
+                    break;
+                }
+                auto& parent = compact[--depth];
+                parent.any |= completed.any;
+                parent.full &= completed.full;
+                parent.count += completed.count;
+            }
+            if (output_count > max_cells)
+                return fail("cell_limit");
+        }
+        const uint64_t output_bytes = multiply_bytes(output_count, sizeof(SurfacePaintCellKey));
+        if (!admit(add_bytes(retained, output_bytes)))
+            return fail("host_budget");
+        std::vector<SurfacePaintCellKey> candidate;
+        candidate.reserve(size_t(output_count));
+        report.output_capacity_bytes = multiply_bytes(candidate.capacity(), sizeof(SurfacePaintCellKey));
+        if (!admit(add_bytes(retained, report.output_capacity_bytes)))
+            return fail("host_budget");
+        std::array<EmitFrame, kSurfacePaintMaxLevel + 1u> emission;
+        for (int root = 0; root < m_orig_size_indices; ++root) {
+            size_t depth = 0u;
+            emission[0] = {root, 0u, surface_paint_root_cell_key(uint32_t(root))};
+            for (;;) {
+                auto& frame = emission[depth];
+                if (!marked(visited, size_t(frame.facet)) || marked(selected, size_t(frame.facet))) {
+                    if (marked(selected, size_t(frame.facet))) {
+                        if (candidate.size() == size_t(output_count))
+                            return fail("selection_invariant");
+                        candidate.push_back(frame.key);
+                    }
+                    if (depth == 0u)
+                        break;
+                    --depth;
+                    continue;
+                }
+                const auto& triangle = m_triangles[frame.facet];
+                if (!triangle.is_split())
+                    return fail("selection_invariant");
+                if (frame.next > m_triangles[frame.facet].number_of_split_sides()) {
+                    if (depth == 0u)
+                        break;
+                    --depth;
+                    continue;
+                }
+                const auto child = SurfacePaintChild(frame.next++);
+                SurfacePaintCellKey key;
+                if (!surface_paint_child_cell_key(frame.key, child, key))
+                    return fail("unsupported_depth");
+                const int child_facet = triangle.children[surface_paint_triangle_selector_child_index(child)];
+                emission[++depth] = {child_facet, 0u, key};
+            }
+        }
+        if (candidate.size() != size_t(output_count))
+            return fail("selection_invariant");
+        report.output_cells = candidate.size();
+        report.compaction_us = PaintProfiling::timestamp_us() - compaction_started;
+        out.swap(candidate);
+        return finish(true, out.empty() ? "no_change" : "ready");
+    } catch (const std::bad_alloc&) {
+        return fail("host_allocation");
+    } catch (const std::length_error&) {
+        return fail("host_budget");
+    }
+}
+
+bool TriangleSelector::build_fill_region_graph(float angle, bool gap_analysis,
+                                               uint64_t byte_budget, FillRegionGraph& out, bool topology_only) const
+{
+    ensure_state_materialized();
+    if (!std::isfinite(angle) || m_triangles.size() >= UINT32_MAX)
+        return false;
+    size_t leaf_count = 0;
+    for (const Triangle& tr : m_triangles)
+        leaf_count += tr.valid() && !tr.is_split();
+    if (leaf_count == 0 || leaf_count >= UINT32_MAX)
+        return false;
+    const bool immutable_simple = leaf_count == size_t(m_orig_size_indices) &&
+        m_triangles.size() == size_t(m_orig_size_indices) && m_invalid_triangles == 0;
+    // The simple path borrows immutable neighbors: only the compact map is
+    // temporary. Other topologies also allocate two Vec3i32 neighbor tables.
+    // Per leaf: facets/offsets (8), derived labels/heads/next (12), optional
+    // states (4), optional gap area/neighbor state (12). Keep one leaf of slack.
+    const uint64_t fixed_bytes = uint64_t(m_triangles.size()) * (immutable_simple ? 4u : 28u) +
+        uint64_t(leaf_count + 1u) * (8u + 12u + (topology_only ? 4u : 0u) + (gap_analysis ? 12u : 0u));
+    if (fixed_bytes > byte_budget)
+        return false;
+    try {
+        const uint64_t graph_started_us = PaintProfiling::timestamp_us();
+        uint64_t leaf_mapping_us = 0, neighbor_build_us = 0, symmetry_validation_us = 0;
+        FillRegionGraph graph;
+        graph.revision = fill_region_revision();
+        graph.topology_revision = fill_region_topology_revision();
+        graph.facets.reserve(leaf_count);
+        graph.offsets.reserve(leaf_count + 1u);
+        std::vector<uint32_t> compact(m_triangles.size(), UINT32_MAX);
+        for (size_t i = 0; i < m_triangles.size(); ++i) {
+            const Triangle& tr = m_triangles[i];
+            if (tr.valid() && !tr.is_split()) {
+                compact[i] = uint32_t(graph.facets.size());
+                graph.facets.push_back(int(i));
+            }
+        }
+        leaf_mapping_us = PaintProfiling::timestamp_us() - graph_started_us;
+        if (gap_analysis) {
+            graph.areas.resize(leaf_count);
+            graph.neighbor_states.assign(leaf_count, UINT32_MAX);
+        }
+        if (topology_only)
+            graph.states.resize(leaf_count);
+        // The common initial/hover state has one unsplit valid leaf per source
+        // facet. Its immutable face-neighbor table is already built by the
+        // selector constructor; avoid recursively rebuilding two 8M-entry
+        // tables on the first fill hover. Split/garbage-collected states retain
+        // the exact legacy reconstruction below.
+        std::vector<Vec3i32> generated_neighbors, generated_propagated;
+        const std::vector<Vec3i32>* neighbors = &m_neighbors;
+        const std::vector<Vec3i32>* propagated = &m_neighbors;
+        if (!immutable_simple) {
+            auto generated = precompute_all_neighbors();
+            generated_neighbors = std::move(generated.first);
+            generated_propagated = std::move(generated.second);
+            neighbors = &generated_neighbors;
+            propagated = &generated_propagated;
+        }
+        const double angle_limit = (angle < 0.f ? -1. : cos(Geometry::deg2rad(angle))) - EPSILON;
+        std::vector<int> touching;
+        std::vector<uint32_t> adjacent;
+        for (size_t i = 0; i < leaf_count; ++i) {
+            const int facet = graph.facets[i];
+            const Triangle& tr = m_triangles[facet];
+            touching.clear();
+            adjacent.clear();
+            if (immutable_simple) {
+                for (int edge = 0; edge < 3; ++edge)
+                    if ((*neighbors)[facet](edge) >= 0)
+                        touching.push_back((*neighbors)[facet](edge));
+            } else {
+                for (int edge = 0; edge < 3; ++edge)
+                    append_touching_subtriangles((*neighbors)[facet](edge),
+                        tr.verts_idxs[(edge + 1) % 3], tr.verts_idxs[edge], touching);
+            }
+            if (!immutable_simple)
+                for (int neighbor : (*propagated)[facet])
+                    if (neighbor >= 0 && !m_triangles[neighbor].is_split())
+                        touching.push_back(neighbor);
+            for (int neighbor : touching) {
+                if (neighbor < 0)
+                    continue;
+                if (size_t(neighbor) >= compact.size() || compact[neighbor] == UINT32_MAX)
+                    return false;
+                const Triangle& other = m_triangles[neighbor];
+                if (!topology_only && other.get_state() != tr.get_state()) {
+                    if (gap_analysis)
+                        graph.neighbor_states[i] = std::min(graph.neighbor_states[i],
+                                                          uint32_t(other.get_state()));
+                    continue;
+                }
+                // Keep exactly the CPU bucket comparison, including its normal
+                // clamp and EPSILON. Gap fill has no geometry-angle barrier.
+                if (!gap_analysis && angle >= -EPSILON &&
+                    std::clamp(m_face_normals[other.source_triangle].dot(
+                        m_face_normals[tr.source_triangle]), 0.f, 1.f) < angle_limit)
+                    continue;
+                if (compact[neighbor] != i)
+                    adjacent.push_back(compact[neighbor]);
+            }
+            std::sort(adjacent.begin(), adjacent.end());
+            adjacent.erase(std::unique(adjacent.begin(), adjacent.end()), adjacent.end());
+            const uint64_t needed = graph.neighbors.size() + uint64_t(adjacent.size());
+            if (needed >= UINT32_MAX || fixed_bytes + needed * 4u > byte_budget)
+                return false;
+            if (needed > graph.neighbors.capacity()) {
+                const uint64_t available = (byte_budget - fixed_bytes) / 4u - graph.neighbors.capacity();
+                if (needed > available) return false;
+                const uint64_t capacity = std::min(available,
+                    std::max(needed, uint64_t(graph.neighbors.capacity()) * 2u + 1024u));
+                graph.neighbors.reserve(size_t(capacity));
+            }
+            graph.offsets.push_back(uint32_t(graph.neighbors.size()));
+            graph.neighbors.insert(graph.neighbors.end(), adjacent.begin(), adjacent.end());
+            if (gap_analysis) {
+                const Vec3f& a = m_vertices[tr.verts_idxs[0]].v;
+                const Vec3f& b = m_vertices[tr.verts_idxs[1]].v;
+                const Vec3f& c = m_vertices[tr.verts_idxs[2]].v;
+                graph.areas[i] = std::abs((a - b).cross(a - c).norm()) / 2.;
+                if (!std::isfinite(graph.areas[i]))
+                    return false;
+            }
+        }
+        neighbor_build_us = PaintProfiling::timestamp_us() - graph_started_us - leaf_mapping_us;
+        graph.offsets.push_back(uint32_t(graph.neighbors.size()));
+        // Union-find is only equivalent to the legacy reachability on a
+        // symmetric graph. Exceptional/non-manifold directed adjacency stays CPU.
+        for (uint32_t i = 0; i < leaf_count; ++i)
+            for (uint32_t e = graph.offsets[i]; e < graph.offsets[i + 1u]; ++e) {
+                const uint32_t j = graph.neighbors[e];
+                if (!std::binary_search(graph.neighbors.begin() + graph.offsets[j],
+                                        graph.neighbors.begin() + graph.offsets[j + 1u], i))
+                    return false;
+            }
+        symmetry_validation_us = PaintProfiling::timestamp_us() - graph_started_us - leaf_mapping_us - neighbor_build_us;
+        if (topology_only) {
+            graph.validated_symmetric = true;
+            graph.topology_owner = std::make_shared<const uint8_t>(0);
+            if (!refresh_fill_region_graph_states(graph))
+                return false;
+        }
+        if (topology_only)
+            PaintProfiling::log_info([&](auto& log) {
+                log << "phase=gpu_paint_fill_graph result=ready"
+                    << " topology_revision=" << fill_region_topology_revision()
+                    << " leaf_mapping_us=" << leaf_mapping_us
+                    << " neighbor_build_us=" << neighbor_build_us
+                    << " symmetry_validation_us=" << symmetry_validation_us
+                    << " leaf_nodes=" << graph.facets.size()
+                    << " csr_edges=" << graph.neighbors.size()
+                    << " total_us=" << PaintProfiling::timestamp_us() - graph_started_us;
+            });
+        out = std::move(graph);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+bool TriangleSelector::refresh_fill_region_graph_states(FillRegionGraph& graph) const
+{
+    auto invalidate = [&]() {
+        graph.revision = 0;
+        graph.topology_revision = 0;
+        graph.topology_owner.reset();
+        graph.validated_symmetric = false;
+        graph.states.clear();
+        graph.neighbor_states.clear();
+        return false;
+    };
+    try {
+        // Materialization can allocate too. Its failure must revoke the graph's
+        // qualification just like validation failure.
+        ensure_state_materialized();
+        if (!graph.validated_symmetric || !graph.topology_owner ||
+            graph.states.size() != graph.facets.size() ||
+            graph.topology_revision != fill_region_topology_revision() || graph.facets.empty() ||
+            graph.offsets.size() != graph.facets.size() + 1u || graph.offsets.front() != 0u ||
+            graph.offsets.back() != graph.neighbors.size() ||
+            (graph.areas.empty() ? !graph.neighbor_states.empty() :
+                graph.areas.size() != graph.facets.size() || graph.neighbor_states.size() != graph.facets.size()))
+            return invalidate();
+        // Validate every span and leaf before writing any state. The remaining
+        // refresh uses only existing uint32_t buffers, without allocation or
+        // throwing operations, so an invalid tail cannot leave a partial value.
+        for (size_t i = 0; i < graph.facets.size(); ++i) {
+            const int facet = graph.facets[i];
+            if (facet < 0 || size_t(facet) >= m_triangles.size() ||
+                (i != 0u && graph.facets[i - 1u] >= facet) ||
+                !m_triangles[facet].valid() || m_triangles[facet].is_split() ||
+                graph.offsets[i] > graph.offsets[i + 1u] || graph.offsets[i + 1u] > graph.neighbors.size())
+                return invalidate();
+            for (uint32_t e = graph.offsets[i]; e < graph.offsets[i + 1u]; ++e)
+                if (graph.neighbors[e] >= graph.facets.size())
+                    return invalidate();
+        }
+        for (size_t i = 0; i < graph.facets.size(); ++i)
+            graph.states[i] = uint32_t(m_triangles[graph.facets[i]].get_state());
+        if (!graph.areas.empty()) {
+            std::fill(graph.neighbor_states.begin(), graph.neighbor_states.end(), UINT32_MAX);
+            for (size_t i = 0; i < graph.facets.size(); ++i)
+                for (uint32_t e = graph.offsets[i]; e < graph.offsets[i + 1u]; ++e) {
+                    const uint32_t j = graph.neighbors[e];
+                    if (graph.states[j] != graph.states[i])
+                        graph.neighbor_states[i] = std::min(graph.neighbor_states[i], graph.states[j]);
+                }
+        }
+        graph.revision = fill_region_revision();
+        return true;
+    } catch (const std::bad_alloc&) {
+        return invalidate();
+    }
+}
 void TriangleSelector::seed_fill_select_triangles(const Vec3f &hit, int facet_start, const Transform3d& trafo_no_translate,
                                                   const ClippingPlane &clp, float seed_fill_angle, float highlight_by_angle_deg,
                                                   bool force_reselection)
 {
+    ensure_state_materialized();
     assert(facet_start < m_orig_size_indices);
 
     // Recompute seed fill only if the cursor is pointing on facet unselected by seed fill or a clipping plane is active.
@@ -375,6 +1483,7 @@ void TriangleSelector::seed_fill_select_triangles(const Vec3f &hit, int facet_st
 
 void TriangleSelector::precompute_all_neighbors_recursive(const int facet_idx, const Vec3i32 &neighbors, const Vec3i32 &neighbors_propagated, std::vector<Vec3i32> &neighbors_out, std::vector<Vec3i32> &neighbors_propagated_out) const
 {
+    ensure_state_materialized();
     assert(facet_idx < int(m_triangles.size()));
 
     const Triangle *tr = &m_triangles[facet_idx];
@@ -404,6 +1513,7 @@ void TriangleSelector::precompute_all_neighbors_recursive(const int facet_idx, c
 
 std::pair<std::vector<Vec3i32>, std::vector<Vec3i32>> TriangleSelector::precompute_all_neighbors() const
 {
+    ensure_state_materialized();
     std::vector<Vec3i32> neighbors(m_triangles.size(), Vec3i32(-1, -1, -1));
     std::vector<Vec3i32> neighbors_propagated(m_triangles.size(), Vec3i32(-1, -1, -1));
     for (int facet_idx = 0; facet_idx < this->m_orig_size_indices; ++facet_idx) {
@@ -420,25 +1530,40 @@ std::pair<std::vector<Vec3i32>, std::vector<Vec3i32>> TriangleSelector::precompu
 // It doesn't append the triangles that are touching the triangle only by part of the edge that means the triangles are from lower depth.
 void TriangleSelector::append_touching_subtriangles(int itriangle, int vertexi, int vertexj, std::vector<int> &touching_subtriangles_out) const
 {
+    const bool appended = append_touching_subtriangles_bounded(itriangle, vertexi, vertexj,
+        touching_subtriangles_out, touching_subtriangles_out.max_size());
+    assert(appended);
+    (void)appended;
+}
+
+bool TriangleSelector::append_touching_subtriangles_bounded(int itriangle, int vertexi, int vertexj,
+    std::vector<int>& touching_subtriangles_out, size_t max_triangles) const
+{
     if (itriangle == -1)
-        return;
-
-    auto process_subtriangle = [this, &itriangle, &vertexi, &vertexj, &touching_subtriangles_out](const int subtriangle_idx, Partition partition) -> void {
-        assert(subtriangle_idx != -1);
-        if (!m_triangles[subtriangle_idx].is_split())
+        return true;
+    if (itriangle < 0 || size_t(itriangle) >= m_triangles.size() || !m_triangles[itriangle].valid())
+        return false;
+    const auto process_subtriangle = [&](int subtriangle_idx, Partition partition) {
+        if (subtriangle_idx < 0 || size_t(subtriangle_idx) >= m_triangles.size() || !m_triangles[subtriangle_idx].valid())
+            return false;
+        if (!m_triangles[subtriangle_idx].is_split()) {
+            if (touching_subtriangles_out.size() >= max_triangles)
+                return false;
             touching_subtriangles_out.emplace_back(subtriangle_idx);
-        else if (int midpoint = this->triangle_midpoint(itriangle, vertexi, vertexj); midpoint != -1)
-            append_touching_subtriangles(subtriangle_idx, partition == Partition::First ? vertexi : midpoint, partition == Partition::First ? midpoint : vertexj, touching_subtriangles_out);
-        else
-            append_touching_subtriangles(subtriangle_idx, vertexi, vertexj, touching_subtriangles_out);
+            return true;
+        }
+        const int midpoint = triangle_midpoint(itriangle, vertexi, vertexj);
+        return midpoint != -1 ?
+            append_touching_subtriangles_bounded(subtriangle_idx,
+                partition == Partition::First ? vertexi : midpoint,
+                partition == Partition::First ? midpoint : vertexj,
+                touching_subtriangles_out, max_triangles) :
+            append_touching_subtriangles_bounded(subtriangle_idx, vertexi, vertexj,
+                touching_subtriangles_out, max_triangles);
     };
-
-    std::pair<int, int> touching = this->triangle_subtriangles(itriangle, vertexi, vertexj);
-    if (touching.first != -1)
-        process_subtriangle(touching.first, Partition::First);
-
-    if (touching.second != -1)
-        process_subtriangle(touching.second, Partition::Second);
+    const auto touching = triangle_subtriangles(itriangle, vertexi, vertexj);
+    return (touching.first == -1 || process_subtriangle(touching.first, Partition::First)) &&
+        (touching.second == -1 || process_subtriangle(touching.second, Partition::Second));
 }
 
 // It appends all edges that are touching the edge (vertexi, vertexj) of the triangle and are not selected by seed fill
@@ -480,6 +1605,7 @@ void TriangleSelector::append_touching_edges(int itriangle, int vertexi, int ver
 // BBS: add seed_fill_angle parameter
 void TriangleSelector::bucket_fill_select_triangles(const Vec3f& hit, int facet_start, const ClippingPlane &clp, float seed_fill_angle, bool propagate, bool force_reselection)
 {
+    ensure_state_materialized();
     int start_facet_idx = select_unsplit_triangle(hit, facet_start);
     assert(start_facet_idx != -1);
     // Recompute bucket fill only if the cursor is pointing on facet unselected by bucket fill or a clipping plane is active.
@@ -551,7 +1677,7 @@ void TriangleSelector::bucket_fill_select_triangles(const Vec3f& hit, int facet_
 // This is done by an actual recursive call. Returns false if the triangle is
 // outside the cursor.
 // Called by select_patch() and by itself.
-bool TriangleSelector::select_triangle(int facet_idx, EnforcerBlockerType type, bool triangle_splitting)
+bool TriangleSelector::select_triangle(int facet_idx, EnforcerBlockerType type, bool triangle_splitting, bool red_refinement)
 {
     assert(facet_idx < int(m_triangles.size()));
 
@@ -561,8 +1687,10 @@ bool TriangleSelector::select_triangle(int facet_idx, EnforcerBlockerType type, 
     Vec3i32 neighbors = m_neighbors[facet_idx];
     assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors));
 
-    if (! select_triangle_recursive(facet_idx, neighbors, type, triangle_splitting))
+    if (! select_triangle_recursive(facet_idx, neighbors, type, triangle_splitting, red_refinement))
         return false;
+    // GPU Paint integration: notify the authoritative mirror of this source facet.
+    mark_paint_source_facet_changed(m_triangles[facet_idx].source_triangle);
 
     // In case that all children are leafs and have the same state now,
     // they may be removed and substituted by the parent triangle.
@@ -901,7 +2029,7 @@ Vec3i32 TriangleSelector::child_neighbors_propagated(const Triangle &tr, const V
     return out;
 }
 
-bool TriangleSelector::select_triangle_recursive(int facet_idx, const Vec3i32 &neighbors, EnforcerBlockerType type, bool triangle_splitting)
+bool TriangleSelector::select_triangle_recursive(int facet_idx, const Vec3i32 &neighbors, EnforcerBlockerType type, bool triangle_splitting, bool red_refinement)
 {
     assert(facet_idx < int(m_triangles.size()));
 
@@ -933,7 +2061,8 @@ bool TriangleSelector::select_triangle_recursive(int facet_idx, const Vec3i32 &n
         }
 
         if (triangle_splitting)
-            split_triangle(facet_idx, neighbors, m_cursor->uniform_scaling ? nullptr : &m_cursor->trafo);
+            split_triangle(facet_idx, neighbors, red_refinement,
+                m_cursor->uniform_scaling ? nullptr : &m_cursor->trafo);
         else if (!m_triangles[facet_idx].is_split())
             m_triangles[facet_idx].set_state(type);
         tr = &m_triangles[facet_idx]; // might have been invalidated by split_triangle().
@@ -945,7 +2074,7 @@ bool TriangleSelector::select_triangle_recursive(int facet_idx, const Vec3i32 &n
                 assert(tr->children[i] < int(m_triangles.size()));
                 // Recursion, deep first search over the children of this triangle.
                 // All children of this triangle were created by splitting a single source triangle of the original mesh.
-                select_triangle_recursive(tr->children[i], this->child_neighbors(*tr, neighbors, i), type, triangle_splitting);
+                select_triangle_recursive(tr->children[i], this->child_neighbors(*tr, neighbors, i), type, triangle_splitting, red_refinement);
                 tr = &m_triangles[facet_idx]; // might have been invalidated
             }
         }
@@ -956,12 +2085,321 @@ bool TriangleSelector::select_triangle_recursive(int facet_idx, const Vec3i32 &n
 
 void TriangleSelector::set_facet(int facet_idx, EnforcerBlockerType state)
 {
+    ensure_state_materialized();
     assert(facet_idx < m_orig_size_indices);
     undivide_triangle(facet_idx);
     assert(! m_triangles[facet_idx].is_split());
-    m_triangles[facet_idx].set_state(state);
+    if (m_triangles[facet_idx].get_state() != state) {
+        m_triangles[facet_idx].set_state(state);
+        mark_paint_source_facet_changed(facet_idx);
+    }
 }
 
+void TriangleSelector::split_triangle_to_uniform_depth(int facet_idx, const Vec3i32& neighbors, uint32_t remaining_depth)
+{
+    if (remaining_depth == 0u)
+        return;
+
+    assert(facet_idx >= 0 && facet_idx < int(m_triangles.size()));
+    Triangle* tr = &m_triangles[facet_idx];
+    if (!tr->valid())
+        return;
+
+    assert(this->verify_triangle_neighbors(*tr, neighbors));
+
+    if (!tr->is_split()) {
+        const EnforcerBlockerType old_state = tr->get_state();
+        mark_paint_source_facet_changed(tr->source_triangle);
+        tr->set_division(3, 0);
+        perform_split(facet_idx, neighbors, old_state);
+        tr = &m_triangles[facet_idx]; // perform_split() may reallocate m_triangles
+    }
+
+    if (remaining_depth <= 1u)
+        return;
+
+    assert(tr->is_split());
+    assert(tr->number_of_split_sides() == 3);
+
+    std::array<int, 4> child_triangles {};
+    std::array<Vec3i32, 4> child_neighbor_sets {};
+    for (int child_idx = 0; child_idx < 4; ++child_idx) {
+        child_triangles[child_idx] = tr->children[child_idx];
+        child_neighbor_sets[child_idx] = child_neighbors(*tr, neighbors, child_idx);
+    }
+
+    for (int child_idx = 0; child_idx < 4; ++child_idx)
+        split_triangle_to_uniform_depth(child_triangles[child_idx], child_neighbor_sets[child_idx], remaining_depth - 1u);
+}
+
+bool TriangleSelector::import_source_facet_micro_cells(int facet_idx, uint32_t subdivision_level, const std::vector<SourceFacetMicroCellState>& cell_states)
+{
+    if (facet_idx < 0 || facet_idx >= m_orig_size_indices || cell_states.empty())
+        return false;
+    if (subdivision_level == 0u || (subdivision_level & (subdivision_level - 1u)) != 0u)
+        return false;
+
+    const uint64_t expected_cell_count = static_cast<uint64_t>(subdivision_level) * static_cast<uint64_t>(subdivision_level);
+    if (cell_states.size() != expected_cell_count)
+        return false;
+
+    const EnforcerBlockerType first_state = cell_states.front().state;
+    const bool all_same_state = std::all_of(cell_states.begin(), cell_states.end(), [first_state](const SourceFacetMicroCellState& cell) {
+        return cell.state == first_state;
+    });
+    if (all_same_state) {
+        set_facet(facet_idx, first_state);
+        return true;
+    }
+
+    undivide_triangle(facet_idx);
+
+    uint32_t depth = 0u;
+    for (uint32_t level = subdivision_level; level > 1u; level >>= 1u)
+        ++depth;
+    split_triangle_to_uniform_depth(facet_idx, m_neighbors[facet_idx], depth);
+
+    std::vector<int> leaf_triangles;
+    get_leaf_triangles_for_source_facet(facet_idx, leaf_triangles);
+    if (leaf_triangles.size() != cell_states.size()) {
+        undivide_triangle(facet_idx);
+        return false;
+    }
+
+    std::vector<int> assigned_leafs;
+    assigned_leafs.reserve(cell_states.size());
+    for (const SourceFacetMicroCellState& cell : cell_states) {
+        Vec3f barycentric = cell.barycentric_center;
+        barycentric.x() = std::max(0.0f, barycentric.x());
+        barycentric.y() = std::max(0.0f, barycentric.y());
+        barycentric.z() = std::max(0.0f, barycentric.z());
+        const float barycentric_sum = barycentric.x() + barycentric.y() + barycentric.z();
+        if (barycentric_sum <= 0.0f) {
+            undivide_triangle(facet_idx);
+            return false;
+        }
+        barycentric /= barycentric_sum;
+
+        const int leaf_idx = select_unsplit_triangle_at_barycentric(barycentric, facet_idx);
+        if (leaf_idx < 0 || leaf_idx >= int(m_triangles.size())) {
+            undivide_triangle(facet_idx);
+            return false;
+        }
+
+        Triangle& leaf = m_triangles[leaf_idx];
+        if (!leaf.valid() || leaf.is_split()) {
+            undivide_triangle(facet_idx);
+            return false;
+        }
+
+        assigned_leafs.emplace_back(leaf_idx);
+        if (leaf.get_state() != cell.state) {
+            leaf.set_state(cell.state);
+            mark_paint_source_facet_changed(leaf.source_triangle);
+        }
+    }
+
+    std::sort(assigned_leafs.begin(), assigned_leafs.end());
+    assigned_leafs.erase(std::unique(assigned_leafs.begin(), assigned_leafs.end()), assigned_leafs.end());
+    if (assigned_leafs.size() != cell_states.size()) {
+        undivide_triangle(facet_idx);
+        return false;
+    }
+
+    remove_useless_children(facet_idx);
+    return true;
+}
+
+TriangleSelector::SourceFacetMicroCellImportResult TriangleSelector::import_source_facet_micro_cells_detailed(
+    int facet_idx, uint32_t subdivision_level, const std::vector<SourceFacetMicroCellState>& cell_states)
+{
+    SourceFacetMicroCellImportResult result;
+    if (facet_idx < 0 || facet_idx >= m_orig_size_indices) {
+        result.error = SourceFacetMicroCellImportError::InvalidFacet;
+        return result;
+    }
+    if (subdivision_level == 0u || (subdivision_level & (subdivision_level - 1u)) != 0u) {
+        result.error = SourceFacetMicroCellImportError::InvalidSubdivision;
+        return result;
+    }
+
+    const uint64_t expected_cell_count = static_cast<uint64_t>(subdivision_level) * subdivision_level;
+    if (cell_states.empty() || cell_states.size() != expected_cell_count) {
+        result.error = SourceFacetMicroCellImportError::CellCountMismatch;
+        return result;
+    }
+
+    for (size_t cell_idx = 0; cell_idx < cell_states.size(); ++cell_idx) {
+        const SourceFacetMicroCellState& cell = cell_states[cell_idx];
+        const int state = static_cast<int>(cell.state);
+        if (state < static_cast<int>(EnforcerBlockerType::NONE) ||
+            state > static_cast<int>(EnforcerBlockerType::ExtruderMax)) {
+            result.error = SourceFacetMicroCellImportError::InvalidState;
+            result.first_failed_cell = cell_idx;
+            return result;
+        }
+        if (!cell.barycentric_center.allFinite() || cell.barycentric_center.sum() <= 0.0f) {
+            result.error = SourceFacetMicroCellImportError::InvalidBarycentric;
+            result.first_failed_cell = cell_idx;
+            return result;
+        }
+    }
+
+    result.success = import_source_facet_micro_cells(facet_idx, subdivision_level, cell_states);
+    result.error = result.success ? SourceFacetMicroCellImportError::None :
+                                    SourceFacetMicroCellImportError::LeafLookupFailed;
+    return result;
+}
+
+TriangleSelector::SourceFacetMicroCellImportResult TriangleSelector::diagnose_source_facet_micro_cells(
+    int facet_idx,
+    uint32_t subdivision_level,
+    const std::vector<SourceFacetMicroCellState>& cell_states) const
+{
+    SourceFacetMicroCellImportResult result;
+    if (facet_idx < 0 || facet_idx >= m_orig_size_indices) {
+        result.error = SourceFacetMicroCellImportError::InvalidFacet;
+        return result;
+    }
+    if (subdivision_level == 0u || (subdivision_level & (subdivision_level - 1u)) != 0u) {
+        result.error = SourceFacetMicroCellImportError::InvalidSubdivision;
+        return result;
+    }
+
+    const uint64_t expected_cell_count = static_cast<uint64_t>(subdivision_level) * subdivision_level;
+    result.expected_leaf_count = static_cast<size_t>(expected_cell_count);
+    if (cell_states.empty() || cell_states.size() != expected_cell_count) {
+        result.error = SourceFacetMicroCellImportError::CellCountMismatch;
+        result.actual_leaf_count = cell_states.size();
+        return result;
+    }
+
+    // The probe is intentionally isolated. A failed commit is allowed to spend
+    // extra CPU time here because no diagnostic mutation may reach the formal
+    // selector or its pending notification queues.
+    TriangleSelector probe(m_mesh, m_edge_limit);
+    probe.deserialize(serialize());
+    probe.m_edge_limit_sqr = m_edge_limit_sqr;
+    probe.undivide_triangle(facet_idx);
+
+    uint32_t depth = 0u;
+    for (uint32_t level = subdivision_level; level > 1u; level >>= 1u)
+        ++depth;
+    probe.split_triangle_to_uniform_depth(facet_idx, probe.m_neighbors[facet_idx], depth);
+
+    std::vector<int> leaf_triangles;
+    probe.get_leaf_triangles_for_source_facet(facet_idx, leaf_triangles);
+    result.actual_leaf_count = leaf_triangles.size();
+    if (result.actual_leaf_count != result.expected_leaf_count) {
+        result.error = SourceFacetMicroCellImportError::LeafCountMismatch;
+        return result;
+    }
+
+    std::vector<int> leaf_owner(probe.m_triangles.size(), -1);
+
+    for (size_t cell_idx = 0; cell_idx < cell_states.size(); ++cell_idx) {
+        const SourceFacetMicroCellState& cell = cell_states[cell_idx];
+        Vec3f barycentric = cell.barycentric_center;
+        if (!barycentric.allFinite()) {
+            result.error = SourceFacetMicroCellImportError::InvalidBarycentric;
+            result.first_failed_cell = cell_idx;
+            result.first_failed_barycentric = cell.barycentric_center;
+            return result;
+        }
+        barycentric.x() = std::max(0.0f, barycentric.x());
+        barycentric.y() = std::max(0.0f, barycentric.y());
+        barycentric.z() = std::max(0.0f, barycentric.z());
+        const float barycentric_sum = barycentric.sum();
+        if (barycentric_sum <= 0.0f) {
+            result.error = SourceFacetMicroCellImportError::InvalidBarycentric;
+            result.first_failed_cell = cell_idx;
+            result.first_failed_barycentric = cell.barycentric_center;
+            return result;
+        }
+        barycentric /= barycentric_sum;
+
+        const int leaf_idx = probe.select_unsplit_triangle_at_barycentric(barycentric, facet_idx);
+        if (leaf_idx < 0 || leaf_idx >= int(probe.m_triangles.size()) ||
+            !probe.m_triangles[leaf_idx].valid() || probe.m_triangles[leaf_idx].is_split()) {
+            result.error = SourceFacetMicroCellImportError::LeafLookupFailed;
+            result.first_failed_cell = cell_idx;
+            result.failed_leaf_idx = leaf_idx;
+            result.first_failed_barycentric = barycentric;
+            return result;
+        }
+        if (leaf_owner[static_cast<size_t>(leaf_idx)] >= 0) {
+            result.error = SourceFacetMicroCellImportError::DuplicateLeaf;
+            result.first_failed_cell = cell_idx;
+            result.duplicate_leaf_idx = leaf_idx;
+            result.first_failed_barycentric = barycentric;
+            return result;
+        }
+        leaf_owner[static_cast<size_t>(leaf_idx)] = static_cast<int>(cell_idx);
+    }
+
+    result.success = true;
+    return result;
+}
+
+TriangleSelector::SourceFacetMicroCellBatchImportResult TriangleSelector::import_source_facet_micro_cells_atomic(
+    const std::vector<SourceFacetMicroCellImport>& imports)
+{
+    ensure_state_materialized();
+    SourceFacetMicroCellBatchImportResult result;
+    if (imports.empty()) {
+        result.success = true;
+        return result;
+    }
+
+    // deserialize() reconstructs only logical paint state. Copy the pending
+    // notification queues and profiling state explicitly so candidate success
+    // has the same observable side effects as sequential imports, while failure
+    // cannot leak any candidate mutation into this selector.
+    TriangleSelector candidate(m_mesh, m_edge_limit);
+    candidate.deserialize(serialize());
+    candidate.m_edge_limit_sqr = m_edge_limit_sqr;
+    candidate.m_old_cursor_radius_sqr = m_old_cursor_radius_sqr;
+    candidate.m_paint_op_stats = m_paint_op_stats;
+    candidate.m_pending_paint_changed_source_facets = m_pending_paint_changed_source_facets;
+    candidate.m_pending_paint_changed_source_facet_mask = m_pending_paint_changed_source_facet_mask;
+    candidate.m_pending_render_changed_source_facets = m_pending_render_changed_source_facets;
+    candidate.m_pending_render_changed_source_facet_mask = m_pending_render_changed_source_facet_mask;
+
+    for (size_t import_idx = 0; import_idx < imports.size(); ++import_idx) {
+        const SourceFacetMicroCellImport& import = imports[import_idx];
+        const SourceFacetMicroCellImportResult facet_result = candidate.import_source_facet_micro_cells_detailed(
+            import.facet_idx, import.subdivision_level, import.cell_states);
+        if (!facet_result.success) {
+            const SourceFacetMicroCellImportResult diagnostic = diagnose_source_facet_micro_cells(
+                import.facet_idx, import.subdivision_level, import.cell_states);
+            const SourceFacetMicroCellImportResult& failure = diagnostic.success ? facet_result : diagnostic;
+            result.error = failure.error;
+            result.first_failed_import = import_idx;
+            result.first_failed_facet = import.facet_idx;
+            result.first_failed_cell = failure.first_failed_cell;
+            result.facet_result = failure;
+            return result;
+        }
+    }
+
+    ++m_fill_region_revision;
+    ++m_fill_region_topology_revision;
+    m_vertices = std::move(candidate.m_vertices);
+    m_triangles = std::move(candidate.m_triangles);
+    m_invalid_triangles = candidate.m_invalid_triangles;
+    m_orig_size_vertices = candidate.m_orig_size_vertices;
+    m_orig_size_indices = candidate.m_orig_size_indices;
+    m_paint_op_stats = candidate.m_paint_op_stats;
+    m_old_cursor_radius_sqr = candidate.m_old_cursor_radius_sqr;
+    m_pending_paint_changed_source_facets = std::move(candidate.m_pending_paint_changed_source_facets);
+    m_pending_paint_changed_source_facet_mask = std::move(candidate.m_pending_paint_changed_source_facet_mask);
+    m_pending_render_changed_source_facets = std::move(candidate.m_pending_render_changed_source_facets);
+    m_pending_render_changed_source_facet_mask = std::move(candidate.m_pending_render_changed_source_facet_mask);
+    m_free_triangles_head = candidate.m_free_triangles_head;
+    m_free_vertices_head = candidate.m_free_vertices_head;
+    result.success = true;
+    return result;
+}
 TriangleSelector::FacetSubdivisionResult TriangleSelector::set_facets_with_subdivision(
     const std::vector<int> &facet_indices,
     const FacetSubdivisionEvaluator &evaluator,
@@ -971,6 +2409,7 @@ TriangleSelector::FacetSubdivisionResult TriangleSelector::set_facets_with_subdi
     int max_depth,
     const FacetSubdivisionCancelCallback &cancel)
 {
+    ensure_state_materialized();
     struct Candidate {
         int root_idx;
         int facet_idx;
@@ -1008,6 +2447,9 @@ TriangleSelector::FacetSubdivisionResult TriangleSelector::set_facets_with_subdi
     for (int facet_idx : facet_indices) {
         if (facet_idx < 0 || facet_idx >= m_orig_size_indices)
             continue;
+        // Reprojection may replace a complete subtree, including equal-state
+        // roots. Invalidate both consumers before its first possible mutation.
+        mark_paint_source_facet_changed(facet_idx);
         undivide_triangle(facet_idx);
         FacetSubdivisionMeasurement measurement =
             normalize_measurement(evaluator(facet_idx, triangle_vertices(facet_idx)));
@@ -1110,8 +2552,26 @@ TriangleSelector::RegionPaintResult TriangleSelector::paint_region(
     const std::vector<char>       *paintable_facets,
     const Transform3f             *trafo)
 {
+    return this->paint_region(start_facets, coverage, new_state, edge_limit,
+                              node_budget, max_depth, cancel, paintable_facets,
+                              trafo, RegionRefinementPolicy::Adaptive);
+}
+
+TriangleSelector::RegionPaintResult TriangleSelector::paint_region(
+    const std::vector<int>        &start_facets,
+    const RegionCoverageEvaluator &coverage,
+    EnforcerBlockerType            new_state,
+    float                          edge_limit,
+    size_t                         node_budget,
+    int                            max_depth,
+    const FacetSubdivisionCancelCallback &cancel,
+    const std::vector<char>       *paintable_facets,
+    const Transform3f             *trafo,
+    RegionRefinementPolicy         refinement)
+{
     if (!coverage || m_orig_size_indices == 0)
         return RegionPaintResult();
+    ensure_state_materialized();
 
     // Restore on the way out: every caller today owns a throw-away selector, but select_patch()
     // only refreshes the limit when the cursor radius changed, so leaking ours into a long-lived
@@ -1121,7 +2581,7 @@ TriangleSelector::RegionPaintResult TriangleSelector::paint_region(
     ScopeGuard  restore_edge_limit([this, saved_edge_limit_sqr]() { m_edge_limit_sqr = saved_edge_limit_sqr; });
     this->set_edge_limit(edge_limit);
 
-    RegionPaintContext ctx { coverage, cancel, trafo, new_state, max_depth, node_budget };
+    RegionPaintContext ctx { coverage, cancel, trafo, new_state, max_depth, node_budget, refinement };
 
     const auto paintable = [this, paintable_facets](int facet) {
         return facet >= 0 && facet < m_orig_size_indices &&
@@ -1149,6 +2609,10 @@ TriangleSelector::RegionPaintResult TriangleSelector::paint_region(
         if (!m_triangles[facet].valid())
             continue;
         const bool painted = this->paint_region_recursive(facet, m_neighbors[facet], 0, ctx);
+        // A canceled temporary selector can already contain painted children.
+        // Retire both mirrors even when cancellation returns before compaction.
+        if (painted)
+            mark_paint_source_facet_changed(facet);
         if (ctx.result.canceled)
             return ctx.result;
         if (!painted)
@@ -1210,7 +2674,8 @@ bool TriangleSelector::paint_region_recursive(int                 facet_idx,
             tr->set_state(ctx.new_state);
             return true;
         }
-        split_triangle(facet_idx, neighbors, ctx.trafo);
+        split_triangle(facet_idx, neighbors,
+                       ctx.refinement == RegionRefinementPolicy::FullRed, ctx.trafo);
         tr = &m_triangles[facet_idx]; // might have been invalidated by split_triangle()
         if (!tr->is_split()) {
             // Every side is already at the edge-length floor.
@@ -1236,7 +2701,8 @@ bool TriangleSelector::paint_region_recursive(int                 facet_idx,
 
 // called by select_patch()->select_triangle()...select_triangle()
 // to decide which sides of the triangle to split and to actually split it calling set_division() and perform_split().
-void TriangleSelector::split_triangle(int facet_idx, const Vec3i32 &neighbors, const Transform3f *trafo)
+void TriangleSelector::split_triangle(int facet_idx, const Vec3i32 &neighbors, bool red_refinement,
+    const Transform3f *trafo)
 {
     if (m_triangles[facet_idx].is_split()) {
         // The triangle is divided already.
@@ -1286,8 +2752,15 @@ void TriangleSelector::split_triangle(int facet_idx, const Vec3i32 &neighbors, c
 
     // Save how the triangle will be split. Second argument makes sense only for one
     // or two split sides, otherwise the value is ignored.
-    tr->set_division(int(sides_to_split.size()),
-        sides_to_split.size() == 2 ? side_to_keep : sides_to_split[0]);
+    // A CPU edit handed off from GPU authority must keep new subdivisions in
+    // the same midpoint four-child grammar. Keep the existing edge-length
+    // stopping criterion and existing colored children; never approximate or
+    // rebuild a previously painted partition to make it GPU-admissible.
+    if (red_refinement)
+        tr->set_division(3, 0);
+    else
+        tr->set_division(int(sides_to_split.size()),
+            sides_to_split.size() == 2 ? side_to_keep : sides_to_split[0]);
 
     perform_split(facet_idx, neighbors, old_type);
 }
@@ -1416,6 +2889,8 @@ void TriangleSelector::undivide_triangle(int facet_idx)
     Triangle& tr = m_triangles[facet_idx];
 
     if (tr.is_split()) {
+        ++m_fill_region_revision;
+        ++m_fill_region_topology_revision;
         for (int i = 0; i <= tr.number_of_split_sides(); ++i) {
             int       child    = tr.children[i];
             Triangle &child_tr = m_triangles[child];
@@ -1488,6 +2963,9 @@ void TriangleSelector::remove_useless_children(int facet_idx)
 
 void TriangleSelector::garbage_collect()
 {
+    ensure_state_materialized();
+    ++m_fill_region_revision;
+    ++m_fill_region_topology_revision;
     // First make a map from old to new triangle indices.
     int new_idx = m_orig_size_indices;
     std::vector<int> new_triangle_indices(m_triangles.size(), -1);
@@ -1540,29 +3018,167 @@ void TriangleSelector::garbage_collect()
     m_free_vertices_head = -1;
 }
 
-TriangleSelector::TriangleSelector(const TriangleMesh& mesh, float edge_limit)
-    : m_mesh{mesh}, m_neighbors(its_face_neighbors(mesh.its)), m_face_normals(its_face_normals(mesh.its)), m_edge_limit(edge_limit)
+TriangleSelector::TriangleSelector(const TriangleMesh& mesh, float edge_limit,
+    SourceGeometryMode source_geometry)
+    : TriangleSelector(mesh,
+        std::make_shared<const std::vector<Vec3i32>>(its_face_neighbors(mesh.its)),
+        std::make_shared<const std::vector<Vec3f>>(its_face_normals(mesh.its)),
+        edge_limit, ImmutableGeometryTag{})
 {
+    m_source_geometry_deferred = source_geometry == SourceGeometryMode::DeferredGpuEntry;
     reset();
+}
+
+TriangleSelector::TriangleSelector(const TriangleMesh& mesh,
+    std::shared_ptr<const std::vector<Vec3i32>> neighbors,
+    std::shared_ptr<const std::vector<Vec3f>> normals,
+    float edge_limit, ImmutableGeometryTag)
+    : m_mesh{mesh}, m_neighbors_owner(std::move(neighbors)),
+      m_face_normals_owner(std::move(normals)), m_neighbors(*m_neighbors_owner),
+      m_face_normals(*m_face_normals_owner), m_edge_limit(edge_limit),
+      m_invalid_triangles(0), m_orig_size_vertices(int(mesh.its.vertices.size())),
+      m_orig_size_indices(int(mesh.its.indices.size()))
+{
+    assert(m_neighbors.size() == mesh.its.indices.size());
+    assert(m_face_normals.size() == mesh.its.indices.size());
+}
+
+TriangleSelector::TriangleSelector(const TriangleSelector& source,
+    SourceGeometryMode source_geometry, ImmutableGeometryTag)
+    : TriangleSelector(source.m_mesh, source.m_neighbors_owner, source.m_face_normals_owner,
+        source.m_edge_limit, ImmutableGeometryTag{})
+{
+    m_source_geometry_deferred = source_geometry == SourceGeometryMode::DeferredGpuEntry;
+    reset();
+}
+
+std::unique_ptr<TriangleSelector> TriangleSelector::make_isolated_geometry_selector() const
+{
+    // Return the concrete base type: TriangleSelector has no virtual destructor.
+    // Mutable geometry is populated later by the isolated worker, not here.
+    return std::unique_ptr<TriangleSelector>(new TriangleSelector(m_mesh,
+        m_neighbors_owner, m_face_normals_owner, m_edge_limit, ImmutableGeometryTag{}));
+}
+
+std::unique_ptr<TriangleSelector> TriangleSelector::make_isolated_geometry_selector(const TriangleSelector& source)
+{
+    return source.make_isolated_geometry_selector();
+}
+
+void TriangleSelector::reserve_isolated_geometry_storage(TriangleSelector& selector,
+    size_t triangles, size_t vertices)
+{
+    // The worker has already counted the exact split descriptors. Reserve once
+    // before reset/deserialization to avoid geometric growth of large arrays.
+    assert(selector.m_triangles.empty() && selector.m_vertices.empty());
+    selector.m_triangles.reserve(triangles);
+    selector.m_vertices.reserve(vertices);
+}
+
+std::unique_ptr<TriangleSelector> TriangleSelector::make_isolated_state_only_selector() const
+{
+    if (m_deferred_data || m_source_geometry_deferred) return {};
+    auto snapshot = make_isolated_geometry_selector();
+    snapshot->m_state_only_snapshot_source = this;
+    snapshot->m_fill_region_revision = m_fill_region_revision;
+    snapshot->m_fill_region_topology_revision = m_fill_region_topology_revision;
+    snapshot->m_pending_changed_source_facets_revision = m_pending_changed_source_facets_revision;
+    snapshot->m_seed_fill_selection_revision = m_seed_fill_selection_revision;
+    snapshot->m_invalid_triangles = m_invalid_triangles;
+    reserve_isolated_geometry_storage(*snapshot, m_triangles.size(), m_vertices.size());
+    snapshot->m_pending_paint_changed_source_facets.reserve(m_pending_paint_changed_source_facets.size());
+    snapshot->m_pending_render_changed_source_facets.reserve(m_pending_render_changed_source_facets.size());
+    snapshot->m_pending_paint_changed_source_facet_mask.reserve(m_pending_paint_changed_source_facet_mask.size());
+    snapshot->m_pending_render_changed_source_facet_mask.reserve(m_pending_render_changed_source_facet_mask.size());
+    return snapshot;
+}
+
+bool TriangleSelector::isolated_state_only_snapshot_current(const TriangleSelector& snapshot) const noexcept
+{
+    return snapshot.m_state_only_snapshot_source == this && &snapshot.m_mesh == &m_mesh &&
+        !m_deferred_data && !m_source_geometry_deferred && snapshot.m_fill_region_revision == m_fill_region_revision &&
+        snapshot.m_fill_region_topology_revision == m_fill_region_topology_revision &&
+        snapshot.m_pending_changed_source_facets_revision == m_pending_changed_source_facets_revision &&
+        snapshot.m_seed_fill_selection_revision == m_seed_fill_selection_revision;
+}
+
+uint64_t TriangleSelector::isolated_state_only_storage_bytes(const TriangleSelector& snapshot) noexcept
+{
+    return uint64_t(snapshot.m_triangles.capacity()) * sizeof(Triangle) +
+        uint64_t(snapshot.m_vertices.capacity()) * sizeof(Vertex) +
+        uint64_t(snapshot.m_pending_paint_changed_source_facets.capacity()) * sizeof(int) +
+        uint64_t(snapshot.m_pending_render_changed_source_facets.capacity()) * sizeof(int) +
+        uint64_t(snapshot.m_pending_paint_changed_source_facet_mask.capacity()) +
+        uint64_t(snapshot.m_pending_render_changed_source_facet_mask.capacity());
+}
+
+bool TriangleSelector::copy_isolated_state_only_snapshot_step(TriangleSelector& snapshot,
+    size_t byte_budget, bool& complete) const
+{
+    complete = false;
+    if (!isolated_state_only_snapshot_current(snapshot) || byte_budget == 0u) return false;
+    auto copy = [byte_budget](const auto& source, auto& target) {
+        if (target.size() == source.size()) return false;
+        const size_t count = std::min(source.size() - target.size(),
+            std::max(size_t(1), byte_budget / sizeof(typename std::decay_t<decltype(target)>::value_type)));
+        target.insert(target.end(), source.begin() + target.size(), source.begin() + target.size() + count);
+        return true;
+    };
+    // Each invocation copies at most one bounded block. Every block rechecks
+    // the original owner and all mutable generations before reading live data.
+    if (!copy(m_triangles, snapshot.m_triangles) && !copy(m_vertices, snapshot.m_vertices) &&
+        !copy(m_pending_paint_changed_source_facets, snapshot.m_pending_paint_changed_source_facets) &&
+        !copy(m_pending_render_changed_source_facets, snapshot.m_pending_render_changed_source_facets) &&
+        !copy(m_pending_paint_changed_source_facet_mask, snapshot.m_pending_paint_changed_source_facet_mask))
+        copy(m_pending_render_changed_source_facet_mask, snapshot.m_pending_render_changed_source_facet_mask);
+    complete = snapshot.m_triangles.size() == m_triangles.size() && snapshot.m_vertices.size() == m_vertices.size() &&
+        snapshot.m_pending_paint_changed_source_facets.size() == m_pending_paint_changed_source_facets.size() &&
+        snapshot.m_pending_render_changed_source_facets.size() == m_pending_render_changed_source_facets.size();
+    complete = complete &&
+        snapshot.m_pending_paint_changed_source_facet_mask.size() == m_pending_paint_changed_source_facet_mask.size() &&
+        snapshot.m_pending_render_changed_source_facet_mask.size() == m_pending_render_changed_source_facet_mask.size();
+    snapshot.m_state_only_snapshot_complete = complete;
+    return true;
 }
 
 void TriangleSelector::reset()
 {
+    TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
+    m_deferred_data.reset();
+    m_state_only_snapshot_source = nullptr;
+    m_state_only_snapshot_complete = false;
+    ++m_fill_region_revision;
+    ++m_fill_region_topology_revision;
+    const uint64_t reset_revision = m_fill_region_revision;
+    const uint64_t reset_topology_revision = m_fill_region_topology_revision;
     m_vertices.clear();
     m_triangles.clear();
     m_invalid_triangles = 0;
     m_free_triangles_head = -1;
     m_free_vertices_head = -1;
+    if (m_source_geometry_deferred) {
+        // Logical clear/validated deferred replacement must not recreate the
+        // source-sized arrays. Keep immutable source counts for exact identity.
+        assert(m_vertices.capacity() == 0u && m_triangles.capacity() == 0u);
+        m_orig_size_vertices = int(m_mesh.its.vertices.size());
+        m_orig_size_indices = int(m_mesh.its.indices.size());
+        return;
+    }
     m_vertices.reserve(m_mesh.its.vertices.size());
-    for (const stl_vertex& vert : m_mesh.its.vertices)
+    for (const stl_vertex& vert : m_mesh.its.vertices) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
         m_vertices.emplace_back(vert);
+    }
     m_triangles.reserve(m_mesh.its.indices.size());
     for (size_t i = 0; i < m_mesh.its.indices.size(); ++i) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
         const stl_triangle_vertex_indices &ind = m_mesh.its.indices[i];
         push_triangle(ind[0], ind[1], ind[2], int(i));
     }
     m_orig_size_vertices = int(m_vertices.size());
     m_orig_size_indices  = int(m_triangles.size());
+    m_fill_region_revision = reset_revision;
+    m_fill_region_topology_revision = reset_topology_revision;
 }
 
 void TriangleSelector::set_edge_limit(float edge_limit)
@@ -1572,6 +3188,8 @@ void TriangleSelector::set_edge_limit(float edge_limit)
 
 int TriangleSelector::push_triangle(int a, int b, int c, int source_triangle, const EnforcerBlockerType state)
 {
+    ++m_fill_region_revision;
+    ++m_fill_region_topology_revision;
     for (int i : {a, b, c}) {
         assert(i >= 0 && i < int(m_vertices.size()));
         ++m_vertices[i].ref_cnt;
@@ -1606,6 +3224,10 @@ int TriangleSelector::push_triangle(int a, int b, int c, int source_triangle, co
 // Midpoint vertices are possibly reused by traversing children of neighbor triangles.
 void TriangleSelector::perform_split(int facet_idx, const Vec3i32 &neighbors, EnforcerBlockerType old_state)
 {
+    // The caller already changed the parent's split descriptor. Invalidate
+    // before reserve/midpoint allocation, which may fail before push_triangle().
+    ++m_fill_region_revision;
+    ++m_fill_region_topology_revision;
     // Reserve space for the new triangles upfront, so that the reference to this triangle will not change.
     {
         size_t num_triangles_new = m_triangles.size() + m_triangles[facet_idx].number_of_split_sides() + 1;
@@ -1673,6 +3295,7 @@ void TriangleSelector::perform_split(int facet_idx, const Vec3i32 &neighbors, En
 
 bool TriangleSelector::has_facets(EnforcerBlockerType state) const
 {
+    ensure_state_materialized();
     for (const Triangle& tr : m_triangles)
         if (tr.valid() && ! tr.is_split() && tr.get_state() == state)
             return true;
@@ -1681,6 +3304,7 @@ bool TriangleSelector::has_facets(EnforcerBlockerType state) const
 
 int TriangleSelector::num_facets(EnforcerBlockerType state) const
 {
+    ensure_state_materialized();
     int cnt = 0;
     for (const Triangle& tr : m_triangles)
         if (tr.valid() && ! tr.is_split() && tr.get_state() == state)
@@ -1690,6 +3314,7 @@ int TriangleSelector::num_facets(EnforcerBlockerType state) const
 
 indexed_triangle_set TriangleSelector::get_facets(EnforcerBlockerType state) const
 {
+    ensure_state_materialized();
     indexed_triangle_set out;
     std::vector<int> vertex_map(m_vertices.size(), -1);
     for (const Triangle& tr : m_triangles) {
@@ -1712,6 +3337,7 @@ indexed_triangle_set TriangleSelector::get_facets(EnforcerBlockerType state) con
 // BBS
 void TriangleSelector::get_facets(std::vector<indexed_triangle_set>& facets_per_type) const
 {
+    ensure_state_materialized();
     facets_per_type.clear();
 
     for (int type = (int)EnforcerBlockerType::NONE; type <= (int)EnforcerBlockerType::ExtruderMax; type++) {
@@ -1738,6 +3364,7 @@ void TriangleSelector::get_facets(std::vector<indexed_triangle_set>& facets_per_
 
 indexed_triangle_set TriangleSelector::get_facets_strict(EnforcerBlockerType state) const
 {
+    ensure_state_materialized();
     indexed_triangle_set out;
 
     size_t num_vertices = 0;
@@ -1863,6 +3490,8 @@ void TriangleSelector::get_facets_split_by_tjoints(const Vec3i32 &vertices, cons
 }
 
 std::vector<Vec2i32> TriangleSelector::get_seed_fill_contour() const {
+    if (m_deferred_data || m_source_geometry_deferred)
+        return {};
     std::vector<Vec2i32> edges_out;
     for (int facet_idx = 0; facet_idx < this->m_orig_size_indices; ++facet_idx) {
         const Vec3i32 neighbors = m_neighbors[facet_idx];
@@ -1873,6 +3502,48 @@ std::vector<Vec2i32> TriangleSelector::get_seed_fill_contour() const {
     return edges_out;
 }
 
+void TriangleSelector::get_seed_fill_contour_for_facet(int facet_idx, std::vector<Vec2i32> &edges_out) const
+{
+    if (m_deferred_data || m_source_geometry_deferred)
+        return;
+    if (facet_idx < 0 || facet_idx >= this->m_orig_size_indices)
+        return;
+
+    const Vec3i32 neighbors = m_neighbors[facet_idx];
+    assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors));
+    this->get_seed_fill_contour_recursive(facet_idx, neighbors, neighbors, edges_out);
+}
+
+void TriangleSelector::get_leaf_triangles_for_source_facet(int facet_idx, std::vector<int> &out_leaf_triangles) const
+{
+    ensure_state_materialized();
+    out_leaf_triangles.clear();
+    if (facet_idx < 0 || facet_idx >= this->m_orig_size_indices)
+        return;
+
+    collect_leaf_triangles_recursive(facet_idx, out_leaf_triangles);
+}
+void TriangleSelector::collect_leaf_triangles_recursive(int facet_idx, std::vector<int> &out_leaf_triangles) const
+{
+    assert(facet_idx != -1 && facet_idx < int(m_triangles.size()));
+
+    const Triangle *tr = &m_triangles[facet_idx];
+    if (!tr->valid())
+        return;
+
+    if (tr->is_split()) {
+        const int num_of_children = tr->number_of_split_sides() + 1;
+        if (num_of_children != 1) {
+            for (int child_idx = 0; child_idx < num_of_children; ++child_idx) {
+                assert(child_idx < int(tr->children.size()));
+                assert(tr->children[child_idx] < int(m_triangles.size()));
+                collect_leaf_triangles_recursive(tr->children[child_idx], out_leaf_triangles);
+            }
+        }
+    } else {
+        out_leaf_triangles.emplace_back(facet_idx);
+    }
+}
 void TriangleSelector::get_seed_fill_contour_recursive(const int facet_idx, const Vec3i32 &neighbors, const Vec3i32 &neighbors_propagated, std::vector<Vec2i32> &edges_out) const {
     assert(facet_idx != -1 && facet_idx < int(m_triangles.size()));
     assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors));
@@ -1907,6 +3578,12 @@ void TriangleSelector::get_seed_fill_contour_recursive(const int facet_idx, cons
 }
 
 TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
+    if (m_deferred_data)
+        return *m_deferred_data;
+    // An opted-in source without a retained payload is the canonical clear
+    // value, not a missing/partially decoded painted tree.
+    if (m_source_geometry_deferred)
+        return {};
     // Each original triangle of the mesh is assigned a number encoding its state
     // or how it is split. Each triangle is encoded by 4 bits (xxyy) or 8 bits (zzzzxxyy):
     // leaf triangle: xx = EnforcerBlockerType (Only values 0, 1, and 2. Value 3 is used as an indicator for additional 4 bits.), yy = 0
@@ -1925,6 +3602,7 @@ TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
         TriangleSplittingData data;
 
         void serialize(int facet_idx) {
+            TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Verification);
             const Triangle& tr = triangle_selector->m_triangles[facet_idx];
 
             // Always save number of split sides. It is zero for unsplit triangles.
@@ -1975,13 +3653,15 @@ TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
     } out { this };
 
     out.data.triangles_to_split.reserve(m_orig_size_indices);
-    for (int i=0; i<m_orig_size_indices; ++i)
+    for (int i=0; i<m_orig_size_indices; ++i) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Verification);
         if (const Triangle& tr = m_triangles[i]; tr.is_split() || tr.get_state() != EnforcerBlockerType::NONE) {
             // Store index of the first bit assigned to ith triangle.
             out.data.triangles_to_split.emplace_back(i, int(out.data.bitstream.size()));
             // out the triangle bits.
             out.serialize(i);
         }
+    }
 
     // May be stored onto Undo / Redo stack, thus conserve memory.
     out.data.triangles_to_split.shrink_to_fit();
@@ -1989,10 +3669,124 @@ TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
     return out.data;
 }
 
+bool TriangleSelector::defer_deserialize(const TriangleSplittingData& data, EnforcerBlockerType max_ebt)
+{
+    // Only canonical streams can be returned verbatim by serialize(). Check
+    // every code, mapping and used-state flag without building vertices/nodes.
+    if (int(max_ebt) < 0 || max_ebt > EnforcerBlockerType::ExtruderMax ||
+        data.triangles_to_split.empty() || data.bitstream.size() % 4u != 0u)
+        return false;
+    std::vector<bool> used(size_t(EnforcerBlockerType::ExtruderMax) + 1u, false);
+    size_t cursor = 0u;
+    int previous_root = -1;
+    auto nibble = [&](unsigned& value) {
+        TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Validation);
+        if (data.bitstream.size() - cursor < 4u) return false;
+        value = 0u;
+        for (unsigned bit = 0u; bit < 4u; ++bit)
+            value |= unsigned(data.bitstream[cursor++]) << bit;
+        return true;
+    };
+    for (const auto& mapping : data.triangles_to_split) {
+        if (mapping.triangle_idx <= previous_root || mapping.triangle_idx < 0 ||
+            size_t(mapping.triangle_idx) >= m_mesh.its.indices.size() ||
+            mapping.bitstream_start_idx < 0 || size_t(mapping.bitstream_start_idx) != cursor)
+            return false;
+        previous_root = mapping.triangle_idx;
+        size_t remaining = 1u;
+        bool root = true;
+        while (remaining != 0u) {
+            unsigned code = 0u;
+            if (!nibble(code)) return false;
+            --remaining;
+            const unsigned splits = code & 3u;
+            if (splits != 0u) {
+                if ((splits == 3u && (code >> 2u) != 0u) ||
+                    (splits != 3u && (code >> 2u) >= 3u)) return false;
+                remaining += splits + 1u;
+                if (remaining > (data.bitstream.size() - cursor) / 4u) return false;
+            } else {
+                unsigned state = code >> 2u;
+                if (state == 3u) {
+                    unsigned extension = 0u;
+                    do {
+                        if (!nibble(extension)) return false;
+                        state += extension;
+                        if (state > unsigned(EnforcerBlockerType::ExtruderMax)) return false;
+                    } while (extension == 15u);
+                }
+                if (state > unsigned(max_ebt) || (root && state == 0u)) return false;
+                used[state] = true;
+            }
+            root = false;
+        }
+    }
+    if (cursor != data.bitstream.size() || used != data.used_states)
+        return false;
+    auto snapshot = std::make_unique<const TriangleSplittingData>(data);
+    reset();
+    clear_pending_changed_source_facets();
+    ++m_seed_fill_selection_revision;
+    m_deferred_data = std::move(snapshot);
+    PaintProfiling::log_info([&](auto& log) {
+        log << "phase=triangle_selector_deferred result=retained"
+            << " roots=" << data.triangles_to_split.size()
+            << " encoded_bits=" << data.bitstream.size()
+            << " retained_encoded_bytes=" <<
+                uint64_t(m_deferred_data->triangles_to_split.capacity()) * sizeof(TriangleBitStreamMapping) +
+                (uint64_t(m_deferred_data->bitstream.capacity()) + 7u) / 8u +
+                (uint64_t(m_deferred_data->used_states.capacity()) + 7u) / 8u
+            << " triangle_capacity_bytes=" << uint64_t(m_triangles.capacity()) * sizeof(Triangle)
+            << " vertex_capacity_bytes=" << uint64_t(m_vertices.capacity()) * sizeof(Vertex)
+            << " source_geometry_deferred=" << int(m_source_geometry_deferred);
+    });
+    return true;
+}
+
+void TriangleSelector::ensure_state_materialized() const
+{
+    if (m_source_geometry_deferred)
+        throw std::logic_error("GPU entry source geometry requires admitted detached materialization");
+    if (!m_deferred_data) return;
+    auto& self = *const_cast<TriangleSelector*>(this);
+    auto snapshot = std::move(self.m_deferred_data);
+    const uint64_t revision = m_fill_region_revision;
+    const uint64_t topology_revision = m_fill_region_topology_revision;
+    const uint64_t started = PaintProfiling::timestamp_us();
+    try {
+        self.deserialize(*snapshot, true);
+        // Representation changed, not paint. Existing exact-version proofs
+        // remain valid; subsequent edits increment the revision normally.
+        self.m_fill_region_revision = revision;
+        self.m_fill_region_topology_revision = topology_revision;
+    } catch (...) {
+        // No consumer may observe a partial decode. Keep the exact payload so
+        // serialization/reset/retry stay possible after an allocation failure.
+        self.m_deferred_data = std::move(snapshot);
+        self.m_fill_region_revision = revision;
+        self.m_fill_region_topology_revision = topology_revision;
+        throw;
+    }
+    PaintProfiling::log_info([&](auto& log) {
+        log << "phase=triangle_selector_deferred result=materialized"
+            << " elapsed_us=" << PaintProfiling::timestamp_us() - started;
+    });
+}
+
 void TriangleSelector::deserialize(const TriangleSplittingData& data, bool needs_reset, EnforcerBlockerType max_ebt,
     EnforcerBlockerType                                                   to_delete_filament,
     EnforcerBlockerType                                                   replace_filament)
 {
+    // A live lazy source may never bypass CPU admission via either reset or
+    // overlay import. A detached eager candidate performs the complete decode.
+    if (m_source_geometry_deferred)
+        throw std::logic_error("GPU entry source geometry requires admitted detached deserialization");
+    // A non-reset import overlays the existing value, including deferred paint.
+    if (!needs_reset)
+        ensure_state_materialized();
+    ++m_fill_region_revision;
+    if (!needs_reset)
+        ++m_fill_region_topology_revision;
     if (needs_reset)
         reset(); // dump any current state
     for (auto [triangle_id, ibit] : data.triangles_to_split) {
@@ -2001,9 +3795,66 @@ void TriangleSelector::deserialize(const TriangleSplittingData& data, bool needs
             return;
         }
     }
-    // Reserve number of triangles as if each triangle was saved with 4 bits.
-    // With MMU painting this estimate may be somehow low, but better than nothing.
-    m_triangles.reserve(std::max(m_mesh.its.indices.size(), data.bitstream.size() / 4));
+    // A serialized tree has one root per mapping and one four-bit code per
+    // node. Each split appends its children. The old nibble-only estimate can
+    // miss the unmapped source facets, causing a huge power-of-two reallocation.
+    // For large fresh selectors count split children exactly. This is a linear
+    // read of the packed stream, with no temporary node/triangle allocation.
+    const size_t encoded_nibbles = data.bitstream.size() / 4;
+    const size_t mapped_roots = data.triangles_to_split.size();
+    constexpr size_t large_bitstream_threshold = size_t(32u) << 20u;
+    const uint64_t reserve_count_started_us = PaintProfiling::timestamp_us();
+    size_t triangle_reserve = std::max(m_mesh.its.indices.size(), encoded_nibbles);
+    bool exact_triangle_reserve = false;
+    const bool fresh_selector =
+        m_triangles.size() == m_mesh.its.indices.size();
+    if (fresh_selector && data.bitstream.size() % 4 == 0 &&
+        encoded_nibbles >= mapped_roots) {
+        if (data.bitstream.size() >= large_bitstream_threshold) {
+            size_t cursor = 0, node_count = 0, child_count = 0;
+            bool valid_count = true;
+            auto read_nibble = [&](unsigned& code) {
+                TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Materialization);
+                if (data.bitstream.size() - cursor < 4)
+                    return false;
+                code = 0;
+                for (unsigned bit = 0; bit < 4; ++bit)
+                    code |= unsigned(data.bitstream[cursor++]) << bit;
+                return true;
+            };
+            while (cursor < data.bitstream.size() && valid_count) {
+                unsigned code = 0;
+                valid_count = read_nibble(code);
+                if (!valid_count)
+                    break;
+                ++node_count;
+                if ((code & 3u) != 0u) {
+                    child_count += (code & 3u) + 1u;
+                } else if (code == 0b1100u) {
+                    unsigned extension = 0;
+                    do {
+                        valid_count = read_nibble(extension);
+                    } while (valid_count && extension == 0b1111u);
+                }
+            }
+            if (valid_count && node_count >= mapped_roots &&
+                node_count - mapped_roots == child_count &&
+                child_count <= m_triangles.max_size() - m_triangles.size()) {
+                triangle_reserve = m_triangles.size() + child_count;
+                exact_triangle_reserve = true;
+            }
+        }
+        if (!exact_triangle_reserve) {
+            // State-extension nibbles make this an upper bound for valid data.
+            const size_t appended_upper = encoded_nibbles - mapped_roots;
+            if (appended_upper <= m_triangles.max_size() - m_triangles.size())
+                triangle_reserve = std::max(
+                    triangle_reserve, m_triangles.size() + appended_upper);
+        }
+    }
+    const uint64_t reserve_count_us =
+        PaintProfiling::timestamp_us() - reserve_count_started_us;
+    m_triangles.reserve(triangle_reserve);
     // Number of triangles is twice the number of vertices on a large manifold mesh of genus zero.
     // Here the triangles count account for both the nodes and leaves, thus the following line may overestimate.
     m_vertices.reserve(std::max(m_mesh.its.vertices.size(), m_triangles.size() / 2));
@@ -2023,6 +3874,7 @@ void TriangleSelector::deserialize(const TriangleSplittingData& data, bool needs
         assert(triangle_id < int(m_triangles.size()));
         assert(ibit < int(data.bitstream.size()));
         auto next_nibble = [&data, &ibit = ibit]() {
+            TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Materialization);
             int n = 0;
             for (int i = 0; i < 4; ++ i)
                 n |= data.bitstream[ibit ++] << i;
@@ -2145,8 +3997,374 @@ void TriangleSelector::deserialize(const TriangleSplittingData& data, bool needs
                 break;
         }
     }
+    if (data.bitstream.size() >= large_bitstream_threshold) {
+        PaintProfiling::log_info([&](auto& log) {
+            log << "phase=triangle_selector_deserialize_capacity"
+                << " encoded_nibbles=" << encoded_nibbles
+                << " mapped_roots=" << mapped_roots
+                << " exact_reserve=" << (exact_triangle_reserve ? 1 : 0)
+                << " reserve_count_us=" << reserve_count_us
+                << " triangle_reserve=" << triangle_reserve
+                << " triangle_size=" << m_triangles.size()
+                << " triangle_capacity=" << m_triangles.capacity()
+                << " triangle_element_bytes=" << sizeof(Triangle)
+                << " vertex_size=" << m_vertices.size()
+                << " vertex_capacity=" << m_vertices.capacity()
+                << " triangle_capacity_bytes="
+                << uint64_t(m_triangles.capacity()) * sizeof(Triangle)
+                << " vertex_capacity_bytes="
+                << uint64_t(m_vertices.capacity()) * sizeof(Vertex);
+        });
+    }
 }
 
+uint64_t TriangleSelector::StateOnlySyncPlan::owned_bytes() const noexcept
+{
+    return uint64_t(m_changes.capacity()) * sizeof(LeafStateChange) +
+        uint64_t(m_selected.capacity() + m_paint_pending.capacity() + m_render_pending.capacity()) * sizeof(int) +
+        uint64_t(m_paint_mask.capacity() + m_render_mask.capacity());
+}
+
+bool TriangleSelector::prepare_state_only_deserialize(const TriangleSplittingData& data,
+    StateOnlySyncPlan& out, uint64_t byte_budget, StateOnlySyncFailure* failure) const
+{
+    const uint64_t started = PaintProfiling::timestamp_us();
+    uint64_t tree_validation_us = 0, coverage_validation_us = 0;
+    uint64_t tree_started_us = 0, coverage_started_us = 0;
+    StateOnlySyncPlan plan;
+    auto finish = [&](bool ready, const char* reason) {
+        if (failure != nullptr) {
+            *failure = ready ? StateOnlySyncFailure::None :
+                std::strcmp(reason, "topology_mismatch") == 0 ? StateOnlySyncFailure::TopologyMismatch :
+                std::strcmp(reason, "unavailable_live_geometry") == 0 ? StateOnlySyncFailure::UnavailableGeometry :
+                std::strcmp(reason, "host_budget") == 0 ? StateOnlySyncFailure::HostBudget :
+                std::strcmp(reason, "host_allocation") == 0 ? StateOnlySyncFailure::HostAllocation :
+                StateOnlySyncFailure::InvalidGeometryOrInput;
+        }
+        if (tree_started_us != 0u && tree_validation_us == 0u)
+            tree_validation_us = PaintProfiling::timestamp_us() - tree_started_us;
+        if (coverage_started_us != 0u && coverage_validation_us == 0u)
+            coverage_validation_us = PaintProfiling::timestamp_us() - coverage_started_us;
+        PaintProfiling::log_info([&](auto& log) {
+            log << "phase=triangle_selector_state_only_sync operation=prepare"
+                << " result=" << (ready ? "ready" : "rejected")
+                << " reason=" << reason
+                << " verified_nodes=" << plan.m_verified_nodes
+                << " verified_leaves=" << plan.m_verified_leaves
+                << " changed_leaves=" << plan.m_changes.size()
+                << " tree_validation_us=" << tree_validation_us
+                << " coverage_validation_us=" << coverage_validation_us
+                << " total_us=" << PaintProfiling::timestamp_us() - started;
+        });
+        return ready;
+    };
+    // Deferred paint has no live leaf mapping to preserve. The ordinary full
+    // handoff remains its fallback; preparation must never materialize it.
+    if (m_deferred_data || (m_state_only_snapshot_source != nullptr && !m_state_only_snapshot_complete) ||
+        m_orig_size_indices < 0 || m_orig_size_vertices < 0 ||
+        size_t(m_orig_size_indices) != m_mesh.its.indices.size() ||
+        size_t(m_orig_size_vertices) != m_mesh.its.vertices.size() ||
+        m_triangles.size() < size_t(m_orig_size_indices) ||
+        m_vertices.size() < size_t(m_orig_size_vertices))
+        return finish(false, "unavailable_live_geometry");
+    if (data.bitstream.size() % 4u != 0u ||
+        data.used_states.size() != size_t(EnforcerBlockerType::ExtruderMax) + 1u)
+        return finish(false, "invalid_stream");
+    struct HostBudgetExceeded {};
+    try {
+        uint64_t allocated_bytes = 0u;
+        auto reserve_for = [&](auto& values, size_t count, bool exact = false) {
+            if (count <= values.capacity()) return;
+            using Value = typename std::decay_t<decltype(values)>::value_type;
+            const size_t capacity = exact ? count : std::max(count,
+                values.capacity() <= size_t(-1) / 2u ? std::max(size_t(8), values.capacity() * 2u) : count);
+            const uint64_t previous = uint64_t(values.capacity()) * sizeof(Value);
+            const uint64_t required = uint64_t(capacity) * sizeof(Value);
+            // reserve may temporarily retain the old allocation while copying.
+            if (required > byte_budget || allocated_bytes > byte_budget - required)
+                throw HostBudgetExceeded{};
+            values.reserve(capacity);
+            allocated_bytes = allocated_bytes - previous + uint64_t(values.capacity()) * sizeof(Value);
+            if (allocated_bytes > byte_budget) throw HostBudgetExceeded{};
+        };
+        auto append = [&](auto& values, const auto& value) {
+            reserve_for(values, values.size() + 1u);
+            values.push_back(value);
+        };
+        std::array<bool, size_t(EnforcerBlockerType::ExtruderMax) + 1u> used{};
+        std::vector<uint8_t> visited;
+        reserve_for(visited, m_triangles.size(), true);
+        visited.resize(m_triangles.size(), uint8_t(0));
+        std::vector<int> pending;
+        std::vector<int> changed_roots;
+        size_t cursor = 0u, mapping = 0u;
+        auto nibble = [&](unsigned& value) {
+            if (data.bitstream.size() - cursor < 4u) return false;
+            value = 0u;
+            for (unsigned bit = 0u; bit < 4u; ++bit)
+                value |= unsigned(data.bitstream[cursor++]) << bit;
+            return true;
+        };
+        auto valid_vertex = [&](int vertex) {
+            return vertex >= 0 && size_t(vertex) < m_vertices.size();
+        };
+        auto same_position = [&](int vertex, const Vec3f& expected) {
+            return valid_vertex(vertex) && (m_vertices[vertex].v.array() == expected.array()).all();
+        };
+        auto valid_children = [&](const Triangle& parent, int root) {
+            const int sides = parent.number_of_split_sides();
+            const int special = parent.special_side();
+            if (sides < 1 || sides > 3 || special < 0 || special >= 3 ||
+                (sides == 3 && special != 0))
+                return false;
+            for (int child = 0; child <= sides; ++child) {
+                const int index = parent.children[child];
+                if (index < m_orig_size_indices || size_t(index) >= m_triangles.size() ||
+                    !m_triangles[index].valid() || m_triangles[index].source_triangle != root)
+                    return false;
+                for (int prior = 0; prior < child; ++prior)
+                    if (index == parent.children[prior]) return false;
+                for (int vertex : m_triangles[index].verts_idxs)
+                    if (!valid_vertex(vertex)) return false;
+            }
+            const int a = parent.verts_idxs[special];
+            const int b = parent.verts_idxs[(special + 1) % 3];
+            const int c = parent.verts_idxs[(special + 2) % 3];
+            if (!valid_vertex(a) || !valid_vertex(b) || !valid_vertex(c)) return false;
+            auto child_is = [&](int child, const std::array<int, 3>& vertices) {
+                return m_triangles[parent.children[child]].verts_idxs == vertices;
+            };
+            auto midpoint_is = [&](int midpoint, int first, int second) {
+                return same_position(midpoint, 0.5f * (m_vertices[first].v + m_vertices[second].v));
+            };
+            const auto& first = m_triangles[parent.children[0]].verts_idxs;
+            if (sides == 1) {
+                const int bc = first[2];
+                return midpoint_is(bc, b, c) && child_is(0, {a, b, bc}) && child_is(1, {bc, c, a});
+            }
+            const int ab = first[1], ca = first[2];
+            if (!midpoint_is(ab, a, b) || !midpoint_is(ca, c, a)) return false;
+            if (sides == 2)
+                return child_is(0, {a, ab, ca}) && child_is(1, {ab, b, ca}) && child_is(2, {b, c, ca});
+            const int bc = m_triangles[parent.children[1]].verts_idxs[2];
+            return midpoint_is(bc, b, c) && child_is(0, {a, ab, ca}) &&
+                child_is(1, {ab, b, bc}) && child_is(2, {bc, c, ca}) && child_is(3, {ab, bc, ca});
+        };
+        auto record_state = [&](int facet, EnforcerBlockerType state) {
+            ++plan.m_verified_leaves;
+            if (m_triangles[facet].get_state() != state) {
+                append(plan.m_changes, StateOnlySyncPlan::LeafStateChange{facet, state});
+                return true;
+            }
+            return false;
+        };
+        tree_started_us = PaintProfiling::timestamp_us();
+        for (int root = 0; root < m_orig_size_indices; ++root) {
+            const Triangle& source = m_triangles[root];
+            if (!source.valid() || source.source_triangle != root)
+                return finish(false, "invalid_source_root");
+            // Matching the immutable source and every descendant split/vertex
+            // tuple proves geometry and the canonical path -> live leaf map.
+            for (int corner = 0; corner < 3; ++corner) {
+                const int vertex = m_mesh.its.indices[root][corner];
+                if (source.verts_idxs[corner] != vertex || vertex < 0 ||
+                    size_t(vertex) >= m_mesh.its.vertices.size() ||
+                    !same_position(vertex, m_mesh.its.vertices[vertex]))
+                    return finish(false, "source_geometry_mismatch");
+            }
+            if (mapping < data.triangles_to_split.size() &&
+                data.triangles_to_split[mapping].triangle_idx < root)
+                return finish(false, "invalid_root_mapping");
+            const bool mapped = mapping < data.triangles_to_split.size() &&
+                data.triangles_to_split[mapping].triangle_idx == root;
+            if (!mapped) {
+                if (source.is_split()) return finish(false, "topology_mismatch");
+                visited[root] = 1u;
+                ++plan.m_verified_nodes;
+                if (record_state(root, EnforcerBlockerType::NONE)) append(changed_roots, root);
+                continue;
+            }
+            const auto& entry = data.triangles_to_split[mapping++];
+            if (entry.bitstream_start_idx < 0 || size_t(entry.bitstream_start_idx) != cursor)
+                return finish(false, "invalid_stream_mapping");
+            bool root_changed = false;
+            pending.clear();
+            append(pending, root);
+            while (!pending.empty()) {
+                const int facet = pending.back();
+                pending.pop_back();
+                if (facet < 0 || size_t(facet) >= m_triangles.size() || visited[facet] ||
+                    !m_triangles[facet].valid() || m_triangles[facet].source_triangle != root)
+                    return finish(false, "invalid_leaf_mapping");
+                visited[facet] = 1u;
+                ++plan.m_verified_nodes;
+                const Triangle& triangle = m_triangles[facet];
+                unsigned code = 0u;
+                if (!nibble(code)) return finish(false, "truncated_stream");
+                const unsigned sides = code & 3u, special = code >> 2u;
+                if ((sides == 3u && special != 0u) || (sides != 0u && sides != 3u && special >= 3u))
+                    return finish(false, "invalid_split_descriptor");
+                if (sides != unsigned(triangle.number_of_split_sides()))
+                    return finish(false, "topology_mismatch");
+                if (sides != 0u) {
+                    if (special != unsigned(triangle.special_side()))
+                        return finish(false, "topology_mismatch");
+                    if (!valid_children(triangle, root))
+                        return finish(false, "split_geometry_mismatch");
+                    // Serializer visits children sides..0. A stack pushes the
+                    // reverse order, preserving each existing leaf index.
+                    for (unsigned child = 0; child <= sides; ++child)
+                        append(pending, triangle.children[child]);
+                } else {
+                    unsigned state = code >> 2u;
+                    if (state == 3u) {
+                        unsigned extension = 0u;
+                        do {
+                            if (!nibble(extension)) return finish(false, "truncated_state");
+                            state += extension;
+                            if (state > unsigned(EnforcerBlockerType::ExtruderMax))
+                                return finish(false, "invalid_state");
+                        } while (extension == 15u);
+                    }
+                    if (facet == root && state == 0u)
+                        return finish(false, "noncanonical_empty_root");
+                    used[state] = true;
+                    root_changed = record_state(facet, EnforcerBlockerType(state)) || root_changed;
+                }
+            }
+            if (root_changed) append(changed_roots, root);
+        }
+        tree_validation_us = PaintProfiling::timestamp_us() - tree_started_us;
+        if (mapping != data.triangles_to_split.size() || cursor != data.bitstream.size())
+            return finish(false, "unconsumed_stream");
+        for (size_t state = 0; state < used.size(); ++state)
+            if (used[state] != data.used_states[state]) return finish(false, "invalid_used_states");
+        coverage_started_us = PaintProfiling::timestamp_us();
+        for (size_t facet = 0; facet < m_triangles.size(); ++facet) {
+            if (m_triangles[facet].valid() != (visited[facet] != 0u))
+                return finish(false, "incomplete_live_tree");
+            if (m_triangles[facet].m_selected_by_seed_fill)
+                append(plan.m_selected, int(facet));
+        }
+        coverage_validation_us = PaintProfiling::timestamp_us() - coverage_started_us;
+        if (!changed_roots.empty()) {
+            // All allocation precedes publication. Preserve pending changes
+            // from other operations and prepare the two merged dirty queues.
+            auto clone = [&](const auto& source, auto& destination) {
+                reserve_for(destination, source.size(), true);
+                destination.assign(source.begin(), source.end());
+            };
+            clone(m_pending_paint_changed_source_facets, plan.m_paint_pending);
+            clone(m_pending_render_changed_source_facets, plan.m_render_pending);
+            clone(m_pending_paint_changed_source_facet_mask, plan.m_paint_mask);
+            clone(m_pending_render_changed_source_facet_mask, plan.m_render_mask);
+            auto merge = [&](std::vector<int>& facets, std::vector<uint8_t>& mask) {
+                if (mask.size() != size_t(m_orig_size_indices)) {
+                    reserve_for(mask, size_t(m_orig_size_indices), true);
+                    mask.assign(size_t(m_orig_size_indices), 0u);
+                }
+                for (int root : changed_roots)
+                    if (mask[root] == 0u) { append(facets, root); mask[root] = 1u; }
+            };
+            merge(plan.m_paint_pending, plan.m_paint_mask);
+            merge(plan.m_render_pending, plan.m_render_mask);
+        }
+        plan.m_owner = m_state_only_snapshot_source != nullptr ? m_state_only_snapshot_source : this;
+        plan.m_revision = m_fill_region_revision;
+        plan.m_topology_revision = m_fill_region_topology_revision;
+        plan.m_dirty_revision = m_pending_changed_source_facets_revision;
+        plan.m_selection_revision = m_seed_fill_selection_revision;
+        finish(true, "exact_tree_match");
+        out = std::move(plan);
+        return true;
+    } catch (const HostBudgetExceeded&) {
+        return finish(false, "host_budget");
+    } catch (const std::bad_alloc&) {
+        return finish(false, "host_allocation");
+    }
+}
+
+bool TriangleSelector::state_only_sync_plan_current(const StateOnlySyncPlan& plan) const noexcept
+{
+    return plan.m_owner == this && !m_deferred_data && !m_source_geometry_deferred && plan.m_revision == m_fill_region_revision &&
+        plan.m_topology_revision == m_fill_region_topology_revision &&
+        plan.m_dirty_revision == m_pending_changed_source_facets_revision &&
+        plan.m_selection_revision == m_seed_fill_selection_revision;
+}
+
+bool TriangleSelector::apply_state_only_deserialize(StateOnlySyncPlan& plan) noexcept
+{
+    if (!state_only_sync_plan_current(plan)) return false;
+    for (const auto& change : plan.m_changes)
+        m_triangles[change.facet].set_state(change.state);
+    if (!plan.m_changes.empty()) {
+        m_pending_paint_changed_source_facets.swap(plan.m_paint_pending);
+        m_pending_render_changed_source_facets.swap(plan.m_render_pending);
+        m_pending_paint_changed_source_facet_mask.swap(plan.m_paint_mask);
+        m_pending_render_changed_source_facet_mask.swap(plan.m_render_mask);
+        ++m_pending_changed_source_facets_revision;
+    }
+    ++m_fill_region_revision;
+    ++m_seed_fill_selection_revision;
+    for (int facet : plan.m_selected)
+        m_triangles[facet].m_selected_by_seed_fill = false;
+    plan.m_owner = nullptr;
+    return true;
+}
+
+bool TriangleSelector::can_replace_mutable_state_from(const TriangleSelector& prepared) const noexcept
+{
+    if (this == &prepared) return true;
+    if (&m_mesh != &prepared.m_mesh) return false;
+    if (!m_source_geometry_deferred && !prepared.m_source_geometry_deferred)
+        return true;
+    // A private isolated worker starts with empty eager arrays. It cannot be
+    // published as materialized geometry until its source base is complete.
+    if (prepared.m_orig_size_vertices < 0 || prepared.m_orig_size_indices < 0 ||
+        size_t(prepared.m_orig_size_vertices) != m_mesh.its.vertices.size() ||
+        size_t(prepared.m_orig_size_indices) != m_mesh.its.indices.size())
+        return false;
+    if (prepared.m_source_geometry_deferred)
+        return prepared.m_vertices.capacity() == 0u && prepared.m_triangles.capacity() == 0u;
+    return !prepared.m_deferred_data &&
+        prepared.m_vertices.size() >= size_t(prepared.m_orig_size_vertices) &&
+        prepared.m_triangles.size() >= size_t(prepared.m_orig_size_indices);
+}
+
+bool TriangleSelector::replace_mutable_state_from(TriangleSelector& prepared) noexcept
+{
+    if (this == &prepared)
+        return true;
+    if (!can_replace_mutable_state_from(prepared))
+        return false;
+
+    using std::swap;
+    m_deferred_data.swap(prepared.m_deferred_data);
+    swap(m_source_geometry_deferred, prepared.m_source_geometry_deferred);
+    m_vertices.swap(prepared.m_vertices);
+    ++m_fill_region_revision;
+    ++m_fill_region_topology_revision;
+    ++prepared.m_fill_region_revision;
+    ++prepared.m_fill_region_topology_revision;
+    m_triangles.swap(prepared.m_triangles);
+    swap(m_invalid_triangles, prepared.m_invalid_triangles);
+    swap(m_orig_size_vertices, prepared.m_orig_size_vertices);
+    swap(m_orig_size_indices, prepared.m_orig_size_indices);
+    m_cursor.swap(prepared.m_cursor);
+    swap(m_paint_op_stats, prepared.m_paint_op_stats);
+    swap(m_old_cursor_radius_sqr, prepared.m_old_cursor_radius_sqr);
+    m_pending_paint_changed_source_facets.swap(
+        prepared.m_pending_paint_changed_source_facets);
+    m_pending_paint_changed_source_facet_mask.swap(
+        prepared.m_pending_paint_changed_source_facet_mask);
+    m_pending_render_changed_source_facets.swap(
+        prepared.m_pending_render_changed_source_facets);
+    m_pending_render_changed_source_facet_mask.swap(
+        prepared.m_pending_render_changed_source_facet_mask);
+    swap(m_free_triangles_head, prepared.m_free_triangles_head);
+    swap(m_free_vertices_head, prepared.m_free_vertices_head);
+    return true;
+}
 void TriangleSelector::TriangleSplittingData::update_used_states(const size_t bitstream_start_idx) {
     assert(bitstream_start_idx < this->bitstream.size());
     assert(!this->bitstream.empty() && this->bitstream.size() != bitstream_start_idx);
@@ -2264,6 +4482,11 @@ bool TriangleSelector::has_facets(const TriangleSplittingData &data, const Enfor
 
 void TriangleSelector::seed_fill_unselect_all_triangles()
 {
+    // Serialized paint and an unmaterialized clear source contain no transient
+    // hover selection. Retiring it must never allocate mutable source geometry.
+    if (m_deferred_data || m_source_geometry_deferred)
+        return;
+    ++m_seed_fill_selection_revision;
     for (Triangle &triangle : m_triangles)
         if (!triangle.is_split())
             triangle.unselect_by_seed_fill();
@@ -2271,9 +4494,13 @@ void TriangleSelector::seed_fill_unselect_all_triangles()
 
 void TriangleSelector::seed_fill_apply_on_triangles(EnforcerBlockerType new_state)
 {
+    ensure_state_materialized();
     for (Triangle &triangle : m_triangles)
-        if (!triangle.is_split() && triangle.is_selected_by_seed_fill())
+        if (triangle.valid() && !triangle.is_split() &&
+            triangle.is_selected_by_seed_fill() && triangle.get_state() != new_state) {
+            mark_paint_source_facet_changed(triangle.source_triangle);
             triangle.set_state(new_state);
+        }
 
     for (Triangle &triangle : m_triangles)
         if (triangle.is_split() && triangle.valid()) {
@@ -2284,6 +4511,8 @@ void TriangleSelector::seed_fill_apply_on_triangles(EnforcerBlockerType new_stat
 
 void TriangleSelector::remap_states(const std::vector<unsigned int> &remap)
 {
+    ensure_state_materialized();
+    ++m_fill_region_revision;
     if (remap.empty())
         return;
     for (Triangle &tr : m_triangles) {
@@ -2553,4 +4782,74 @@ bool TriangleSelector::Capsule2D::is_edge_inside_cursor(const Triangle &tr, cons
     return false;
 }
 
+void TriangleSelector::build_source_facet_state_summary(std::vector<SourceFacetStateSummary>& out_states) const
+{
+    ensure_state_materialized();
+    out_states.clear();
+    out_states.resize(static_cast<size_t>(m_orig_size_indices));
+    constexpr size_t kParallelFacetSummaryThreshold = 16u * 1024u;
+    if (out_states.size() < kParallelFacetSummaryThreshold) {
+        for (int facet_idx = 0; facet_idx < m_orig_size_indices; ++facet_idx)
+            this->query_source_facet_state_summary(
+                facet_idx, out_states[static_cast<size_t>(facet_idx)]);
+        return;
+    }
+
+    // query_source_facet_state_summary() is a const traversal with
+    // invocation-local scratch. Each worker writes one disjoint summary slot,
+    // so a whole-model mirror rebuild does not serialize millions of facets.
+    tbb::parallel_for(
+        tbb::blocked_range<size_t>(0u, out_states.size(),
+                                   kParallelFacetSummaryThreshold),
+        [&](const tbb::blocked_range<size_t>& range) {
+            for (size_t facet_idx = range.begin(); facet_idx < range.end();
+                 ++facet_idx)
+                this->query_source_facet_state_summary(
+                    static_cast<int>(facet_idx), out_states[facet_idx]);
+        });
+}
+
+bool TriangleSelector::query_source_facet_state_summary(int facet_idx, SourceFacetStateSummary& out_state) const
+{
+    ensure_state_materialized();
+    out_state = {};
+    if (facet_idx < 0 || facet_idx >= m_orig_size_indices)
+        return false;
+
+    std::vector<int> leaf_triangles;
+    this->get_leaf_triangles_for_source_facet(facet_idx, leaf_triangles);
+    if (leaf_triangles.empty())
+        return false;
+
+    const Triangle& first_triangle = m_triangles[leaf_triangles.front()];
+    const uint32_t first_state = static_cast<uint32_t>(first_triangle.get_state());
+    out_state.state = first_state;
+    out_state.mixed = false;
+
+    for (size_t idx = 1; idx < leaf_triangles.size(); ++idx) {
+        const Triangle& leaf_triangle = m_triangles[leaf_triangles[idx]];
+        if (static_cast<uint32_t>(leaf_triangle.get_state()) != first_state) {
+            out_state.mixed = true;
+            break;
+        }
+    }
+
+    return true;
+}
+
+bool TriangleSelector::query_source_facet_state_at_barycentric(int facet_idx, const Vec3f& barycentric, EnforcerBlockerType& out_state) const
+{
+    ensure_state_materialized();
+    out_state = EnforcerBlockerType::NONE;
+    const int leaf_idx = select_unsplit_triangle_at_barycentric(barycentric, facet_idx);
+    if (leaf_idx < 0 || leaf_idx >= int(m_triangles.size()))
+        return false;
+
+    const Triangle& leaf_triangle = m_triangles[leaf_idx];
+    if (!leaf_triangle.valid() || leaf_triangle.is_split())
+        return false;
+
+    out_state = leaf_triangle.get_state();
+    return true;
+}
 } // namespace Slic3r

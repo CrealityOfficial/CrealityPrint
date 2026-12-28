@@ -695,8 +695,14 @@ TreeSupport::TreeSupport(PrintObject& object, const SlicingParameters &slicing_p
         ipConcentric :
         (m_support_params.interface_density > 0.95 ? ipRectilinear : ipSupportBase);
 
-    const auto nozzle_diameter = get_physical_nozzle_diameter(object.print()->config(), object.config().support_interface_filament - 1);
-    const size_t nozzle_index = get_physical_nozzle_index(object.print()->config(), object.config().support_interface_filament - 1);
+    const auto object_filaments = object.object_extruders();
+    const auto support_filaments = object.print()->physical_support_extruders_for_runtime(
+        object.config().support_interface_filament.value, object_filaments);
+    const size_t nozzle_index = resolve_flow_nozzle_index(*object.print(),
+        object.config().support_interface_filament.value > 0 ?
+            unsigned(object.config().support_interface_filament.value) : support_filaments.front() + 1);
+    const auto nozzle_diameter = object.print()->support_nozzle_diameter_for_runtime(
+        object.config().support_interface_filament.value, object_filaments);
     const coordf_t extrusion_width = nozzle_variant_abs_value(m_object_config->line_width, nozzle_index, nozzle_diameter);
     const coordf_t support_extrusion_width = nozzle_variant_abs_value(m_object_config->support_line_width, nozzle_index, nozzle_diameter);
 
@@ -1465,10 +1471,11 @@ static void make_perimeter_and_infill(ExtrusionEntitiesPtr& dst, const Print& pr
 
 void TreeSupport::generate_toolpaths()
 {
-    const PrintConfig &print_config = m_object->print()->config();
     const PrintObjectConfig &object_config = m_object->config();
     coordf_t support_extrusion_width = m_support_params.support_extrusion_width;
-    coordf_t nozzle_diameter = get_physical_nozzle_diameter(print_config, object_config.support_filament - 1);
+    coordf_t nozzle_diameter = m_object->print()->support_nozzle_diameter_for_runtime(
+        static_cast<unsigned int>(object_config.support_filament.value),
+        m_object->object_extruders());
     coordf_t layer_height = object_config.layer_height.value;
     const size_t wall_count = object_config.tree_support_wall_count.value;
 
@@ -2229,9 +2236,13 @@ void TreeSupport::draw_circles(const std::vector<std::vector<Node*>>& contact_no
     const size_t   top_interface_layers = config.support_interface_top_layers.value;
     const size_t   bottom_interface_layers = config.support_interface_bottom_layers.value;
     const double diameter_angle_scale_factor = tan(tree_support_branch_diameter_angle * M_PI / 180.);// * layer_height / branch_radius; //Scale factor per layer to produce the desired angle.
-    const unsigned int support_filament_id = config.support_filament.value > 0 ? config.support_filament.value - 1 : 0;
-    const size_t nozzle_index = get_physical_nozzle_index(m_object->print()->config(), support_filament_id);
-    const double nozzle_diameter = m_object->print()->config().nozzle_diameter.get_at(nozzle_index);
+    const auto object_filaments = m_object->object_extruders();
+    const auto support_filaments = m_object->print()->physical_support_extruders_for_runtime(
+        config.support_filament.value, object_filaments);
+    const size_t nozzle_index = resolve_flow_nozzle_index(*m_object->print(),
+        config.support_filament.value > 0 ? unsigned(config.support_filament.value) : support_filaments.front() + 1);
+    const double nozzle_diameter = m_object->print()->support_nozzle_diameter_for_runtime(
+        config.support_filament.value, object_filaments);
     const coordf_t line_width = nozzle_variant_abs_value(
         config.support_line_width, nozzle_index, nozzle_diameter);
     const coordf_t line_width_scaled           = scale_(line_width);

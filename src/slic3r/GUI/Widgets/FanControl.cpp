@@ -45,14 +45,14 @@ void Fan::create(wxWindow *parent, wxWindowID id, const wxPoint &pos, const wxSi
     //auto m_bitmap_pointer  = ScalableBitmap(this, "fan_pointer", FromDIP(25));
     //m_img_pointer     = m_bitmap_pointer.bmp().ConvertToImage();
 
-    m_bitmap_bk  = ScalableBitmap(this, "fan_dash_bk", FromDIP(80));
+    m_bitmap_bk  = ScalableBitmap(this, "fan_dash_bk", bitmap_px_cnt(80, this));
 
     for (auto i = 0; i <= 10; i++) {
 #ifdef __APPLE__
-        auto m_bitmap_scale  = ScalableBitmap(this, wxString::Format("fan_scale_%d", i).ToStdString(), FromDIP(60));
+        auto m_bitmap_scale  = ScalableBitmap(this, wxString::Format("fan_scale_%d", i).ToStdString(), bitmap_px_cnt(60, this));
         m_bitmap_scales.push_back(m_bitmap_scale);
 #else
-        auto m_bitmap_scale  = ScalableBitmap(this, wxString::Format("fan_scale_%d", i).ToStdString(), FromDIP(46));
+        auto m_bitmap_scale  = ScalableBitmap(this, wxString::Format("fan_scale_%d", i).ToStdString(), bitmap_px_cnt(46, this));
         m_bitmap_scales.push_back(m_bitmap_scale);
 #endif
         
@@ -174,8 +174,8 @@ void FanOperate::create(wxWindow *parent, wxWindowID id, const wxPoint &pos, con
     wxWindow::Create(parent, id, pos, size, wxBORDER_NONE);
     SetBackgroundColour(*wxWHITE);
 
-    m_bitmap_add        = ScalableBitmap(this, "fan_control_add", FromDIP(11));
-    m_bitmap_decrease   = ScalableBitmap(this, "fan_control_decrease", FromDIP(11));
+    m_bitmap_add        = ScalableBitmap(this, "fan_control_add", bitmap_px_cnt(11, this));
+    m_bitmap_decrease   = ScalableBitmap(this, "fan_control_decrease", bitmap_px_cnt(11, this));
 
     SetMinSize(wxSize(FromDIP(SIZE_OF_FAN_OPERATE.x), FromDIP(SIZE_OF_FAN_OPERATE.y)));
     Bind(wxEVT_PAINT, &FanOperate::paintEvent, this);

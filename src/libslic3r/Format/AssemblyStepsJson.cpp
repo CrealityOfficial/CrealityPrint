@@ -3,6 +3,7 @@
 #include "libslic3r/Model.hpp"
 #include "libslic3r/ModelObject.hpp"
 #include "libslic3r/ModelVolume.hpp"
+#include "libslic3r/ModelInstance.hpp"
 #include "libslic3r/Utils.hpp"
 
 #include <boost/filesystem.hpp>
@@ -11,10 +12,52 @@
 
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <map>
 
 namespace Slic3r {
 namespace {
+constexpr size_t MaxAssemblyJsonBytes = 64u * 1024u * 1024u;
+constexpr size_t MaxAssemblyStepNodes = 100000u;
+constexpr size_t MaxAssemblyStepDepth = 128u;
+
+static bool validate_assembly_step_items(const nlohmann::json &items, std::string *error)
+{
+    size_t node_count = 0;
+    std::function<bool(const nlohmann::json &, size_t)> validate_item;
+    validate_item = [&](const nlohmann::json &item, size_t depth) -> bool {
+        if (depth > MaxAssemblyStepDepth) {
+            if (error != nullptr)
+                *error = "assembly steps nesting exceeds the depth safety limit";
+            return false;
+        }
+        if (++node_count > MaxAssemblyStepNodes) {
+            if (error != nullptr)
+                *error = "assembly steps contain too many nodes";
+            return false;
+        }
+        if (!item.is_object())
+            return true;
+        const auto children_it = item.find("children");
+        if (children_it == item.end())
+            return true;
+        if (!children_it->is_array()) {
+            if (error != nullptr)
+                *error = "assembly step children must be an array";
+            return false;
+        }
+        for (const auto &child : *children_it)
+            if (!validate_item(child, depth + 1u))
+                return false;
+        return true;
+    };
+
+    for (const auto &item : items)
+        if (!validate_item(item, 1u))
+            return false;
+    return true;
+}
+
 static bool json_get_string(const nlohmann::json &j, const char *key, std::string &value)
 {
     if (!j.contains(key) || !j[key].is_string())
@@ -75,6 +118,42 @@ static bool json_get_double(const nlohmann::json &j, const char *key, double &va
     if (!j.contains(key) || !j[key].is_number())
         return false;
     value = j[key].get<double>();
+    return true;
+}
+
+static bool validate_document_version(const nlohmann::json &root,
+                                      double min_version,
+                                      double max_version,
+                                      const char *document_name,
+                                      std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!root.is_object()) {
+        if (error != nullptr)
+            *error = std::string(document_name) + " root must be an object";
+        return false;
+    }
+
+    // Files written before an explicit version was introduced are treated as
+    // the oldest supported schema. Unknown future schemas must not be guessed.
+    double version = min_version;
+    const auto version_it = root.find("version");
+    if (version_it != root.end()) {
+        if (!version_it->is_number()) {
+            if (error != nullptr)
+                *error = std::string(document_name) + " version must be numeric";
+            return false;
+        }
+        version = version_it->get<double>();
+    }
+    if (!std::isfinite(version) || version < min_version - 1e-9 || version > max_version + 1e-9) {
+        if (error != nullptr)
+            *error = std::string("unsupported ") + document_name + " version " +
+                     std::to_string(version) + " (supported " +
+                     std::to_string(min_version) + ".." + std::to_string(max_version) + ')';
+        return false;
+    }
     return true;
 }
 
@@ -628,6 +707,76 @@ void AssembleSingleInfo::from_json(const nlohmann::json &j)
 }
 
 // ---- AssembleSub ----
+bool remap_assembly_tree_checked_object_indices(
+    std::optional<std::unordered_map<std::string, bool>> &checked,
+    const std::unordered_map<int, int>                   &old_to_new,
+    const std::unordered_set<int>                        &deleted_object_indices)
+{
+    if (!checked || checked->empty() || (old_to_new.empty() && deleted_object_indices.empty()))
+        return false;
+
+    constexpr const char *object_prefix = "object:";
+    constexpr size_t      prefix_size   = 7;
+
+    auto parse_object_uid = [object_prefix, prefix_size](const std::string &uid, int &object_idx, size_t &suffix_pos) {
+        if (uid.compare(0, prefix_size, object_prefix) != 0)
+            return false;
+
+        const size_t digits_begin = prefix_size;
+        const size_t digits_end   = uid.find(':', digits_begin);
+        suffix_pos = digits_end == std::string::npos ? uid.size() : digits_end;
+        if (suffix_pos == digits_begin)
+            return false;
+
+        int parsed = 0;
+        for (size_t pos = digits_begin; pos < suffix_pos; ++pos) {
+            const char ch = uid[pos];
+            if (ch < '0' || ch > '9')
+                return false;
+            const int digit = ch - '0';
+            if (parsed > (std::numeric_limits<int>::max() - digit) / 10)
+                return false;
+            parsed = parsed * 10 + digit;
+        }
+        object_idx = parsed;
+        return true;
+    };
+
+    std::unordered_map<std::string, bool> remapped;
+    remapped.reserve(checked->size());
+    bool changed = false;
+
+    for (const auto &item : *checked) {
+        int    old_idx    = -1;
+        size_t suffix_pos = 0;
+        if (!parse_object_uid(item.first, old_idx, suffix_pos)) {
+            remapped[item.first] = item.second;
+            continue;
+        }
+
+        if (deleted_object_indices.count(old_idx) > 0) {
+            changed = true;
+            continue;
+        }
+
+        int new_idx = old_idx;
+        if (auto it = old_to_new.find(old_idx); it != old_to_new.end())
+            new_idx = it->second;
+
+        const std::string new_key = std::string(object_prefix) + std::to_string(new_idx) + item.first.substr(suffix_pos);
+        changed |= new_key != item.first;
+        auto [it, inserted] = remapped.emplace(new_key, item.second);
+        if (!inserted && item.second && !it->second) {
+            it->second = true;
+            changed = true;
+        }
+    }
+
+    if (changed)
+        *checked = std::move(remapped);
+    return changed;
+}
+
 void AssembleSub::to_json(nlohmann::json &j) const
 {
     AssembleBaseInfo::to_json(j);
@@ -729,6 +878,12 @@ void AssemblyStepJson::load_camera_ref_viewport(const nlohmann::json &root)
 
 bool AssemblyStepJson::load(const std::string &path)
 {
+    boost::system::error_code size_error;
+    const uintmax_t file_size = boost::filesystem::file_size(path, size_error);
+    if (!size_error && file_size > MaxAssemblyJsonBytes) {
+        BOOST_LOG_TRIVIAL(error) << "AssemblyStepJson: file exceeds the 64 MiB safety limit";
+        return false;
+    }
     boost::nowide::ifstream ifs(path);
     if (!ifs.is_open()) {
         BOOST_LOG_TRIVIAL(warning) << "AssemblyStepJson: cannot open " << path;
@@ -738,18 +893,31 @@ bool AssemblyStepJson::load(const std::string &path)
     try {
         nlohmann::json root;
         ifs >> root;
+        std::string version_error;
+        if (!validate_document_version(root, 1.0, 1.1, "assembly steps", &version_error) ||
+            !root.contains("items") || !root["items"].is_array()) {
+            if (version_error.empty())
+                version_error = "assembly steps items must be an array";
+            BOOST_LOG_TRIVIAL(error) << "AssemblyStepJson: " << version_error;
+            return false;
+        }
 
-        m_items.clear();
+        if (!validate_assembly_step_items(root["items"], &version_error)) {
+            BOOST_LOG_TRIVIAL(error) << "AssemblyStepJson: " << version_error;
+            return false;
+        }
+
+        std::vector<std::shared_ptr<AssembleBaseInfo>> parsed_items;
+        parsed_items.reserve(root["items"].size());
+        for (const auto &item_j : root["items"]) {
+            auto ptr = AssembleBaseInfo::create_from_json(item_j);
+            if (ptr)
+                parsed_items.push_back(std::move(ptr));
+        }
         load_pdf_export_params(root);
         load_assembly_part_number_label_font_size(root);
         load_camera_ref_viewport(root);
-        if (root.contains("items") && root["items"].is_array()) {
-            for (const auto &item_j : root["items"]) {
-                auto ptr = AssembleBaseInfo::create_from_json(item_j);
-                if (ptr)
-                    m_items.push_back(std::move(ptr));
-            }
-        }
+        m_items = std::move(parsed_items);
         return true;
     } catch (const std::exception &e) {
         BOOST_LOG_TRIVIAL(error) << "AssemblyStepJson: parse error: " << e.what();
@@ -757,23 +925,41 @@ bool AssemblyStepJson::load(const std::string &path)
     }
 }
 
-bool AssemblyStepJson::load_from_string(const std::string &json_str)
+bool AssemblyStepJson::load_from_string(const std::string &json_str, std::string *error)
 {
+    if (json_str.size() > MaxAssemblyJsonBytes) {
+        if (error != nullptr)
+            *error = "assembly steps JSON exceeds the 64 MiB safety limit";
+        return false;
+    }
     try {
         nlohmann::json root = nlohmann::json::parse(json_str);
-        m_items.clear();
+        if (!validate_document_version(root, 1.0, 1.1, "assembly steps", error))
+            return false;
+        if (!root.contains("items") || !root["items"].is_array()) {
+            if (error != nullptr)
+                *error = "assembly steps items must be an array";
+            return false;
+        }
+
+        if (!validate_assembly_step_items(root["items"], error))
+            return false;
+
+        std::vector<std::shared_ptr<AssembleBaseInfo>> parsed_items;
+        parsed_items.reserve(root["items"].size());
+        for (const auto &item_j : root["items"]) {
+            auto ptr = AssembleBaseInfo::create_from_json(item_j);
+            if (ptr)
+                parsed_items.push_back(std::move(ptr));
+        }
         load_pdf_export_params(root);
         load_assembly_part_number_label_font_size(root);
         load_camera_ref_viewport(root);
-        if (root.contains("items") && root["items"].is_array()) {
-            for (const auto &item_j : root["items"]) {
-                auto ptr = AssembleBaseInfo::create_from_json(item_j);
-                if (ptr)
-                    m_items.push_back(std::move(ptr));
-            }
-        }
+        m_items = std::move(parsed_items);
         return true;
     } catch (const std::exception &e) {
+        if (error != nullptr)
+            *error = e.what();
         BOOST_LOG_TRIVIAL(error) << "AssemblyStepJson: parse from string error: " << e.what();
         return false;
     }
@@ -895,11 +1081,8 @@ bool AssemblyStepsTreeData::from_json_string(
         }
 
         AssemblyStepJson json_doc;
-        if (!json_doc.load_from_string(json_str)) {
-            if (error != nullptr)
-                *error = "AssemblyStepJson::load_from_string failed";
+        if (!json_doc.load_from_string(json_str, error))
             return false;
-        }
         if (assembly_part_number_label_font_size != nullptr)
             *assembly_part_number_label_font_size = json_doc.get_assembly_part_number_label_font_size();
 
@@ -1212,10 +1395,14 @@ std::string assembly_model_to_json_string(const Model &assembly_model)
 
 bool assembly_model_from_json_string(const std::string &json_str, Model &out_assembly_model, const Model &mesh_source, std::string *error)
 {
-    out_assembly_model.clear_objects();
     if (json_str.empty()) {
         if (error != nullptr)
             *error = "empty assembly model json";
+        return false;
+    }
+    if (json_str.size() > MaxAssemblyJsonBytes) {
+        if (error != nullptr)
+            *error = "assembly model JSON exceeds the 64 MiB safety limit";
         return false;
     }
 
@@ -1227,15 +1414,47 @@ bool assembly_model_from_json_string(const std::string &json_str, Model &out_ass
             *error = e.what();
         return false;
     }
-    int version = 0;
-    json_get_int(root, "version", version);
-
+    if (!validate_document_version(root, 1.0, 1.0, "assembly model", error))
+        return false;
     if (!root.contains("nodes") || !root["nodes"].is_array()) {
         if (error != nullptr)
-            *error = "missing objects array";
+            *error = "assembly model nodes must be an array";
         return false;
     }
+    if (root["nodes"].size() > MaxAssemblyStepNodes) {
+        if (error != nullptr)
+            *error = "assembly model contains too many objects";
+        return false;
+    }
+    size_t child_count = 0;
+    for (const auto &object : root["nodes"]) {
+        if (!object.is_object()) {
+            if (error != nullptr)
+                *error = "assembly model object must be an object";
+            return false;
+        }
+        for (const char *key : {"nodes", "instances"}) {
+            const auto it = object.find(key);
+            if (it == object.end())
+                continue;
+            if (!it->is_array()) {
+                if (error != nullptr)
+                    *error = std::string("assembly model ") + key + " must be an array";
+                return false;
+            }
+            if (it->size() > MaxAssemblyStepNodes * 2u - child_count) {
+                if (error != nullptr)
+                    *error = "assembly model contains too many parts or instances";
+                return false;
+            }
+            child_count += it->size();
+        }
+    }
 
+    // Build transactionally: malformed matrices, offsets or nested payloads
+    // must not leave the caller with a partially replaced assembly model.
+    Model parsed_model;
+    try {
     // Index prepare-side parts by part_guid so each assembly volume can rebind its mesh shared_ptr.
     std::unordered_map<std::string, const ModelVolume *> src_by_guid;
     for (const ModelObject *mo : mesh_source.objects)
@@ -1243,8 +1462,9 @@ bool assembly_model_from_json_string(const std::string &json_str, Model &out_ass
             if (mv != nullptr && !mv->part_guid().empty())
                 src_by_guid.emplace(mv->part_guid(), mv);
 
+    size_t unresolved_volume_count = 0;
     for (const auto &jobj : root["nodes"]) {
-        ModelObject *ao = out_assembly_model.add_object();
+        ModelObject *ao = parsed_model.add_object();
         if (jobj.contains("name") && jobj["name"].is_string())
             ao->name = jobj["name"].get<std::string>();
 
@@ -1254,8 +1474,10 @@ bool assembly_model_from_json_string(const std::string &json_str, Model &out_ass
                 // The source GUID is now stored under the alias "volume".
                 json_get_string(jv, "volume", src_guid);
                 auto it = src_guid.empty() ? src_by_guid.end() : src_by_guid.find(src_guid);
-                if (it == src_by_guid.end())
+                if (it == src_by_guid.end()) {
+                    ++unresolved_volume_count;
                     continue; // prepare-side part gone -> drop this volume (delete already propagated)
+                }
 
                 // Clone shares the mesh shared_ptr and copies config/type; then override identity + poses.
                 ModelVolume *av = ao->add_volume(*it->second);
@@ -1275,6 +1497,14 @@ bool assembly_model_from_json_string(const std::string &json_str, Model &out_ass
                 if (json_to_matrix4(jv, "assemble_transform", t))
                     av->set_assemble_from_transform(t);
             }
+        }
+
+        // A group without a rebound volume is not renderable. Keeping it would
+        // make a fully stale assembly_model.json look successfully restored and
+        // suppress the prepare-model fallback in Plater.
+        if (ao->volumes.empty()) {
+            parsed_model.delete_object(parsed_model.objects.size() - 1u);
+            continue;
         }
 
         if (jobj.contains("instances") && jobj["instances"].is_array()) {
@@ -1303,7 +1533,24 @@ bool assembly_model_from_json_string(const std::string &json_str, Model &out_ass
         if (ao->instances.empty())
             ao->add_instance();
     }
+    if (!root["nodes"].empty() && parsed_model.objects.empty()) {
+        if (error != nullptr) {
+            *error = unresolved_volume_count > 0
+                ? "assembly model could not rebind any volume GUID to the prepare model"
+                : "assembly model does not contain any restorable volumes";
+        }
+        return false;
+    }
+    if (unresolved_volume_count > 0)
+        BOOST_LOG_TRIVIAL(warning) << "Assembly model restore skipped " << unresolved_volume_count
+                                   << " volume reference(s) with missing or unknown GUIDs";
+    out_assembly_model = std::move(parsed_model);
     return true;
+    } catch (const std::exception &e) {
+        if (error != nullptr)
+            *error = std::string("invalid assembly model payload: ") + e.what();
+        return false;
+    }
 }
 
 } // namespace Slic3r

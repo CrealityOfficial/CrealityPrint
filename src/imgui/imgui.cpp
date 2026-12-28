@@ -777,6 +777,7 @@ CODE
 #include "imgui_internal.h"
 
 // System includes
+#include <chrono>
 #include <ctype.h>      // toupper
 #include <stdio.h>      // vsnprintf, sscanf, printf
 #if defined(_MSC_VER) && _MSC_VER <= 1500 // MSVC 2008 or earlier
@@ -981,6 +982,11 @@ static void*                GImAllocatorUserData = NULL;
 ImGuiStyle::ImGuiStyle()
 {
     Alpha                   = 1.0f;             // Global alpha applies to everything in ImGui
+    ToolPopupScale          = 0.0f;
+    ToolPopupDark           = 0.0f;
+    ComboListScale          = 0.0f;
+    ToolPopupInputLeftInset = 0.0f;
+    ToolPopupInputSuffixWidth = 0.0f;
     WindowPadding           = ImVec2(8,8);      // Padding within a window
     WindowRounding          = 0.0f;             // Radius of window corners rounding. Set to 0.0f to have rectangular windows. Large values tend to lead to variety of artifacts and are not recommended.
     WindowBorderSize        = 1.0f;             // Thickness of border around windows. Generally set to 0.0f or 1.0f. Other values not well tested.
@@ -2502,6 +2508,11 @@ struct ImGuiStyleVarInfo
 static const ImGuiStyleVarInfo GStyleVarInfo[] =
 {
     { ImGuiDataType_Float, 1, (ImU32)IM_OFFSETOF(ImGuiStyle, Alpha) },               // ImGuiStyleVar_Alpha
+    { ImGuiDataType_Float, 1, (ImU32)IM_OFFSETOF(ImGuiStyle, ToolPopupScale) },      // ImGuiStyleVar_ToolPopupScale
+    { ImGuiDataType_Float, 1, (ImU32)IM_OFFSETOF(ImGuiStyle, ToolPopupDark) },       // ImGuiStyleVar_ToolPopupDark
+    { ImGuiDataType_Float, 1, (ImU32)IM_OFFSETOF(ImGuiStyle, ComboListScale) },      // ImGuiStyleVar_ComboListScale
+    { ImGuiDataType_Float, 1, (ImU32)IM_OFFSETOF(ImGuiStyle, ToolPopupInputLeftInset) }, // ImGuiStyleVar_ToolPopupInputLeftInset
+    { ImGuiDataType_Float, 1, (ImU32)IM_OFFSETOF(ImGuiStyle, ToolPopupInputSuffixWidth) }, // ImGuiStyleVar_ToolPopupInputSuffixWidth
     { ImGuiDataType_Float, 2, (ImU32)IM_OFFSETOF(ImGuiStyle, WindowPadding) },       // ImGuiStyleVar_WindowPadding
     { ImGuiDataType_Float, 1, (ImU32)IM_OFFSETOF(ImGuiStyle, WindowRounding) },      // ImGuiStyleVar_WindowRounding
     { ImGuiDataType_Float, 1, (ImU32)IM_OFFSETOF(ImGuiStyle, WindowBorderSize) },    // ImGuiStyleVar_WindowBorderSize
@@ -2910,6 +2921,7 @@ ImGuiWindow::ImGuiWindow(ImGuiContext* context, const char* name) : DrawListInst
     LastFrameActive = -1;
     LastTimeActive = -1.0f;
     FontWindowScale = 1.0f;
+    ToolPopupFontSize = 0.0f;
     SettingsOffset = -1;
     DrawList = &DrawListInst;
     DrawList->_Data = &context->DrawListSharedData;
@@ -3823,6 +3835,19 @@ void ImGui::UpdateTabFocus()
 }
 
 // The reason this is exposed in imgui_internal.h is: on touch-based system that don't have hovering, we want to dispatch inputs to the right target (imgui vs imgui+app)
+static ImS64 ToolPopupClockMs()
+{
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+void ImGui::RequestToolPopupAttention()
+{
+    ImGuiWindow* modal = GetTopMostPopupModal();
+    if (modal && (modal->Flags & ImGuiWindowFlags_ToolPopupModal) && !modal->ToolPopupShadowStart)
+        modal->ToolPopupShadowStart = ToolPopupClockMs();
+}
+
 void ImGui::UpdateHoveredWindowAndCaptureFlags()
 {
     ImGuiContext& g = *GImGui;
@@ -3843,6 +3868,16 @@ void ImGui::UpdateHoveredWindowAndCaptureFlags()
     // Disabled mouse?
     if (g.IO.ConfigFlags & ImGuiConfigFlags_NoMouse)
         clear_hovered_windows = true;
+    else if (modal_window && (modal_window->Flags & ImGuiWindowFlags_ToolPopupModal) &&
+             (clear_hovered_windows || !g.HoveredWindow) && IsMousePosValid())
+    {
+        for (bool clicked : g.IO.MouseClicked)
+            if (clicked)
+            {
+                RequestToolPopupAttention();
+                break;
+            }
+    }
 
     // We track click ownership. When clicked outside of a window the click is owned by the application and won't report hovering nor request capture even while dragging over our windows afterward.
     int mouse_earliest_button_down = -1;
@@ -3916,6 +3951,7 @@ void ImGui::NewFrame()
     UpdateSettings();
 
     g.Time += g.IO.DeltaTime;
+    g.ToolPopupShadowRefreshDelay = 0;
     g.WithinFrameScope = true;
     g.FrameCount += 1;
     g.TooltipOverrideCount = 0;
@@ -5563,6 +5599,317 @@ static void ImGui::RenderWindowOuterBorders(ImGuiWindow* window)
     }
 }
 
+static void PathToolPopupRect(ImDrawList* draw, const ImRect& rect, float radius, ImDrawFlags corners)
+{
+    if ((corners & ImDrawFlags_RoundCornersMask_) == 0)
+        corners = ImDrawFlags_RoundCornersAll;
+    const float widest_corner_pair = ((corners & ImDrawFlags_RoundCornersTop) == ImDrawFlags_RoundCornersTop ||
+                                      (corners & ImDrawFlags_RoundCornersBottom) == ImDrawFlags_RoundCornersBottom) ? 2.0f : 1.0f;
+    const float tallest_corner_pair = ((corners & ImDrawFlags_RoundCornersLeft) == ImDrawFlags_RoundCornersLeft ||
+                                       (corners & ImDrawFlags_RoundCornersRight) == ImDrawFlags_RoundCornersRight) ? 2.0f : 1.0f;
+    radius = ImClamp(radius, 0.0f, ImMax(0.0f, ImMin(rect.GetWidth() / widest_corner_pair, rect.GetHeight() / tallest_corner_pair) - 1.0f));
+    const auto arc = [&](ImVec2 corner, ImVec2 inward, ImDrawFlags flag, float start) {
+        if (radius <= 0.0f || !(corners & flag))
+            draw->PathLineTo(corner);
+        else
+            draw->PathArcTo(corner + inward * radius, radius, start, start + IM_PI * 0.5f, 12);
+    };
+    arc(rect.Min, ImVec2(1, 1), ImDrawFlags_RoundCornersTopLeft, IM_PI);
+    arc(rect.GetTR(), ImVec2(-1, 1), ImDrawFlags_RoundCornersTopRight, IM_PI * 1.5f);
+    arc(rect.Max, ImVec2(-1, -1), ImDrawFlags_RoundCornersBottomRight, 0.0f);
+    arc(rect.GetBL(), ImVec2(1, -1), ImDrawFlags_RoundCornersBottomLeft, IM_PI * 0.5f);
+}
+
+void ImGui::RenderToolPopupGradient(ImDrawList* draw, const ImRect& rect, ImU32 top, ImU32 bottom, float rounding, ImDrawFlags corners, float stroke)
+{
+    if (rect.GetWidth() <= 0.0f || rect.GetHeight() <= 0.0f || (top & IM_COL32_A_MASK) == 0)
+        return;
+    const int first = draw->VtxBuffer.Size;
+    const ImDrawListFlags saved_flags = draw->Flags;
+    draw->Flags |= ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AntiAliasedLines;
+    draw->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+    const ImU32 color = GetColorU32((top & IM_COL32_A_MASK) | (IM_COL32_WHITE & ~IM_COL32_A_MASK));
+    if (stroke > 0.0f)
+    {
+        const ImVec2 half_pixel(0.5f, 0.5f);
+        PathToolPopupRect(draw, ImRect(rect.Min + half_pixel, rect.Max - half_pixel), rounding, corners);
+        draw->PathStroke(color, ImDrawFlags_Closed, stroke);
+    }
+    else if (rounding > 0.0f)
+    {
+        PathToolPopupRect(draw, rect, rounding, corners);
+        draw->PathFillConvex(color);
+    }
+    else
+        draw->AddRectFilled(rect.Min, rect.Max, color);
+    draw->Flags = saved_flags;
+    ShadeVertsLinearColorGradientKeepAlpha(draw, first, draw->VtxBuffer.Size, rect.Min, ImVec2(rect.Min.x, rect.Max.y), top, bottom);
+}
+
+float ImGui::CalcToolPopupTextCenterOffset(const char* text, const char* end)
+{
+    ImGuiContext& g = *GImGui;
+    const float scale = g.FontSize / g.Font->FontSize;
+    float top = FLT_MAX, bottom = -FLT_MAX;
+    float line_y = 0.0f;
+    while (text < end)
+    {
+        unsigned int codepoint;
+        text += ImTextCharFromUtf8(&codepoint, text, end);
+        if (codepoint == '\n')
+            line_y += g.FontSize;
+        else if (const ImFontGlyph* glyph = g.Font->FindGlyph(static_cast<ImWchar>(codepoint)); glyph && glyph->Visible)
+        {
+            top = ImMin(top, line_y + glyph->Y0 * scale);
+            bottom = ImMax(bottom, line_y + glyph->Y1 * scale);
+        }
+    }
+    return bottom >= top ? (line_y + g.FontSize - top - bottom) * 0.5f : 0.0f;
+}
+
+void ImGui::PushToolPopupTitleText()
+{
+    PushFont(GImGui->ToolPopupTitleFont);
+    PushStyleColor(ImGuiCol_Text, GImGui->Style.ToolPopupDark > 0.0f ? IM_COL32_WHITE : TOOL_POPUP_TEXT_COLOR);
+}
+
+void ImGui::PopToolPopupTitleText()
+{
+    PopStyleColor();
+    PopFont();
+}
+
+void ImGui::RenderToolPopupTitle(ImDrawList* draw, const ImRect& rect, float scale)
+{
+    const bool dark = GImGui->Style.ToolPopupDark > 0.0f;
+    const ImU32 dark_title = IM_COL32(32, 36, 42, 255);
+    const ImRect fill(rect.Min + ImVec2(scale, scale), rect.Max - ImVec2(scale, 0));
+    RenderToolPopupGradient(draw, fill, dark ? dark_title : IM_COL32(250, 250, 253, 255),
+                            dark ? dark_title : IM_COL32(240, 241, 246, 255), 9.0f * scale, ImDrawFlags_RoundCornersTop);
+    const ImU32 divider = dark ? TOOL_POPUP_DARK_DIVIDER : IM_COL32(212, 215, 225, 255);
+    draw->AddRectFilled(ImVec2(fill.Min.x, fill.Max.y - scale), fill.Max, GetColorU32(divider));
+}
+
+ImU32 ImGui::GetToolPopupDisabledInputTextColor()
+{
+    return GetStyle().ToolPopupDark > 0.0f ? IM_COL32(124, 135, 148, 255) : IM_COL32(145, 153, 166, 255);
+}
+
+void ImGui::RenderToolPopupInputFrame(const ImRect& rect, bool hovered, bool pressed, bool focused)
+{
+    const ImGuiStyle& style = GetStyle();
+    const float scale = style.ToolPopupScale;
+    const bool dark = style.ToolPopupDark > 0.0f;
+    const bool disabled = (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+    const bool accent = !disabled && (pressed || focused);
+    const float accent_opacity = pressed ? (dark ? 0.14f : 0.24f) : 0.85f;
+    const ImVec4 green = ColorConvertU32ToFloat4(IM_COL32(31, 202, 99, 255));
+    const auto border_color = [&](ImU32 color) {
+        return accent ? ColorConvertFloat4ToU32(ImLerp(ColorConvertU32ToFloat4(color), green, accent_opacity)) : color;
+    };
+
+    ImDrawList* draw = GetWindowDrawList();
+    const ImVec2 inset(scale, scale);
+    const ImRect fill(rect.Min + inset, rect.Max - inset);
+    const ImU32 border_top = border_color(dark ? TOOL_POPUP_DARK_INPUT_BORDER_TOP : IM_COL32(197, 209, 220, 255));
+    const ImU32 border_bottom = border_color(dark ? TOOL_POPUP_DARK_INPUT_BORDER_BOTTOM : IM_COL32(228, 235, 242, 255));
+    if (disabled)
+    {
+        PushStyleVar(ImGuiStyleVar_Alpha, 0.40f);
+        // Stroke the disabled border separately to keep the background at 40% opacity.
+        const ImVec2 path_inset = inset * 0.5f - ImVec2(0.5f, 0.5f);
+        RenderToolPopupGradient(draw, ImRect(rect.Min + path_inset, rect.Max - path_inset),
+                                border_top, border_bottom, 1.5f * scale, 0, scale);
+    }
+    else
+        RenderToolPopupGradient(draw, rect, border_top, border_bottom, 2.0f * scale);
+
+    if (disabled && !dark)
+    {
+        RenderToolPopupGradient(draw, fill, IM_COL32(212, 217, 226, 255), IM_COL32(212, 217, 226, 255), scale);
+    }
+    else
+    {
+        RenderToolPopupGradient(draw, fill, dark ? TOOL_POPUP_DARK_INPUT_TOP : IM_COL32(248, 250, 252, 255),
+                                dark ? TOOL_POPUP_DARK_INPUT_BOTTOM : IM_COL32_WHITE, scale);
+        // Fit the edge highlights to narrow fields and the window clip.
+        if (fill.GetWidth() > 2.0f * scale && fill.GetHeight() > 2.0f * scale)
+        {
+            const ImU32 shadow = GetColorU32(dark ? IM_COL32(0, 0, 0, 38) : IM_COL32(104, 115, 134, 26));
+            const float depth = ImMin(fill.GetHeight(), (dark ? 4.f : 2.f) * scale);
+            draw->AddRectFilledMultiColor(fill.Min + ImVec2(scale, 0), ImVec2(fill.Max.x - scale, fill.Min.y + depth),
+                                          shadow, shadow, 0, 0);
+            if (dark)
+                draw->AddRectFilled(ImVec2(fill.Min.x + scale, fill.Max.y - scale), fill.Max - ImVec2(scale, 0),
+                                    GetColorU32(IM_COL32(255, 255, 255, 13)));
+        }
+        if (!disabled && hovered && !accent)
+            draw->AddRectFilled(fill.Min, fill.Max, GetColorU32(dark ? IM_COL32(255, 255, 255, 15) : IM_COL32(0, 0, 0, 10)), scale);
+    }
+    if (disabled)
+        PopStyleVar();
+}
+
+static bool HasToolPopupChrome(const ImGuiWindow* window, float scale)
+{
+    const ImGuiWindowFlags flags = window->Flags;
+    if (scale <= 0.0f || (flags & (ImGuiWindowFlags_ChildWindow | ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_NoBackground)))
+        return false;
+    return !(flags & ImGuiWindowFlags_Popup) || (flags & ImGuiWindowFlags_ToolPopupModal);
+}
+
+static void RenderToolPopupShadow(ImDrawList* draw, const ImRect& rect, float scale, bool dark, bool attention = false)
+{
+    if (rect.GetWidth() <= 0.0f || rect.GetHeight() <= 0.0f)
+        return;
+
+    // A 40 DIP blur uses a 20 DIP Gaussian sigma. Sample the blurred
+    // silhouette once so adjacent cells interpolate without accumulating alpha.
+    static constexpr float kernel = 20.0f * 1.41421356f;
+    static constexpr int padding = 60;
+    static constexpr int step = 10;
+    static constexpr int max_samples = 2 * (2 * padding / step + 1) + 1;
+    struct Sample { float position; float coverage; };
+    const auto sample_axis = [scale](Sample* samples, float origin, float extent) {
+        const float length = extent / scale;
+        const auto sample = [&](float p) {
+            return Sample{origin + p * scale, 0.5f * (erff(p / kernel) - erff((p - length) / kernel))};
+        };
+        int count = 0;
+        for (int p = -padding; p <= padding && p < length * 0.5f; p += step)
+            samples[count++] = sample(float(p));
+        samples[count] = sample(length * 0.5f);
+        for (int j = 0; j < count; ++j)
+        {
+            const Sample& left = samples[count - 1 - j];
+            samples[count + 1 + j] = {origin + extent + (origin - left.position), left.coverage};
+        }
+        return 2 * count + 1;
+    };
+
+    Sample columns[max_samples], rows[max_samples];
+    const int width = sample_axis(columns, rect.Min.x, rect.GetWidth());
+    const int height = sample_axis(rows, rect.Min.y + 16.0f * scale, rect.GetHeight());
+    const float opacity = (attention ? (dark ? 0.65f : 0.22f) : (dark ? 0.40f : 0.12f)) * ImGui::GetStyle().Alpha;
+    const ImU32 tint = dark ? IM_COL32(0, 0, 0, 0) : IM_COL32(48, 54, 75, 0);
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+
+    draw->PrimReserve(6 * (width - 1) * (height - 1), width * height);
+    const unsigned int first = draw->_VtxCurrentIdx;
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const ImU32 alpha = IM_F32_TO_INT8_SAT(opacity * rows[y].coverage * columns[x].coverage);
+            draw->PrimWriteVtx(ImVec2(columns[x].position, rows[y].position), uv, tint | (alpha << IM_COL32_A_SHIFT));
+        }
+
+    for (int y = 0; y < height - 1; ++y)
+        for (int x = 0; x < width - 1; ++x)
+        {
+            const unsigned int v = first + y * width + x;
+            draw->PrimWriteIdx((ImDrawIdx)v);
+            draw->PrimWriteIdx((ImDrawIdx)(v + 1));
+            draw->PrimWriteIdx((ImDrawIdx)(v + width + 1));
+            draw->PrimWriteIdx((ImDrawIdx)v);
+            draw->PrimWriteIdx((ImDrawIdx)(v + width + 1));
+            draw->PrimWriteIdx((ImDrawIdx)(v + width));
+        }
+}
+
+static void RenderToolPopupChrome(ImGuiWindow* window, const ImRect& title_bar, float scale)
+{
+    ImDrawList* draw = window->DrawList;
+    const ImRect rect(window->Pos, window->Pos + window->Size);
+    const float radius = 10.0f * scale;
+    ImGuiContext& g = *GImGui;
+    const bool dark = g.Style.ToolPopupDark > 0.0f;
+    bool attention = false;
+    if (window->ToolPopupShadowStart)
+    {
+        const int interval = 160;
+        const ImS64 elapsed = ToolPopupClockMs() - window->ToolPopupShadowStart;
+        if (elapsed >= 3 * interval)
+            window->ToolPopupShadowStart = 0;
+        else
+        {
+            attention = (elapsed / interval) % 2 == 0;
+            g.ToolPopupShadowRefreshDelay = interval - (int)(elapsed % interval);
+        }
+    }
+    RenderToolPopupShadow(draw, rect, scale, dark, attention);
+    // Fill the outline once, then inset the surfaces. Each outside corner has a single AA fringe.
+    ImGui::RenderToolPopupGradient(draw, rect,
+        dark ? ImGui::TOOL_POPUP_DARK_BORDER_TOP : IM_COL32(197, 209, 220, 255),
+        dark ? ImGui::TOOL_POPUP_DARK_BORDER_BOTTOM : IM_COL32(228, 235, 242, 255), radius);
+    const ImVec2 inset(scale, scale);
+    ImRect body(rect.Min + inset, rect.Max - inset);
+    const ImU32 body_top = dark ? IM_COL32(42, 48, 56, 255) : IM_COL32(247, 247, 247, 255);
+    const ImU32 body_bottom = dark ? IM_COL32(34, 40, 48, 255) : IM_COL32(236, 238, 244, 255);
+    if (title_bar.GetHeight() > scale && title_bar.Max.y < body.Max.y)
+    {
+        const float split = IM_FLOOR(title_bar.Max.y + 0.5f);
+        body.Min.y = split;
+        const float t = ImSaturate((split - rect.Min.y) / rect.GetHeight());
+        const ImU32 body_start = ImGui::ColorConvertFloat4ToU32(ImLerp(ImGui::ColorConvertU32ToFloat4(body_top),
+                                                                    ImGui::ColorConvertU32ToFloat4(body_bottom), t));
+        ImGui::RenderToolPopupGradient(draw, body, body_start, body_bottom, radius - scale, ImDrawFlags_RoundCornersBottom);
+        ImGui::RenderToolPopupTitle(draw, ImRect(title_bar.Min, ImVec2(title_bar.Max.x, split)), scale);
+    }
+    else
+        ImGui::RenderToolPopupGradient(draw, body, body_top, body_bottom, radius - scale);
+    draw->PushClipRect(rect.Min + inset, ImVec2(rect.Max.x - scale, rect.Min.y + 2.0f * scale), true);
+    const ImU32 highlight = dark ? IM_COL32(255, 255, 255, 10) : IM_COL32(255, 255, 255, 217);
+    ImGui::RenderToolPopupGradient(draw, ImRect(rect.Min + inset, rect.Max - inset), highlight, highlight, radius - scale, 0, scale);
+    draw->PopClipRect();
+}
+
+bool ImGui::IsToolComboList(const ImGuiWindow* window)
+{
+    while (window != NULL)
+    {
+        if (window->Flags & ImGuiWindowFlags_ToolComboList)
+            return true;
+        if (!(window->Flags & ImGuiWindowFlags_ChildWindow))
+            return false;
+        window = window->ParentWindow;
+    }
+    return false;
+}
+
+void ImGui::PushToolComboListStyle()
+{
+    const float scale = GetComboListScale(GetStyle());
+    PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f) * scale);
+    PushStyleVar(ImGuiStyleVar_PopupRounding, 6.0f * scale);
+    PushStyleVar(ImGuiStyleVar_PopupBorderSize, scale);
+    PushStyleVar(ImGuiStyleVar_ScrollbarSize, 12.0f * scale);
+}
+
+void ImGui::PopToolComboListStyle()
+{
+    PopStyleVar(4);
+}
+
+static void RenderToolComboListChrome(ImGuiWindow* window, float scale, bool dark)
+{
+    const ImRect outer = window->Rect();
+    const ImVec2 inset(scale, scale);
+    const ImRect inner(outer.Min + inset, outer.Max - inset);
+    const float radius = 6.0f * scale;
+    ImDrawList* draw = window->DrawList;
+    RenderToolPopupShadow(draw, outer, scale, dark);
+    ImGui::RenderToolPopupGradient(draw, outer,
+        dark ? IM_COL32(79, 89, 102, 255) : IM_COL32(197, 209, 220, 255),
+        dark ? IM_COL32(52, 61, 73, 255) : IM_COL32(228, 235, 242, 255), radius);
+    ImGui::RenderToolPopupGradient(draw, inner,
+        dark ? IM_COL32(45, 50, 58, 255) : IM_COL32(251, 251, 253, 255),
+        dark ? IM_COL32(32, 36, 42, 255) : IM_COL32(244, 245, 249, 255), radius - scale);
+    draw->PushClipRect(inner.Min, ImVec2(inner.Max.x, inner.Min.y + scale), true);
+    const ImU32 highlight = dark ? IM_COL32(255, 255, 255, 10) : IM_COL32(255, 255, 255, 217);
+    ImGui::RenderToolPopupGradient(draw, inner, highlight, highlight, radius - scale);
+    draw->PopClipRect();
+}
+
 // Draw background and borders
 // Draw and handle scrollbars
 void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar_rect, bool title_bar_is_highlight, int resize_grip_count, const ImU32 resize_grip_col[4], float resize_grip_draw_size)
@@ -5579,6 +5926,9 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
     // As we highlight the title bar when want_focus is set, multiple reappearing windows will have have their title bar highlighted on their reappearing frame.
     const float window_rounding = window->WindowRounding;
     const float window_border_size = window->WindowBorderSize;
+    const bool tool_popup = HasToolPopupChrome(window, style.ToolPopupScale);
+    const float combo_scale = GetComboListScale(style);
+    const bool tool_combo = (flags & ImGuiWindowFlags_ToolComboList) && combo_scale > 0.0f;
     if (window->Collapsed)
     {
         // Title bar only
@@ -5590,8 +5940,12 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
     }
     else
     {
+        if (tool_combo)
+            RenderToolComboListChrome(window, combo_scale, style.ToolPopupDark > 0.0f);
+        else if (tool_popup)
+            RenderToolPopupChrome(window, title_bar_rect, style.ToolPopupScale);
         // Window background
-        if (!(flags & ImGuiWindowFlags_NoBackground))
+        else if (!(flags & ImGuiWindowFlags_NoBackground))
         {
             ImU32 bg_col = GetColorU32(GetWindowBgColorIdxFromFlags(flags));
             bool override_alpha = false;
@@ -5607,7 +5961,7 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
         }
 
         // Title bar
-        if (!(flags & ImGuiWindowFlags_NoTitleBar))
+        if (!tool_popup && !(flags & ImGuiWindowFlags_NoTitleBar))
         {
             ImU32 title_bar_col = GetColorU32(title_bar_is_highlight ? ImGuiCol_TitleBgActive : ImGuiCol_TitleBg);
             window->DrawList->AddRectFilled(title_bar_rect.Min, title_bar_rect.Max, title_bar_col, window_rounding, ImDrawFlags_RoundCornersTop);
@@ -5644,7 +5998,8 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
         }
 
         // Borders
-        RenderWindowOuterBorders(window);
+        if (!tool_popup && !tool_combo)
+            RenderWindowOuterBorders(window);
     }
 }
 
@@ -5701,6 +6056,9 @@ void ImGui::RenderWindowTitleBarContents(ImGuiWindow* window, const ImRect& titl
 
     // Title bar text (with: horizontal alignment, avoiding collapse/close button, optional "unsaved document" marker)
     // FIXME: Refactor text alignment facilities along with RenderText helpers, this is WAY too much messy code..
+    const bool tool_title = HasToolPopupChrome(window, style.ToolPopupScale);
+    if (tool_title)
+        PushToolPopupTitleText();
     const char* UNSAVED_DOCUMENT_MARKER = "*";
     const float marker_size_x = (flags & ImGuiWindowFlags_UnsavedDocument) ? CalcTextSize(UNSAVED_DOCUMENT_MARKER, NULL, false).x : 0.0f;
     const ImVec2 text_size = CalcTextSize(name, NULL, true) + ImVec2(marker_size_x, 0.0f);
@@ -5719,17 +6077,29 @@ void ImGui::RenderWindowTitleBarContents(ImGuiWindow* window, const ImRect& titl
         pad_r = ImMax(pad_r, pad_extend * centerness);
     }
 
+    if (tool_title)
+        pad_l = ImMax(pad_l, ImMin(window->WindowPadding.x, title_bar_rect.GetWidth() - text_size.x - pad_r));
     ImRect layout_r(title_bar_rect.Min.x + pad_l, title_bar_rect.Min.y, title_bar_rect.Max.x - pad_r, title_bar_rect.Max.y);
     ImRect clip_r(layout_r.Min.x, layout_r.Min.y, ImMin(layout_r.Max.x + g.Style.ItemInnerSpacing.x, title_bar_rect.Max.x), layout_r.Max.y);
     //if (g.IO.KeyShift) window->DrawList->AddRect(layout_r.Min, layout_r.Max, IM_COL32(255, 128, 0, 255)); // [DEBUG]
     //if (g.IO.KeyCtrl) window->DrawList->AddRect(clip_r.Min, clip_r.Max, IM_COL32(255, 128, 0, 255)); // [DEBUG]
-    RenderTextClipped(layout_r.Min, layout_r.Max, name, NULL, &text_size, style.WindowTitleAlign, &clip_r);
+    ImVec2 title_align = style.WindowTitleAlign;
+    if (tool_title)
+    {
+        title_align.y = 0.5f;
+        const float offset = CalcToolPopupTextCenterOffset(name, FindRenderedTextEnd(name));
+        layout_r.TranslateY(offset);
+        clip_r.Min.x = ImMax(title_bar_rect.Min.x, clip_r.Min.x - 2.0f * style.ToolPopupScale);
+    }
+    RenderTextClipped(layout_r.Min, layout_r.Max, name, NULL, &text_size, title_align, &clip_r);
     if (flags & ImGuiWindowFlags_UnsavedDocument)
     {
         ImVec2 marker_pos = ImVec2(ImMax(layout_r.Min.x, layout_r.Min.x + (layout_r.GetWidth() - text_size.x) * style.WindowTitleAlign.x) + text_size.x, layout_r.Min.y) + ImVec2(2 - marker_size_x, 0.0f);
         ImVec2 off = ImVec2(0.0f, IM_FLOOR(-g.FontSize * 0.25f));
         RenderTextClipped(marker_pos + off, layout_r.Max + off, UNSAVED_DOCUMENT_MARKER, NULL, NULL, ImVec2(0, style.WindowTitleAlign.y), &clip_r);
     }
+    if (tool_title)
+        PopToolPopupTitleText();
 }
 
 void ImGui::UpdateWindowParentAndRootLinks(ImGuiWindow* window, ImGuiWindowFlags flags, ImGuiWindow* parent_window)
@@ -5789,7 +6159,10 @@ bool ImGui::Begin(const char* name, bool* p_open, ImGuiWindowFlags flags)
     }
     window->Appearing = window_just_activated_by_user;
     if (window->Appearing)
+    {
+        window->ToolPopupShadowStart = 0;
         SetWindowConditionAllowFlags(window, ImGuiCond_Appearing, true);
+    }
 
     // Update Flags, LastFrameActive, BeginOrderXXX fields
     if (first_begin_of_the_frame)
@@ -5831,7 +6204,18 @@ bool ImGui::Begin(const char* name, bool* p_open, ImGuiWindowFlags flags)
 
     // Update ->RootWindow and others pointers (before any possible call to FocusWindow)
     if (first_begin_of_the_frame)
+    {
         UpdateWindowParentAndRootLinks(window, flags, parent_window);
+        // Measure controls and draw text at the same size. Related child panels inherit it.
+        // Before SetCurrentWindow(), g.FontSize still includes the entry's
+        // effective window scale and any tool-panel font override.
+        if (flags & ImGuiWindowFlags_ToolComboList)
+            window->ToolPopupFontSize = g.FontSize;
+        else if (HasToolPopupChrome(window, g.Style.ToolPopupScale))
+            window->ToolPopupFontSize = ToolPopupFontPixelSize(g.Style.ToolPopupScale);
+        else
+            window->ToolPopupFontSize = (flags & ImGuiWindowFlags_ChildWindow) && parent_window ? parent_window->ToolPopupFontSize : 0.0f;
+    }
 
     // Process SetNextWindow***() calls
     // (FIXME: Consider splitting the HasXXX flags into X/Y components

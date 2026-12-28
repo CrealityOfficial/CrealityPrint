@@ -26,6 +26,24 @@ namespace GUI {
 
 class BitmapCache;
 
+wxString printer_settings_preset_label(const PresetBundle* bundle, const Preset& preset);
+
+struct DeviceFilamentChoice {
+    std::string device_mac;
+    int box_id = -1;
+    int material_id = -1;
+    std::string requested_name;
+    std::string preset_name;
+    std::string color;
+    std::string user_material;
+    wxString source_label;
+    double nozzle_diameter = 0.0;
+    NozzleVolumeType nozzle_volume_type = nvtStandard;
+    int physical_nozzle = -1; // zero based, from the configured correspondence
+    bool enabled = true;
+    wxString reason;
+};
+
 // ---------------------------------
 // ***  PresetComboBox  ***
 // ---------------------------------
@@ -60,6 +78,7 @@ public:
 
     // Stable preset identity, independent of display aliases and dirty labels.
     std::string preset_name_for_item(int item) const;
+    const DeviceFilamentChoice* device_filament_for_item(int item) const;
     bool is_selected_physical_printer();
 
     // Return true, if physical printer was selected 
@@ -92,6 +111,7 @@ public:
 
 protected:
     std::map<int, std::string> m_preset_names_by_item;
+    std::map<int, DeviceFilamentChoice> m_device_filaments_by_item;
     typedef std::size_t Marker;
     std::function<void(int)>    on_selection_changed { nullptr };
 

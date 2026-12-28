@@ -3,11 +3,25 @@
 #include "DataDirectoryVersion.hpp"
 #include "boost/filesystem/operations.hpp"
 #include "libslic3r/Technologies.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 #include "GUI_App.hpp"
+#include "SingleChoiceDialog.hpp"
+#include "CxAgentEndpointPolicy.hpp"
+#include "GpuSurfacePaint/Policy/Acceleration.hpp"
+#include "GpuSurfacePaint/Policy/PaintPrewarm.hpp"
+#include "GpuSurfacePaint/Compatibility/CompatibilityProjectCoordinator.hpp"
+#ifdef __APPLE__
+#include "GpuSurfacePaint/Policy/MacPaintSupport.hpp"
+#endif
+#include "libslic3r/PaintProfiling.hpp"
 #include "BaseColorSpectraCache.hpp"
 #include "OfficialMaterialColorCache.hpp"
 #include "ProfileUpdatePolicy.hpp"
+#include "print_manage/Device/LanPrinterProxy.hpp"
 #include "ProfilePackageIO.hpp"
+#include "NativeProfileBundle.hpp"
+#include "NativeProfileValidation.hpp"
+#include "ProfileFileTransaction.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include <nlohmann/json.hpp>
 #include "GUI_Init.hpp"
@@ -20,6 +34,7 @@
 #include "libslic3r_version.h"
 #include "libslic3r/CrealityVersion.hpp"
 #include "Downloader.hpp"
+#include "SoftwareWakeup.hpp"
 #include <string>
 #include <cstring>
 #include <wx/colour.h>
@@ -105,6 +120,7 @@
 #include <wx/filefn.h>
 #include <wx/sysopt.h>
 #include <wx/process.h>
+#include <wx/file.h>
 #include <wx/richmsgdlg.h>
 #include <wx/hyperlink.h>
 #include <wx/log.h>
@@ -113,6 +129,10 @@
 #include <wx/dialog.h>
 #include <wx/textctrl.h>
 #include <wx/splash.h>
+#ifdef __WXMSW__
+#include <dwmapi.h>
+#endif
+#include <wx/weakref.h>
 #include <wx/fontutil.h>
 #include <wx/glcanvas.h>
 #include <wx/dcgraph.h>
@@ -138,6 +158,7 @@
 #include "3DScene.hpp"
 #include "MainFrame.hpp"
 #include "Plater.hpp"
+#include "SidebarLayout.hpp"
 #include "GLCanvas3D.hpp"
 #include "AnalyticsDataUploadManager.hpp"
 
@@ -169,7 +190,6 @@
 #include "ParamsDialog.hpp"
 
 #include "KBShortcutsDialog.hpp"
-#include "DownloadProgressDialog.hpp"
 #include "CloudDownloadProgressDialog.hpp"
 #include "AppUpdater.hpp"
 #include "AppUpdateDialogs.hpp"
@@ -180,6 +200,7 @@
 #include "Notebook.hpp"
 #include "Widgets/Label.hpp"
 #include "Widgets/ProgressDialog.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "Widgets/TabCtrl.hpp"
 
 //BBS: DailyTip and UserGuide Dialog
@@ -441,7 +462,8 @@ static PresetNameReplacements legacy_multi_extruder_preset_names()
                 const std::string model = machine.value("printer_model", std::string());
                 const auto nozzle_it = machine.find("nozzle_diameter");
                 if (machine.value("type", std::string()) != "machine" || current_name.empty() ||
-                    model == "Creality Sermoon D3 Pro" || boost::ends_with(current_name, " nozzle") ||
+                    model == "Creality Sermoon D3 Pro" || nsUpdateParams::bundledTypeNozzleModels().count(model) != 0 ||
+                    boost::ends_with(current_name, " nozzle") ||
                     nozzle_it == machine.end() || !nozzle_it->is_array() || nozzle_it->size() <= 1)
                     continue;
 
@@ -772,12 +794,6 @@ void start_ping_test()
     }
 }
 #if __linux__
-// 检测是否在Flatpak环境中运行
-inline bool isRunningInFlatpak() {
-    const char* flatpakInfo = std::getenv("FLATPAK_ID");
-    return flatpakInfo != nullptr;
-}
-
 static void ensure_flatpak_user_launcher()
 {
     static const std::string app_id = "io.github.crealityofficial.CrealityPrint";
@@ -877,6 +893,44 @@ static void ensure_flatpak_user_launcher()
     } catch (const std::exception &e) {
         BOOST_LOG_TRIVIAL(warning) << "Flatpak launcher repair failed: " << e.what();
     }
+}
+// Keep following the desktop until the user explicitly changes the Linux preference.
+static void apply_linux_theme(AppConfig &config)
+{
+    const std::string choice = config.get("linux_dark_mode");
+    const bool manual = choice == "1" || choice == "0";
+    const bool dark = manual ? choice == "1" : wxSystemSettings::GetAppearance().IsDark();
+#if defined(__WXGTK3__)
+    if (manual)
+        if (GtkSettings *settings = gtk_settings_get_default())
+            g_object_set(settings, "gtk-application-prefer-dark-theme", dark ? TRUE : FALSE, nullptr);
+#endif
+    // Embedded web views read the resolved value, not the optional override.
+    config.set("dark_color_mode", dark ? "1" : "0");
+}
+
+// Log what the dark mode check is based on, to help with Flatpak / desktop specific reports (GitHub #519).
+static void log_linux_dark_mode_inputs(bool is_dark)
+{
+    const char *flatpak_id  = std::getenv("FLATPAK_ID");
+    const char *gtk_theme   = std::getenv("GTK_THEME");
+    std::string theme_name  = "(unknown)";
+    std::string prefer_dark = "(unknown)";
+#if defined(__WXGTK3__)
+    if (GtkSettings *settings = gtk_settings_get_default()) {
+        gchar   *name   = nullptr;
+        gboolean prefer = FALSE;
+        g_object_get(settings, "gtk-theme-name", &name, "gtk-application-prefer-dark-theme", &prefer, nullptr);
+        theme_name  = name ? name : "(unset)";
+        prefer_dark = prefer ? "1" : "0";
+        g_free(name);
+    }
+#endif
+    BOOST_LOG_TRIVIAL(info) << "Linux dark mode: is_dark=" << is_dark
+                            << " flatpak_id=" << (flatpak_id ? flatpak_id : "(unset)")
+                            << " GTK_THEME=" << (gtk_theme ? gtk_theme : "(unset)")
+                            << " gtk-theme-name=" << theme_name
+                            << " prefer-dark=" << prefer_dark;
 }
 #endif
 VersionInfo::VersionInfo() 
@@ -1105,6 +1159,46 @@ class SplashScreen : public wxSplashScreen
 {
 public:
     SplashScreen(const wxBitmap& bitmap, long splashStyle, int milliseconds, wxPoint pos = wxDefaultPosition)
+#ifdef __WXMSW__
+    {
+        // wxSplashScreen's bitmap constructor shows the frame at (0, 0) before
+        // returning. Keep it hidden until the target monitor and DPI are final.
+        Create(wxGetApp().mainframe, wxID_ANY, wxEmptyString, pos, bitmap.GetLogicalSize(),
+               wxBORDER_NONE | wxFRAME_TOOL_WINDOW | wxFRAME_NO_TASKBAR);
+        SetExtraStyle(GetExtraStyle() | wxWS_EX_TRANSIENT);
+        m_splashStyle = splashStyle;
+        m_milliseconds = milliseconds;
+
+        wxBitmap image = bitmap;
+        const wxSize target = FromDIP(wxSize(860, 480), this);
+        if (target != bitmap.GetLogicalSize()) {
+            const wxBitmap scaled = MakeBitmap(target.x, target.y);
+            if (scaled.IsOk())
+                image = scaled;
+        }
+
+        SetClientSize(image.GetLogicalSize());
+        if (pos == wxDefaultPosition)
+            CenterOnScreen();
+        else
+            SetPosition(pos + wxPoint((bitmap.GetWidth() - image.GetWidth()) / 2,
+                                      (bitmap.GetHeight() - image.GetHeight()) / 2));
+
+        m_window = new wxSplashScreenWindow(image, this, wxID_ANY, wxPoint(0, 0), GetClientSize());
+        wxGetApp().UpdateFrameDarkUI(this);
+        if (splashStyle & wxSPLASH_TIMEOUT) {
+            m_timer.SetOwner(this);
+            Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+                BOOST_LOG_TRIVIAL(info) << "Startup splash: timeout";
+                Close(true);
+            }, m_timer.GetId());
+            m_timer.StartOnce(milliseconds);
+        }
+        Show();
+        m_window->SetFocus();
+        Update();
+    }
+#else
         : wxSplashScreen(bitmap, splashStyle, milliseconds, static_cast<wxWindow*>(wxGetApp().mainframe), wxID_ANY, pos, wxDefaultSize,
 #ifdef __APPLE__
             wxBORDER_NONE | wxFRAME_NO_TASKBAR | wxSTAY_ON_TOP
@@ -1113,6 +1207,13 @@ public:
 #endif // !__APPLE__
         )
     {
+#ifdef __WXGTK__
+        // Wayland delegates placement to the compositor. Mark this short-lived
+        // startup window modal before the first frame is presented so GNOME
+        // centers it in the active monitor's work area.
+        if (gui_app_is_wayland_session())
+            gtk_window_set_modal(GTK_WINDOW(GetHandle()), TRUE);
+#endif
         int init_dpi = get_dpi_for_window(this);
         if (pos != wxDefaultPosition)
             this->SetPosition(pos);
@@ -1120,291 +1221,218 @@ public:
             this->CenterOnScreen();
         int new_dpi = get_dpi_for_window(this);
 
-        m_scale = (float)(new_dpi) / (float)(init_dpi);
-
-        m_main_bitmap = bitmap;
-
-        scale_bitmap(m_main_bitmap, m_scale);
-
-        // init constant texts and scale fonts
-        m_constant_text.init(Label::Body_16);
-
-		// ORCA scale all fonts with monitor scale
-        scale_font(m_constant_text.version_font,	m_scale * 2);
-        scale_font(m_constant_text.based_on_font,	m_scale * 1.5f);
-        scale_font(m_constant_text.credits_font,	m_scale * 2);
-
-        // this font will be used for the action string
-        m_action_font = m_constant_text.credits_font;
-
-        // draw logo and constant info text
-        Decorate(m_main_bitmap);
-        set_bitmap(m_main_bitmap);
+        if (init_dpi > 0 && new_dpi > 0 && new_dpi != init_dpi) {
+            // The target monitor may differ from the one used to create the initial bitmap.
+            const double scale = double(new_dpi) / init_dpi;
+            const wxBitmap scaled = MakeBitmap(wxRound(bitmap.GetWidth() * scale), wxRound(bitmap.GetHeight() * scale));
+            if (scaled.IsOk()) {
+                m_window->SetBitmap(scaled);
+                SetClientSize(scaled.GetLogicalSize());
+                m_window->Refresh();
+                m_window->Update();
+            }
+        }
         wxGetApp().UpdateFrameDarkUI(this);
     }
 
-    void SetText(const wxString& text)
-    {
-        set_bitmap(m_main_bitmap);
-        if (!text.empty()) {
-            wxBitmap bitmap(m_main_bitmap);
-
-            wxMemoryDC memDC;
-            memDC.SelectObject(bitmap);
-            memDC.SetFont(m_action_font);
-            memDC.SetTextForeground(StateColor::darkModeColorFor(wxColour(144, 144, 144)));
-            int width = bitmap.GetWidth();
-            //int text_height = memDC.GetTextExtent(text).GetHeight();
-            //int text_width = memDC.GetTextExtent(text).GetWidth();
-            //wxRect text_rect(wxPoint(0, m_action_line_y_position), wxPoint(width, m_action_line_y_position + text_height));
-            //memDC.DrawLabel(text, text_rect, wxALIGN_CENTER);
-
-            memDC.SelectObject(wxNullBitmap);
-            set_bitmap(bitmap);
-#ifdef __WXOSX__
-            // without this code splash screen wouldn't be updated under OSX
-            wxYield();
 #endif
-        }
-    }
-    // Split string by characters
-    std::vector<wxString> SplitStringByChar(const wxString& text)
-    {
-        std::vector<wxString> chars;
-        for (size_t i = 0; i < text.length(); ++i)
-        {
-            chars.push_back(text.Mid(i, 1));
-        }
-        return chars;
-    }
-    // Draw centered and wrapped text
-    void DrawCenteredWrappedText(wxGraphicsContext* gc, const wxString& text, const wxRect& rect, const wxFont& font, const wxColour& color)
-    {
-        //Set font and color
-        gc->SetFont(font, color);
 
-        // split string into characters
-        std::vector<wxString> chars = SplitStringByChar(text);
-
-        //Calculate the text of each line
-        wxString currentLine;
-        std::vector<wxString> lines;
-        wxDouble charWidth, charHeight;
-        gc->GetTextExtent("  ", &charWidth, &charHeight);
-        charHeight += 2; 
-        for (const auto& ch : chars)
-        {
-            wxDouble currentLineWidth, currentLineHeight;
-            gc->GetTextExtent(currentLine, &currentLineWidth, &currentLineHeight);
-
-            wxDouble chWidth, chHeight;
-            gc->GetTextExtent(ch, &chWidth, &chHeight);
-
-            if (currentLineWidth + chWidth > rect.width)
-            {
-                lines.push_back(currentLine);
-                currentLine.clear();
-            }
-
-            currentLine += ch;
-        }
-
-        if (!currentLine.empty())
-        {
-            lines.push_back(currentLine);
-        }
-        wxDouble totalHeight = lines.size() * charHeight;
-
-        wxDouble y = rect.y;
-
-        //Draw each line of text
-        for (const auto& line : lines)
-        {
-            wxDouble lineWidth, lineHeight;
-            gc->GetTextExtent(line, &lineWidth, &lineHeight);
-
-            wxDouble x = rect.x + (rect.width - lineWidth) / 2;
-
-            gc->DrawText(line, x, y);
-            y += lineHeight;
-        }
-    }
-    void Decorate(wxBitmap& bmp)
-    {
-        if (!bmp.IsOk())
-            return;
-
-		bool is_dark = wxGetApp().app_config->get("dark_color_mode") == "1";
-
-        // use a memory DC to draw directly onto the bitmap
-        wxMemoryDC memDc(bmp);
-        
-        int width = bmp.GetWidth();
-		int height = bmp.GetHeight();
-
-		// Logo
-        BitmapCache bmp_cache;
-        // wxBitmap logo_bmp = *bmp_cache.load_svg(is_dark ? "splash_logo_dark" : "splash_logo", width, height);  // use with full width & height
-        wxBitmap logo_bmp = *bmp_cache.load_png("splash_logo", width, height);
-        memDc.DrawBitmap(logo_bmp, 0, 0, true);
-
-        // Create a graphics context from the memory DC
-        wxGraphicsContext* gc = wxGraphicsContext::Create(memDc);
-        if(!gc)
-            return;
-
-        gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
-
-        // const wxColor  font_color(184, 188, 187);
-        const wxColor  font_color(100, 100, 100);
-
-#if !defined(CUSTOMIZED) || defined(CUSTOM_SPLASH_LOADING_TEXT_VISIBLE)
-        // Official brief introduction
-        wxString official_brief_introduction = m_loading_info + "\n\n" + _L("Official brief introduction");
-
-        wxRect rect(FromDIP(32), height * 0.50, FromDIP(210), FromDIP(100));
-        const double splash_scale = std::max(1.0, double(width) / 860.0);
-        auto scale_splash_font = [splash_scale](wxFont font) {
-            const int point_size = std::max(1, int(font.GetPointSize() * splash_scale + 0.5));
-            font.SetPointSize(point_size);
-            return font;
-        };
-        wxFont font = scale_splash_font(wxFont(11, wxFONTFAMILY_SWISS, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL));
-        wxColour color(0, 0, 0); 
-
-        DrawCenteredWrappedText(gc, official_brief_introduction, rect, font, font_color);
-
-        // Version
-         //gc->SetFont(m_constant_text.version_font, font_color);
-        wxString version_text = _L("Version:") + m_constant_text.version;
-        wxFont version_font = scale_splash_font(Label::Body_13);
-        gc->SetFont(version_font, font_color);
-        wxDouble text_width, text_height;
-        gc->GetTextExtent(version_text, &text_width, &text_height);
-        wxRect version_rect(FromDIP(32), height * 0.90, FromDIP(210), text_height);
-        DrawCenteredWrappedText(gc, version_text, version_rect, version_font, font_color);
-#endif
-        // Clean up the graphics context
-        delete gc;
-
-        // Dynamic Text
-        // m_action_line_y_position = int(height * 0.83);
-
-		// // Based on Text
-        // memDc.SetFont(m_constant_text.based_on_font);
-        // auto bs_version = wxString::Format("Based on OrcaaSlicer").ToStdString();
-        // wxSize based_on_ext = memDc.GetTextExtent(bs_version);
-        // wxRect based_on_rect(
-		// 	wxPoint(0, height - based_on_ext.GetHeight() * 2),
-        //     wxPoint(width, height - based_on_ext.GetHeight())
-		// );
-        // memDc.DrawLabel(bs_version, based_on_rect, wxALIGN_CENTER);
-    }
-
-    static wxBitmap MakeBitmap()
-    {
-        int width = FromDIP(860, nullptr);
-        int height = FromDIP(480, nullptr);
-
-        wxImage image(width, height, true);
-        image.InitAlpha();
-        unsigned char* alpha = image.GetAlpha();
-        memset(alpha, 0, width * height);
-
-        wxBitmap new_bmp(image);
-
-        wxMemoryDC memDC;
-        memDC.SelectObject(new_bmp);
-        // memDC.SetBrush(StateColor::darkModeColorFor(*wxWHITE));
-        memDC.SetBrush(*wxTRANSPARENT_BRUSH);
-        memDC.SetPen(*wxTRANSPARENT_PEN);
-        memDC.DrawRectangle(-1, -1, width + 2, height + 2);
-        memDC.DrawBitmap(new_bmp, 0, 0, true);
-
-        memDC.SelectObject(wxNullBitmap);
-        return new_bmp;
-    }
-
-    void set_bitmap(wxBitmap& bmp)
-    {
-        m_window->SetBitmap(bmp);
-        m_window->Refresh();
-        m_window->Update();
-    }
-
-    void scale_bitmap(wxBitmap& bmp, float scale)
-    {
-        if (scale == 1.0)
-            return;
-
-        wxImage image = bmp.ConvertToImage();
-        if (!image.IsOk() || image.GetWidth() == 0 || image.GetHeight() == 0)
-            return;
-
-        int width   = int(scale * image.GetWidth());
-        int height  = int(scale * image.GetHeight());
-        image.Rescale(width, height, wxIMAGE_QUALITY_BILINEAR);
-
-        bmp = wxBitmap(std::move(image));
-    }
-
-    void scale_font(wxFont& font, float scale)
-    {
 #ifdef __WXMSW__
-        // Workaround for the font scaling in respect to the current active display,
-        // not for the primary display, as it's implemented in Font.cpp
-        // See https://github.com/wxWidgets/wxWidgets/blob/master/src/msw/font.cpp
-        // void wxNativeFontInfo::SetFractionalPointSize(float pointSizeNew)
-        wxNativeFontInfo nfi= *font.GetNativeFontInfo();
-        float pointSizeNew  = scale * font.GetPointSize();
-        nfi.lf.lfHeight     = nfi.GetLogFontHeightAtPPI(pointSizeNew, get_dpi_for_window(this));
-        nfi.pointSize       = pointSizeNew;
-        font = wxFont(nfi);
-#else
-        font.Scale(scale);
-#endif //__WXMSW__
+    int FilterEvent(wxEvent& event) override
+    {
+        // An owned dialog inherits the frame's cloak. Never hide a prompt
+        // that needs input before startup can continue.
+        if (m_cloaked && event.GetEventType() == wxEVT_SHOW && static_cast<wxShowEvent&>(event).IsShown()) {
+            auto* dialog = dynamic_cast<wxDialog*>(event.GetEventObject());
+            if (dialog && dialog->GetParent() == m_frame.get())
+                reveal_main_frame();
+        }
+        return wxSplashScreen::FilterEvent(event);
     }
 
+    void prepare_main_frame(MainFrame* frame)
+    {
+        // Show() is required for the GL context. Keep the surface out of the
+        // desktop composition while the notebook and WebView2 are still blank.
+        const BOOL cloak = TRUE;
+        if (SUCCEEDED(::DwmSetWindowAttribute(frame->GetHandle(), DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
+            m_frame = frame;
+            m_cloaked = true;
+            Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
+                // Covers the first frame, user dismissal and the safety timeout.
+                m_frame_timer.Stop();
+                reveal_main_frame();
+                event.Skip();
+            });
+        } else {
+            ::SetWindowLongPtr(GetHandle(), GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(frame->GetHandle()));
+        }
+    }
+#endif
+
+    void watch_home(WebViewPanel* home)
+    {
+        if (!home || !home->Browse() || IsBeingDeleted())
+            return;
+        m_browser = home->Browse();
+        m_browser->Bind(wxEVT_WEBVIEW_SCRIPT_RESULT, &SplashScreen::on_paint_result, this);
+        m_browser->Bind(wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, &SplashScreen::on_home_message, this);
+    }
+
+    void wait_for_first_frame(MainFrame* frame)
+    {
+        if (m_frame_timer.IsRunning() || !frame || IsBeingDeleted())
+            return;
+        m_frame = frame;
+        // post_init() normally presents the editor before returning. Check now:
+        // the queued project restore and preset reload can delay timer delivery.
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { check_first_frame(); }, m_frame_timer.GetId());
+        m_frame_timer.Start(50);
+        check_first_frame();
+    }
+
+    // wxSplashScreen shows its bitmap in the base constructor. Finish drawing before then.
+    static wxBitmap MakeBitmap(int width = FromDIP(860, nullptr), int height = FromDIP(480, nullptr))
+    {
+        BitmapCache cache;
+        const wxBitmap* logo = cache.load_png("splash_logo", width, height);
+        if (!logo || !logo->IsOk())
+            return wxNullBitmap;
+
+        wxBitmap bitmap = *logo;
+#if !defined(CUSTOMIZED) || defined(CUSTOM_SPLASH_LOADING_TEXT_VISIBLE)
+        DrawSplashText(bitmap);
+#endif
+        return bitmap;
+    }
 
 private:
-    wxStaticText* m_staticText_slicer_name;
-    wxStaticText* m_staticText_slicer_version;
-    wxStaticBitmap* m_bitmap;
-    wxStaticText* m_staticText_loading;
-    wxString        m_loading_info = _L("Loading configuration") + dots;
-    wxBitmap    m_main_bitmap;
-    wxFont      m_action_font;
-    float       m_scale {1.0};
+    wxWeakRef<MainFrame> m_frame;
+    wxWeakRef<wxWebView> m_browser;
+    wxTimer m_frame_timer{this};
+    bool m_home_ready = false;
+    bool m_probe_pending = false;
+    bool m_home_started = false;
+#ifdef __WXMSW__
+    bool m_cloaked = false;
 
-    struct ConstantText
+    void reveal_main_frame()
     {
-        wxString title;
-        wxString version;
-        wxString credits;
-
-        wxFont   title_font;
-        wxFont   version_font;
-        wxFont   credits_font;
-        wxFont   based_on_font;
-
-        void init(wxFont init_font)
-        {
-            // title
-            //title = wxGetApp().is_editor() ? SLIC3R_APP_FULL_NAME : GCODEVIEWER_APP_NAME;
-
-            // dynamically get the version to display
-            version = GUI_App::format_display_version();
-
-            // credits infornation
-            credits = "";
-
-            //title_font    = Label::Head_16;
-            version_font  = Label::Body_13;
-            based_on_font = Label::Body_8;
-            credits_font  = Label::Body_8;
-        }
+        if (!m_cloaked || !m_frame || m_frame->IsBeingDeleted())
+            return;
+        const BOOL cloak = FALSE;
+        const HRESULT result = ::DwmSetWindowAttribute(m_frame->GetHandle(), DWMWA_CLOAK, &cloak, sizeof(cloak));
+        if (FAILED(result))
+            BOOST_LOG_TRIVIAL(error) << "Startup splash: failed to reveal main frame, HRESULT=" << result;
+        else
+            m_cloaked = false;
     }
-    m_constant_text;
+#endif
+
+    void on_home_message(wxWebViewEvent& event)
+    {
+        // The home app has started communicating with the native bridge.
+        m_home_started = true;
+        event.Skip();
+    }
+
+    void on_paint_result(wxWebViewEvent& event)
+    {
+        if (event.GetClientData() != this) {
+            event.Skip();
+            return;
+        }
+        m_probe_pending = false;
+        m_home_ready = (!event.IsError() && event.GetString() == "true") ||
+                       (m_home_started && m_browser && !m_browser->IsBusy());
+    }
+
+    void check_first_frame()
+    {
+        if (IsBeingDeleted() || !m_frame || m_frame->IsBeingDeleted()) {
+            m_frame_timer.Stop();
+            return;
+        }
+        if (!m_frame->IsShownOnScreen() || m_frame->IsFrozen())
+            return;
+
+        auto* home = m_frame->m_webview;
+        if (home && home->IsShownOnScreen()) {
+            if (!m_browser || m_browser->IsBusy())
+                return;
+            // A cloaked WebView2 can suppress both paint timing and animation
+            // frames. In that case require navigation and the app bridge to be
+            // ready, with at least one event-loop turn for the paint probe.
+            if (!m_home_ready && m_home_started && m_probe_pending) {
+                BOOST_LOG_TRIVIAL(info) << "Startup splash: home bridge ready";
+                m_home_ready = true;
+            }
+            if (!m_home_ready) {
+                if (!m_probe_pending) {
+                    m_probe_pending = true;
+                    m_browser->RunScriptAsync(R"JS((() => {
+                        if (performance.getEntriesByName('first-contentful-paint').length)
+                            return true;
+                        const app = document.getElementById('app');
+                        return !!(app && app.childElementCount && !app.querySelector('.div_loading')
+                            && app.getBoundingClientRect().height > 0);
+                    })())JS", this);
+                }
+                return;
+            }
+        } else {
+            auto* canvas = m_frame->m_plater ? m_frame->m_plater->get_current_canvas3D() : nullptr;
+            if (!canvas || !canvas->get_wxglcanvas()->IsShownOnScreen() || !canvas->has_presented_frame())
+                return;
+        }
+
+        m_frame_timer.Stop();
+#ifdef __WXMSW__
+        // Flush the pending child paints from Thaw() before revealing the frame.
+        ::RedrawWindow(m_frame->GetHandle(), nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+#else
+        m_frame->Update();
+#endif
+        BOOST_LOG_TRIVIAL(info) << "Startup splash: ready, home=" << m_home_ready;
+        Close(true);
+    }
+
+    static void DrawSplashText(wxBitmap& bitmap)
+    {
+        wxMemoryDC memDc(bitmap);
+        wxGCDC dc(memDc);
+        if (!dc.IsOk())
+            return;
+
+        dc.SetBackgroundMode(wxBRUSHSTYLE_TRANSPARENT);
+        dc.SetTextForeground(wxColour(100, 100, 100));
+
+        // Both text and layout follow the actual bitmap, accounting for the DC's own DPI.
+        const double scale = bitmap.GetWidth() / 860.0;
+        const int ppi = dc.GetPPI().y;
+        const double font_scale = ppi > 0 ? scale * wxDisplay::GetStdPPIValue() / ppi : scale;
+        const int height = bitmap.GetHeight();
+        const int version_y = wxRound(height * 0.90);
+        const wxRect body(wxRound(32 * scale), height / 2, wxRound(210 * scale), version_y - height / 2);
+        const wxString text = _L("Loading configuration") + dots + "\n\n" + _L("Official brief introduction");
+
+        // Measure and draw each line with the same application font, including the first CJK glyphs.
+        wxFont font = Label::Body_14.Scaled(font_scale);
+        wxString wrapped;
+        for (;;) {
+            dc.SetFont(font);
+            const wxSize size = Label::split_lines(dc, body.width, text, wrapped);
+            if ((size.x <= body.width && size.y <= body.height) || font.GetPointSize() <= 1)
+                break;
+            font.SetPointSize(font.GetPointSize() - 1);
+        }
+        dc.DrawLabel(wrapped, body, wxALIGN_CENTER_HORIZONTAL);
+
+        dc.SetFont(Label::Body_13.Scaled(font_scale));
+        const wxRect version(body.x, version_y, body.width, height - version_y);
+        const wxString version_text = _L("Version:") + GUI_App::format_display_version();
+        dc.DrawLabel(version_text, version, wxALIGN_CENTER_HORIZONTAL);
+    }
 };
 
 #ifdef __linux__
@@ -1742,12 +1770,13 @@ static void register_win32_device_notification_event()
         auto plater = (main_frame == nullptr) ? nullptr : main_frame->plater();
 //        if (wParam == RIM_INPUTSINK && plater != nullptr && main_frame->IsActive()) {
         if (wParam == RIM_INPUT && plater != nullptr && main_frame->IsActive()) {
-        RAWINPUT raw;
-			UINT rawSize = sizeof(RAWINPUT);
-			::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &raw, &rawSize, sizeof(RAWINPUTHEADER));
-			if (raw.header.dwType == RIM_TYPEHID && plater->get_mouse3d_controller().handle_raw_input_win32(raw.data.hid.bRawData, raw.data.hid.dwSizeHid))
-				return true;
-		}
+            RAWINPUT raw{};
+            UINT rawSize = sizeof(raw);
+            if (::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &raw, &rawSize, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+                raw.header.dwType == RIM_TYPEHID &&
+                plater->get_mouse3d_controller().handle_raw_input_win32(raw.header.hDevice, raw.data.hid.bRawData, raw.data.hid.dwSizeHid))
+                return true;
+        }
         return false;
     });
 
@@ -1800,7 +1829,7 @@ static void generic_exception_handle()
         flush_logs();
         wxString errmsg = wxString::Format(_L("Creality3DSlicer will terminate because of running out of memory."
                                               "It may be a bug. It will be appreciated if you report the issue to our team."));
-        wxMessageBox(errmsg + "\n\n" + wxString(ex.what()), _L("Fatal error"), wxOK | wxICON_ERROR);
+        show_dialog_message(errmsg + "\n\n" + wxString(ex.what()), _L("Fatal error"), wxOK | wxICON_ERROR);
 
         std::terminate();
         //throw;
@@ -1809,7 +1838,7 @@ static void generic_exception_handle()
         flush_logs();
         wxString errmsg = _L("Creality3DSlicer will terminate because of a localization error. "
                              "It will be appreciated if you report the specific scenario this issue happened.");
-        wxMessageBox(errmsg + "\n\n" + wxString(ex.what()), _L("Critical error"), wxOK | wxICON_ERROR);
+        show_dialog_message(errmsg + "\n\n" + wxString(ex.what()), _L("Critical error"), wxOK | wxICON_ERROR);
         std::terminate();
         //throw;
     } catch (const std::exception& ex) {
@@ -1888,6 +1917,7 @@ void  GUI_App::reload_homepage()
 
 void GUI_App::reload_region_sensitive_views()
 {
+    NotifyAIChatRegionChanged();
     auto mf = mainframe;
     if (!mf) return;
     if (auto* ai_view = mf->get_ai_creation_view()) {
@@ -2023,6 +2053,7 @@ void GUI_App::post_login_status_cmd(bool isSuccess, UserInfo user)
     if (m_login_dialog && m_login_dialog->IsShown()) {
         m_login_dialog->EndModal(isSuccess ? wxID_OK : wxID_CANCEL);
     }
+    complete_login_action(isSuccess);
 }
 
 // param_set 参数集合页
@@ -2050,6 +2081,7 @@ void GUI_App::on_user_info_file_event(wxFileSystemWatcherEvent& evt)
     auto user_file   = fs::path(data_dir()).append("user_info.json");
 
     auto apply_logout = [this] {
+        m_login_session_expired = false;
         m_user.token.clear();
         m_user.nickName.clear();
         m_user.avatar.clear();
@@ -2092,6 +2124,8 @@ void GUI_App::on_user_info_file_event(wxFileSystemWatcherEvent& evt)
             m_user.avatar   = user.avatar;
             m_user.userId   = user.userId;
             m_user.bLogin   = !m_user.token.empty();
+            if (!m_user.bLogin || m_user.token != old_token)
+                m_login_session_expired = false;
 
             app_config->set("cloud", "user_id", m_user.userId);
             app_config->set("cloud", "token", m_user.token);
@@ -2121,6 +2155,13 @@ void GUI_App::on_user_info_file_event(wxFileSystemWatcherEvent& evt)
 // login 登录
 void GUI_App::swith_community_sub_page(const std::string& pageName)
 {
+    if (pageName == "token_expired") {
+        if (wxIsMainThread())
+            mark_login_session_expired();
+        else
+            CallAfter([this] { mark_login_session_expired(); });
+    }
+
     json m_Res       = json::object();
     m_Res["command"] = "switch_sub_page";
     m_Res["page_name"]     = pageName;
@@ -2138,6 +2179,9 @@ void GUI_App::switch_to_tab(const std::string& tabName)
     if (tabName == "tpHome") {
         mainframe->select_tab(MainFrame::tpHome);
     }
+    else if (tabName == "tpFilamentMgr") {
+        mainframe->select_tab(MainFrame::tpFilamentMgr);
+    }
     else if (tabName == "tpOnlineModel") {
         mainframe->select_tab(MainFrame::tpOnlineModel);
         wxCommandEvent e = wxCommandEvent(wxCUSTOMEVT_NOTEBOOK_SEL_CHANGED);
@@ -2147,11 +2191,76 @@ void GUI_App::switch_to_tab(const std::string& tabName)
     }
 }
 
+static void apply_editor_mode(bool reload_preset_tabs);
+
+#if defined(_WIN32) || defined(__linux__)
+namespace {
+class PaintWarmupProcess final : public wxProcess {
+public:
+    explicit PaintWarmupProcess(wxString marker) : m_timeout(this), m_marker(std::move(marker))
+    {
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+            // Cover a stuck driver even before the helper's own watchdog starts.
+            if (complete(false, 124) && GetPid() > 0)
+                wxProcess::Kill(GetPid(), wxSIGKILL);
+        });
+        m_timeout.StartOnce(kGlPaintPrewarmTimeoutMs);
+    }
+
+    void OnTerminate(int, int status) override
+    {
+        m_timeout.Stop();
+        complete(status == 0, status);
+        delete this;
+    }
+
+private:
+    bool complete(bool success, int status)
+    {
+        if (!paint_prewarm.finish(success)) return false;
+        if (!success) {
+            wxFile file;
+            file.Create(m_marker, true);
+            BOOST_LOG_TRIVIAL(warning) << "phase=gpu_paint_gl_prewarm fallback=cpu status=" << status;
+        }
+        wxWakeUpIdle();
+        return true;
+    }
+
+    wxTimer m_timeout;
+    wxString m_marker;
+};
+
+void start_gl_paint_prewarm()
+{
+    const wxString exe = wxStandardPaths::Get().GetExecutablePath();
+    const wxString marker = wxFileName(wxString::FromUTF8(data_dir()),
+        "gl-paint-prewarm-" + wxString::FromUTF8(SLIC3R_VERSION) + ".failed").GetFullPath();
+    if (wxFileExists(marker) || !paint_prewarm.begin()) return;
+    const wxChar* args[] = {exe.c_str(), wxT("--prewarm-gl-paint"), nullptr};
+    auto* process = new PaintWarmupProcess(marker);
+    if (wxExecute(args, wxEXEC_ASYNC | wxEXEC_HIDE_CONSOLE, process) <= 0) {
+        delete process;
+        // No driver code ran. Keep the usual on-demand admission path.
+        paint_prewarm.finish(true);
+    }
+}
+}
+#endif
+
 void GUI_App::post_init()
 {
     assert(initialized());
     if (! this->initialized())
         throw Slic3r::RuntimeError("Calling post_init() while not yet initialized");
+
+#ifdef __APPLE__
+    if (is_editor() && gpu_paint_acceleration_enabled() && !gpu_paint_current_driver_blocked())
+        paint_compute::prewarm_metal_pipelines();
+#elif defined(_WIN32) || defined(__linux__)
+    if (is_editor() && gpu_paint_acceleration_enabled() && !gpu_paint_current_driver_blocked())
+        start_gl_paint_prewarm();
+#endif
 
     if (!m_enable_test && is_editor() && app_config != nullptr && !m_satisfaction_survey_manager) {
         m_satisfaction_survey_manager = std::make_unique<SatisfactionSurveyManager>(
@@ -2163,7 +2272,6 @@ void GUI_App::post_init()
         // BBS loading user preset
         // Always async, not such startup step
         // BOOST_LOG_TRIVIAL(info) << "Loading user presets...";
-        // scrn->SetText(_L("Loading user presets..."));
         if (true /*m_agent*/) {
             start_sync_user_preset();
         }
@@ -2172,7 +2280,9 @@ void GUI_App::post_init()
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " sync_user_preset: false";
     }
 
-    Update_easy_mode_flag();
+    // load_current_presets() has just refreshed the editor's parameter tabs.
+    // Only a later switch back from AI mode needs to reload hidden tabs.
+    apply_editor_mode(!is_editor());
 
     m_open_method = "double_click";
     bool switch_to_3d = false;
@@ -2307,9 +2417,10 @@ void GUI_App::post_init()
             plater_->canvas3D()->init();
 
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", finished init canvas3D";
-            wxGetApp().imgui()->new_frame();
-
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", finished init imgui frame";
+            // render() applies the canvas DPI before new_frame(). Building the
+            // atlas here as well would discard it when the popup font scales.
+            if (slow_bootup)
+                wxGetApp().imgui()->new_frame();
             plater_->canvas3D()->enable_render(true);
 
             if (!slow_bootup) {
@@ -2410,17 +2521,6 @@ void GUI_App::post_init()
         hms_query = new HMSQuery();
 
     m_show_gcode_window = app_config->get_bool("show_gcode_window");
-    if (m_networking_need_update) {
-        //updating networking
-        int ret = updating_bambu_networking();
-        if (!ret) {
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__<<":networking plugin updated successfully";
-            //restart_networking();
-        }
-        else {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__<<":networking plugin updated failed";
-        }
-    }
 
     // The extra CallAfter() is needed because of Mac, where this is the only way
     // to popup a modal dialog on start without screwing combo boxes.
@@ -2443,10 +2543,10 @@ void GUI_App::post_init()
 #if CUSTOM_CXCLOUD
             std::string http_url = get_http_url(app_config->get_country_code());
             std::string language = GUI::into_u8(current_language_code());
-            std::string network_ver = Slic3r::NetworkAgent::get_version();
             bool        sys_preset  = app_config->get("sync_system_preset") == "true";
             
-            this->preset_updater->sync(http_url, language, network_ver, sys_preset ? preset_bundle : nullptr);
+            // The updater skips network plug-in downloads for the uninstalled version.
+            this->preset_updater->sync(http_url, language, "00.00.00.00", sys_preset ? preset_bundle : nullptr);
             if (sys_preset)
                 UpdateParams::getInstance().startPeriodicChecks();
 
@@ -2652,6 +2752,8 @@ void GUI_App::shutdown()
     g_app_exiting = true;
     m_is_closing = true;
     UpdateParams::getInstance().shutdown();
+    if (preset_updater != nullptr && is_editor())
+        ProfileFamilyLoader::get_instance()->shutdown();
     BOOST_LOG_TRIVIAL(info) << "GUI_App::shutdown exit";
 }
 
@@ -2763,6 +2865,9 @@ static std::string decode(std::string const& extra, std::string const& path = {}
 
 int GUI_App::download_plugin(std::string name, std::string package_name, InstallProgressFn pro_fn, WasCancelledFn cancel_fn)
 {
+    if (name == "plugins")
+        return -1;
+
     int result = 0;
     json j;
     std::string err_msg;
@@ -2973,24 +3078,18 @@ int GUI_App::install_plugin(std::string name, std::string package_name, InstallP
                 auto dest_file_path = boost::filesystem::path(dest_file);
                 dest_file = dest_file_path.filename().string();
                 auto dest_path = boost::filesystem::path(plugin_folder.string() + "/" + dest_file);
-                std::string dest_zip_file = encode_path(dest_path.string().c_str());
+                const std::string dest_zip_file = dest_path.string();
                 try {
                     if (fs::exists(dest_path))
                         fs::remove(dest_path);
                     mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_zip_file.c_str(), 0);
                     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from plugin zip %2%\n") % dest_file % stat.m_filename;
                     if (res == 0) {
-#ifdef WIN32
-                        std::wstring new_dest_zip_file = boost::locale::conv::utf_to_utf<wchar_t>(dest_path.generic_string());
-                        res                            = mz_zip_reader_extract_to_file_w(&archive, stat.m_file_index, new_dest_zip_file.c_str(), 0);
-#endif
-                        if (res == 0) {
-                            mz_zip_error zip_error = mz_zip_get_last_error(&archive);
-                            BOOST_LOG_TRIVIAL(error) << "[install_plugin]Archive read error:" << mz_zip_get_error_string(zip_error) << std::endl;
-                            close_zip_reader(&archive);
-                            if (pro_fn) { pro_fn(InstallStatusUnzipFailed, 0, cancel); }
-                            return InstallStatusUnzipFailed;
-                        }
+                        mz_zip_error zip_error = mz_zip_get_last_error(&archive);
+                        BOOST_LOG_TRIVIAL(error) << "[install_plugin]Archive read error:" << mz_zip_get_error_string(zip_error) << std::endl;
+                        close_zip_reader(&archive);
+                        if (pro_fn) { pro_fn(InstallStatusUnzipFailed, 0, cancel); }
+                        return InstallStatusUnzipFailed;
                     }
                     else {
                         if (pro_fn) {
@@ -3100,13 +3199,6 @@ void GUI_App::remove_old_networking_plugins()
     }
 }
 
-int GUI_App::updating_bambu_networking()
-{
-    DownloadProgressDialog dlg(_L("Downloading Bambu Network Plug-in"));
-    dlg.ShowModal();
-    return 0;
-}
-
 bool GUI_App::check_networking_version()
 {
     std::string network_ver = Slic3r::NetworkAgent::get_version();
@@ -3152,6 +3244,7 @@ void GUI_App::init_networking_callbacks()
             }
             if (return_code == 5) {
                 GUI::wxGetApp().CallAfter([this] {
+                    mark_login_session_expired();
                     this->request_user_logout();
                     MessageDialog msg_dlg(nullptr, _L("Login information expired. Please login again."), "", wxAPPLY | wxOK);
                     if (msg_dlg.ShowModal() == wxOK) {
@@ -3459,22 +3552,25 @@ static boost::optional<Semver> parse_semver_from_ini(std::string path)
 
 void GUI_App::init_download_path()
 {
-    std::string down_path = app_config->get("download_path");
+    const auto path = resolve_download_path();
+    if (!path.empty() && path != app_config->get("download_path"))
+        app_config->set("download_path", path);
+}
 
-    if (down_path.empty()) {
-        boost::filesystem::path user_down_path =  boost::filesystem::path(data_dir()) / "cloud_download_data";//wxStandardPaths::Get().GetUserDir(wxStandardPaths::Dir_Downloads).ToUTF8().data();
-        app_config->set("download_path", user_down_path.string());
-    }
-    else {
-        fs::path dp(down_path);
-        if (!fs::exists(dp)) {
+std::string GUI_App::resolve_download_path() const
+{
+    const auto configured = app_config->get("download_path");
+    boost::system::error_code ec;
+    if (!configured.empty() && fs::is_directory(fs::path(configured), ec))
+        return configured;
 
-            boost::filesystem::path user_down_path =  boost::filesystem::path(data_dir()) / "cloud_download_data";
-            if (!fs::exists(user_down_path))
-                fs::create_directories(user_down_path);
-            app_config->set("download_path", user_down_path.string());
-        }
+    const auto fallback = fs::path(data_dir()) / "cloud_download_data";
+    fs::create_directories(fallback, ec);
+    if (ec) {
+        BOOST_LOG_TRIVIAL(warning) << "Cannot create download directory " << fallback << ": " << ec.message();
+        return {};
     }
+    return fallback.string();
 }
 
 #if wxUSE_WEBVIEW_EDGE
@@ -3487,7 +3583,7 @@ void GUI_App::init_webview_runtime()
 #endif
     // Check WebView Runtime
     if (!WebView::CheckWebViewRuntime()) {
-        int nRet = wxMessageBox(_L("Creality Print requires the Microsoft WebView2 Runtime to operate certain features.\nClick Yes to install it now."),
+        int nRet = show_dialog_message(_L("Creality Print requires the Microsoft WebView2 Runtime to operate certain features.\nClick Yes to install it now."),
                                 _L("WebView2 Runtime"), wxYES_NO);
         if (nRet == wxYES) {
             WebView::DownloadAndInstallWebViewRuntime();
@@ -3506,14 +3602,14 @@ bool GUI_App::mark_webview_runtime_repair_prompted()
 void GUI_App::reinstall_webview_runtime()
 {
     // Check WebView Runtime
-    int nRet = wxMessageBox(
+    int nRet = show_dialog_message(
         _L("Creality Print requires the Microsoft WebView2 Runtime,But it has been found that the abnormal operation of Microsoft WebView2 may be related to the installation of Microsoft Edge. \nClick the Yes to reinstall Microsoft Edge"),
         _L("WebView2 Runtime"), wxYES_NO);
     if (nRet == wxYES) {
         //const bool reinstall_ok = WebView::ReInstallWebViewRuntime();
         if (!false) {
             // Show a dialog with a clickable tutorial link.
-            wxDialog dlg(mainframe ? mainframe : nullptr, wxID_ANY, _L("WebView2 Runtime"),
+            DialogWindow dlg(mainframe ? mainframe : nullptr, wxID_ANY, _L("WebView2 Runtime"),
                 wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
             std::string lang_code = wxGetApp().app_config->get("language");
             wxString lang = lang_code.empty() ? wxS("en_GB") : wxString::FromUTF8(lang_code.c_str());
@@ -3542,7 +3638,7 @@ void GUI_App::reinstall_webview_runtime()
             return;
         }
 
-        wxMessageBox(_L("The Microsoft WebView2 Runtime has been reinstalled successfully. The application will restart now."),
+        show_dialog_message(_L("The Microsoft WebView2 Runtime has been reinstalled successfully. The application will restart now."),
                      _L("WebView2 Runtime"), wxOK | wxICON_INFORMATION);
 
         wxString exe_path = wxStandardPaths::Get().GetExecutablePath();
@@ -3686,6 +3782,24 @@ void GUI_App::init_app_config()
         }
 #endif // _WIN32
     }
+    // Discard Beta's persisted endpoint before any AI entry is constructed.
+    // Resolve the regional default later, after first-run region selection.
+    // Manual DEV switches still work until the next run.
+    const std::string configured_ai_base = app_config->get("cxagent_api_base");
+    const std::string startup_ai_base = cxagent_startup_api_base(
+        PROJECT_VERSION_EXTRA, app_config->get("region"), configured_ai_base);
+    if (startup_ai_base != configured_ai_base) {
+        app_config->set("cxagent_api_base", startup_ai_base);
+        BOOST_LOG_TRIVIAL(info) << "[CxAgent] Cleared Beta startup endpoint override; AI entries will resolve the current region";
+    }
+    if (cxagent_channel_allows_environment_override(PROJECT_VERSION_EXTRA) &&
+        app_config->has("app", "cxagent_api_base_before_dev")) {
+        app_config->erase("app", "cxagent_api_base_before_dev");
+        app_config->set_dirty();
+    }
+
+    gpu_paint_initialize_acceleration(app_config->get_bool("enable_gpu_paint"));
+    RemotePrint::LanPrinterProxy::bypass.store(app_config->get_bool(RemotePrint::LanPrinterProxy::config_key));
     set_logging_level(Slic3r::level_string_to_boost(app_config->get("log_severity_level")));
 
     if (printerPresetConfig == nullptr) {
@@ -4009,6 +4123,12 @@ void GUI_App::startTour_Simple()
 
 void GUI_App::startTour(int startIndex)
 {
+    if (!kEnableUserGuideTour) {
+        // Complete first-use bookkeeping without creating the tour overlay.
+        startTour_Apple();
+        return;
+    }
+
     if(wxGetApp().easy_mode())
         return startTour_Simple();
 
@@ -4263,6 +4383,31 @@ void GUI_App::init_single_instance_checker(const std::string &name, const std::s
     m_single_instance_checker = std::make_unique<wxSingleInstanceChecker>(boost::nowide::widen(name), boost::nowide::widen(path));
 }
 
+void GUI_App::ProcessPendingEvents()
+{
+    const PaintProfiling::GuiWaitScope timing("wx_pending_events");
+    wxApp::ProcessPendingEvents();
+}
+
+bool GUI_App::ProcessIdle()
+{
+    const PaintProfiling::GuiWaitScope timing("wx_process_idle");
+    return wxApp::ProcessIdle();
+}
+
+#if wxUSE_EXCEPTIONS
+void GUI_App::CallEventHandler(wxEvtHandler* handler, wxEventFunctor& functor, wxEvent& event) const
+{
+    const char* operation = event.GetEventType() == wxEVT_IDLE ? "wx_idle" :
+        event.GetEventType() == wxEVT_PAINT ? "wx_paint" :
+        event.GetEventType() == wxEVT_TIMER ? "wx_timer" :
+        event.GetEventType() == wxEVT_ASYNC_METHOD_CALL ? "wx_async_call" : "wx_event";
+    const PaintProfiling::GuiWaitScope timing(operation, event.GetEventType(),
+        event.GetId(), reinterpret_cast<uintptr_t>(handler));
+    wxApp::CallEventHandler(handler, functor, event);
+}
+#endif
+
 bool GUI_App::OnInit()
 {
     ::Label::initSysFont();
@@ -4390,6 +4535,9 @@ int GUI_App::OnExit()
     if (m_native_profile_update_thread.joinable())
         m_native_profile_update_thread.join();
     BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " start";
+    // Also cover exit paths that did not run MainFrame shutdown.
+    if (preset_updater != nullptr && is_editor())
+        ProfileFamilyLoader::get_instance()->shutdown();
 
     // Clear resumable state on exit: remove any *.part files under the update cache root.
     AppUpdater::getInstance().cleanup_partial_downloads(CREALITYPRINT_VERSION);
@@ -4615,10 +4763,9 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
 
 #ifndef __WINDOWS__
     #if __linux__
-        if(!isRunningInFlatpak())
         {
-            wxSystemAppearance app = wxSystemSettings::GetAppearance();
-            GUI::wxGetApp().app_config->set("dark_color_mode", app.IsDark() ? "1" : "0");
+            apply_linux_theme(*app_config);
+            log_linux_dark_mode_inputs(dark_mode());
             GUI::wxGetApp().app_config->save();
         }
     #else
@@ -4687,57 +4834,38 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
         app_config->set("version", SLIC3R_VERSION);
     }
 
-    SplashScreen * scrn = nullptr;
+    wxWeakRef<SplashScreen> splash;
     if (app_config->get("show_splash_screen") == "true") {
-        // make a bitmap with dark grey banner on the left side
-        //BBS make BBL splash screen bitmap
-        wxBitmap bmp = SplashScreen::MakeBitmap();
-        // Detect position (display) to show the splash screen
-        // Now this position is equal to the mainframe position
-        wxPoint splashscreen_pos = wxDefaultPosition;
-        long splash_style = wxSPLASH_TIMEOUT | wxSPLASH_CENTRE_ON_SCREEN;
+        const wxBitmap bmp = SplashScreen::MakeBitmap();
+        if (bmp.IsOk()) {
+            // Detect position (display) to show the splash screen
+            // Now this position is equal to the mainframe position
+            wxPoint splashscreen_pos = wxDefaultPosition;
+            long splash_style = wxSPLASH_TIMEOUT | wxSPLASH_CENTRE_ON_SCREEN;
 #if defined(__WXGTK__)
-        const bool wayland_session = gui_app_is_wayland_session();
+            const bool wayland_session = gui_app_is_wayland_session();
 #else
-        const bool wayland_session = false;
+            const bool wayland_session = false;
 #endif
-        if (!wayland_session && app_config->has("window_mainframe")) {
-            auto metrics = WindowMetrics::deserialize(app_config->get("window_mainframe"));
-            if (metrics) {
-                wxPoint mainframe_pos = metrics->get_rect().GetPosition();
-                int display_index = wxDisplay::GetFromPoint(mainframe_pos);
-                if (display_index != wxNOT_FOUND) {
-                    wxRect display_rect = wxDisplay(display_index).GetClientArea();
-                    splashscreen_pos = wxPoint(display_rect.x + (display_rect.width - bmp.GetWidth()) / 2,
-                                               display_rect.y + (display_rect.height - bmp.GetHeight()) / 2);
-                    splash_style = wxSPLASH_TIMEOUT | wxSPLASH_NO_CENTRE;
+            if (!wayland_session && app_config->has("window_mainframe")) {
+                auto metrics = WindowMetrics::deserialize(app_config->get("window_mainframe"));
+                if (metrics) {
+                    wxPoint mainframe_pos = metrics->get_rect().GetPosition();
+                    int display_index = wxDisplay::GetFromPoint(mainframe_pos);
+                    if (display_index != wxNOT_FOUND) {
+                        wxRect display_rect = wxDisplay(display_index).GetClientArea();
+                        splashscreen_pos = wxPoint(display_rect.x + (display_rect.width - bmp.GetWidth()) / 2,
+                                                   display_rect.y + (display_rect.height - bmp.GetHeight()) / 2);
+                        splash_style = wxSPLASH_TIMEOUT | wxSPLASH_NO_CENTRE;
+                    }
                 }
             }
+
+            BOOST_LOG_TRIVIAL(info) << "begin to show the splash screen...";
+            constexpr int splash_timeout_ms = 15000;
+            splash = new SplashScreen(bmp, splash_style, splash_timeout_ms, splashscreen_pos);
+            wxYield();
         }
-
-
-        BOOST_LOG_TRIVIAL(info) << "begin to show the splash screen...";
-        //BBS use BBL splashScreen
-        scrn = new SplashScreen(bmp, splash_style, 1500, splashscreen_pos);
-       
-        //CusDialog* wDialog = new CusDialog(this->mainframe, wxID_ANY, "Login");
-        
-        scrn->Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& evt) {
-            int a = 0;
-          /*  wxRect size = this->mainframe->GetRect();
-            wDialog->SetSize(size.width, size.height);
-            wDialog->Show();*/
-            // 创建UI Tour
-            //startTour();
-            evt.Skip();
-        });   
-        wxYield();
-
-#if defined(CUSTOMIZED) && !defined(CUSTOM_SPLASH_LOADING_TEXT_VISIBLE)
-        scrn->SetText(_L(""));
-#else
-        scrn->SetText(_L("Loading configuration") + dots);
-#endif
     }
 
     BOOST_LOG_TRIVIAL(info) << "loading systen presets...";
@@ -4778,7 +4906,59 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
 #if !defined(CUSTOMIZED) || defined(CUSTOM_CHECKUPDATE_ENABLED)
         Bind(EVT_SLIC3R_VERSION_ONLINE, [this](const wxCommandEvent& evt) {
 #if defined(CREALITYPRINT_APP_STORE) && defined(__WXOSX__)
-            // Mac App Store updates are delivered by the store, never by an external download.
+            // Mac App Store updates are delivered by the store, never by an
+            // external download. The website feed can run ahead of the store
+            // while a build sits in review, so compare against the version
+            // Apple actually serves (iTunes lookup) instead of the feed -
+            // otherwise users get pointed at a store page with nothing to
+            // update. TestFlight/dev builds (sandboxReceipt) update via
+            // TestFlight and are skipped entirely.
+            if (this->app_config != nullptr && !cp_is_testflight_build()) {
+                const bool user_initiated = evt.GetInt() != 0;
+                Slic3r::create_thread([this, user_initiated]() {
+                    std::string store_version;
+                    Http::get("https://itunes.apple.com/lookup?bundleId=com.creality.crealityprint&country=US")
+                        .on_complete([&store_version](std::string body, unsigned) {
+                            try {
+                                nlohmann::json j = nlohmann::json::parse(body);
+                                if (j.contains("results") && j["results"].is_array() && !j["results"].empty() &&
+                                    j["results"][0].contains("version") && j["results"][0]["version"].is_string())
+                                    store_version = j["results"][0]["version"].get<std::string>();
+                            } catch (const std::exception&) {}
+                        })
+                        .perform_sync();
+                    if (store_version.empty()) {
+                        if (user_initiated)
+                            wxTheApp->CallAfter([this]() {
+                                if (this->mainframe != nullptr)
+                                    this->show_dialog(_L("Failed to check for updates."));
+                            });
+                        return; // lookup failed: stay silent rather than guess
+                    }
+                    wxTheApp->CallAfter([this, user_initiated, store_version]() {
+                        if (this->app_config == nullptr || cp_is_testflight_build() || this->mainframe == nullptr)
+                            return;
+                        int cur[3] = {0, 0, 0}, next[3] = {0, 0, 0};
+                        sscanf(CREALITYPRINT_VERSION, "%d.%d.%d", &cur[0], &cur[1], &cur[2]);
+                        sscanf(store_version.c_str(), "%d.%d.%d", &next[0], &next[1], &next[2]);
+                        const bool newer = next[0] != cur[0] ? next[0] > cur[0]
+                                         : next[1] != cur[1] ? next[1] > cur[1]
+                                         : next[2] > cur[2];
+                        const std::string prompted = this->app_config->get("app", "store_update_prompted_version");
+                        if (newer && (user_initiated || prompted != store_version)) {
+                            this->app_config->set("store_update_prompted_version", store_version);
+                            wxString tips = wxString::Format(_L("A new version %s is available. Open the Mac App Store to update?"), store_version);
+                            RichMessageDialog dialog(this->mainframe, tips, _L("Creality Print"), wxYES_NO | wxICON_INFORMATION);
+                            dialog.SetYesNoLabels(_L("Open App Store"), _L("Later"));
+                            if (dialog.ShowModal() == wxID_YES)
+                                cp_open_mac_app_store_page();
+                        } else if (user_initiated && !newer) {
+                            RichMessageDialog dialog(this->mainframe, _L("You are running the latest version."), _L("Creality Print"), wxOK | wxICON_INFORMATION);
+                            dialog.ShowModal();
+                        }
+                    });
+                });
+            }
             return;
 #endif
             if (this->plater_ != nullptr) {
@@ -4961,11 +5141,12 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
             }
         });
 
-        Bind(EVT_SHOW_NO_NEW_VERSION, [this](const wxCommandEvent& evt) {
-                    wxString   msg = _L("This is the newest version.") + "\n" +
-                                     wxString::Format(_L("Current version: %s"), GUI_App::format_display_version());
-                    InfoDialog dlg(nullptr, _L("Info"), msg);
-                    dlg.ShowModal();
+        Bind(EVT_SHOW_NO_NEW_VERSION, [this](const wxCommandEvent&) {
+            const wxString msg = _L("This is the newest version.") + "\n" +
+                                 wxString::Format(_L("Current version: %s"), GUI_App::format_display_version());
+            StyledConfirmDialog dlg(mainframe, wxString::Format(_L("%s information"), SLIC3R_APP_FULL_NAME),
+                                    msg, wxOK | wxICON_INFORMATION);
+            dlg.ShowModal();
         });
 #endif
         Bind(EVT_SHOW_DIALOG, [this](const wxCommandEvent& evt) {
@@ -5019,7 +5200,7 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
             init_params->preset_substitutions = preset_bundle->load_presets(*app_config, ForwardCompatibilitySubstitutionRule::EnableSystemSilent);
         }catch(ConfigurationError &ex)
         {
-            int ret = wxMessageBox(_L("Detected corruption in the Creality Print configuration file, attempted to rebuild, \nplease manually restart the software."), _L("Error"), wxOK | wxICON_ERROR);
+            int ret = show_dialog_message(_L("Detected corruption in the Creality Print configuration file, attempted to rebuild, \nplease manually restart the software."), _L("Error"), wxOK | wxICON_ERROR);
             if(ret == wxOK) {
                 boost::filesystem::path dir = (boost::filesystem::path(data_dir()) / PRESET_SYSTEM_DIR).make_preferred();
                 if (boost::filesystem::exists(dir)) {
@@ -5130,7 +5311,7 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
             g_update_progress_dlg->Hide();
         
         // Use CP's RichMessageDialog for consistent UI style
-        Slic3r::GUI::RichMessageDialog dlg(this->mainframe, _(L"Download incomplete, please check your network and try again"), _(L"Download Failed"), wxYES | wxNO);
+        Slic3r::GUI::RichMessageDialog dlg(this->mainframe, _L("Download incomplete, please check your network and try again"), _L("Download Failed"), wxYES | wxNO);
         
         // Show dialog briefly to ensure buttons are created
         dlg.Show(false);
@@ -5146,19 +5327,19 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
         dlg.Layout();
         if (dlg.ShowModal() == wxID_YES) {
             if (g_update_progress_dlg) {
-                g_update_progress_dlg->update_progress(0, _L("Preparing to download..."));
+                g_update_progress_dlg->prepare_download(AppUpdater::getInstance().get_version());
                 g_update_progress_dlg->Show();
             }
             AppUpdater::getInstance().retry();
         }
     });
     //UITour::Instance();
-    // hide settings tabs after first Layout
-    if (this->init_params->input_files.empty()) {
-        mainframe->select_tab(size_t(0));
-    }else{
-        mainframe->select_tab(size_t(MainFrame::tp3DEditor));
-    }
+    // Select the editor directly instead of exposing the home WebView during startup.
+    bool start_in_editor = !init_params->input_files.empty();
+#ifdef __WXMSW__
+    start_in_editor = start_in_editor || app_config->get("default_page") == "1";
+#endif
+    mainframe->select_tab(size_t(start_in_editor ? MainFrame::tp3DEditor : MainFrame::tpHome));
 
     sidebar().obj_list()->init();
     //sidebar().aux_list()->init_auxiliary();
@@ -5189,6 +5370,12 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
 #ifdef __WINDOWS__
     mainframe->topbar()->SaveNormalRect();
 #endif
+    if (splash && !splash->IsBeingDeleted()) {
+        splash->watch_home(mainframe->m_webview);
+#ifdef __WXMSW__
+        splash->prepare_main_frame(mainframe);
+#endif
+    }
     mainframe->Show(true);
 #ifdef __WXOSX__
     // App Store review (Guideline 4): activate on launch so the App menu and
@@ -5214,7 +5401,6 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
     //BBS: set tp3DEditor firstly
     /*plater_->canvas3D()->enable_render(false);
     mainframe->select_tab(size_t(MainFrame::tp3DEditor));
-    scrn->SetText(_L("Loading Opengl resourses..."));
     plater_->select_view_3D("3D");
     //BBS init the opengl resource here
     Size canvas_size = plater_->canvas3D()->get_canvas_size();
@@ -5242,7 +5428,7 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
     Bind(EVT_HTTP_ERROR, &GUI_App::on_http_error, this);
 
 
-    Bind(wxEVT_IDLE, [this](wxIdleEvent& event)
+    Bind(wxEVT_IDLE, [this, splash](wxIdleEvent& event)
     {
         bool curr_studio_active = this->is_studio_active();
         if (m_studio_active != curr_studio_active) {
@@ -5284,6 +5470,8 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
             this->mainframe->register_win32_callbacks();
 #endif
             this->post_init();
+            if (splash && m_post_initialized)
+                splash->wait_for_first_frame(mainframe);
 
             m_app_end_time = std::chrono::steady_clock::now();
 
@@ -5295,6 +5483,37 @@ bool GUI_App::on_init_inner(bool isdump_launcher)
             
         }
         
+        // A user may already be painting on the CPU when prewarming finishes.
+        // Never change the active tool's backend in the middle of a stroke.
+        if (paint_prewarm.state() == PaintPrewarm::State::Ready && !m_is_closing &&
+            plater_->can_change_gpu_paint_mode() &&
+            !gpu_paint_project_page_compatibility_pending(plater_->model().id().id)) {
+            paint_prewarm.admit();
+            if (auto* canvas = plater_->get_view3D_canvas3D()) {
+                canvas->set_as_dirty();
+                canvas->request_extra_frame();
+            }
+        }
+
+        // Wait for both the main window and the existing analytics bridge. Post-init
+        // may run more than once, and a WebView reload is not a new launch.
+        if (!m_cold_wakeup_reported && m_post_initialized && m_app_launch_initialized &&
+            mainframe && mainframe->IsShownOnScreen()) {
+            m_cold_wakeup_reported = true;
+            track_software_wakeup(wakeup_source(init_params->input_files));
+        }
+
+        // Consume explicit requests after the platform's foreground events. Discard
+        // failed activations now so a later manual focus change cannot count them.
+        if (!m_pending_wakeups.empty()) {
+            std::vector<WakeupSource> requests;
+            requests.swap(m_pending_wakeups);
+            if (mainframe && mainframe->IsShownOnScreen() && !mainframe->IsIconized() && IsActive()) {
+                for (const auto source : requests)
+                    track_software_wakeup(source);
+            }
+        }
+
         if (m_post_initialized && app_config->dirty()) {
             save_user_default_filaments(app_config);
             app_config->save();
@@ -5348,6 +5567,29 @@ void  GUI_App::on_init_custom_config()
         app_config->set("language", m_customize_config.cur_language);
     }
 }
+
+void GUI_App::queue_software_wakeup(WakeupSource source)
+{
+    if (source != WakeupSource::Ignore && !m_is_closing && is_privacy_checked())
+        m_pending_wakeups.push_back(source);
+}
+
+void GUI_App::track_software_wakeup(WakeupSource source)
+{
+    if (const char* entry = wakeup_entry(source))
+        track_usage_event("software_wakeup", {{"entry", entry}, {"uuid", to_string(boost::uuids::random_generator()())}});
+}
+
+void GUI_App::track_usage_event(const std::string& event, nlohmann::json fields)
+{
+    if (m_is_closing || !mainframe || !is_privacy_checked())
+        return;
+
+    fields["event_time"] = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    track_event(event, fields.dump());
+}
+
 void  GUI_App::track_event(const std::string& event, const std::string& data)
 {
     // Analytics may be delivered by timers that were queued before shutdown.
@@ -5592,16 +5834,12 @@ bool GUI_App::dark_mode()
         // proper dark mode was first introduced.
         return wxPlatformInfo::Get().CheckOSVersion(10, 14) && mac_dark_mode();
     #elif __linux__
-        // return false;
-        if(isRunningInFlatpak())
-        {
-           const unsigned luma = get_colour_approx_luma(wxSystemSettings::GetColour(wxSYS_COLOUR_ACTIVECAPTION));
-           return luma < 128;
-        }else{
-            return wxSystemSettings::GetAppearance().IsDark();
+        if (wxTheApp && wxGetApp().app_config) {
+            const std::string choice = wxGetApp().app_config->get("linux_dark_mode");
+            if (choice == "0" || choice == "1")
+                return choice == "1";
         }
-        
-        // return wxGetApp().app_config->get("dark_color_mode") == "1" ? true : false;
+        return wxSystemSettings::GetAppearance().IsDark();
     #else 
         return wxGetApp().app_config->get("dark_color_mode") == "1" ? true : check_dark_mode();
         //const unsigned luma = get_colour_approx_luma(wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW));
@@ -5620,13 +5858,13 @@ const wxColour GUI_App::get_label_default_clr_system()
 
 const wxColour GUI_App::get_label_default_clr_modified()
 {
-    return dark_mode() ? wxColour(253, 111, 40) : wxColour(252, 77, 1);
+    return wxColour("#F59E0B");
 }
 
 void GUI_App::init_label_colours()
 {
     bool is_dark_mode = dark_mode();
-    m_color_label_modified = is_dark_mode ? wxColour("#EBC406") : wxColour("#EBC406");
+    m_color_label_modified = get_label_default_clr_modified();
     m_color_label_sys      = is_dark_mode ? wxColour("#B2B3B5") : wxColour("#363636");
 
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
@@ -5742,15 +5980,22 @@ void GUI_App::UpdateDarkUI(wxWindow* window, bool highlited/* = false*/, bool ju
             return;
     }
 
+    const bool custom_heading_colour = window->GetName() == settings_heading_window_name;
     if (m_is_dark_mode) {
 
         auto orig_col = window->GetBackgroundColour();
-        auto bg_col = StateColor::darkModeColorFor(orig_col);
+        auto bg_col = settings_panel_background(window, orig_col);
+        if (bg_col == orig_col)
+            bg_col = StateColor::darkModeColorFor(orig_col);
         // there are cases where the background color of an item is bright, specifically:
         // * the background color of a button: #009688  -- 73
         if (bg_col != orig_col) {
             window->SetBackgroundColour(bg_col);
         }
+
+        // Settings titles already have theme-specific colors from style_settings_heading().
+        if (custom_heading_colour)
+            return;
 
         orig_col = window->GetForegroundColour();
         auto fg_col = StateColor::darkModeColorFor(orig_col);
@@ -5776,11 +6021,16 @@ void GUI_App::UpdateDarkUI(wxWindow* window, bool highlited/* = false*/, bool ju
     }
     else {
         auto original_col = window->GetBackgroundColour();
-        auto bg_col = StateColor::lightModeColorFor(original_col);
+        auto bg_col = settings_panel_background(window, original_col);
+        if (bg_col == original_col)
+            bg_col = StateColor::lightModeColorFor(original_col);
 
         if (bg_col != original_col) {
             window->SetBackgroundColour(bg_col);
         }
+
+        if (custom_heading_colour)
+            return;
 
         original_col = window->GetForegroundColour();
         auto fg_col = StateColor::lightModeColorFor(original_col);
@@ -5818,14 +6068,13 @@ void GUI_App::Update_dark_mode_flag()
     m_is_dark_mode = dark_mode();
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": switch the current dark mode status to %1% ")%m_is_dark_mode;
 
-    // 当主题偏好被切换时，刷新所有WebView的主题
-    // 1. 更新在线模型库的UA和Cookies
-    if (mainframe) {
-        mainframe->update_model_webviews_user_agent();
-    }
-    
-    // 2. 通知AI工具重新应用主题
-    NotifyAIChatThemeChanged();
+    // Defer WebView / AI chat theme notifications so native UI repaints immediately first.
+    CallAfter([this]() {
+        if (mainframe && !mainframe->IsBeingDeleted()) {
+            mainframe->update_model_webviews_user_agent();
+        }
+        NotifyAIChatThemeChanged();
+    });
 }
 
 void GUI_App::UpdateDlgDarkUI(wxDialog* dlg)
@@ -5885,7 +6134,7 @@ void GUI_App::UpdateAllStaticTextDarkUI(wxWindow* parent)
 
     auto children = parent->GetChildren();
     for (auto child : children) {
-        if (dynamic_cast<wxStaticText*>(child))
+        if (dynamic_cast<wxStaticText*>(child) && child->GetName() != settings_heading_window_name)
             child->SetForegroundColour(m_color_label_default);
     }
 #endif
@@ -6196,9 +6445,9 @@ void GUI_App::recreate_GUI(const wxString &msg_name)
     update_http_extra_header();
 
     mainframe->shutdown();
-    ProgressDialog dlg(msg_name, msg_name, 100, nullptr, wxPD_AUTO_HIDE);
-    dlg.Pulse();
-    dlg.Update(10, _L("Rebuild") + dots);
+    // The old main frame is destroyed while this progress window is still visible.
+    StyledProgressDialog dlg(nullptr, msg_name, StyledProgressDialog::Mode::Rebuild);
+    dlg.SetProgress(10, _L("Rebuild") + dots);
 
     MainFrame *old_main_frame = mainframe;
     struct ClientData : wxClientData
@@ -6219,10 +6468,10 @@ void GUI_App::recreate_GUI(const wxString &msg_name)
     //mainframe->m_auxiliary->init_auxiliary();
     SetTopWindow(mainframe);
 
-    dlg.Update(30, _L("Rebuild") + dots);
+    dlg.SetProgress(30, _L("Rebuild") + dots);
     old_main_frame->Destroy();
 
-    dlg.Update(80, _L("Loading current presets") + dots);
+    dlg.SetProgress(80, _L("Loading current presets") + dots);
     m_printhost_job_queue.reset(new PrintHostJobQueue(mainframe->printhost_queue_dlg()));
     load_current_presets();
     mainframe->Show(true);
@@ -6241,7 +6490,7 @@ void GUI_App::recreate_GUI(const wxString &msg_name)
 #endif
     //mainframe->refresh_plugin_tips();
 
-    dlg.Update(90, _L("Loading a mode view") + dots);
+    dlg.SetProgress(90, _L("Loading a mode view") + dots);
 
     obj_list()->set_min_height();
     update_mode();
@@ -6300,17 +6549,7 @@ if (res) {
 }
 
 void GUI_App::ShowDownNetPluginDlg() {
-    try {
-        auto iter = std::find_if(dialogStack.begin(), dialogStack.end(), [](auto dialog) {
-            return dynamic_cast<DownloadProgressDialog *>(dialog) != nullptr;
-        });
-        if (iter != dialogStack.end())
-            return;
-        DownloadProgressDialog dlg(_L("Downloading Bambu Network Plug-in"));
-        dlg.ShowModal();
-    } catch (std::exception &e) {
-        ;
-    }
+    // Legacy UI entry points still call this after setup or a preference change.
 }
 
 void GUI_App::ShowUserLogin(bool show,const wxString& loginUrl)
@@ -6345,7 +6584,8 @@ void GUI_App::ShowUserLogin(bool show,const wxString& loginUrl)
                 }
                 m_login_dialog = new LoginDialog(mainframe, _("Login"));
                 m_login_dialog->ShowLoginDialog(loginUrl);
-                if (m_login_dialog->ShowModal() == wxID_OK) {
+                const int login_result = m_login_dialog->ShowModal();
+                if (login_result == wxID_OK) {
                     // 登录成功后更新登录信息
                     //get_login_info();
                 }
@@ -6354,6 +6594,7 @@ void GUI_App::ShowUserLogin(bool show,const wxString& loginUrl)
                     m_login_dialog->Destroy();
                     m_login_dialog = nullptr;
                 }
+                complete_login_action(login_result == wxID_OK);
             });
         } catch (std::exception &e) {
             ;
@@ -6367,15 +6608,13 @@ void GUI_App::ShowUserLogin(bool show,const wxString& loginUrl)
 void GUI_App::ShowOnlyFilament() {
     // BBS:Show NewUser Guide
     try {
-        bool       res = false;
-        GuideFrame GuideDlg(this);
-        GuideDlg.SetStartPage(GuideFrame::GuidePage::BBL_FILAMENT_ONLY);
-        res = GuideDlg.run();
-        if (res) {
+        ScopeGuard layout;
+        if (plater())
+            layout = compose_sidebar_layout(sidebar());
+        GuideFrame guide(this);
+        guide.SetStartPage(GuideFrame::BBL_FILAMENT_ONLY);
+        if (guide.run() && guide.requires_preset_reload())
             load_current_presets();
-
-            // BBS: remove SLA related message
-        }
     } catch (std::exception &e) {
         // wxMessageBox(e.what(), "", MB_OK);
     }
@@ -6459,6 +6698,7 @@ void GUI_App::force_colors_update()
 void GUI_App::update_ui_from_settings()
 {
     update_label_colours();
+    std::unique_ptr<wxWindowUpdateLocker> main_lock;
     // Upadte UI colors before Update UI from settings
     if (m_force_colors_update) {
         m_force_colors_update = false;
@@ -6467,6 +6707,7 @@ void GUI_App::update_ui_from_settings()
         //mainframe->m_settings_dialog.Update();
 
         if (mainframe) {
+            main_lock = std::make_unique<wxWindowUpdateLocker>(mainframe);
 #ifdef __WINDOWS__
             mainframe->force_color_changed();
             update_scrolls(mainframe);
@@ -6589,15 +6830,66 @@ wxString GUI_App::transition_tridid(int trid_id)
     return wxString::Format("%s%d", maping_dict[id_index], id_suffix);
 }
 
+void GUI_App::mark_login_session_expired()
+{
+    if (m_is_closing || !m_user.bLogin || m_login_session_expired)
+        return;
+
+    m_login_session_expired = true;
+    complete_login_action(false);
+}
+
 //BBS
-void GUI_App::request_login(bool show_user_info)
+void GUI_App::complete_login_action(bool success)
+{
+    if (!success) {
+        m_login_success_action = {};
+        ++m_login_action_generation; // Also invalidate work already queued.
+        return;
+    }
+    // OAuth notification and account propagation can arrive in either order.
+    if (!m_login_success_action || m_login_dialog || m_login_session_expired || !is_login() ||
+        m_user.userId.empty() || m_user.token.empty())
+        return;
+    auto action = std::move(m_login_success_action);
+    m_login_success_action = {};
+    const unsigned int generation = m_login_action_generation;
+    const std::string user_id = m_user.userId;
+    CallAfter([this, generation, user_id, action = std::move(action)]() {
+        if (!m_is_closing && generation == m_login_action_generation && is_login() &&
+            m_user.userId == user_id && !m_user.token.empty())
+            action();
+    });
+}
+
+void GUI_App::request_login(bool show_user_info, std::function<void()> on_success)
 {
 #if !AUTO_CONVERT_3MF
-    ShowUserLogin(true, wxT("https://www.creality.com/pages/login"));
-
-    if (show_user_info) {
-        get_login_info();
+    m_login_success_action = std::move(on_success);
+    const unsigned int generation = ++m_login_action_generation;
+    if (m_login_success_action && !m_login_session_expired && is_login() &&
+        !m_user.userId.empty() && !m_user.token.empty()) {
+        complete_login_action(true);
+        return;
     }
+    // The community store builds the account-center URL for the current
+    // region/environment, including the local OAuth callback. The old
+    // www.creality.com/pages/login route is a storefront 404 page.
+    CallAfter([this, show_user_info, generation]() {
+        if (generation != m_login_action_generation) return;
+        if (m_is_closing || !mainframe || !mainframe->m_webview) {
+            complete_login_action(false);
+            return;
+        }
+        if (show_user_info)
+            get_login_info();
+        if (m_login_session_expired) {
+            mainframe->m_webview->RunScript(
+                R"(if (window.$store) window.$store.isExpiredModalVisible = false;)");
+        }
+        mainframe->m_webview->RunScript(
+            R"(window.handleStudioCmd({"command":"trigger_login_check","context":"native_login"}))");
+    });
 #endif
 }
 
@@ -6646,7 +6938,7 @@ bool GUI_App::check_login()
     }
 
     if (!result) {
-        ShowUserLogin(true, wxT("https://www.creality.com/pages/login"));
+        request_login();
     }
     return result;
 }
@@ -6667,6 +6959,7 @@ void GUI_App::request_user_login(int online_login)
 
 void GUI_App::request_user_logout()
 {
+    complete_login_action(false);
     if (m_agent && m_agent->is_user_login()) {
         // Update data first before showing dialogs
         m_agent->user_logout();
@@ -6781,10 +7074,9 @@ bool GUI_App::check_machine_list(bool* machine_list_updated)
                                         if (j.value("code", -1) != 0)
                                             return false;
                                         json printer_list = j["result"];
-                                        json list = printer_list["printerList"];
-                                        if(!list.is_array()){
+                                        if (!printer_list["printerList"].is_array())
                                             return false;
-                                        }
+                                        nsUpdateParams::prepareMachineCatalog(printer_list);
                                         auto out_printer_list_file = fs::path(data_dir()).append("system")
                                                                          .append("Creality")
                                                                          .append("machineList.json")
@@ -6794,7 +7086,8 @@ bool GUI_App::check_machine_list(bool* machine_list_updated)
                                         c << std::setw(4) << printer_list << std::endl;
                                         c.close();
                                         machine_list_downloaded = !c.fail();
-                                        remote_printers = std::move(list);
+                                        remote_printers = std::move(printer_list["printerList"]);
+                                        nsUpdateParams::filterPresetPackages(remote_printers);
                                         return true;
                                     }catch(...){
                                         return false;
@@ -6857,7 +7150,7 @@ bool GUI_App::check_machine_list(bool* machine_list_updated)
     {
         const auto added_printers = nsUpdateParams::getAddedPrinterNames();
         const auto machine_dir = fs::path(data_dir()) / "system" / "Creality" / "machine";
-        for (const auto& entry : ProfileUpdatePolicy::select_automatic_packages(remote_printers, added_printers)) {
+        for (const auto& entry : ProfileUpdatePolicy::select_automatic_packages(remote_printers, added_printers, nsUpdateParams::bundledTypeNozzleModels())) {
             if (ProfileUpdatePolicy::needs_install(fs::exists(machine_dir / (entry.first + ".json")),
                                                    entry.second.value("showVersion", std::string()))) {
                 BOOST_LOG_TRIVIAL(info) << "check_machine_list: installing missing printer " << entry.first
@@ -6885,71 +7178,18 @@ bool GUI_App::check_machine_list(bool* machine_list_updated)
     return false;
 }
 std::mutex mtx;
-class ProfileInstallTransaction
+class ProfileInstallTransaction : public ProfileFileTransaction
 {
 public:
     ProfileInstallTransaction()
-        : m_backup_root(fs::temp_directory_path() / fs::unique_path("creality-profile-backup-%%%%-%%%%-%%%%"))
-    {
-        fs::create_directories(m_backup_root);
-    }
-
-    ~ProfileInstallTransaction()
-    {
-        try {
-            if (!m_committed) {
-                for (auto it = m_entries.rbegin(); it != m_entries.rend(); ++it) {
-                    const fs::path& target = it->second.target;
-                    if (it->second.existed) {
-                        fs::create_directories(target.parent_path());
-                        fs::copy_file(it->second.backup, target, fs::copy_option::overwrite_if_exists);
-                    } else if (fs::exists(target)) {
-                        fs::remove(target);
-                    }
-                }
-                BOOST_LOG_TRIVIAL(warning) << "Parameter package installation rolled back, files="
-                                           << m_entries.size();
-            }
-            if (fs::exists(m_backup_root))
-                fs::remove_all(m_backup_root);
-        } catch (const std::exception& error) {
-            BOOST_LOG_TRIVIAL(error) << "Failed to roll back parameter package installation: " << error.what();
-        }
-    }
+        : ProfileFileTransaction(std::filesystem::u8path(
+              (fs::temp_directory_path() / fs::unique_path("creality-profile-backup-%%%%-%%%%-%%%%")).string()),
+              [](const std::string& message) { BOOST_LOG_TRIVIAL(error) << message; }) {}
 
     void track(const fs::path& target)
     {
-        const std::string key = target.string();
-        if (m_entries.find(key) != m_entries.end())
-            return;
-        Entry entry;
-        entry.target = target;
-        entry.existed = fs::exists(target);
-        if (entry.existed) {
-            entry.backup = m_backup_root / std::to_string(m_entries.size());
-            fs::copy_file(target, entry.backup);
-        }
-        m_entries.emplace(key, std::move(entry));
+        ProfileFileTransaction::track(std::filesystem::u8path(target.string()));
     }
-
-    void commit()
-    {
-        m_committed = true;
-        if (fs::exists(m_backup_root))
-            fs::remove_all(m_backup_root);
-    }
-
-private:
-    struct Entry
-    {
-        fs::path target;
-        fs::path backup;
-        bool existed {false};
-    };
-
-    fs::path m_backup_root;
-    std::map<std::string, Entry> m_entries;
-    bool m_committed {false};
 };
 
 static std::vector<std::string> update_package_nozzle_diameters(const pt::ptree& printer)
@@ -6977,24 +7217,35 @@ static bool update_package_uses_bare_multi_extruder_name(const pt::ptree& printe
         update_package_printer_model(printer) != "Creality Sermoon D3 Pro";
 }
 
-static fs::path downloaded_update_package_path(const pt::ptree& printer,
-                                                const fs::path& directory = fs::temp_directory_path())
+static fs::path update_archive_path(const std::string& zip_url, const fs::path& directory)
 {
-    const std::string zip_url = printer.get<std::string>("zipUrl", "");
     const size_t separator = zip_url.find_last_of('/');
     if (zip_url.empty() || separator == std::string::npos)
         return {};
-    const std::string filename = zip_url.substr(separator + 1);
-    if (filename.empty() || filename == "." || filename == ".." || filename.find('\\') != std::string::npos)
-        return {};
-    return directory / filename;
+    return directory / ("creality-param-" + NativeProfileBundle::sha256(zip_url) + ".zip");
+}
+
+static fs::path downloaded_update_package_path(const pt::ptree& printer,
+                                               const fs::path& directory = fs::temp_directory_path())
+{
+    return update_archive_path(printer.get<std::string>("zipUrl", ""), directory);
+}
+
+static bool package_has_nozzle_type_parameters(const json& config)
+{
+    for (const char* key : {"printer_nozzle_types", "print_nozzle_types", "filament_nozzle_types"}) {
+        const auto types = config.find(key);
+        if (types != config.end() && types->is_array() && !types->empty())
+            return true;
+    }
+    return false;
 }
 
 static bool update_package_has_multi_extruder_variant_schema(const fs::path& archive_path,
                                                               size_t physical_extruder_count,
                                                               std::vector<std::string>* supported_nozzles = nullptr)
 {
-    if (physical_extruder_count <= 1 || archive_path.empty() || !fs::exists(archive_path))
+    if (archive_path.empty() || !fs::exists(archive_path))
         return false;
 
     mz_zip_archive archive;
@@ -7020,11 +7271,15 @@ static bool update_package_has_multi_extruder_variant_schema(const fs::path& arc
                 continue;
             const json definition = json::parse(reinterpret_cast<const char*>(buffer.data()),
                                                 reinterpret_cast<const char*>(buffer.data() + buffer.size()));
-            has_variant_schema = definition.contains("printer") &&
+            if (definition.contains("printer") && package_has_nozzle_type_parameters(definition["printer"]))
+                throw std::runtime_error("Type-based nozzle presets require the bundled resource installation path");
+            has_variant_schema = definition.contains("printer") && physical_extruder_count > 1 &&
                 definition["printer"].contains("extruder_variant_list") &&
                 definition["printer"]["extruder_variant_list"].is_array() &&
                 !definition["printer"]["extruder_variant_list"].empty();
-            if (supported_nozzles != nullptr && definition.contains("printer") &&
+            if (supported_nozzles != nullptr &&
+                physical_extruder_count > 1 &&
+                definition.contains("printer") &&
                 definition["printer"].contains("nozzle_variant_diameters") &&
                 definition["printer"]["nozzle_variant_diameters"].is_array()) {
                 for (const json& diameter : definition["printer"]["nozzle_variant_diameters"]) {
@@ -7044,6 +7299,58 @@ static bool update_package_has_multi_extruder_variant_schema(const fs::path& arc
     return has_variant_schema;
 }
 
+// Read entries in memory; never extract archive-supplied paths to disk.
+class NativeProfileArchive
+{
+public:
+    explicit NativeProfileArchive(const fs::path& path)
+    {
+        mz_zip_zero_struct(&m_archive);
+        if (!open_zip_reader(&m_archive, path.string().c_str()))
+            throw std::runtime_error("Cannot open parameter package");
+    }
+    ~NativeProfileArchive() { close_zip_reader(&m_archive); }
+    NativeProfileArchive(const NativeProfileArchive&) = delete;
+    NativeProfileArchive& operator=(const NativeProfileArchive&) = delete;
+    bool has_manifest()
+    {
+        return mz_zip_reader_locate_file(&m_archive, "manifest.json", nullptr, MZ_ZIP_FLAG_CASE_SENSITIVE) >= 0;
+    }
+    void validate_entries()
+    {
+        const mz_uint count = mz_zip_reader_get_num_files(&m_archive);
+        NativeProfileBundle::require(count <= 4096, "Too many package entries");
+        std::set<std::string> paths;
+        mz_uint64 total_size = 0;
+        for (mz_uint i = 0; i < count; ++i) {
+            mz_zip_archive_file_stat stat;
+            NativeProfileBundle::require(mz_zip_reader_file_stat(&m_archive, i, &stat), "Cannot read package directory");
+            if (mz_zip_reader_is_file_a_directory(&m_archive, i)) continue;
+            const std::string path(stat.m_filename);
+            NativeProfileBundle::require(NativeProfileBundle::safe_path(path) &&
+                paths.insert(NativeProfileBundle::folded(path)).second, "Unsafe or duplicate archive path: " + path);
+            total_size += stat.m_uncomp_size;
+            NativeProfileBundle::require(stat.m_uncomp_size <= 8 * 1024 * 1024 && total_size <= 64 * 1024 * 1024,
+                                         "Parameter package is too large");
+        }
+    }
+    std::string read(const std::string& path)
+    {
+        const int index = mz_zip_reader_locate_file(&m_archive, path.c_str(), nullptr, MZ_ZIP_FLAG_CASE_SENSITIVE);
+        mz_zip_archive_file_stat stat;
+        NativeProfileBundle::require(index >= 0 && mz_zip_reader_file_stat(&m_archive, index, &stat),
+                                     "Missing package entry: " + path);
+        NativeProfileBundle::require(stat.m_uncomp_size > 0 && stat.m_uncomp_size <= 8 * 1024 * 1024,
+                                     "Invalid package entry size: " + path);
+        std::string bytes(size_t(stat.m_uncomp_size), '\0');
+        NativeProfileBundle::require(mz_zip_reader_extract_to_mem(&m_archive, index, &bytes[0], bytes.size(), 0),
+                                     "Cannot read package entry: " + path);
+        return bytes;
+    }
+private:
+    mz_zip_archive m_archive;
+};
+
 static std::vector<pt::ptree> select_update_param_packages(const pt::ptree& packages,
                                                            const fs::path& directory = fs::temp_directory_path())
 {
@@ -7055,8 +7362,30 @@ static std::vector<pt::ptree> select_update_param_packages(const pt::ptree& pack
 
     std::vector<pt::ptree> result;
     std::map<std::string, SelectedPackage> selected_multi_extruder_packages;
+    // Native archives contain a whole model. Deduplicate catalogue nozzle aliases
+    // before installation and prefer the newest package version, not its filename.
+    std::map<std::string, std::pair<pt::ptree, std::string>> native_models;
+    for (const auto& item : packages) {
+        const auto path = downloaded_update_package_path(item.second, directory);
+        if (path.empty() || !fs::exists(path)) continue;
+        NativeProfileArchive archive(path);
+        if (!archive.has_manifest()) continue;
+        const json manifest = json::parse(archive.read("manifest.json"));
+        const auto model = update_package_printer_model(item.second);
+        NativeProfileBundle::require(manifest.at("printer_model") == model &&
+            manifest.at("package_id") == "Creality/" + item.second.get<std::string>("printerIntName", ""),
+            "Native package does not match its catalogue entry");
+        const auto version = manifest.at("package_version").get<std::string>();
+        auto chosen = native_models.find(model);
+        if (chosen == native_models.end() || std::make_pair(version.size(), version) >
+                std::make_pair(chosen->second.second.size(), chosen->second.second))
+            native_models[model] = {item.second, version};
+    }
+    for (const auto& item : native_models) result.push_back(item.second.first);
+
     for (const auto& item : packages) {
         const pt::ptree& printer = item.second;
+        if (native_models.count(update_package_printer_model(printer))) continue;
         if (!update_package_uses_bare_multi_extruder_name(printer)) {
             result.push_back(printer);
             continue;
@@ -7085,6 +7414,15 @@ static std::vector<pt::ptree> select_update_param_packages(const pt::ptree& pack
     return result;
 }
 
+// Filter while JSON still distinguishes boolean true from the string "true".
+static json compatible_catalog_packages(const fs::path& path)
+{
+    boost::nowide::ifstream input(path.string());
+    auto printers = json::parse(input).at("printerList");
+    nsUpdateParams::filterPresetPackages(printers);
+    return printers;
+}
+
 static pt::ptree include_multi_extruder_update_candidates(const pt::ptree& requested_packages,
                                                           const fs::path& machine_list_path)
 {
@@ -7101,13 +7439,10 @@ static pt::ptree include_multi_extruder_update_candidates(const pt::ptree& reque
         return result;
 
     try {
-        pt::ptree machine_list;
-        pt::read_json(machine_list_path.string(), machine_list);
-        const auto printers = machine_list.get_child_optional("printerList");
-        if (!printers)
-            return result;
-
-        for (const auto& item : *printers) {
+        std::istringstream input(compatible_catalog_packages(machine_list_path).dump());
+        pt::ptree printers;
+        pt::read_json(input, printers);
+        for (const auto& item : printers) {
             const pt::ptree& printer = item.second;
             if (!update_package_uses_bare_multi_extruder_name(printer) ||
                 requested_models.find(update_package_printer_model(printer)) == requested_models.end())
@@ -7175,6 +7510,8 @@ static void normalize_multi_extruder_filament_variants(json& filament_data)
     static const std::vector<std::string> legacy_extruder_variants(4, "Direct Drive Standard");
     static const std::vector<std::string> legacy_nozzle_variants {"0", "1", "2", "3"};
 
+    if (package_has_nozzle_type_parameters(filament_data))
+        throw std::runtime_error("Type-based material presets require the bundled resource installation path");
     const bool has_extruder_variants = filament_data.contains("filament_extruder_variant");
     const bool has_nozzle_variants   = filament_data.contains("filament_nozzle_variant");
     if (!has_extruder_variants && !has_nozzle_variants) {
@@ -7192,6 +7529,24 @@ static void normalize_multi_extruder_filament_variants(json& filament_data)
     }
 
     const size_t variant_count = filament_data["filament_nozzle_variant"].size();
+    std::set<std::pair<std::string, int>> identities;
+    for (size_t row = 0; row < variant_count; ++row) {
+        const json& drive = filament_data["filament_extruder_variant"][row];
+        const json& nozzle = filament_data["filament_nozzle_variant"][row];
+        int specification = -1;
+        if (nozzle.is_number_integer())
+            specification = nozzle.get<int>();
+        else if (nozzle.is_string()) {
+            const std::string text = nozzle.get<std::string>();
+            size_t consumed = 0;
+            specification = std::stoi(text, &consumed);
+            if (consumed != text.size())
+                specification = -1;
+        }
+        if (!drive.is_string() || drive.get<std::string>().empty() || specification < 0 ||
+            !identities.emplace(drive.get<std::string>(), specification).second)
+            throw std::runtime_error("Invalid or duplicate shared filament specification");
+    }
     for (const std::string& key : filament_options_with_variant) {
         if (key == "filament_extruder_variant" || key == "filament_nozzle_variant" ||
             !filament_data.contains(key))
@@ -7214,51 +7569,169 @@ static void normalize_multi_extruder_filament_variants(json& filament_data)
         }
         if (value.size() == variant_count)
             continue;
-
-        if (value.size() > variant_count && value.size() % variant_count == 0) {
-            json canonical_row = json::array();
-            for (size_t index = 0; index < variant_count; ++index)
-                canonical_row.push_back(value[index]);
-
-            bool rows_differ = false;
-            for (size_t offset = variant_count; offset < value.size() && !rows_differ;
-                 offset += variant_count) {
-                for (size_t index = 0; index < variant_count; ++index) {
-                    if (value[offset + index] != canonical_row[index]) {
-                        rows_differ = true;
-                        break;
-                    }
-                }
-            }
-            if (rows_differ) {
-                BOOST_LOG_TRIVIAL(warning)
-                    << "Multi-extruder material option " << key
-                    << " has conflicting physical-extruder rows; using the first row";
-            }
-            value = std::move(canonical_row);
-            continue;
-        }
-
-        const bool all_same = !value.empty() &&
-            std::all_of(std::next(value.begin()), value.end(),
-                        [&value](const json& item) { return item == value.front(); });
-        if (all_same) {
-            const json common_value = value.front();
-            value = json::array();
-            for (size_t index = 0; index < variant_count; ++index)
-                value.push_back(common_value);
-            continue;
-        }
-
+        // Arrays belong to declared shared specifications. Extra physical blocks
+        // are an old format, and cannot be collapsed without a migration policy.
         throw std::runtime_error(
             "Multi-extruder material option " + key + " has " + std::to_string(value.size()) +
             " values, expected 1 or " + std::to_string(variant_count));
     }
 }
 
+static boost::optional<bool> install_native_param_package(const pt::ptree& printer, json& profile_json,
+    json& cache_json, bool& profiles_changed, ProfileInstallTransaction& transaction, const fs::path& directory)
+{
+    const fs::path archive_path = downloaded_update_package_path(printer, directory);
+    if (archive_path.empty() || !fs::exists(archive_path)) return boost::none;
+    try {
+        NativeProfileArchive archive(archive_path);
+        if (!archive.has_manifest()) return boost::none;
+        archive.validate_entries();
+        const std::string model = update_package_printer_model(printer);
+        const std::string printer_id = printer.get<std::string>("printerIntName", "");
+        const auto bundle = NativeProfileBundle::read(json::parse(archive.read("manifest.json")),
+            [&](const std::string& path) { return archive.read(path); }, validate_native_profile, printer_id, model);
+        const fs::path root = fs::path(data_dir()) / "system" / "Creality";
+        const fs::path receipt_path = root / ".packages" / (printer_id + ".json");
+        auto checked_path = [&](const std::string& relative) {
+            NativeProfileBundle::require(NativeProfileBundle::safe_path(relative), "Unsafe installed profile path");
+            auto path = std::filesystem::u8path(root.string());
+            NativeProfileBundle::require(!std::filesystem::is_symlink(path), "Symlinked profile directory");
+            for (const auto& part : std::filesystem::u8path(relative)) {
+                path /= part;
+                NativeProfileBundle::require(!std::filesystem::is_symlink(path), "Symlinked profile path");
+            }
+            return fs::path(path.u8string());
+        };
+        auto read_installed = [&](const std::string& relative) {
+            boost::nowide::ifstream input(checked_path(relative).string(), std::ios::binary);
+            if (!input) throw std::runtime_error("Missing installed profile: " + relative);
+            return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        };
+        const auto exists = [&](const std::string& path) { return fs::exists(checked_path(path)); };
+        std::set<std::string> owned;
+        if (exists(".packages/" + printer_id + ".json")) {
+            const json previous = json::parse(read_installed(".packages/" + printer_id + ".json"));
+            NativeProfileBundle::require(previous.at("package_id") == bundle.manifest.at("package_id") &&
+                previous.at("format") == "creality-native-preset-bundle" && previous.at("format_version") == 2,
+                "Installed package receipt has a different identity");
+            for (const auto& [group, type] : NativeProfileBundle::groups)
+                for (const auto& item : previous.at(group)) {
+                    const auto path = item.at("sub_path").get<std::string>();
+                    NativeProfileBundle::check_profile_path(path, type);
+                    owned.insert(path);
+                }
+        } else {
+            // Bootstrap from the existing vendor index; shared ancestors are
+            // excluded by the reverse inheritance check.
+            const auto ownership_source = [&](const std::string& relative) {
+                if (exists(relative)) {
+                    const auto bytes = read_installed(relative);
+                    if (!json::parse(bytes, nullptr, false).is_discarded()) return bytes;
+                }
+                // A missing/corrupt installed file must remain repairable when
+                // the application supplies its original ownership metadata.
+                boost::nowide::ifstream bundled((fs::path(resources_dir()) / "profiles" / "Creality" / relative).string(),
+                                                std::ios::binary);
+                if (!bundled) {
+                    // The package will replace this file. Missing old metadata
+                    // cannot establish ownership of additional obsolete files.
+                    for (const auto& entry : bundle.entries)
+                        if (NativeProfileBundle::system_path_key(entry.path) == NativeProfileBundle::system_path_key(relative))
+                            return std::string("{}");
+                    throw std::runtime_error("Cannot establish profile ownership: " + relative);
+                }
+                return std::string(std::istreambuf_iterator<char>(bundled), std::istreambuf_iterator<char>());
+            };
+            owned = NativeProfileBundle::model_owned_paths(profile_json, ownership_source, model);
+        }
+        // A shared destination can appear in multiple model receipts after an
+        // overwrite. Only exclusively owned files are eligible for removal.
+        const fs::path receipts = checked_path(".packages");
+        std::set<std::string> shared_paths;
+        if (fs::is_directory(receipts)) {
+            for (const auto& file : fs::directory_iterator(receipts)) {
+                const auto& path = file.path();
+                if (path == receipt_path || path.extension() != ".json") continue;
+                const auto other = json::parse(read_installed(".packages/" + path.filename().string()));
+                for (const auto& [group, type] : NativeProfileBundle::groups)
+                    for (const auto& item : other.at(group))
+                        shared_paths.insert(NativeProfileBundle::system_path_key(item.at("sub_path").get<std::string>()));
+            }
+        }
+        for (auto it = owned.begin(); it != owned.end(); ) {
+            if (shared_paths.count(NativeProfileBundle::system_path_key(*it))) it = owned.erase(it);
+            else ++it;
+        }
+        const auto plan = NativeProfileBundle::plan(bundle, profile_json, owned, read_installed);
+        json next_cache = cache_json;
+        NativeProfileBundle::update_versions(next_cache, bundle, printer.get<std::string>("showVersion", ""));
+        auto write_bytes = [&](const fs::path& target, const std::string& bytes) {
+            transaction.track(target);
+            fs::create_directories(target.parent_path());
+            const fs::path temporary = target.parent_path() / fs::unique_path(".native-profile-%%%%-%%%%.tmp");
+            try {
+                boost::nowide::ofstream output;
+                output.exceptions(std::ios::failbit | std::ios::badbit);
+                output.open(temporary.string(), std::ios::out | std::ios::binary | std::ios::trunc);
+                output.write(bytes.data(), std::streamsize(bytes.size()));
+                output.close();
+                const auto error = Slic3r::rename_file(temporary.string(), target.string());
+                if (error) throw std::system_error(error, "Cannot install native parameter profile");
+            } catch (...) {
+                boost::system::error_code ignored;
+                fs::remove(temporary, ignored);
+                throw;
+            }
+        };
+        // Finish all validation before the first write. The caller tracks and
+        // commits the vendor index and version file in this same transaction.
+        for (const auto& entry : bundle.entries) {
+            const auto target = checked_path(entry.path);
+            if (exists(entry.path) && read_installed(entry.path) == entry.bytes) continue;
+            write_bytes(target, entry.bytes);
+            profiles_changed = true;
+        }
+        for (const auto& path : plan.remove) {
+            const auto target = checked_path(path);
+            transaction.track(target);
+            if (fs::exists(target)) {
+                fs::remove(target);
+                profiles_changed = true;
+            }
+        }
+        json receipt = bundle.manifest;
+        receipt["source_zip_url"] = printer.get<std::string>("zipUrl", "");
+        if (!ProfilePackageIO::matches(std::filesystem::u8path(receipt_path.string()), receipt))
+            write_bytes(receipt_path, receipt.dump(4) + "\n");
+        profiles_changed = profiles_changed || profile_json != plan.index;
+        profile_json = plan.index;
+        cache_json = std::move(next_cache);
+        BOOST_LOG_TRIVIAL(info) << "Installed native model package " << printer_id << ", version="
+                               << bundle.manifest.at("package_version") << ", profiles=" << bundle.entries.size();
+        return true;
+    } catch (const std::exception& error) {
+        BOOST_LOG_TRIVIAL(error) << "Native parameter package installation failed: " << error.what();
+        const wxString message = _L("Parameter package update failed. The existing profiles have been kept.") +
+                                 "\n" + from_u8(error.what());
+        wxGetApp().CallAfter([message] { show_error(wxGetApp().mainframe, message); });
+        return false;
+    }
+}
+
 bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& materials_json, bool& profiles_changed, ProfileInstallTransaction& transaction, bool update_cover = true, const fs::path& directory = fs::temp_directory_path())
 {
+        if (const auto installed = install_native_param_package(v, profile_json, cache_json, profiles_changed, transaction, directory))
+            return *installed;
         std::string printer_model  = update_package_printer_model(v);
+        if (nsUpdateParams::bundledTypeNozzleModels().count(printer_model) != 0) {
+            BOOST_LOG_TRIVIAL(error) << "Rejected legacy parameter-package installation for " << printer_model
+                                     << ": bundled profiles use type-based nozzle parameters; keeping existing profiles";
+            const wxString message = wxString::Format(
+                _L("The nozzle configuration of %s requires a native parameter package. The existing profiles have been kept."),
+                from_u8(printer_model));
+            wxGetApp().CallAfter([message] { show_error(wxGetApp().mainframe, message); });
+            return false;
+        }
         std::string showVersion = v.get_child("showVersion").data();
         std::string zipUrl      = v.get_child("zipUrl").data();
         std::string thumbnail      = v.get<std::string>("thumbnail", "");
@@ -7272,6 +7745,10 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
         // Record each committed file, including changes made before a later
         // entry fails. Partial updates must still be reflected by the UI.
         auto write_profile = [&](const std::string& path, const json& content) {
+            const std::string type = content.value("type", std::string());
+            if ((type == "machine" || type == "process" || type == "filament") &&
+                package_has_nozzle_type_parameters(content))
+                throw std::runtime_error("Type-based nozzle presets require the bundled resource installation path");
             if (ProfilePackageIO::matches(std::filesystem::u8path(path), content))
                 return;
             transaction.track(fs::path(path));
@@ -7289,7 +7766,6 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
             profiles_changed = true;
         };
         bool machine_installed = false;
-        auto        old_machine_name = tmp_path.stem().string();
         std::string nozzle           = nozzleDiameters.empty() ? "0.4" : nozzleDiameters[0];
         const std::string printer_int_name = v.get<std::string>("printerIntName", "");
         const bool has_multiple_extruders = nozzleDiameters.size() > 1;
@@ -7391,7 +7867,6 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                             json_in["printer"]["extruder_variant_list"].is_array() &&
                             !json_in["printer"]["extruder_variant_list"].empty());
                         json json_out;
-                        std::string default_bed_type = "High Temp Plate";
                         json_out["type"] = "machine";
                         json_out["from"] = "system";
                         json_out["instantiation"] = "true";
@@ -7435,10 +7910,6 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                         if (json_out.contains("material_flow_dependent_temperature")) {
                             json_out.erase("material_flow_dependent_temperature");
                         }
-                        if (json_out.contains("curr_bed_type")) {
-                            default_bed_type = json_out["curr_bed_type"];
-                            json_out.erase("curr_bed_type");
-                        }
                         json_out["name"] = out_machine_name;
                         json_out["inherits"] = "fdm_creality_common";
                         std::hash<std::string> hash_fn;
@@ -7472,27 +7943,26 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                 std::filesystem::u8path(legacy_machine_model_json_file),
                                 std::filesystem::u8path(out_machine_model_json_file)))
                             profiles_changed = true;
-                        if(!fs::exists(out_machine_model_json_file)){
-                            json json_out;
-                            json_out["type"] = "machine_model";
-                            json_out["name"] = printer_model;
-                            json_out["nozzle_diameter"] = supported_nozzle_list;
-                            json_out["bed_model"] = "creality_k1_buildplate_model.stl";
+                        json model;
+                        if (!fs::exists(out_machine_model_json_file)) {
+                            model["type"] = "machine_model";
+                            model["name"] = printer_model;
+                            model["nozzle_diameter"] = supported_nozzle_list;
+                            model["bed_model"] = "creality_k1_buildplate_model.stl";
                             if(printer_model.find("SPARKX") != std::string::npos)
                             {
-                                json_out["bed_model"] = "Creality F022_buildplate_model.stl";
+                                model["bed_model"] = "Creality F022_buildplate_model.stl";
                             }
-                            json_out["bed_texture"] = "";
-                            json_out["family"] = "Creality";
-                            json_out["hotend_model"] = "";
-                            json_out["machine_tech"] = "FFF";
-                            json_out["default_materials"] = default_materials;
-                            json_out["default_bed_type"] = default_bed_type;
+                            model["bed_texture"] = "";
+                            model["family"] = "Creality";
+                            model["hotend_model"] = "";
+                            model["machine_tech"] = "FFF";
+                            model["default_materials"] = default_materials;
+                            model["default_bed_type"] = "High Temp Plate";
                             std::string new_printer_model = printer_model;
                             boost::replace_all(new_printer_model, " ", "_");
-                            json_out["model_id"] = new_printer_model;
-                            write_profile(out_machine_model_json_file, json_out);
-                        }else{
+                            model["model_id"] = new_printer_model;
+                        } else {
                             std::string contents;
                             {
                                 boost::nowide::ifstream input(out_machine_model_json_file);
@@ -7500,8 +7970,8 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                 buffer << input.rdbuf();
                                 contents = buffer.str();
                             } // Close before replacing this file on Windows.
-                            json json_in = json::parse(contents);
-                            auto nozzles = json_in["nozzle_diameter"].get<std::string>();
+                            model = json::parse(contents);
+                            auto nozzles = model["nozzle_diameter"].get<std::string>();
                             std::vector<std::string> existing_nozzles;
                             boost::algorithm::split(existing_nozzles, nozzles, boost::is_any_of(";"));
                             for (const std::string& supported_nozzle : supported_nozzles) {
@@ -7512,18 +7982,17 @@ bool UpdateParamPackage(pt::ptree v,json& profile_json,json& cache_json,json& ma
                                     existing_nozzles.push_back(supported_nozzle);
                                 }
                             }
-                            json_in["nozzle_diameter"] = nozzles;
+                            model["nozzle_diameter"] = nozzles;
                             std::vector<std::string> materials;
                             boost::algorithm::split(materials, default_materials, boost::is_any_of(";"));
                             for(std::string default_material:materials){
-                                if(json_in["default_materials"].get<std::string>().find(default_material) == std::string::npos){
-                                    json_in["default_materials"] = json_in["default_materials"].get<std::string>() + ";" + default_material;
+                                if(model["default_materials"].get<std::string>().find(default_material) == std::string::npos){
+                                    model["default_materials"] = model["default_materials"].get<std::string>() + ";" + default_material;
                                 }
                             }
-
-                            write_profile(out_machine_model_json_file, json_in);
-
                         }
+                        ProfilePackageIO::apply_package_bed_type(model, json_out, print_config_def.get("curr_bed_type")->enum_values);
+                        write_profile(out_machine_model_json_file, model);
                         json new_model_elem;
                         new_model_elem["name"] = printer_model;
                         new_model_elem["sub_path"] = "machine/" + machine_model_file_name + ".json";
@@ -8118,9 +8587,9 @@ void GUI_App::update_preset_params_from_notification(const json &confirmed)
         m_native_profile_update_thread.join();
 
     auto added = nsUpdateParams::getAddedPrinterNames();
-    const auto approved = ProfileUpdatePolicy::select_packages(confirmed);
-    for (auto it = added.begin(); it != added.end();)
-        if (approved.count(*it) == 0) it = added.erase(it); else ++it;
+    auto approved_catalog = confirmed;
+    nsUpdateParams::filterPresetPackages(approved_catalog);
+    const auto approved = ProfileUpdatePolicy::select_packages(approved_catalog);
     const auto installed = nsUpdateParams::loadInstalledPrinterVersions();
     const auto files = existing_added_profile_files(added);
     const std::string base_url = get_cloud_api_url();
@@ -8153,6 +8622,7 @@ void GUI_App::update_preset_params_from_notification(const json &confirmed)
                 if (!downloads->catalog.is_object() || !downloads->catalog.contains("printerList") ||
                     !downloads->catalog["printerList"].is_array())
                     throw std::runtime_error("Invalid printer catalog response");
+                nsUpdateParams::filterPresetPackages(downloads->catalog["printerList"]);
 
                 // Keep stable profile names, but use release notes in the UI language.
                 if (headers.at("__CXY_OS_LANG_") != "0" && !g_app_exiting) {
@@ -8170,7 +8640,8 @@ void GUI_App::update_preset_params_from_notification(const json &confirmed)
                             }
                     }
                 }
-                for (const auto &entry : ProfileUpdatePolicy::select_added_updates(downloads->catalog["printerList"], added, installed, files)) {
+                for (const auto &entry : nsUpdateParams::selectAddedUpdates(downloads->catalog["printerList"], added, installed, files)) {
+                    if (approved.count(entry.first) == 0) continue;
                     const auto &accepted = approved.at(entry.first);
                     // Confirmation authorizes these exact packages, not a newer
                     // release or another model discovered during the download.
@@ -8184,6 +8655,7 @@ void GUI_App::update_preset_params_from_notification(const json &confirmed)
                         stable_headers, {{"engineVersion", "3.0.0"}, {"pageSize", 1000}});
                     if (!materials.is_object() || !materials.contains("list") || !materials["list"].is_array() || materials["list"].empty())
                         throw std::runtime_error("Invalid material catalog response");
+                    nsUpdateParams::prepareMachineCatalog(downloads->catalog);
                     write_profile_update_catalog(downloads->directory / "machineList.json", downloads->catalog);
                     write_profile_update_catalog(downloads->directory / "materialList.json", {{"materials", materials["list"]}});
                     pt::ptree requested;
@@ -8228,7 +8700,7 @@ void GUI_App::update_preset_params_from_notification(const json &confirmed)
                     std::set_intersection(added.begin(), added.end(), current_added.begin(), current_added.end(),
                                           std::inserter(still_added, still_added.end()));
                     json pending = json::array();
-                    for (const auto &entry : ProfileUpdatePolicy::select_added_updates(downloads->requested, still_added,
+                    for (const auto &entry : nsUpdateParams::selectAddedUpdates(downloads->requested, still_added,
                             nsUpdateParams::loadInstalledPrinterVersions(), existing_added_profile_files(still_added)))
                         pending.push_back(entry.second);
                     if (pending.empty()) {
@@ -8258,11 +8730,29 @@ bool GUI_App::install_preset_packages(const json &request, const std::string &pr
     if (!install_lock.owns_lock())
         return false;
     try {
+        auto filtered_request = request;
+        auto& packages = filtered_request.at("data");
+        if (!packages.is_array()) return false;
+        nsUpdateParams::filterPresetPackages(packages);
+        if (packages.empty()) return false;
         pt::ptree root;
-        std::istringstream input(request.dump());
+        std::istringstream input(filtered_request.dump());
         pt::read_json(input, root);
         pt::ptree data_node = root.get_child("data");
         const bool automatic_update = root.get<bool>("_automatic_update", false);
+        if (automatic_update) {
+            const auto added = nsUpdateParams::getAddedPrinterNames();
+            for (auto it = data_node.begin(); it != data_node.end();) {
+                const auto model = update_package_printer_model(it->second);
+                const bool whole_model = nsUpdateParams::bundledTypeNozzleModels().count(model) != 0;
+                const bool protected_model = whole_model && std::any_of(added.begin(), added.end(),
+                    [&](const std::string& name) { return ProfileUpdatePolicy::belongs_to_model(name, model); });
+                if (protected_model) it = data_node.erase(it);
+                else ++it;
+            }
+            if (data_node.empty()) return true;
+        }
+
         const fs::path profile_vendor_dir = fs::path(data_dir()).append("system").append("Creality");
         ProfileInstallTransaction install_transaction;
         const bool guide_downloaded = root.get<bool>("_begin_guide_downloaded", false);
@@ -8325,6 +8815,7 @@ bool GUI_App::install_preset_packages(const json &request, const std::string &pr
                             try{
                                 json j = json::parse(body);
                                 json printer_list = j["result"];
+                                nsUpdateParams::prepareMachineCatalog(printer_list);
                                 auto out_printer_list_file = fs::path(data_dir()).append("system")
                                                                  .append("Creality")
                                                                  .append("machineList.json")
@@ -8396,12 +8887,12 @@ bool GUI_App::install_preset_packages(const json &request, const std::string &pr
         if (!guide_downloaded) {
             try {
                 CurlConnectionPool pool(3);
-                for(const auto &v:update_packages)
-                {
-                    std::string zipUrl      = v.second.get_child("zipUrl").data();
-                    int         start_pos = zipUrl.find_last_of("/");
-                    boost::filesystem::path tmp_path = boost::filesystem::path(boost::filesystem::temp_directory_path()).append(zipUrl.substr(start_pos + 1));
-                    pool.addDownload(zipUrl, tmp_path.string());
+                std::set<std::string> queued_urls;
+                for (const auto& item : update_packages) {
+                    const std::string url = item.second.get<std::string>("zipUrl", "");
+                    const auto archive = downloaded_update_package_path(item.second, package_directory);
+                    if (archive.empty() || (queued_urls.insert(url).second && !pool.addDownload(url, archive.string())))
+                        return false;
                 }
 
                 if (!pool.performDownloads([] { return g_app_exiting.load(); }))
@@ -8489,7 +8980,6 @@ bool GUI_App::install_preset_packages(const json &request, const std::string &pr
             if (auto* current_plater = plater()) {
                 if (auto* canvas = current_plater->get_current_canvas3D())
                     canvas->set_as_dirty();
-                current_plater->Refresh();
             }
             // Updating unadded printers must not dismiss the pending
             // confirmation for printers already added by the user.
@@ -8612,9 +9102,12 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     m_Res["account"] = json::object();
                     if (j.contains("token")) {
                         m_Res["account"]["token"] = j["token"];
-                        m_user.token = j["token"];
+                        const std::string token = j["token"];
+                        if (token != m_user.token)
+                            m_login_session_expired = false;
+                        m_user.token = token;
                         m_user.bLogin = true;
-                    } 
+                    }
                     if (j.contains("nickName")) {
                         m_Res["account"]["nickName"] = j["nickName"];
                         m_user.nickName = j["nickName"];
@@ -8633,10 +9126,12 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     }
                     wxString strJS = wxString::Format("window.handleStudioCmd(%s)", m_Res.dump(-1, ' ', true));
                     GUI::wxGetApp().run_script(strJS);
-
                 });
-
-            }else if(command_str.compare("login_account_success") == 0){
+            } else if (command_str == "account_session_expired") {
+                const auto user_id = root.get<std::string>("user_id", "");
+                if (!user_id.empty() && user_id == m_user.userId)
+                    mark_login_session_expired();
+            } else if (command_str == "login_account_success") {
                  CallAfter([this] {
                         send_app_message("login");
                      });
@@ -8701,8 +9196,12 @@ std::string GUI_App::handle_web_request(std::string cmd)
                  const bool login_unchanged = (old_login == m_user.bLogin);
                 const bool token_unchanged = (old_token == m_user.token);
                 const bool uid_unchanged   = (old_uid   == m_user.userId);
-                if (login_unchanged && token_unchanged && uid_unchanged)
+                if (!m_user.bLogin || !token_unchanged || !uid_unchanged)
+                    m_login_session_expired = false;
+                if (login_unchanged && token_unchanged && uid_unchanged) {
+                    complete_login_action(m_user.bLogin);
                     return "";
+                }
                 if (mainframe) {
                     mainframe->update_model_webviews_user_agent();
                 }
@@ -8743,11 +9242,11 @@ std::string GUI_App::handle_web_request(std::string cmd)
                  }
 
                  DM::AppMgr::Ins().SystemUserChanged();
+                 complete_login_action(m_user.bLogin);
                  
             } else if (command_str.compare("set_begin_guide_version_mode") == 0) {
-                std:: string version_mode;
-                version_mode = root.get<std::string>("version_mode");
-                wxGetApp().app_config->set("easy_print_mode", version_mode == "ai" ? "1" : "0");
+                // Older packaged guides may still send "ai". Only Professional is supported.
+                wxGetApp().app_config->set("easy_print_mode", "0");
                 wxGetApp().app_config->save();
                 wxGetApp().Update_easy_mode_flag();
                 mainframe->topbar()->Refresh();
@@ -8811,13 +9310,61 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     }
                 }
             }
-            else if(command_str.compare("get_client_id") == 0){
+            else if (command_str == "get_client_id") {
+                CallAfter([this] {
+                    if (m_is_closing)
+                        return;
                     json tmp_res = json::object();
                     tmp_res["command"] = "get_client_id";
-                    tmp_res["client_id"] = wxGetApp().get_client_id();
+                    tmp_res["client_id"] = get_client_id();
+                    // Community requests the client ID on every load, including when its account is cached.
+                    // Observe the existing expiry checks once per page, without making a new request.
+                    const wxString init_script = wxString::Format("window.handleStudioCmd(%s);", tmp_res.dump(-1, ' ', true));
+                    GUI::wxGetApp().run_script(init_script + R"JS(
+                        (() => {
+                            const store = window.$store;
+                            if (!store || typeof store.$subscribe !== 'function' || !window.wx ||
+                                window.__cpAccountExpiryObserver)
+                                return;
 
-                    wxString tmp_str = wxString::Format("window.handleStudioCmd(%s)", tmp_res.dump(-1, ' ', true));
-                    GUI::wxGetApp().run_script(tmp_str);
+                            window.__cpAccountExpiryObserver = true;
+                            let previousToken = store.account && store.account.token;
+                            let wasVisible = false;
+                            let wasInvalid = false;
+                            let reported = false;
+                            const observe = (_, state) => {
+                                const account = state.account || {};
+                                const visible = state.isExpiredModalVisible === true;
+                                const invalid = state.isTokenValid === false;
+                                const expired = account.token && account.token === previousToken &&
+                                    ((visible && !wasVisible) || (invalid && !wasInvalid));
+
+                                const replacedSession = previousToken && account.token !== previousToken;
+                                if (account.token !== previousToken)
+                                    reported = false;
+                                previousToken = account.token;
+                                wasVisible = visible;
+                                wasInvalid = invalid;
+
+                                // An expiry flag belongs to the credential it was reported for.
+                                // Clear it when signing out or replacing that credential.
+                                if (replacedSession && (visible || invalid)) {
+                                    store.$patch({ isExpiredModalVisible: false, isTokenValid: true });
+                                    return;
+                                }
+                                if (expired && !reported && account.userId != null) {
+                                    reported = true;
+                                    window.wx.postMessage(JSON.stringify({
+                                        command: 'account_session_expired',
+                                        user_id: String(account.userId)
+                                    }));
+                                }
+                            };
+                            store.$subscribe(observe, { detached: true, flush: 'sync' });
+                            observe(null, store.$state);
+                        })();
+                    )JS");
+                });
             }
             else if (command_str.compare("begin_network_plugin_download") == 0) {
                 // CallAfter([this] { wxGetApp().ShowDownNetPluginDlg(); });
@@ -8937,7 +9484,7 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     AnalyticsDataUploadManager::getInstance().mark_analytics_project_info(url, modelId, fileId, fileFormat, name);
                     model_downloaders_[userId]->start_download_3mf_group(url, modelId, fileId, fileFormat, name);
                     // 始终显示 3MF 下载进度窗口；若存在遗留的同类窗口，先结束它。
-                    wxGetApp().CallAfter([userId, fileId]() {
+                    wxGetApp().CallAfter([userId, fileId, name]() {
                         for (auto dialog : dialogStack) {
                             if (auto *cdp = dynamic_cast<Slic3r::GUI::CloudDownloadProgressDialog *>(dialog)) {
                                 if (cdp->IsModal()) {
@@ -8947,13 +9494,11 @@ std::string GUI_App::handle_web_request(std::string cmd)
                         }
 
 #ifndef _WIN32
-                        auto *dlg = new Slic3r::GUI::CloudDownloadProgressDialog(_L("Downloading 3MF Project"), userId, fileId);
+                        auto *dlg = new Slic3r::GUI::CloudDownloadProgressDialog(_L("Downloading 3MF Project"), userId, fileId, wxString::FromUTF8(name));
                         dlg->Show(true);
 #else
-                        Slic3r::GUI::CloudDownloadProgressDialog dlg(_L("Downloading 3MF Project"), userId, fileId);
+                        Slic3r::GUI::CloudDownloadProgressDialog dlg(_L("Downloading 3MF Project"), userId, fileId, wxString::FromUTF8(name));
                         int rc = dlg.ShowModal();
-                        if (wxGetApp().mainframe && !wxGetApp().mainframe->IsEnabled())
-                            wxGetApp().mainframe->Enable(true);
                         (void)rc;
 #endif
                     });
@@ -9054,6 +9599,33 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     }
                     mainframe->update_title();
                 }
+            } else if (command_str == "get_added_preset_params") {
+                auto catalog = json::parse(cmd).at("data");
+                nsUpdateParams::filterPresetPackages(catalog);
+                const auto added = nsUpdateParams::getAddedPrinterNames(/*creality_only=*/true);
+                const auto installed = nsUpdateParams::loadInstalledPrinterVersions();
+                const auto files = existing_added_profile_files(added);
+                auto rows = ProfileUpdatePolicy::added_preset_rows(catalog, added, installed, files);
+                const auto pending = nsUpdateParams::selectAddedUpdates(catalog, added, installed, files);
+                for (auto& row : rows) {
+                    const auto name = row.at("profileName").get<std::string>();
+                    for (const auto& model : nsUpdateParams::bundledTypeNozzleModels()) {
+                        if (!ProfileUpdatePolicy::belongs_to_model(name, model)) continue;
+                        row["hasUpdate"] = false;
+                        for (const auto& entry : pending) {
+                            if (ProfileUpdatePolicy::printer_model(entry.second) == model) {
+                                row["index"] = entry.second.at("index");
+                                row["hasUpdate"] = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                return json({{"command", command_str}, {"sequence_id", sequence_id.value_or("")},
+                             {"data", rows}, {"updating", native_profile_update_running()}}).dump();
+            } else if (command_str == "update_added_preset_params") {
+                update_preset_params_from_notification(json::parse(cmd).at("data"));
             } else if (command_str.compare("get_preset_params") == 0) {
                 json j;
                 j["sequence_id"] = "";
@@ -9766,6 +10338,7 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     }
                     app_config->set("region", region);
                     update_publish_status();
+                    NotifyAIChatRegionChanged();
                     // Snapshot region-dependent app/agent state on the UI thread.
                     const std::string base_url = get_cloud_api_url();
                     const auto headers = get_extra_header();
@@ -9783,40 +10356,29 @@ std::string GUI_App::handle_web_request(std::string cmd)
                             // As in check_machine_list(), install only missing machine presets.
                             // Existing versions continue through the original update workflow.
                             if (fs::exists(vendor_dir / "materialList.json")) {
-                                pt::ptree catalogue;
-                                pt::read_json((vendor_dir / "machineList.json").string(), catalogue);
-                                pt::ptree missing;
-                                for (const auto& item : catalogue.get_child("printerList")) {
-                                    const auto& printer = item.second;
-                                    const auto nozzles = update_package_nozzle_diameters(printer);
-                                    if (nozzles.empty()) continue;
-                                    const std::string model = update_package_printer_model(printer);
-                                    const std::string name = update_package_uses_bare_multi_extruder_name(printer) ?
-                                        model : model + " " + nozzles.front() + " nozzle";
+                                for (const auto& printer : compatible_catalog_packages(vendor_dir / "machineList.json")) {
+                                    const auto name = ProfileUpdatePolicy::profile_name(printer);
+                                    if (name.empty() || nsUpdateParams::bundledTypeNozzleModels().count(ProfileUpdatePolicy::printer_model(printer)))
+                                        continue;
                                     if (!fs::exists(vendor_dir / "machine" / (name + ".json")))
-                                        missing.push_back(item);
+                                        packages.push_back(printer);
                                 }
-                                const auto candidates = include_multi_extruder_update_candidates(missing, vendor_dir / "machineList.json");
                                 CurlConnectionPool pool(3);
                                 std::set<std::string> queued_urls;
-                                for (const auto& item : candidates) {
-                                    const auto& printer = item.second;
-                                    const std::string url = printer.get<std::string>("zipUrl", "");
-                                    const fs::path archive = downloaded_update_package_path(printer);
+                                for (const auto& printer : packages) {
+                                    const auto url = printer.value("zipUrl", std::string());
+                                    const fs::path archive = update_archive_path(url, fs::temp_directory_path());
                                     if (!archive.empty() && queued_urls.insert(url).second)
                                         pool.addDownload(url, archive.string());
-                                    std::ostringstream buffer;
-                                    pt::write_json(buffer, printer, false);
-                                    packages.push_back(json::parse(buffer.str()));
                                 }
                                 if (!pool.performDownloads([] { return g_app_exiting.load(); }))
                                     BOOST_LOG_TRIVIAL(warning) << "Begin guide: some preset packages were not downloaded";
                                 // Covers also perform HTTP requests. Fetch them here so
                                 // UpdateParamPackage does only local installation on the UI thread.
-                                for (const auto& item : candidates) {
+                                for (const auto& printer : packages) {
                                     if (g_app_exiting) return;
-                                    sync_printer_cover("Creality", update_package_printer_model(item.second),
-                                                       item.second.get<std::string>("thumbnail", ""));
+                                    sync_printer_cover("Creality", ProfileUpdatePolicy::printer_model(printer),
+                                                       printer.value("thumbnail", std::string()));
                                 }
                             }
                         } catch (const std::exception& e) {
@@ -9865,6 +10427,7 @@ std::string GUI_App::handle_web_request(std::string cmd)
                 const std::string previous_region = config->get("region");
                 config->set("region", region);
                 wxGetApp().update_publish_status();
+                NotifyAIChatRegionChanged();
                 // The printer catalogue differs per region, so the cached machine list has
                 // to be refetched; otherwise the add-printer tree keeps the old region's
                 // series until the next restart.
@@ -10000,6 +10563,7 @@ void GUI_App::on_http_error(wxCommandEvent &evt)
     if (status == 401) {
         if (m_agent) {
             if (m_agent->is_user_login()) {
+                mark_login_session_expired();
                 this->request_user_logout();
 
                 if (!m_show_http_errpr_msgdlg) {
@@ -10422,7 +10986,19 @@ void GUI_App::check_new_version_cx(bool show_tips, int by_user)
 {
 #if defined(CREALITYPRINT_APP_STORE) && defined(__WXOSX__)
     (void)show_tips;
-    (void)by_user;
+    // Store builds never query the cx cloud feed. Route the check to the
+    // EVT_SLIC3R_VERSION_ONLINE handler (iTunes lookup + App Store prompt)
+    // instead of returning silently, so the menu item always responds.
+    if (by_user != 0 && cp_is_testflight_build()) {
+        CallAfter([this]() {
+            if (this->mainframe != nullptr)
+                this->show_dialog(_L("Updates for TestFlight builds are delivered through the TestFlight app."));
+        });
+        return;
+    }
+    wxCommandEvent* store_evt = new wxCommandEvent(EVT_SLIC3R_VERSION_ONLINE);
+    store_evt->SetInt(by_user != 0 ? 1 : 0);
+    QueueEvent(store_evt);
     return;
 #endif
 
@@ -10854,7 +11430,7 @@ void GUI_App::process_update_packages(const std::vector<PackageInfo>& updater_pa
     
     // Show progress dialog immediately when triggered by user
     if (by_user != 0 && show_tips) {
-        CallAfter([this]() {
+        CallAfter([this, version]() {
             // A previous worker may still be unwinding after the user closed
             // the dialog. Reopen the existing progress UI instead of resetting
             // it and starting a second download attempt.
@@ -10866,7 +11442,7 @@ void GUI_App::process_update_packages(const std::vector<PackageInfo>& updater_pa
             if (!g_update_progress_dlg) {
                 g_update_progress_dlg = new AppUpdateProgressDialog(this->mainframe);
             }
-            g_update_progress_dlg->update_progress(0, _L("Preparing to download..."));
+            g_update_progress_dlg->prepare_download(version);
             g_update_progress_dlg->Show();
         });
     }
@@ -10932,7 +11508,7 @@ void GUI_App::process_update_packages(const std::vector<PackageInfo>& updater_pa
             return;
         }
         
-        g_update_progress_dlg->update_progress(0, _L("Preparing to download..."));
+        g_update_progress_dlg->prepare_download(version);
         g_update_progress_dlg->Show();
 
         // OTA analytics: report download start
@@ -12609,6 +13185,40 @@ static bool check_has_C_language_set()
     }
     return false;
 }
+
+// #373: Activate some C library locale when the locale for the UI language is not installed.
+// Prefer C.UTF-8 (built into glibc >= 2.35), then any installed UTF-8 locale (en_* first), then "C".
+static std::string linux_activate_fallback_c_locale()
+{
+    std::vector<std::string> candidates { "C.UTF-8", "C.utf8" };
+    std::vector<std::string> others;
+    constexpr size_t max_len = 256;
+    char line_buf[max_len] = "";
+    FILE* fp = popen("locale -a 2>/dev/null", "r");
+    if (fp != NULL) {
+        while (fgets(line_buf, max_len, fp) != NULL) {
+            std::string line(line_buf);
+            line = line.substr(0, line.find('\n'));
+            const std::string upper = boost::to_upper_copy(line);
+            if (line.empty() || line == "C" || line == "POSIX" || boost::starts_with(line, "C."))
+                continue;
+            if (upper.find("UTF-8") == std::string::npos && upper.find("UTF8") == std::string::npos)
+                continue;
+            if (boost::starts_with(line, "en_"))
+                candidates.push_back(line);
+            else
+                others.push_back(line);
+        }
+        pclose(fp);
+    }
+    candidates.insert(candidates.end(), others.begin(), others.end());
+
+    for (const std::string& name : candidates)
+        if (setlocale(LC_ALL, name.c_str()) != nullptr)
+            return name;
+    setlocale(LC_ALL, "C");
+    return "C";
+}
 #endif
 
 void GUI_App::bind_shader(const GLShaderProgram* p_shader)
@@ -12626,16 +13236,8 @@ int GUI_App::GetSingleChoiceIndex(const wxString& message,
                                 const wxArrayString& choices,
                                 int initialSelection)
 {
-#ifdef _WIN32
-    wxSingleChoiceDialog dialog(nullptr, message, caption, choices);
-    dialog.SetBackgroundColour(*wxWHITE);
-    wxGetApp().UpdateDlgDarkUI(&dialog);
-
-    dialog.SetSelection(initialSelection);
-    return dialog.ShowModal() == wxID_OK ? dialog.GetSelection() : -1;
-#else
-    return wxGetSingleChoiceIndex(message, caption, choices, initialSelection);
-#endif
+    SingleChoiceDialog dialog(message, caption, choices, initialSelection, mainframe);
+    return dialog.GetSingleChoiceIndex();
 }
 
 // select language from the list of installed languages
@@ -12855,6 +13457,10 @@ bool GUI_App::load_language(wxString language, bool initial)
         //}
     }
 
+#ifdef __linux__
+    bool        linux_locale_fallback = false;
+    std::string linux_c_locale;
+#endif
     if (! wxLocale::IsAvailable(language_info->Language)) {
     	// Loading the language dictionary failed.
         BOOST_LOG_TRIVIAL(warning) << "load_language: locale not available. requested locale=" << language_info->CanonicalName.ToUTF8().data()
@@ -12862,6 +13468,24 @@ bool GUI_App::load_language(wxString language, bool initial)
                                    << ", initial=" << (initial ? "true" : "false")
                                    << ", config.language=" << app_config->get("language");
         boost::log::core::get()->flush();
+#ifdef __linux__
+        if (initial) {
+            // #373: AppRun exports LC_ALL=C, so a fresh start asks for en_US, then en_GB. If neither
+            // (nor the configured language) is installed, keep starting instead of exiting.
+            linux_c_locale        = linux_activate_fallback_c_locale();
+            linux_locale_fallback = true;
+            BOOST_LOG_TRIVIAL(warning) << "load_language: Linux locale fallback: system locale for "
+                                       << language_info->CanonicalName.ToUTF8().data()
+                                       << " is not installed; continuing startup with C library locale " << linux_c_locale
+                                       << ", dict_lang=" << static_cast<int>(language_dict)
+                                       << ". Install it (e.g. locale-gen " << language_info->CanonicalName.ToUTF8().data()
+                                       << ".UTF-8) for native formatting.";
+            fprintf(stderr, "CrealityPrint: locale %s is not installed, continuing with %s\n",
+                    language_info->CanonicalName.ToUTF8().data(), linux_c_locale.c_str());
+            boost::log::core::get()->flush();
+        } else
+#endif
+        {
     	wxString message = "Switching  CrealityPrint to language " + language_info->CanonicalName + " failed.";
         bool     had_C_lang_set = false;
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -12871,19 +13495,31 @@ bool GUI_App::load_language(wxString language, bool initial)
 #endif
         if (initial)
         	message + "\n\nApplication will close.";
-        wxMessageBox(message, "CrealityPrint - Switching language failed", wxOK | wxICON_ERROR);
+        show_dialog_message(message, "CrealityPrint - Switching language failed", wxOK | wxICON_ERROR);
         if (initial) {
             if (!had_C_lang_set)
                 std::exit(EXIT_FAILURE);
         }
 		else
 			return false;
+        }
     }
 
     // Release the old locales, create new locales.
     //FIXME wxWidgets cause havoc if the current locale is deleted. We just forget it causing memory leaks for now.
     m_wxLocale.release();
     m_wxLocale = Slic3r::make_unique<wxLocale>();
+#ifdef __linux__
+    if (linux_locale_fallback) {
+        // wxLocale::Init() cannot set the missing locale and would queue a "Cannot set locale" wxLogWarning
+        // message box; translations are still loaded, which is all we need.
+        wxLogNull suppress_locale_warning;
+        m_wxLocale->Init(language_info->Language);
+        const char* now = setlocale(LC_ALL, nullptr);
+        if (now == nullptr || linux_c_locale != now)
+            setlocale(LC_ALL, linux_c_locale.c_str());
+    } else
+#endif
     m_wxLocale->Init(language_info->Language);
     // Override language at the active wxTranslations class (which is stored in the active m_wxLocale)
     // to load possibly different dictionary, for example, load Czech dictionary for Slovak language.
@@ -12893,6 +13529,12 @@ bool GUI_App::load_language(wxString language, bool initial)
                                << ", locale=" << m_wxLocale->GetLocale().ToUTF8().data()
                                << ", dict_lang=" << static_cast<int>(language_dict)
                                << ", initial=" << (initial ? "true" : "false");
+#ifdef __linux__
+    if (linux_locale_fallback) {
+        const char* now = setlocale(LC_ALL, nullptr);
+        BOOST_LOG_TRIVIAL(warning) << "load_language: Linux locale fallback active, setlocale(LC_ALL)=" << (now ? now : "(null)");
+    }
+#endif
     boost::log::core::get()->flush();
     m_imgui->set_language(into_u8(language_info->CanonicalName));
     //use the language to dump the log
@@ -13210,22 +13852,20 @@ void  GUI_App::show_ip_address_enter_dialog_handler(wxCommandEvent& evt)
 //}
 
 void GUI_App::open_upload_3mf(size_t open_on_tab, const std::string& highlight_option) {
-    Upload3mfToCloudDialog dlg(nullptr);
-    dlg.ShowModal();
+    Upload3mfToCloudDialog::OpenCurrentProjectUpload(mainframe);
 }
     
 void GUI_App::open_preferences(size_t open_on_tab, const std::string& highlight_option)
 {
-    bool app_layout_changed = false;
+    std::map<std::string, std::string> restart_preferences;
     {
         // the dialog needs to be destroyed before the call to recreate_GUI()
         // or sometimes the application crashes into wxDialogBase() destructor
         // so we put it into an inner scope
         PreferencesDialog dlg(mainframe, open_on_tab, highlight_option);
         dlg.ShowModal();
+        restart_preferences = dlg.take_restart_preferences();
         this->plater_->get_current_canvas3D()->force_set_focus();
-        // BBS
-        //app_layout_changed = dlg.settings_layout_changed();
 #if ENABLE_GCODE_LINES_ID_IN_H_SLIDER
         if (dlg.seq_top_layer_only_changed() || dlg.seq_seq_top_gcode_indices_changed())
 #else
@@ -13251,14 +13891,55 @@ void GUI_App::open_preferences(size_t open_on_tab, const std::string& highlight_
 #endif // _WIN32
     }
 
-    // BBS
-    /*
-    if (app_layout_changed) {
-        // hide full main_sizer for mainFrame
-        mainframe->GetSizer()->Show(false);
-        mainframe->update_layout();
-        mainframe->select_tab(size_t(0));
-    }*/
+    if (!restart_preferences.empty())
+        restart_after_preferences(std::move(restart_preferences));
+}
+
+bool GUI_App::can_recreate_gui() const
+{
+    return !m_is_closing && !m_is_recreating_gui && mainframe && !mainframe->IsBeingDeleted();
+}
+
+void GUI_App::restart_after_preferences(std::map<std::string, std::string> changes)
+{
+    if (!can_recreate_gui())
+        return;
+
+    if (plater_->is_project_dirty()) {
+        const int save = SaveProjectConfirmDialog(mainframe).ShowModal();
+        if (save == wxID_YES) {
+            if (plater_->save_project() != wxID_YES)
+                return;
+        } else if (save != wxID_NO) {
+            return;
+        }
+    }
+
+    // Menu and canvas callbacks still use the current main frame after
+    // open_preferences() returns. Rebuild only when those callbacks unwind.
+    CallAfter([this, changes = std::move(changes)] {
+        if (!can_recreate_gui())
+            return;
+
+        const auto language = changes.find("language");
+        if (language != changes.end() && !load_language(wxString::FromUTF8(language->second), false))
+            return;
+
+        for (const auto& [key, value] : changes)
+            app_config->set(key, value);
+#ifdef __linux__
+        if (changes.count("linux_dark_mode")) {
+            apply_linux_theme(*app_config);
+            Update_dark_mode_flag();
+            init_label_colours();
+        }
+#endif
+        app_config->save();
+        // OpenGLManager belongs to the application and survives the frame.
+        if (changes.count("enable_advanced_gcode_viewer"))
+            m_opengl_mgr.set_advanced_gcode_viewer_enabled(app_config->get_bool("enable_advanced_gcode_viewer"));
+        recreate_GUI(_L("Restart application"));
+    });
 }
 
 void GUI_App::open_config_relate(size_t open_on_tab, const std::string& highlight_option)
@@ -13481,10 +14162,16 @@ bool GUI_App::check_and_keep_current_preset_changes(const wxString& caption, con
                         }
                     }
                     std::vector<std::string> selected_options2;
-                    std::transform(selected_options.begin(), selected_options.end(), std::back_inserter(selected_options2), [](auto & o) {
-                        auto i = o.find('#');
-                        return i != std::string::npos ? o.substr(0, i) : o;
-                    });
+                    const DynamicPrintConfig& edited = tab->m_presets->get_edited_preset().config;
+                    const bool type_parameters = has_nozzle_type_parameters(edited);
+                    const NozzleParameterTable table = type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                        type == Preset::TYPE_FILAMENT ? NozzleParameterTable::Filament : NozzleParameterTable::Process;
+                    std::transform(selected_options.begin(), selected_options.end(), std::back_inserter(selected_options2),
+                        [&](const std::string& option) {
+                            const size_t separator = option.find('#');
+                            const std::string key = option.substr(0, separator);
+                            return type_parameters && nozzle_parameter_option_stride(edited, table, key) != 0 ? option : key;
+                        });
                     tab->cache_config_diff(selected_options2);
                     if (!is_called_from_configwizard)
                         tab->m_presets->discard_current_changes();
@@ -13631,6 +14318,29 @@ void GUI_App::reload_updated_presets(bool project_boundary)
         PresetBundle updated(*preset_bundle);
         AppConfig reload_config(*app_config);
         updated.load_presets(reload_config, ForwardCompatibilitySubstitutionRule::EnableSilentDisableSystem);
+
+        // Compare the two bundles before the live presets are replaced.
+        std::map<std::string, BedType> changed_beds;
+        const auto active = preset_bundle->printers.get_selected_preset_name();
+        const auto* project_bed = preset_bundle->project_config.option<ConfigOptionEnum<BedType>>("curr_bed_type");
+        for (Preset& printer : preset_bundle->printers) {
+            if (!printer.is_system || printer.is_external || printer.is_project_embedded)
+                continue;
+            const auto* multi_bed = printer.config.option<ConfigOptionBool>("support_multi_bed_types");
+            if (!multi_bed || !multi_bed->value)
+                continue;
+            const auto saved = app_config->get_printer_setting(printer.name, "curr_bed_type");
+            if (saved.empty() && printer.name != active)
+                continue;
+            auto* replacement = updated.printers.find_preset_baseline(printer.name);
+            if (!replacement || !replacement->is_system)
+                continue;
+            const auto previous = printer.get_default_bed_type(preset_bundle);
+            const auto next = replacement->get_default_bed_type(&updated);
+            const auto current = printer.name == active && project_bed ? std::optional<int>(project_bed->value) : std::nullopt;
+            if (ProfileUpdatePolicy::should_follow_bed_default(previous, next, saved, current))
+                changed_beds.emplace(printer.name, next);
+        }
         std::string reason;
         if (!preset_bundle->apply_profile_update(updated, reason)) {
             if (!project_boundary) {
@@ -13644,8 +14354,14 @@ void GUI_App::reload_updated_presets(bool project_boundary)
             preset_bundle->calibrate_printer = nullptr;
             preset_bundle->calibrate_filaments.clear();
         }
-        wxWindowUpdateLocker ui_locker(mainframe);
+        // Only commit selections once the updated bundle has been accepted.
+        for (const auto& [name, bed] : changed_beds)
+            app_config->set_printer_setting(name, "curr_bed_type", std::to_string(int(bed)));
+        // Batch preset controls while allowing the 3D canvas to keep painting.
+        wxWindowUpdateLocker sidebar_locker(&plater()->sidebar());
         load_current_presets(false, false);
+        if (changed_beds.count(preset_bundle->printers.get_selected_preset_name()))
+            plater()->sidebar_printer().update();
         plater()->set_bed_shape();
         plater()->update();
         m_profile_reload_pending = false;
@@ -13783,11 +14499,14 @@ void GUI_App::MacOpenURL(const wxString& url)
     }
 
     start_download(url_utf8);
+    queue_software_wakeup(wakeup_link_source(url_utf8));
 }
 
 // wxWidgets override to get an event on open files.
 void GUI_App::MacOpenFiles(const wxArrayString &fileNames)
 {
+    if (fileNames.empty())
+        return;
     bool single_instance = app_config->get("app", "single_instance") == "true";
     if (m_post_initialized && !single_instance) {
         bool has3mf = false;
@@ -13844,6 +14563,8 @@ void GUI_App::MacOpenFiles(const wxArrayString &fileNames)
                 this->init_params->input_files = { into_u8(gcode_files.front()) };
             }
         }
+        if (m_post_initialized)
+            queue_software_wakeup(WakeupSource::Other);
         /*for (const wxString &filename : gcode_files)
             start_new_gcodeviewer(&filename);*/
     }
@@ -14425,16 +15146,20 @@ bool GUI_App::run_wizard(ConfigWizard::RunReason reason, ConfigWizard::StartPage
         }
     }
 
+    // Destroying the modal web view invalidates its parent again. Compose
+    // the sidebar until the dialog itself has gone out of scope.
+    ScopeGuard layout;
+    if (start_page == ConfigWizard::SP_FILAMENTS && plater())
+        layout = compose_sidebar_layout(sidebar());
     GuideFrame wizard(this, pStyle);
     auto page = start_page == ConfigWizard::SP_WELCOME ? GuideFrame::BBL_WELCOME :
                 start_page == ConfigWizard::SP_FILAMENTS ? GuideFrame::BBL_FILAMENT_ONLY :
                 start_page == ConfigWizard::SP_PRINTERS ? GuideFrame::BBL_MODELS_ONLY :
                 GuideFrame::BBL_MODELS_ONLY;
     wizard.SetStartPage(page,false);
-    bool       res = wizard.run();
-
-    if (res) {
-        load_current_presets();
+    if (wizard.run()) {
+        if (wizard.requires_preset_reload())
+            load_current_presets();
         update_publish_status();
         mainframe->refresh_plugin_tips();
         // BBS: remove SLA related message
@@ -14945,18 +15670,33 @@ bool is_soluble_filament(int extruder_id)
 };
 
 bool has_filaments(const std::vector<string>& model_filaments) {
-    auto& filament_presets = Slic3r::GUI::wxGetApp().preset_bundle->filament_presets;
+    PresetBundle& bundle = *Slic3r::GUI::wxGetApp().preset_bundle;
+    auto& filament_presets = bundle.filament_presets;
     auto model_objects = Slic3r::GUI::wxGetApp().plater()->model().objects;
-    const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
+    const Slic3r::DynamicPrintConfig& config = bundle.full_config();
     Model::setExtruderParams(config, filament_presets.size());
 
-    auto get_filament_name = [](int id) { return Model::extruderParamsMap.find(id) != Model::extruderParamsMap.end() ? Model::extruderParamsMap.at(id).materialName : "PLA"; };
+    const VirtualFilamentResolver resolver(filament_presets.size(),
+                                           bundle.mixed_filaments,
+                                           bundle.texture_mapping);
     for (const ModelObject* mo : model_objects) {
-        for (auto vol : mo->volumes) {
-            auto ve = vol->get_extruders();
-            for (auto id : ve) {
-                auto name = get_filament_name(id);
-                if (find(model_filaments.begin(), model_filaments.end(), name) != model_filaments.end()) return true;
+        for (const ModelVolume* vol : mo->volumes) {
+            for (const int runtime_id_1based : vol->get_extruders()) {
+                if (runtime_id_1based <= 0)
+                    continue;
+                const ResolvedVirtualFilament resolved =
+                    resolver.resolve_with_physical_candidates(
+                        static_cast<unsigned int>(runtime_id_1based));
+                if (resolved.status != VirtualFilamentStatus::Ready)
+                    continue;
+                for (const unsigned int physical_id_1based :
+                     resolved.potential_physical_ids_1based) {
+                    const auto params = Model::extruderParamsMap.find(physical_id_1based);
+                    if (params != Model::extruderParamsMap.end() &&
+                        find(model_filaments.begin(), model_filaments.end(),
+                             params->second.materialName) != model_filaments.end())
+                        return true;
+                }
             }
         }
     }
@@ -15023,6 +15763,7 @@ int GUI_App::load_machine_preset_data()
             std::string contents;
             LoadFile(vendor_preset_path, contents);
             json jLocal  = json::parse(contents);
+            nsUpdateParams::prepareMachineCatalog(jLocal);
             json pmodels = jLocal["printerList"];
 
             nlohmann::json commandJson;
@@ -15062,6 +15803,7 @@ int GUI_App::load_machine_preset_data()
                 try {
                     json j            = json::parse(body);
                     json printer_list = j["result"];
+                    nsUpdateParams::prepareMachineCatalog(printer_list);
                     json list         = printer_list["printerList"];
 
                     nlohmann::json commandJson;
@@ -15109,6 +15851,8 @@ void GUI_App::on_interinstance_message(const std::string& msg)
                 user.avatar   = j.value("avatar", "");
                 user.userId   = j.value("userId", "");
 
+                if (user.token != m_user.token || user.userId != m_user.userId)
+                    m_login_session_expired = false;
                 m_user.token    = user.token;
                 m_user.nickName = user.nickName;
                 m_user.avatar   = user.avatar;
@@ -15120,6 +15864,7 @@ void GUI_App::on_interinstance_message(const std::string& msg)
                 NotifyAIChatLoginStatusChanged();
             } else {
                 // 文件不存在表示登出，清空本实例的账号信息
+                m_login_session_expired = false;
                 m_user.token.clear();
                 m_user.nickName.clear();
                 m_user.avatar.clear();
@@ -15278,13 +16023,15 @@ bool GUI_App::easy_mode()
     return wxGetApp().app_config->get("easy_print_mode") == "1" ? true : false;
 }
 
+namespace Slic3r::GUI {
+
 void GUI_App::Update_easy_mode_flag()
 {
-    // m_is_easy_mode = easy_mode();
-    // if(m_is_easy_mode) {
-    //     wxGetApp().app_config->set("gcode_preview_lite_mode", "true");
-    // }
+    apply_editor_mode(true);
+}
 
+static void apply_editor_mode(bool reload_preset_tabs)
+{
     // AI/Pro switching triggers a cascade of Show/Hide/Layout/Refresh on the
     // topbar, sidebar, embedded AI dock and 3D canvas. Without batching, each
     // widget repaints independently and the user sees a visible flicker.
@@ -15309,9 +16056,9 @@ void GUI_App::Update_easy_mode_flag()
     // panel's field enable/disable linkage (toggle_options) is stale — the value
     // shows correctly but dependent fields stay greyed out. Force a reload +
     // update so the linkage is recomputed against the current config.
-    if (!easy_mode()) {
+    if (reload_preset_tabs && !GUI_App::easy_mode()) {
         for (Preset::Type type : {Preset::TYPE_PRINT, Preset::TYPE_FILAMENT, Preset::TYPE_PRINTER}) {
-            if (Tab* tab = get_tab(type)) {
+            if (Tab* tab = wxGetApp().get_tab(type)) {
                 tab->update_dirty();
                 tab->reload_config();
                 tab->update();
@@ -15327,3 +16074,5 @@ void GUI_App::Update_easy_mode_flag()
     // 通过 JS 主动推送，避免切换到专业版后埋点仍上报旧的 version_mode=ai。
     NotifyAIChatEditionChanged();
 }
+
+} // namespace Slic3r::GUI

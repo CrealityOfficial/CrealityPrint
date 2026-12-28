@@ -1,0 +1,35 @@
+// Create one job per provisioned Linux/macOS worker. This is build/native
+// feedback; Jenkins success here is not a full GPU painting acceptance claim.
+pipeline {
+    agent { label "${params.WORKER_LABEL}" }
+    options { disableConcurrentBuilds(); timestamps(); timeout(time: 120, unit: 'MINUTES') }
+    parameters {
+        string(name: 'WORKER_LABEL', defaultValue: 'macos-gpu', description: 'Dedicated Linux or macOS GPU worker')
+        string(name: 'BUILD_DIRECTORY', defaultValue: 'build_Release', description: 'Existing configured build cache and application dependencies')
+        booleanParam(name: 'BUILD_ONLY', defaultValue: false, description: 'Build only; no claim of GPU execution')
+    }
+    environment {
+        PAINT_BUILD_DIRECTORY = "${params.BUILD_DIRECTORY}"
+        PAINT_BUILD_ONLY = "${params.BUILD_ONLY}"
+    }
+    stages {
+        stage('Build and native compute') {
+            steps {
+                sh '''
+                    set -eu
+                    extra=""
+                    if [ "$PAINT_BUILD_ONLY" = true ]; then extra="--build-only"; fi
+                    python3 tests/gpu_surface_paint/run_cross_platform.py \
+                        --build-dir "$PAINT_BUILD_DIRECTORY" \
+                        --output "out/gpu-paint-cross-platform/jenkins-$BUILD_NUMBER" $extra
+                '''
+            }
+        }
+    }
+    post {
+        always {
+            archiveArtifacts artifacts: 'out/gpu-paint-cross-platform/jenkins-*/**', allowEmptyArchive: true
+            junit testResults: 'out/gpu-paint-cross-platform/jenkins-*/native.xml', allowEmptyResults: true
+        }
+    }
+}

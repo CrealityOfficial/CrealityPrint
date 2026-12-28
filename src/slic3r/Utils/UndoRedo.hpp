@@ -2,7 +2,9 @@
 #define slic3r_Utils_UndoRedo_hpp_
 
 #include <algorithm>
+#include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <cassert>
@@ -18,6 +20,7 @@ namespace Slic3r {
 class Model;
 
 namespace GUI {
+    struct GpuPaintHistoryCheckpoint;
 	class Selection;
     class GLGizmosManager;
 	class PartPlateList;
@@ -45,6 +48,45 @@ enum class SnapshotType : unsigned char {
 	LeavingGizmoWithAction,
 };
 
+// PresetBundle is not serialized by the model Undo / Redo archive. Keep the
+// project-owned Texture Mapping namespace beside the model snapshot so derived
+// runtime filament IDs are restored against the same zone layout. The payload
+// is shared because definitions normally stay unchanged across many snapshots.
+struct TextureMappingUndoState
+{
+    static constexpr size_t FilamentRoleCount = 6;
+    using FilamentRoleValues =
+        std::array<std::optional<int>, FilamentRoleCount>;
+
+    size_t             num_physical { 0 };
+    size_t             mixed_virtual_count { 0 };
+    std::string        definitions;
+    FilamentRoleValues project_filament_roles;
+    FilamentRoleValues print_filament_roles;
+    FilamentRoleValues tab_filament_roles;
+
+    bool operator==(const TextureMappingUndoState &rhs) const
+    {
+        return num_physical == rhs.num_physical &&
+               mixed_virtual_count == rhs.mixed_virtual_count &&
+               definitions == rhs.definitions &&
+               project_filament_roles == rhs.project_filament_roles &&
+               print_filament_roles == rhs.print_filament_roles &&
+               tab_filament_roles == rhs.tab_filament_roles;
+    }
+    bool operator!=(const TextureMappingUndoState &rhs) const
+        { return !(*this == rhs); }
+};
+
+// A segment may start before its Page state has reached the Model. A
+// missing required checkpoint blocks restoration of stale paint.
+struct PaintHistorySlot {
+    bool sealed = false;
+    bool requires_page = false;
+    size_t retained_bytes = 0;
+    std::shared_ptr<const GUI::GpuPaintHistoryCheckpoint> checkpoint;
+};
+
 // Data structure to be stored with each snapshot.
 // Storing short data (bit masks, ints) with each snapshot instead of being serialized into the Undo / Redo stack
 // is likely cheaper in term of both the runtime and memory allocation.
@@ -52,11 +94,13 @@ enum class SnapshotType : unsigned char {
 // which may be handy sometimes.
 struct SnapshotData
 {
-	SnapshotType        snapshot_type;
+	SnapshotType        snapshot_type { SnapshotType::Selection };
 	PrinterTechnology 	printer_technology { ptUnknown };
 	// Bitmap of Flags (see the Flags enum).
 	unsigned int        flags { 0 };
     int                 layer_range_idx { -1 };
+    std::shared_ptr<const TextureMappingUndoState> texture_mapping_state;
+    std::shared_ptr<PaintHistorySlot> paint_history;
 
 	// Bitmask of various binary flags to be stored with the snapshot.
 	enum Flags {
@@ -64,7 +108,8 @@ struct SnapshotData
 		SELECTED_SETTINGS_ON_SIDEBAR  = 2,
 		SELECTED_LAYERROOT_ON_SIDEBAR = 4,
 		SELECTED_LAYER_ON_SIDEBAR     = 8,
-        RECALCULATE_SLA_SUPPORTS      = 16
+        RECALCULATE_SLA_SUPPORTS      = 16,
+        CLOSED_PAINT                  = 32
 	};
 };
 
@@ -120,6 +165,10 @@ public:
 	Stack();
 	~Stack();
 
+    // Owner-thread checkpoint for cancellable operations. Saved payloads and
+    // immutable meshes are shared; interval/cursor metadata is independent.
+    std::unique_ptr<Stack> checkpoint() const;
+    void swap(Stack& other) noexcept;
 	void clear();
 	bool empty() const;
 
@@ -131,7 +180,9 @@ public:
 	size_t memsize() const;
 
 	// Release least recently used snapshots up to the memory limit set above.
-	void release_least_recently_used();
+	// At most eight proven Page-history targets receive eviction priority.
+	// They remain subject to the same memory budget as all application states.
+	void release_least_recently_used(const std::vector<size_t>& preferred_targets = {});
 
 	// Store the current application state onto the Undo / Redo stack, remove all snapshots after m_active_snapshot_time.
     void take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const SnapshotData &snapshot_data);
@@ -140,7 +191,8 @@ public:
 
     // To be called just after take_snapshot() when leaving a gizmo, inside which small edits like support point add / remove events or paiting actions were allowed.
     // Remove all but the last edit between the gizmo enter / leave snapshots.
-    void reduce_noisy_snapshots(const std::string& new_name);
+    size_t reduce_noisy_snapshots(const std::string& new_name, const std::vector<size_t>& preserved_boundaries = {},
+                                  bool painting = false);
 
 	// To be queried to enable / disable the Undo / Redo buttons at the UI.
 	bool has_undo_snapshot() const;

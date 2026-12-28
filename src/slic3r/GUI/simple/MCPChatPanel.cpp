@@ -1,7 +1,10 @@
-﻿#include "MCPChatPanel.hpp"
+﻿#include "parameterRecommendation/RecommendationComputeService.hpp"
+#include "MCPChatPanel.hpp"
+#include <wx/time.h>
 #include "slic3r/GUI/simple/toolcalls/MCPToolCallsCommon.hpp"
 #include "sendWorkflow/AISendWorkflowService.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/CxAgentEndpointPolicy.hpp"
 #include "slic3r/GUI/MainFrame.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/Plater.hpp"
@@ -49,6 +52,23 @@
 using json = nlohmann::json;
 namespace {
 WorkflowToolbarState s_workflow_toolbar_state;
+
+const char* chat_page_load_error_code(const std::string& reason, int navigation_error)
+{
+    if (reason == "timeout") return "AI_PAGE_LOAD_TIMEOUT";
+    if (reason == "startup") return "AI_PAGE_STARTUP_TIMEOUT";
+    // wxWebView reports broad categories, not specific DNS/proxy/HTTP causes.
+    switch (navigation_error) {
+    case wxWEBVIEW_NAV_ERR_CONNECTION:  return "AI_PAGE_CONNECTION_FAILED";
+    case wxWEBVIEW_NAV_ERR_CERTIFICATE: return "AI_PAGE_CERTIFICATE_ERROR";
+    case wxWEBVIEW_NAV_ERR_AUTH:        return "AI_PAGE_AUTH_FAILED";
+    case wxWEBVIEW_NAV_ERR_SECURITY:    return "AI_PAGE_SECURITY_ERROR";
+    case wxWEBVIEW_NAV_ERR_NOT_FOUND:   return "AI_PAGE_NOT_FOUND";
+    case wxWEBVIEW_NAV_ERR_REQUEST:     return "AI_PAGE_REQUEST_FAILED";
+    default:                          return "AI_PAGE_NAVIGATION_FAILED";
+    }
+}
+
 std::string thumbnail_to_data_url_256(const Slic3r::ThumbnailData& thumbnail)
 {
     if (!thumbnail.is_valid())
@@ -341,6 +361,8 @@ MCPChatPanel* get_floating_chat_panel();
 MCPChatPanel::MCPChatPanel(wxWindow* parent, wxWindowID id, const wxPoint& pos, const wxSize& size, bool parameter_diff_only)
     : wxPanel(parent, id, pos, size)
     , m_parameter_diff_only(parameter_diff_only)
+    , m_page_load_timer(this)
+    , m_conversation_flush_timer(this)
     , m_scene_update_timer(this)
     , m_scheduled_refresh_timer(this)
 {
@@ -348,24 +370,49 @@ MCPChatPanel::MCPChatPanel(wxWindow* parent, wxWindowID id, const wxPoint& pos, 
     m_gateway_user_id = user.userId;
     m_gateway_user_token = user.token;
 
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+        if (m_shutting_down || !m_browser || m_js_ready) return;
+        // Stop/restart does not retract an already queued timer event. A late
+        // event from the retry delay must not fail a newer page load early.
+        const auto now = std::chrono::steady_clock::now();
+        if (now < m_page_load_deadline) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(m_page_load_deadline - now).count();
+            m_page_load_timer.StartOnce(static_cast<int>(remaining) + 1);
+            return;
+        }
+        if (m_page_load_retry_pending) LoadChatPage(true);
+        else ShowChatPageLoadFailure(m_page_loaded ? "startup" : "timeout", true);
+    }, m_page_load_timer.GetId());
+    Bind(wxEVT_TIMER, [this](wxTimerEvent&) { FinishConversationFlush(false, "TIMEOUT"); }, m_conversation_flush_timer.GetId());
     InitWebView();
+    // Keep the refresh shortcut local to the focused AI panel. The CP canvas
+    // retains its existing shortcut behaviour.
+    Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& event) {
+        if (event.GetKeyCode() == WXK_F5 && !event.AltDown()) {
+            if (!event.IsAutoRepeat()) RequestConversationFlushAndReload();
+            return;
+        }
+        event.Skip();
+    });
     RegisterAllHandlers();
     
 
     // Start 300ms auto-push timer
     Bind(wxEVT_TIMER, &MCPChatPanel::OnSceneUpdateTimer, this, m_scene_update_timer.GetId());
     auto* cfg = wxGetApp().app_config;
+    m_cxagent_region = cfg ? cfg->get("region") : std::string();
     if (cfg) {
-        //m_cxagent_api_base = cfg->get("cxagent_api_base");
+        m_cxagent_api_base = boost::trim_copy(cfg->get("cxagent_api_base"));
     }
     if (m_cxagent_api_base.empty()) {
         std::string region = cfg ? cfg->get("region") : std::string();
         m_cxagent_api_base = region == "China" ? "https://cxagent.crealitycloud.cn" : "https://cxagent.crealitycloud.com";
     }
-     //#define _DEBUG1
+    //  #define _DEBUG1
     #ifdef _DEBUG1
-        // DEV MODE: Load from Vite dev server for hot reload
-        m_cxagent_api_base = "http://localhost:5175/";
+        // Beta always starts on its regional endpoint, including local debug builds.
+        if (!cxagent_channel_allows_environment_override(PROJECT_VERSION_EXTRA))
+            m_cxagent_api_base = "http://localhost:5175/";
     #endif
     LoadChatPage();
     m_cxagent_client_id = "c3dslicer-" + std::to_string(static_cast<long long>(std::time(nullptr)));
@@ -455,6 +502,8 @@ MCPChatPanel::MCPChatPanel(wxWindow* parent, wxWindowID id, const wxPoint& pos, 
 MCPChatPanel::~MCPChatPanel()
 {
     m_shutting_down = true;
+    m_conversation_flush_timer.Stop();
+    m_page_load_timer.Stop();
     m_page_loaded = false;
     m_js_ready = false;
     // Do not call Stop() here. During application exit it can enqueue more
@@ -470,6 +519,7 @@ MCPChatPanel::~MCPChatPanel()
     }
     m_browser = nullptr;
     m_async_lifetime.reset();
+    m_recommendation_compute.reset();
 
     Bridge::SlicerBridge::Instance().ClearSendToPrinterDelegate(this);
     UnregisterEmbeddedAIChatPanel(this);
@@ -506,7 +556,8 @@ MCPChatPanel::~MCPChatPanel()
 void MCPChatPanel::InitWebView()
 {
     ToolCalls::ClearWebViewLogFile();
-    m_browser = WebView::CreateWebView(this, "");
+    // Keep the existing AI startup order and let WebView2 render navigation errors.
+    m_browser = WebView::CreateWebView(this, "", WebView::NavigationMode::WaitForBackend);
     if (!m_browser) {
         BOOST_LOG_TRIVIAL(error) << "[MCPChatPanel] Failed to create wxWebView";
         return;
@@ -542,29 +593,57 @@ void MCPChatPanel::InitWebView()
 void MCPChatPanel::OnNavigationRequest(wxWebViewEvent& evt)
 {
     const wxString url = evt.GetURL();
-    // 非 http/https（如 file://、about:blank、blob: 等）直接放行。
+    // Native browser refresh (F5 or context menu) bypasses page JavaScript on
+    // some WebView backends. Retry the AI URL instead of reloading about:blank.
+    if (m_showing_load_failure && m_load_failure_page_ready && evt.IsTargetMainFrame() &&
+        url.BeforeFirst('#') == "about:blank") {
+        evt.Veto();
+        const std::weak_ptr<int> lifetime = m_async_lifetime;
+        CallAfter([this, lifetime]() {
+            if (!lifetime.expired() && m_browser && m_showing_load_failure) LoadChatPage();
+        });
+        return;
+    }
+    // SetPage uses about:blank on Windows. Its local fallback never bootstraps AI.
     if (!url.StartsWith("http://") && !url.StartsWith("https://"))
         return;
 
-    // 第一次导航记录初始页面 origin，后续只允许同源导航。
     if (m_chat_page_origin.IsEmpty()) {
         wxURI uri(url);
         m_chat_page_origin = uri.GetScheme() + "://" + uri.GetServer();
         const wxString port = uri.GetPort();
-        if (!port.IsEmpty())
-            m_chat_page_origin += ":" + port;
+        if (!port.IsEmpty()) m_chat_page_origin += ":" + port;
+    } else if (!url.StartsWith(m_chat_page_origin)) {
+        wxLaunchDefaultBrowser(url);
+        evt.Veto();
         return;
     }
-    if (url.StartsWith(m_chat_page_origin))
-        return;
 
-    wxLaunchDefaultBrowser(url);
-    evt.Veto();
+#ifdef __WIN32__
+    // WebView2's Refresh navigates straight back to the failed URL, without
+    // retry_ai_page. Re-arm the timer and accept the new document's ready event.
+    if (m_showing_load_failure && evt.IsTargetMainFrame() && url == m_chat_page_url) {
+        m_page_load_auto_retry_used = false;
+        BeginChatPageLoad(url);
+        return;
+    }
+#endif
+    // Only a new main document resets readiness. Hash navigation and iframe
+    // requests must not replace a working conversation with a load error page.
+    if (evt.IsTargetMainFrame() && !m_showing_load_failure) {
+        if (m_js_ready && url != m_chat_page_url &&
+            url.BeforeFirst('#') == m_chat_page_url.BeforeFirst('#')) {
+            m_chat_page_url = url;
+            return;
+        }
+        BeginChatPageLoad(url);
+    }
 }
 
 void MCPChatPanel::OnBrowserDestroyed(wxWindowDestroyEvent& evt)
 {
     if (evt.GetEventObject() == m_browser) {
+        m_page_load_timer.Stop();
         m_browser = nullptr;
         m_page_loaded = false;
         m_js_ready = false;
@@ -572,26 +651,125 @@ void MCPChatPanel::OnBrowserDestroyed(wxWindowDestroyEvent& evt)
     evt.Skip();
 }
 
-void MCPChatPanel::LoadChatPage()
+void MCPChatPanel::LoadChatPage(bool automatic_retry)
 {
-    if (!m_browser) return;
-    m_page_loaded = false;
-    m_js_ready = false;
+    if (!m_browser || m_shutting_down) return;
+    if (!automatic_retry) m_page_load_auto_retry_used = false;
     m_chat_page_origin.Clear();
 
     wxString url = build_chat_page_url(m_cxagent_api_base);
+#ifdef __linux__
+    // WebKitGTK reports https://host?query as https://host/?query. Keep the
+    // stored URL identical for the ready and load event checks.
+    const wxURI page_uri(url);
+    const auto suffix = url.find_first_of("?#");
+    if (suffix != wxString::npos && page_uri.HasServer() && !page_uri.HasPath() &&
+        (page_uri.GetScheme() == "https" || page_uri.GetScheme() == "http"))
+        url.insert(suffix, "/");
+#endif
     if (m_parameter_diff_only) {
         url += (url.Find('?') == wxNOT_FOUND ? wxString("?") : wxString("&"));
         url += "mode=parameter-diff";
     }
+    // Refresh both HTML and its hashed assets after a failed load. The generated
+    // host page forwards __cb to its scripts and stylesheet.
+    if (automatic_retry || m_showing_load_failure) {
+        url += "&__cb=" + wxString::Format("%lld", wxGetUTCTimeMillis().GetValue());
+    }
     BOOST_LOG_TRIVIAL(info) << "[MCPChatPanel] Loading chat page: "
                             << url.ToUTF8().data();
-    CallAfter([this, url]() {
-        if (!m_browser) return;
+    BeginChatPageLoad(url);
+    const auto generation = m_page_load_generation;
+    const std::weak_ptr<int> lifetime = m_async_lifetime;
+    CallAfter([this, lifetime, url, generation]() {
+        if (lifetime.expired() || !m_browser || generation != m_page_load_generation) return;
         m_browser->LoadURL(url);
         m_browser->EnableAccessToDevTools();
     });
+}
 
+void MCPChatPanel::BeginChatPageLoad(const wxString& url)
+{
+    if (!m_conversation_flush_request.empty()) FinishConversationFlush(false, "PAGE_CHANGED");
+    m_conversation_close_locked = false;
+    m_conversation_store_available = false;
+    ++m_page_load_generation;
+    m_chat_page_url = url;
+    m_showing_load_failure = false;
+    m_load_failure_page_ready = false;
+    m_page_load_retry_pending = false;
+    m_page_loaded = false;
+    m_js_ready = false;
+    m_diagnostic_ready = false;
+    m_process_parameter_ready = false;
+    // Allow slower connections and WebView startup to finish. The deadline
+    // covers application readiness, not just a successful HTML response.
+    m_page_load_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+    m_page_load_timer.StartOnce(45000);
+}
+
+void MCPChatPanel::MarkChatPageReady()
+{
+    m_page_load_timer.Stop();
+    m_page_load_retry_pending = false;
+    m_page_load_auto_retry_used = false;
+    m_js_ready = true;
+}
+
+void MCPChatPanel::ShowChatPageLoadFailure(const char* reason, bool retryable, int navigation_error)
+{
+    if (m_shutting_down || !m_browser || m_js_ready || m_showing_load_failure) return;
+    m_page_load_timer.Stop();
+    const bool auto_retry = retryable && !m_page_load_auto_retry_used;
+    if (auto_retry) m_page_load_auto_retry_used = true;
+    const char* error_code = chat_page_load_error_code(reason, navigation_error);
+    const wxString page_host = wxURI(m_chat_page_url).GetServer();
+    BOOST_LOG_TRIVIAL(warning) << "[MCPChatPanel] Chat page load failed: error_code=" << error_code
+        << " reason=" << reason << " navigation_error=" << navigation_error
+        << " page_host=" << page_host.ToUTF8().data()
+        << " document_loaded=" << m_page_loaded << " automatic_retry=" << auto_retry;
+    ++m_page_load_generation;
+    m_showing_load_failure = true;
+    m_load_failure_page_ready = false;
+    m_page_loaded = false;
+#ifdef __WIN32__
+    // Preserve WebView2's error document and its ERR_* details. Only the
+    // host's load and startup deadlines need a replacement page on Windows.
+    const bool show_local_page = navigation_error < 0;
+#else
+    constexpr bool show_local_page = true;
+#endif
+    if (show_local_page) {
+        // Keep pending project/parameter context for the user-initiated retry.
+        m_browser->Stop();
+        const auto path = (boost::filesystem::path(Slic3r::resources_dir()) /
+            "web" / "ai-chat-load-error" / "index.html").string();
+        boost::nowide::ifstream file(path);
+        std::ostringstream buffer;
+        buffer << file.rdbuf();
+        wxString html = wxString::FromUTF8(buffer.str().c_str());
+        if (html.IsEmpty()) {
+            // The packaged page is self-contained; retain a usable retry if a local
+            // installation is incomplete as well.
+            html = wxString::Format(
+                "<html><body style=\"font:14px sans-serif;padding:24px\"><p>Unable to load the AI page.</p>"
+                "<p>Press F5 to reload.</p><p>error_code: %s</p></body></html>",
+                wxString::FromUTF8(error_code));
+        }
+        const json options = {{"theme", wxGetApp().dark_mode() ? "dark" : "light"},
+            {"lang", into_u8(resolve_chat_page_lang())},
+            {"parameterDiff", m_parameter_diff_only}, {"reason", reason}, {"autoRetry", auto_retry},
+            {"errorCode", error_code}, {"pageHost", into_u8(page_host)}};
+        html.Replace("/*CP_AI_OPTIONS*/ {}", from_u8(options.dump()));
+        m_browser->SetPage(html, "about:blank");
+    }
+    // Only retry initial page loading, once. No polling or automatic replay of
+    // a ready conversation, tool action, or billing request.
+    if (auto_retry) {
+        m_page_load_retry_pending = true;
+        m_page_load_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        m_page_load_timer.StartOnce(1500);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -601,12 +779,11 @@ void MCPChatPanel::LoadChatPage()
 void MCPChatPanel::OnScriptMessage(wxWebViewEvent& evt)
 {
     wxString strInput = evt.GetString();
-    BOOST_LOG_TRIVIAL(trace) << "[MCPChatPanel] OnScriptMessage: " << strInput.ToUTF8().data();
 
     const std::string utf8_input = std::string(strInput.ToUTF8().data());
     json j = json::parse(utf8_input, nullptr, false);
     if (j.is_discarded() || !j.is_object()) {
-        BOOST_LOG_TRIVIAL(error) << "[MCPChatPanel] Invalid script message payload: " << utf8_input;
+        BOOST_LOG_TRIVIAL(error) << "[MCPChatPanel] Invalid script message payload";
         SendCommandToJS("error", {{"message", "Failed to parse JS bridge message: payload is not a JSON object"}});
         return;
     }
@@ -614,6 +791,22 @@ void MCPChatPanel::OnScriptMessage(wxWebViewEvent& evt)
     try {
         std::string command = j.value("command", "");
         json data = j.value("data", json::object());
+        if (m_conversation_close_locked && command != "ai_conversation_store" && command != "ai_conversation_flush_result")
+            return;
+
+        if (command == "retry_ai_page") {
+            if (m_showing_load_failure) LoadChatPage();
+            return;
+        }
+        // Local fallback has navigation controls only, no AI bootstrap, login
+        // data, model actions, or tools. Late messages from a failed load stop here.
+        if (m_showing_load_failure && command != "collapse_ai_panel" && command != "close_parameter_diff")
+            return;
+        if (command == "chat_ready" || command == "parameter_diff_ready" || command == "process_parameter_ready") {
+            if (m_parameter_diff_only != (command == "parameter_diff_ready") ||
+                (!evt.GetURL().IsEmpty() && evt.GetURL().BeforeFirst('#') != m_chat_page_url.BeforeFirst('#')))
+                return;
+        }
 
         if (command.empty() && j.value("action", std::string()) == "toNative" &&
             j.contains("message") && j["message"].is_object()) {
@@ -621,11 +814,9 @@ void MCPChatPanel::OnScriptMessage(wxWebViewEvent& evt)
             return;
         }
 
-        BOOST_LOG_TRIVIAL(info)
+        BOOST_LOG_TRIVIAL(trace)
             << "[MCPChatPanel] JS bridge command=" << command
-            << " request_id=" << data.value("request_id", std::string())
-            << " keyword=" << data.value("keyword", std::string())
-            << " payload=" << data.dump();
+            << " request_id=" << data.value("request_id", std::string());
 
         if (command.empty()) {
             BOOST_LOG_TRIVIAL(warning) << "[MCPChatPanel] Received message with no command";
@@ -634,7 +825,6 @@ void MCPChatPanel::OnScriptMessage(wxWebViewEvent& evt)
 
         auto it = m_commandHandlers.find(command);
         if (it != m_commandHandlers.end()) {
-            BOOST_LOG_TRIVIAL(info) << "[MCPChatPanel] JS bridge DISPATCH: command=" << command << " payload=" << data.dump();
             it->second(data);
         } else {
             BOOST_LOG_TRIVIAL(warning) << "[MCPChatPanel] Unknown command: " << command;
@@ -662,6 +852,12 @@ void MCPChatPanel::HandleOpenDeviceList(const nlohmann::json& data)
 
 void MCPChatPanel::OnNavigationComplete(wxWebViewEvent& evt)
 {
+    if (m_showing_load_failure) {
+        if (evt.GetURL().BeforeFirst('#') == "about:blank") m_load_failure_page_ready = true;
+        NotifyThemeChanged();
+        return;
+    }
+    if (evt.GetURL().BeforeFirst('#') != m_chat_page_url.BeforeFirst('#')) return;
     BOOST_LOG_TRIVIAL(info) << "[MCPChatPanel] Page loaded: " << evt.GetURL().ToUTF8().data();
     m_page_loaded = true;
 
@@ -678,20 +874,28 @@ void MCPChatPanel::OnNavigationComplete(wxWebViewEvent& evt)
 	SendCommandToJS("available_tools", bridge.GetAvailableToolsJSON());
     NotifyCxAgentStatus();
 
-    // The dedicated parameter-diff window can be opened before its WebView
-    // finishes loading. Deliver the first payload after the page is ready so
-    // the user does not need to click the CP button twice.
-    if (m_has_pending_parameter_diff && !m_parameter_diff_only) {
-        const json data = m_pending_parameter_diff;
-        m_has_pending_parameter_diff = false;
-        m_pending_parameter_diff = json::object();
-        SendCommandToJS("open_parameter_diff", data);
-    }
+    // Parameter entries are delivered after their frontend listener is ready.
     
 }
 void MCPChatPanel::OnError(wxWebViewEvent& evt)
 {
-    BOOST_LOG_TRIVIAL(error) << "[MCPChatPanel] WebView error: " << evt.GetString().ToUTF8().data();
+    const int navigation_error = evt.GetInt();
+    BOOST_LOG_TRIVIAL(error) << "[MCPChatPanel] WebView error: " << evt.GetString().ToUTF8().data()
+        << " navigation_error=" << navigation_error
+        << " page_host=" << wxURI(evt.GetURL()).GetServer().ToUTF8().data();
+    if (m_js_ready || m_showing_load_failure || m_shutting_down ||
+        evt.GetInt() == wxWEBVIEW_NAV_ERR_USER_CANCELLED || evt.GetURL() != m_chat_page_url)
+        return;
+    const bool retryable = evt.GetInt() == wxWEBVIEW_NAV_ERR_CONNECTION ||
+        evt.GetInt() == wxWEBVIEW_NAV_ERR_REQUEST;
+    const auto generation = m_page_load_generation;
+    const std::weak_ptr<int> lifetime = m_async_lifetime;
+    // Navigate after the browser's error callback has unwound. Ignore a queued
+    // failure if a newer load or successful application bootstrap has won.
+    CallAfter([this, lifetime, generation, retryable, navigation_error]() {
+        if (lifetime.expired() || generation != m_page_load_generation) return;
+        ShowChatPageLoadFailure("error", retryable, navigation_error);
+    });
 }
 
 void MCPChatPanel::OpenExternalBrowserFromJS(const json& data)
@@ -2333,19 +2537,23 @@ void MCPChatPanel::OpenParameterDiffPanel(const json& data)
         LoadChatPage();
     }
 
+    m_support_recommendation_scope = data.value("source", std::string()) == "support_recommendation"
+        ? data.value("scope", std::string("global")) : std::string();
     m_pending_parameter_diff = data;
     m_has_pending_parameter_diff = true;
-    if (m_parameter_diff_only ? m_js_ready : m_page_loaded) {
+    if (m_parameter_diff_only ? m_js_ready : m_process_parameter_ready) {
         m_has_pending_parameter_diff = false;
         NotifyGatewayUser();
         SendCommandToJS("open_parameter_diff", data);
         // Retain context for page reload, but never replay the entry metric.
-        m_pending_parameter_diff.erase("entry_click");
+        if (m_parameter_diff_only) m_pending_parameter_diff.erase("entry_click");
+        else m_pending_parameter_diff = json::object();
     }
 }
 
 void MCPChatPanel::NotifyParameterDiffClosed()
 {
+    m_support_recommendation_scope.clear();
     m_has_pending_parameter_diff = false;
     m_pending_parameter_diff = json::object();
     if (m_js_ready)
@@ -2354,12 +2562,40 @@ void MCPChatPanel::NotifyParameterDiffClosed()
 
 void MCPChatPanel::SendCommandToJS(const std::string& command, const json& data)
 {
+    if (m_showing_load_failure) return;
     json msg;
     msg["command"] = command;
     msg["data"] = data;
 
     wxString js = "window.handleSlicerEvent(" + from_u8(msg.dump()) + ");";
     RunScriptInBrowser(js);
+}
+
+void MCPChatPanel::FlushPendingDiagnostics()
+{
+    auto pending = std::move(m_pending_diagnostics);
+    m_pending_diagnostics.clear();
+    for (const auto& diagnostic : pending)
+        SendCommandToJS("ask_ai_diagnostic", diagnostic);
+}
+
+void MCPChatPanel::AskAboutDiagnostic(const json& diagnostic)
+{
+    if (!diagnostic.is_object() || !diagnostic.contains("message") ||
+        !diagnostic["message"].is_string() || diagnostic["message"].get<std::string>().empty())
+        return;
+    json payload = diagnostic;
+    payload["request_id"] = "diagnostic-" + std::to_string(wxGetUTCTimeMillis().GetValue()) +
+        "-" + std::to_string(++m_diagnostic_sequence);
+    if (m_diagnostic_ready && m_js_ready) {
+        BOOST_LOG_TRIVIAL(info) << "[MCPChatPanel] diagnostic delivered: "
+            << payload["request_id"].get<std::string>();
+        SendCommandToJS("ask_ai_diagnostic", payload);
+    } else {
+        m_pending_diagnostics.push_back(std::move(payload));
+        BOOST_LOG_TRIVIAL(info) << "[MCPChatPanel] diagnostic queued (diag_ready="
+            << m_diagnostic_ready << " js_ready=" << m_js_ready << ")";
+    }
 }
 
 void MCPChatPanel::SendAgentEvent(const std::string& event_name, const json& data)
@@ -2436,19 +2672,9 @@ void MCPChatPanel::NotifyModelImported(const json& data)
 }
 void MCPChatPanel::ReloadChat()
 {
-    if (auto* cfg = wxGetApp().app_config) {
-        const std::string api_base = cfg->get("cxagent_api_base");
-        if (!api_base.empty())
-        {
-            std::string region = cfg ? cfg->get("region") : std::string();
-            m_cxagent_api_base = region == "China" ? "https://cxagent.crealitycloud.cn" : "https://cxagent.crealitycloud.com";
-            cfg->set("cxagent_api_base", m_cxagent_api_base);
-        }
-            //m_cxagent_api_base = api_base;
-    }
-    //if (m_cxagent_api_base.empty())
-    //    m_cxagent_api_base = “”;
-
+    // Login changes refresh the selected page; they must not switch the user's
+    // development/production endpoint or rewrite its saved configuration.
+    // Explicit environment changes use SetCxAgentApiBaseAndReload().
     LoadChatPage();
 }
 void MCPChatPanel::SetCxAgentApiBaseAndReload(const std::string& api_base)
@@ -2460,6 +2686,21 @@ void MCPChatPanel::SetCxAgentApiBaseAndReload(const std::string& api_base)
     }
 
     LoadChatPage();
+}
+
+void MCPChatPanel::NotifyRegionChanged()
+{
+    auto* cfg = wxGetApp().app_config;
+    const std::string region = cfg ? cfg->get("region") : std::string();
+    if (region == m_cxagent_region)
+        return;
+
+    m_cxagent_region = region;
+    const std::string api_base = cxagent_api_base_for_region(m_cxagent_api_base, region);
+    if (api_base != m_cxagent_api_base)
+        SetCxAgentApiBaseAndReload(api_base);
+    else
+        LoadChatPage(); // Refresh the region parameter even for a fixed test endpoint.
 }
 
 void MCPChatPanel::NotifySceneChanged()
@@ -2493,6 +2734,7 @@ void MCPChatPanel::NotifyGatewayUser(bool send_empty_user)
         m_gateway_user_id = user.userId;
         m_gateway_user_token = user.token;
     }
+    CurrentAIConversationScope();
 
     // 获取区域配置
     auto* cfg = wxGetApp().app_config;
@@ -2667,7 +2909,7 @@ MCPChatPanel* remember_active_panel(MCPChatPanel* panel)
 
 bool activate_embedded_chat_panel_if_available()
 {
-    if (!wxGetApp().easy_mode() || s_embedded_instance == nullptr || !s_embedded_instance->IsShown())
+    if (s_embedded_instance == nullptr || !s_embedded_instance->IsShown())
         return false;
 
     remember_active_panel(s_embedded_instance);
@@ -2715,25 +2957,68 @@ MCPChatPanel* GetEmbeddedAIChatPanel()
     return s_embedded_instance;
 }
 
+void CancelAIChatHistoryClose()
+{
+    for_each_chat_panel([](MCPChatPanel* panel) { panel->CancelConversationClose(); });
+}
+
+void FlushAIChatHistoryForClose(std::function<void(bool)> completion)
+{
+    std::vector<wxWeakRef<MCPChatPanel>> panels;
+    for_each_chat_panel([&panels](MCPChatPanel* panel) { panels.emplace_back(panel); });
+    if (panels.empty()) { completion(true); return; }
+    auto remaining = std::make_shared<size_t>(panels.size());
+    auto success = std::make_shared<bool>(true);
+    auto done = [remaining, success, completion](bool ok) {
+        *success = *success && ok;
+        if (--*remaining == 0) {
+            if (!*success) CancelAIChatHistoryClose();
+            completion(*success);
+        }
+    };
+    for (const auto& panel : panels) {
+        if (panel) panel->RequestConversationFlushForClose(done);
+        else done(false);
+    }
+}
+
 MCPChatPanel* GetActiveAIChatPanel()
 {
-    if (wxGetApp().easy_mode() && s_embedded_instance != nullptr)
+    if (s_embedded_instance != nullptr && s_embedded_instance->IsShown())
         return remember_active_panel(s_embedded_instance);
 
     if (auto* panel = get_floating_chat_panel())
         return remember_active_panel(panel);
 
-    if (s_embedded_instance != nullptr && s_embedded_instance->IsShown())
-        return remember_active_panel(s_embedded_instance);
-
     return s_last_active_instance;
 }
 
 
+bool AskAIAboutDiagnostic(const json& diagnostic)
+{
+    auto* plater = wxGetApp().plater();
+    if (!plater) return false;
+    plater->set_ai_sidebar_visible(true);
+    auto* panel = GetEmbeddedAIChatPanel();
+    if (!panel || !panel->IsShownOnScreen()) {
+        MCPChatWindow::Show();
+        panel = GetActiveAIChatPanel();
+    }
+    if (!panel) return false;
+    panel->NotifyGatewayUser();
+    panel->AskAboutDiagnostic(diagnostic);
+    return true;
+}
+
 bool OpenActiveAIParameterDiffPanel(wxWindow* anchor, const json& data)
 {
-    // Anchor the dedicated overlay to the native process panel.
-    return MCPParameterDiffWindow::Show(anchor ? anchor : wxGetApp().plater(), data);
+    auto* plater = wxGetApp().plater();
+    if (!plater) return false;
+    plater->set_ai_sidebar_visible(true);
+    auto* panel = GetEmbeddedAIChatPanel();
+    if (!panel) return false;
+    panel->OpenParameterDiffPanel(data);
+    return true;
 }
 bool OpenActiveAISendWorkflowCardFromScene()
 {
@@ -2752,7 +3037,8 @@ bool OpenActiveAISliceWorkflowFromScene()
 bool ShowProAISliceAssistantWithEmbeddedSession()
 {
     wxGetApp().CallAfter([]() {
-        MCPChatWindow::Show();
+        if (auto* plater = wxGetApp().plater())
+            plater->set_ai_sidebar_visible(true);
     });
 
     return true;
@@ -2770,17 +3056,10 @@ void SetAIWorkflowToolbarState(const WorkflowToolbarState& state)
 
 void NotifyAIChatSceneChanged()
 {
-    if (!wxGetApp().easy_mode()) {
-        MCPChatPanel* panel = get_floating_chat_panel();
-        if (panel == nullptr || !panel->IsShownOnScreen())
-            return;
-
-        panel->NotifySceneChanged();
-        return;
+    if (auto* panel = GetActiveAIChatPanel()) {
+        if (wxGetApp().easy_mode() || panel->IsShownOnScreen())
+            panel->NotifySceneChanged();
     }
-
-    if (auto* panel = GetActiveAIChatPanel())
-        panel->NotifySceneChanged();
 }
 
 void NotifyAIChatModelImported(const json& data)
@@ -2797,6 +3076,14 @@ void NotifyAIChatLoginStatusChanged(bool send_empty_user)
         else
             panel->ReloadChat();
     }
+}
+
+void NotifyAIChatRegionChanged()
+{
+    for_each_chat_panel([](MCPChatPanel* panel) {
+        panel->NotifyRegionChanged();
+    });
+    MCPParameterDiffWindow::NotifyRegionChanged();
 }
 
 void NotifyAIChatThemeChanged()
@@ -2824,17 +3111,10 @@ void NotifyAIChatDeviceStatusChanged()
 
 void NotifyAIChatProjectWorkflowResetRequested(const json& data)
 {
-    if (!wxGetApp().easy_mode()) {
-        MCPChatPanel* panel = get_floating_chat_panel();
-        if (panel == nullptr || !panel->IsShownOnScreen())
-            return;
-
-        panel->NotifyProjectWorkflowResetRequested(data);
-        return;
+    if (auto* panel = GetActiveAIChatPanel()) {
+        if (wxGetApp().easy_mode() || panel->IsShownOnScreen())
+            panel->NotifyProjectWorkflowResetRequested(data);
     }
-
-    if (auto* panel = GetActiveAIChatPanel())
-        panel->NotifyProjectWorkflowResetRequested(data);
 }
 
 // ===========================================================================
@@ -2911,6 +3191,12 @@ void MCPParameterDiffWindow::DestroyForGUIRecreate()
     if (win->m_panel)
         win->m_panel->NotifyParameterDiffClosed();
     win->Destroy();
+}
+
+void MCPParameterDiffWindow::NotifyRegionChanged()
+{
+    if (s_instance && s_instance->m_panel)
+        s_instance->m_panel->NotifyRegionChanged();
 }
 
 void MCPParameterDiffWindow::NotifyThemeChanged()

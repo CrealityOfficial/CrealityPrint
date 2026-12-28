@@ -5,6 +5,7 @@
 #include "libslic3r/GCode/ThumbnailData.hpp"
 
 #include "slic3r/GUI/GCodeRenderer/BaseRenderer.hpp"
+#include "slic3r/GUI/GCodeRenderer/ColorBandLOD.hpp"
 #include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/IMSlider.hpp"
 #include "slic3r/GUI/GLModel.hpp"
@@ -210,6 +211,7 @@ public:
         float                 acceleration{0.0f};
         unsigned char         extruder_id{0};
         unsigned char         cp_color_id{0};
+        unsigned char         flush_receiver_kind{0};
         std::vector<Sub_Path> sub_paths;
 
         bool   matches(const GCodeProcessorResult::MoveVertex& move) const;
@@ -253,6 +255,14 @@ public:
         std::vector<unsigned int> sizes;
         std::vector<size_t> offsets; // use size_t because we need an unsigned integer whose size matches pointer's size (used in the call
                                      // glMultiDrawElements())
+        unsigned int color_band_id{0}; // Part of the batching key; zero means physical color.
+        float wall_layer_height{0.f}; // Batch key: zero disables LOD, negative preserves the ironed top.
+        // Packed Z is quantized to 0.02 mm. Keep the real planar top and height
+        // in the batch key for mixed sublayers; zero height means no correction.
+        std::array<float, 2> packed_sublayer{};
+        bool preserve_path_boundary{false};
+        bool neutral_history{false}; // Completed gray context, not an actual gray filament. Part of the batching key.
+        bool use_old_layer_lod{false}; // Interior paths behind the selected visible shell.
         bool contains(size_t offset) const
         {
             for (size_t i = 0; i < offsets.size(); ++i) {
@@ -272,14 +282,29 @@ public:
                 return true;
             else if (l.color > r.color)
                 return false;
-            return l.ibuffer_id < r.ibuffer_id;
+            if (l.ibuffer_id != r.ibuffer_id)
+                return l.ibuffer_id < r.ibuffer_id;
+            if (l.color_band_id != r.color_band_id)
+                return l.color_band_id < r.color_band_id;
+            if (l.wall_layer_height != r.wall_layer_height)
+                return l.wall_layer_height < r.wall_layer_height;
+            if (l.packed_sublayer != r.packed_sublayer)
+                return l.packed_sublayer < r.packed_sublayer;
+            if (l.preserve_path_boundary != r.preserve_path_boundary)
+                return l.preserve_path_boundary < r.preserve_path_boundary;
+            if (l.use_old_layer_lod != r.use_old_layer_lod)
+                return l.use_old_layer_lod < r.use_old_layer_lod;
+            return l.neutral_history < r.neutral_history;
         }
     };
     struct RenderPathPropertyEqual
     {
         bool operator()(const RenderPath& l, const RenderPath& r) const
         {
-            return l.tbuffer_id == r.tbuffer_id && l.ibuffer_id == r.ibuffer_id && l.color == r.color;
+            return l.tbuffer_id == r.tbuffer_id && l.ibuffer_id == r.ibuffer_id && l.color == r.color &&
+                   l.color_band_id == r.color_band_id && l.wall_layer_height == r.wall_layer_height &&
+                   l.packed_sublayer == r.packed_sublayer && l.preserve_path_boundary == r.preserve_path_boundary &&
+                   l.neutral_history == r.neutral_history && l.use_old_layer_lod == r.use_old_layer_lod;
         }
     };
 
@@ -287,7 +312,10 @@ public:
     {
         bool operator()(const RenderPath& l, const RenderPath& r) const
         {
-            return l.tbuffer_id == r.tbuffer_id && l.ibuffer_id == r.ibuffer_id && l.color == r.color && l.layer_no == r.layer_no;
+            return l.tbuffer_id == r.tbuffer_id && l.ibuffer_id == r.ibuffer_id && l.color == r.color && l.layer_no == r.layer_no &&
+                   l.color_band_id == r.color_band_id && l.wall_layer_height == r.wall_layer_height &&
+                   l.packed_sublayer == r.packed_sublayer && l.preserve_path_boundary == r.preserve_path_boundary &&
+                   l.neutral_history == r.neutral_history && l.use_old_layer_lod == r.use_old_layer_lod;
         }
     };
 
@@ -456,6 +484,8 @@ public:
     void set_layers_z_range(const std::array<unsigned int, 2>& layers_z_range) override;
     
     unsigned int get_options_visibility_flags() const override;
+    void update_moves_slider(bool set_to_max = false) override;
+
     void set_options_visibility_from_flags(unsigned int flags) override;
     
     bool is_toolpath_move_type_visible(EMoveType type) const override;
@@ -478,9 +508,13 @@ private:
     
 	void on_visibility_changed() override;
 
-    void refresh_render_paths(bool keep_sequential_current_first, bool keep_sequential_current_last) const;
+    std::unique_lock<std::mutex> lock_loaded_result() const;
+    void refresh_render_paths(bool keep_sequential_current_first, bool keep_sequential_current_last, bool invalidate_color_bands = true) const;
+    void refresh_render_paths_locked(bool keep_sequential_current_first, bool keep_sequential_current_last, bool invalidate_color_bands) const;
 
+    bool use_color_band_lod() const;
     bool show_gcode_surface() const;
+
 	
 	double estimate_pixels_of_one_layer() const;
     int get_dynamic_stride(double pixels_of_layer_height) const;
@@ -496,6 +530,16 @@ private:
 
 
 private:
+
+    // Only populated when a role is already unchecked while loading a new scene.
+    struct PendingBuffer {
+        unsigned int target;
+        unsigned int id;
+        std::vector<unsigned char> bytes;
+    };
+    mutable std::map<ExtrusionRole, std::vector<PendingBuffer>> m_initially_hidden_buffers;
+    mutable uint32_t m_draw_role_visibility{0};
+
 	size_t m_moves_count{ 0 };
     std::vector<TBuffer> m_buffers{static_cast<size_t>(EMoveType::Extrude_Alter)};
     Layers m_layers;
@@ -510,6 +554,14 @@ private:
     std::vector<unsigned int> m_ssid_arc_extra_segments;
 
     std::vector<size_t> m_sid_to_moveid;
+
+    mutable ColorBandLOD::Cache m_color_bands;
+    mutable std::vector<std::vector<unsigned int>> m_path_color_band_ids;
+    mutable bool m_color_bands_dirty{true};
+    mutable bool m_surface_only{false};
+    mutable uint32_t m_wall_lod_roles{0};
+    mutable bool m_preserve_physical_colors{true};
+
 };
 
 

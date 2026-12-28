@@ -3,10 +3,13 @@
 
 #include <boost/algorithm/string.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/beast/core/detail/base64.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 namespace Slic3r {
@@ -37,6 +40,64 @@ std::string build_workflow_update_topic(const SAgentMqttBridge::Config& config)
     return config.topic_prefix + "/" + config.tenant_id + "/" + config.client_id + "/workflow/update";
 }
 
+
+// This compares the principal of an already authenticated connection only.
+// Authentication itself remains the broker's responsibility.
+nlohmann::json signed_mqtt_claims(const std::string& password)
+{
+    if (password.size() > 16384 || password.rfind("v1.", 0) != 0)
+        return nullptr;
+    const auto end = password.find('.', 3);
+    if (end == std::string::npos || end + 1 == password.size() ||
+        password.find('.', end + 1) != std::string::npos)
+        return nullptr;
+    std::string encoded = password.substr(3, end - 3);
+    if (encoded.empty() || encoded.size() % 4 == 1 ||
+        encoded.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos)
+        return nullptr;
+    std::replace(encoded.begin(), encoded.end(), '-', '+');
+    std::replace(encoded.begin(), encoded.end(), '_', '/');
+    encoded.append((4 - encoded.size() % 4) % 4, '=');
+    std::string decoded(boost::beast::detail::base64::decoded_size(encoded.size()), '\0');
+    const auto size = boost::beast::detail::base64::decode(decoded.data(), encoded.data(), encoded.size());
+    decoded.resize(size.first);
+    auto claims = nlohmann::json::parse(decoded, nullptr, false);
+    if (!claims.is_object())
+        return nullptr;
+    for (const auto* key : {"tenant_id", "client_id", "user_id", "topic_prefix"}) {
+        if (!claims.contains(key) || !claims[key].is_string() || claims[key].get<std::string>().empty())
+            return nullptr;
+    }
+    if (!claims.contains("expires_at") || !claims["expires_at"].is_number_integer())
+        return nullptr;
+    return claims;
+}
+
+bool same_mqtt_connection(const SAgentMqttBridge::Config& previous,
+                          const SAgentMqttBridge::Config& next)
+{
+    if (previous.api_base != next.api_base ||
+        build_broker_url(previous.host, previous.port) != build_broker_url(next.host, next.port) ||
+        previous.client_id != next.client_id || previous.tenant_id != next.tenant_id ||
+        previous.topic_prefix != next.topic_prefix || previous.username != next.username)
+        return false;
+    // Legacy/static credentials have no principal claims and must match exactly.
+    if (next.password.rfind("v1.", 0) != 0)
+        return previous.password == next.password;
+    const auto old_claims = signed_mqtt_claims(previous.password);
+    const auto new_claims = signed_mqtt_claims(next.password);
+    if (old_claims.is_null() || new_claims.is_null() ||
+        new_claims["expires_at"] <= static_cast<std::int64_t>(std::time(nullptr)))
+        return false;
+    for (const auto* key : {"tenant_id", "client_id", "user_id", "topic_prefix"}) {
+        if (old_claims[key] != new_claims[key])
+            return false;
+    }
+    return new_claims["tenant_id"] == next.tenant_id &&
+        new_claims["client_id"] == next.client_id && new_claims["topic_prefix"] == next.topic_prefix &&
+        next.username == next.tenant_id + ":" + next.client_id;
+}
+
 std::string build_bridge_error_message(const std::string& prefix, const std::string& detail)
 {
     const std::string normalized_detail = trim_copy(detail);
@@ -65,7 +126,26 @@ std::string format_reported_error(
     return trim_copy(stream.str());
 }
 
+constexpr size_t max_pending_captures = 20; // MQTTClient's in-flight limit
+constexpr auto capture_timeout = std::chrono::milliseconds(15000);
+
+bool contains_image(const nlohmann::json& value)
+{
+    if (value.is_string())
+        return value.get_ref<const std::string&>().rfind("data:image/", 0) == 0;
+    return value.is_structured() && std::any_of(value.begin(), value.end(), contains_image);
+}
+
 } // namespace
+
+struct SAgentMqttBridge::Capture {
+    Json payload;
+    int qos;
+    std::string topic, request_id, session;
+    std::weak_ptr<MQTTClient> client;
+    mqtt::delivery_token_ptr token{};
+    std::chrono::steady_clock::time_point deadline{};
+};
 
 SAgentMqttBridge::SAgentMqttBridge() = default;
 
@@ -88,23 +168,55 @@ void SAgentMqttBridge::SetStatusHandler(StatusHandler handler)
 
 bool SAgentMqttBridge::Start(const Config& config)
 {
-    Stop();
-
     Config normalized = config;
     normalized.host = trim_copy(normalized.host);
     normalized.topic_prefix = NormalizeTopicPart(normalized.topic_prefix, "sagent");
     normalized.tenant_id = NormalizeTopicPart(normalized.tenant_id, "default");
     normalized.client_id = trim_copy(normalized.client_id);
     normalized.session_id = trim_copy(normalized.session_id);
+    normalized.api_base = trim_copy(normalized.api_base);
+    while (!normalized.api_base.empty() && normalized.api_base.back() == '/')
+        normalized.api_base.pop_back();
 
     if (normalized.host.empty()) {
+        Stop();
         SetError("Missing SAgent MQTT host.", "mqtt_invalid_config");
         return false;
     }
     if (normalized.client_id.empty()) {
+        Stop();
         SetError("Missing SAgent MQTT client_id.", "mqtt_invalid_config");
         return false;
     }
+
+    // Paho can hold its own lock while calling HandleConnectionLost, which takes m_mutex.
+    std::shared_ptr<MQTTClient> current;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        current = m_client;
+    }
+    bool reused = false;
+    if (current && current->isConnected()) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_stop_reconnect && m_client == current && m_status.connected &&
+            same_mqtt_connection(m_config, normalized)) {
+            // Topics are scoped to tenant/client, not chat sessions. Keep the
+            // subscribed socket and bind the new chat. Fresh credentials are
+            // retained for reconnecting after a future network interruption.
+            m_config = normalized;
+            m_status.session_id = normalized.session_id;
+            reused = true;
+        }
+    }
+    current.reset();
+    if (reused) {
+        BOOST_LOG_TRIVIAL(info) << "[SAgentMQTT][SessionBound] reused_connection=true session_id="
+                               << normalized.session_id << " client_id=" << normalized.client_id;
+        EmitStatus();
+        return true;
+    }
+
+    Stop();
 
     const std::string broker_url = build_broker_url(normalized.host, normalized.port);
 
@@ -137,13 +249,17 @@ bool SAgentMqttBridge::Start(const Config& config)
     }
     EmitStatus();
 
-    unsigned long long generation = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stop_reconnect)
+            return false;
         m_connect_running = true;
-        generation = ++m_connect_generation;
+        const auto generation = ++m_connect_generation;
+        m_connect_thread = std::thread([this, generation] {
+            InitialConnect(generation);
+            PublishCaptures();
+        });
     }
-    m_connect_thread = std::thread(&SAgentMqttBridge::InitialConnect, this, generation);
     return true;
 }
 
@@ -152,10 +268,11 @@ void SAgentMqttBridge::Stop()
     StopConnectThread();
     StopReconnectLoop();
 
-    std::unique_ptr<MQTTClient> client;
+    std::shared_ptr<MQTTClient> client;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_stop_reconnect = true;
+        m_captures.clear();
         client = std::move(m_client);
         m_config = Config();
         m_status.connected = false;
@@ -175,10 +292,7 @@ void SAgentMqttBridge::Stop()
             BOOST_LOG_TRIVIAL(warning) << "[SAgentMqttBridge] disconnect failed: " << e.what();
         }
     }
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_stop_reconnect = false;
-    }
+    // Keep late callbacks stopped until the next Start initializes a new connection.
     EmitStatus();
 }
 
@@ -188,15 +302,87 @@ bool SAgentMqttBridge::PublishToolResponse(const std::string& kind, const Json& 
         SetError("Rejected SAgent MQTT tool response kind: " + kind);
         return false;
     }
+    const auto result = payload.find("result");
+    if (kind == "result" && result != payload.end() && result->contains("tool") &&
+        result->at("tool") == "capture_model_views" && contains_image(*result)) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stop_reconnect || !m_client || !m_status.connected || m_captures.size() >= max_pending_captures)
+            return false;
+        m_captures.push_back({payload, qos, BuildToolTopic(kind), payload.value("request_id", ""),
+                              m_config.session_id, m_client});
+        m_reconnect_cv.notify_all();
+        return true;
+    }
     return Publish(BuildToolTopic(kind), payload, qos);
+}
+
+void SAgentMqttBridge::PublishCaptures()
+{
+    using namespace std::chrono;
+    std::list<Capture> pending;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            auto can_send = [&] { return !m_captures.empty() && pending.size() < max_pending_captures; };
+            auto ready = [&] { return m_stop_reconnect || can_send(); };
+            if (pending.empty())
+                m_reconnect_cv.wait(lock, ready);
+            else
+                m_reconnect_cv.wait_for(lock, milliseconds(50), ready);
+            if (m_stop_reconnect)
+                return;
+            while (can_send())
+                pending.splice(pending.end(), m_captures, m_captures.begin());
+        }
+
+        // Each capture has its own PUBACK deadline. Never hold the bridge lock during I/O.
+        pending.remove_if([this](Capture& capture) {
+            auto client = capture.client.lock();
+            try {
+                auto body = capture.token ? std::string() : capture.payload.dump();
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_stop_reconnect || !client || !m_status.connected ||
+                        m_client != client || m_config.session_id != capture.session)
+                        return true;
+                }
+                if (!capture.token) {
+                    capture.payload = nullptr;
+                    BOOST_LOG_TRIVIAL(info) << "[SAgentMQTT][BridgePublish] topic=" << capture.topic
+                        << " qos=" << capture.qos << " request_id=" << capture.request_id << " bytes=" << body.size();
+                    capture.token = client->publishAsync(capture.topic, std::move(body), capture.qos);
+                    capture.deadline = steady_clock::now() + capture_timeout;
+                }
+                if (!capture.token)
+                    throw std::runtime_error("Missing MQTT publish token");
+                if (!capture.token->try_wait()) {
+                    if (steady_clock::now() < capture.deadline)
+                        return false;
+                    throw std::runtime_error("MQTT publish timed out after " + std::to_string(capture_timeout.count()) + "ms");
+                }
+            } catch (const std::exception& e) {
+                BOOST_LOG_TRIVIAL(warning) << "[SAgentMQTT] capture_model_views publish failed request_id="
+                                           << capture.request_id << " error=" << e.what();
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (m_stop_reconnect || m_client != client || m_config.session_id != capture.session || !m_status.connected)
+                        return true;
+                    m_status.last_error_code = ClassifyErrorCode(e.what());
+                    m_status.last_error = format_reported_error(m_status.last_error_code, e.what());
+                }
+                EmitStatus();
+            }
+            return true;
+        });
+    }
 }
 
 bool SAgentMqttBridge::Publish(const std::string& topic, const Json& payload, int qos)
 {
-    MQTTClient* client = nullptr;
+    std::shared_ptr<MQTTClient> client;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        client = m_client.get();
+        client = m_client;
     }
 
     if (!client || !client->isConnected()) {
@@ -209,11 +395,12 @@ bool SAgentMqttBridge::Publish(const std::string& topic, const Json& payload, in
     }
 
     try {
+        const auto body = payload.dump();
         BOOST_LOG_TRIVIAL(warning)
             << "[SAgentMQTT][BridgePublish] topic=" << topic
             << " qos=" << qos
-            << " payload=" << payload.dump();
-        if (client->publish(topic, payload.dump(), qos, false))
+            << (body.find(";base64,") == std::string::npos ? " payload=" + body : " bytes=" + std::to_string(body.size()));
+        if (client->publish(topic, body, qos, false))
             return true;
         SetError(
             build_bridge_error_message("Failed to publish SAgent MQTT message", client->getLastError()),
@@ -465,8 +652,12 @@ void SAgentMqttBridge::StartReconnectLoop(
     if (thread_to_join.joinable())
         thread_to_join.join();
 
-    if (should_start)
-        m_reconnect_thread = std::thread(&SAgentMqttBridge::ReconnectLoop, this, generation);
+    if (should_start) {
+        // Stop can invalidate this reconnect while the status handler runs or the old thread joins.
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_stop_reconnect && generation == m_reconnect_generation)
+            m_reconnect_thread = std::thread(&SAgentMqttBridge::ReconnectLoop, this, generation);
+    }
 }
 
 void SAgentMqttBridge::ReconnectLoop(unsigned long long generation)
@@ -474,6 +665,7 @@ void SAgentMqttBridge::ReconnectLoop(unsigned long long generation)
     int attempt = 0;
 
     while (true) {
+        std::shared_ptr<MQTTClient> retired;
         const auto wait_delay = std::chrono::milliseconds(std::min(30000, 2000 * (attempt + 1)));
         {
             std::unique_lock<std::mutex> lock(m_mutex);
@@ -488,7 +680,10 @@ void SAgentMqttBridge::ReconnectLoop(unsigned long long generation)
                 })) {
                 break;
             }
+            retired = std::move(m_client);
         }
+        // The MQTTClient destructor also enters Paho.
+        retired.reset();
 
         std::unique_ptr<MQTTClient> next_client;
         std::string error_message;

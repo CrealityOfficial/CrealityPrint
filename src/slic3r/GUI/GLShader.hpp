@@ -38,7 +38,10 @@ private:
 public:
     ~GLShaderProgram();
 
-    bool init_from_files(const std::string& name, const ShaderFilenames& filenames, const std::initializer_list<std::string_view> &defines = {});
+    // Zero preserves each file's declared version. An explicit override applies
+    // to every stage; the caller must first verify the corresponding GL support.
+    bool init_from_files(const std::string& name, const ShaderFilenames& filenames,
+        const std::initializer_list<std::string_view> &defines = {}, unsigned glsl_version = 0u);
     bool init_from_texts(const std::string& name, const ShaderSources& sources);
 
     const std::string& get_name() const { return m_name; }

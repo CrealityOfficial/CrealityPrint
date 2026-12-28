@@ -1,4 +1,5 @@
 #include "SlicerBridge.hpp"
+#include "SlicerBridgeObjectTarget.hpp"
 
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/format.hpp"
@@ -2356,9 +2357,18 @@ json SlicerBridge::DoSelectObjects(const json& params)
         }
     }
 
+    const bool explicit_uid = params.contains("object_uid");
+    int uid_index = -1;
+    if (explicit_uid) {
+        json error;
+        if (!ObjectTarget::ResolveUID(model, params, uid_index, error))
+            return error;
+    }
     std::string scope = to_lower_ascii(trim(params.value("scope", "")));
     if (scope.empty()) {
-        if (params.contains("plate_number") || params.contains("plateNumber") ||
+        if (explicit_uid)
+            scope = "object";
+        else if (params.contains("plate_number") || params.contains("plateNumber") ||
             params.contains("plate_no") || params.contains("plateNo") ||
             params.contains("target_plate_number") || params.contains("targetPlateNumber") ||
             params.contains("target_plate") || params.contains("targetPlate") ||
@@ -2377,6 +2387,9 @@ json SlicerBridge::DoSelectObjects(const json& params)
     if (scope == "current_plate" || scope == "plate_objects") scope = "plate";
     if (scope == "by_color") scope = "color";
     if (scope == "by_object") scope = "object";
+    if (explicit_uid && scope != "object")
+        return {{"success", false}, {"error_code", "INVALID_OBJECT_SCOPE"},
+                {"message", "object_uid requires object selection scope."}};
 
     std::vector<int> target_obj_indices;
     std::unordered_set<int> seen;
@@ -2443,9 +2456,13 @@ json SlicerBridge::DoSelectObjects(const json& params)
         for (int i = 0; i < (int)model.objects.size(); ++i)
             add_target(i);
     } else if (scope == "object") {
-        collect_from_object_params();
-        if (target_obj_indices.empty() && model.objects.size() == 1)
-            add_target(0);
+        if (explicit_uid) {
+            add_target(uid_index);
+        } else {
+            collect_from_object_params();
+            if (target_obj_indices.empty() && model.objects.size() == 1)
+                add_target(0);
+        }
     } else if (scope == "plate") {
         PartPlateList& plate_list = plater->get_partplate_list();
         const int plate_count = plate_list.get_plate_count();
@@ -2708,6 +2725,7 @@ json SlicerBridge::DoSelectObjects(const json& params)
     for (int idx : target_obj_indices) {
         json item;
         item["object_index"] = idx;
+        item["object_uid"] = std::to_string(model.objects[idx]->id().id);
         item["object_name"] = model.objects[idx] ? model.objects[idx]->name : std::to_string(idx);
         selected_objects.push_back(std::move(item));
     }
@@ -3685,8 +3703,7 @@ json SlicerBridge::DoAddTestModel(const json& params)
         plater->arrange_loaded_object_to_new_position(new_object->instances[0]);
         new_object->ensure_on_bed();
 
-        Geometry::Transformation t = new_object->instances[0]->get_transformation();
-        new_object->instances[0]->set_assemble_transformation(t);
+        model.set_assembly_pos(new_object);
     }
 
     plater->update();

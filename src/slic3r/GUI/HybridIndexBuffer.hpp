@@ -1,6 +1,7 @@
 #ifndef slic3r_GUI_HybridVector_hpp_
 #define slic3r_GUI_HybridVector_hpp_
 
+#include <memory>
 #include <vector>
 #include "DiskVectorImp.hpp"
 
@@ -38,7 +39,7 @@ struct HybridIndexBuffer
 private:
     const bool                  m_enable_hybrid;
 	std::vector<unsigned short> m_mem_vector;
-    DiskVectorImp m_disk_vector;
+    std::unique_ptr<DiskVectorImp> m_disk_vector;
 };
 
 }

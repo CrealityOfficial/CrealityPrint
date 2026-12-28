@@ -25,9 +25,7 @@ const std::string& FanMover::process_gcode(const std::string& gcode, bool flush)
     size_t tracked_output = 0;
     auto track_output = [this, &tracked_output]() {
         if (tracked_output < m_process_output.size()) {
-            const std::string tracked = m_custom_fan_output.process(
-                std::string_view(m_process_output).substr(tracked_output), m_writer.config.gcode_flavor);
-            m_process_output.replace(tracked_output, std::string::npos, tracked);
+            m_custom_fan_output.process_in_place(m_process_output, m_writer.config.gcode_flavor, tracked_output);
             tracked_output = m_process_output.size();
         }
     };
@@ -38,8 +36,16 @@ const std::string& FanMover::process_gcode(const std::string& gcode, bool flush)
 
     if (!gcode.empty()) {
         m_parser.parse_buffer(gcode, [this, &track_output, &tracked_output](GCodeReader& reader, const GCodeReader::GCodeLine& line) {
-            if (m_custom_fan_control_depth == 0 && CustomFanControlTracker::is_restore_command(line.raw()) &&
-                CustomFanControlTracker::fan_speed_percent(line, m_writer.config.gcode_flavor) >= 0) {
+            if (line.raw().compare(0, sizeof(";_K3_EXECUTION_SEGMENT ") - 1,
+                                   ";_K3_EXECUTION_SEGMENT ") == 0) {
+                // A future material/bed phase must never move its fan commands
+                // into the previous prepared segment, even within one Z group.
+                _flush_at_boundary();
+                return;
+            }
+            if (m_custom_fan_control_depth == 0 &&
+                CustomFanControlTracker::fan_speed_percent(line, m_writer.config.gcode_flavor) >= 0 &&
+                CustomFanControlTracker::is_restore_command(line.raw())) {
                 // Resolve the saved entry against the final output, including any
                 // earlier fan advance. Restoration must not be advanced or kicked.
                 _flush_at_boundary();
@@ -47,7 +53,7 @@ const std::string& FanMover::process_gcode(const std::string& gcode, bool flush)
                 const std::string restored = m_custom_fan_output.process(line.raw() + "\n", m_writer.config.gcode_flavor);
                 m_process_output += restored;
                 tracked_output = m_process_output.size();
-                const int speed = CustomFanControlTracker::fan_speed_percent(restored, m_writer.config.gcode_flavor);
+                const int speed = m_custom_fan_output.cached_fan_speed_percent(restored, m_writer.config.gcode_flavor);
                 if (speed >= 0)
                     m_front_buffer_fan_speed = m_back_buffer_fan_speed = speed;
                 return;
@@ -371,6 +377,16 @@ void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCode
         {
             fan_speed = CustomFanControlTracker::fan_speed_percent(line, m_writer.config.gcode_flavor);
             if (fan_speed >= 0) {
+                // Keep the new tool's explicit fan target at the change, even when both tools use the same speed.
+                const size_t marker = line.raw().find(toolchange_fan_marker);
+                if (m_custom_fan_control_depth == 0 && marker != std::string::npos &&
+                    marker + toolchange_fan_marker.size() == line.raw().size()) {
+                    _flush_at_boundary();
+                    m_process_output.append(line.raw(), 0, marker);
+                    m_process_output += '\n';
+                    m_front_buffer_fan_speed = m_back_buffer_fan_speed = fan_speed;
+                    return;
+                }
                 const auto fan_baseline = 255.0;
                 //speed change: stop kickstart reverting if any
                 m_current_kickstart.time = -1;
@@ -502,6 +518,11 @@ void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCode
 
     if (time >= 0) {
         BufferData& new_data = put_in_buffer(BufferData(line.raw(), time, fan_speed, false, m_processing_zaa));
+        // Interpolating from the pre-camera XY would reintroduce a detour.
+        if (!line.has_e() && line.has_x() && line.has_y() && line.comment() == timelapse_return_marker.substr(1)) {
+            new_data.raw.resize(new_data.raw.size() - timelapse_return_marker.size());
+            new_data.zaa_protected = true;
+        }
         if (line.has(Axis::X)) {
             new_data.x = reader.x();
             new_data.dx = line.dist_X(reader);

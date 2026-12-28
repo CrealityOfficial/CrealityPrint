@@ -564,6 +564,31 @@
                             ]
                         },
                         {
+                            "name":"Texture Mapping",
+                            "icon":"param_layer_height",
+                            "options":
+                            [
+                                {
+                                    "key":"texture_mapping_global_strength",
+                                    "tooltip":"",
+                                    "tooltip_img":"",
+                                    "url":""
+                                },
+                                {
+                                    "key":"texture_mapping_max_outer_wall_width",
+                                    "tooltip":"",
+                                    "tooltip_img":"",
+                                    "url":""
+                                },
+                                {
+                                    "key":"texture_mapping_min_outer_wall_width",
+                                    "tooltip":"",
+                                    "tooltip_img":"",
+                                    "url":""
+                                }
+                            ]
+                        },
+                        {
                             "name":"Walls and surfaces",
                             "icon":"param_wall_surface",
                             "options":
@@ -796,6 +821,12 @@
                                     "tooltip_img":"support_type",
                                     "url":"update-released/Support/support-settings"
                                 }, 
+                                {
+                                    "key":"enable_island_detection",
+                                    "tooltip":"",
+                                    "tooltip_img":"island_detection",
+                                    "url":""
+                                },
                                 {
                                     "key":"support_style",
                                     "tooltip":"",

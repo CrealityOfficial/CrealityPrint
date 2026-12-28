@@ -1443,7 +1443,7 @@ std::string Emboss::create_range_text(const std::string &text,
     // need remove symbols not contained in font
     std::sort(ws.begin(), ws.end());
 
-    auto font_info_opt = load_font_info(font.data->data(), 0);
+    auto font_info_opt = load_font_info(font.data->data(), font_index);
     if (!font_info_opt.has_value()) return {};
     const stbtt_fontinfo *font_info = &(*font_info_opt);
 

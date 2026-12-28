@@ -6,6 +6,7 @@
 #include "CustomFanControl.hpp"
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <libslic3r/Slicing.hpp>
 #include "libslic3r/PrintConfig.hpp"
 #include <float.h>
@@ -72,6 +73,8 @@ struct CoolingLine
         TYPE_FORCE_FAN_ON_TOOL_CHANGE = 1 << 23,
         TYPE_CUSTOM_FAN_CONTROL_BEGIN = 1 << 24,
         TYPE_CUSTOM_FAN_CONTROL_END   = 1 << 25,
+        TYPE_EXECUTION_SEGMENT = 1 << 26,
+        TYPE_FORCE_FAN_AFTER_TOOL_CHANGE = 1 << 27,
     };
 
     CoolingLine(unsigned int type, size_t line_start, size_t line_end)
@@ -154,6 +157,12 @@ struct CoolingLine
     // Line width active when an overhang-fan marker was emitted. Used to merge/filter
     // candidate fan regions after the whole layer has been parsed.
     float overhang_fan_width = 0.f;
+
+    // Internal prepared-execution marker. -1 starts directly in the normal
+    // cooling phase; otherwise this is the material's actual model Z ordinal.
+    unsigned int execution_filament = 0;
+    int execution_material_layer = -1;
+    bool execution_bed_contact = false;
 
     inline float time() const { return this->adjustable_time + this->non_adjustable_time; }
 
@@ -423,6 +432,28 @@ struct PerExtruderAdjustments
 //
 class GCodeEditor {
 public:
+    // Source text and adjustment storage must outlive ordered consumption.
+    struct PreparedLineText {
+        size_t line_index = 0;
+        size_t comment_offset = 0;
+        size_t feedrate_offset = 0;
+        size_t payload_offset = 0;
+        size_t comment_size = 0;
+        int feedrate = 0;
+        unsigned char formatted_feedrate_size = 0;
+    };
+    struct LayerRewritePlan {
+        std::vector<const CoolingLine*> lines;
+        std::unordered_set<const CoolingLine*> disabled_markers;
+        // Sparse records, ordered by line_index. No owning string per line.
+        std::vector<PreparedLineText> text;
+        // Each record owns a range [formatted F][rewritten comment] in this arena.
+        // Offsets remain valid through arena reallocations and plan moves.
+        std::string text_storage;
+    };
+    static LayerRewritePlan prepare_layer_rewrite(
+        const std::string& gcode, const std::vector<PerExtruderAdjustments>& adjustments, bool allow_parallel = false);
+
     GCodeEditor(GCode &gcodegen);
     void        reset(const Vec3d &position);
     void set_current_extruder(unsigned int extruder_id)
@@ -442,7 +473,8 @@ public:
     // Apply slow down over G-code lines stored in per_extruder_adjustments, enable fan if needed.
     // Returns the adjusted G-code.
     std::string write_layer_gcode(const std::string &gcode, size_t layer_id, float layer_time,
-                                 std::vector<PerExtruderAdjustments> &per_extruder_adjustments, float layer_end_z);
+                                 std::vector<PerExtruderAdjustments> &per_extruder_adjustments, float layer_end_z,
+                                 const LayerRewritePlan* prepared = nullptr);
 
 private:
 	GCodeEditor& operator=(const GCodeEditor&) = delete;

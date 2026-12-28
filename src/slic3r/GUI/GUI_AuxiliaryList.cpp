@@ -1,4 +1,5 @@
-#include <wx/button.h>
+#include "Widgets/Button.hpp"
+#include "Widgets/DialogWindow.hpp"
 #include "GUI_AuxiliaryList.hpp"
 #include "I18N.hpp"
 #include "wxExtensions.hpp"
@@ -13,7 +14,7 @@ using namespace Slic3r::GUI;
 using namespace Slic3r;
 
 AuxiliaryList::AuxiliaryList(wxWindow* parent)
-	: wxDataViewCtrl(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxDV_NO_HEADER)
+	: wxDataViewCtrl(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxDV_NO_HEADER | wxBORDER_NONE)
 {
 	wxDataViewTextRenderer* tr = new wxDataViewTextRenderer("string", wxDATAVIEW_CELL_INERT);
 	wxDataViewColumn* column0 = new wxDataViewColumn("", tr, 0, 200, wxALIGN_LEFT,
@@ -23,34 +24,28 @@ AuxiliaryList::AuxiliaryList(wxWindow* parent)
 	m_auxiliary_model = new AuxiliaryModel();
 	this->AssociateModel(m_auxiliary_model);
 	m_sizer = new wxBoxSizer(wxVERTICAL);
-	m_sizer->Add(this, 1, wxEXPAND | wxALL, 0);
+	SetBackgroundColour(DialogStyle::Surface());
+	SetForegroundColour(DialogStyle::Text());
+	m_sizer->Add(this, 1, wxEXPAND | wxALL, FromDIP(12));
 
-	wxPanel* panel = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(-1, FromDIP(21)));
-	//panel->SetBackgroundColour(*wxLIGHT_GREY);
-
-#if 0
-	wxBitmap if_bitmap = create_scaled_bitmap("import_file.png", nullptr, FromDIP(21));
-	wxBitmap nf_bitmap = create_scaled_bitmap("new_folder.png", nullptr, FromDIP(21));
-	wxBitmap del_bitmap = create_scaled_bitmap("delete.png", nullptr, FromDIP(21));
-
-	wxBitmapButton* m_if_btn = new wxBitmapButton(panel, wxID_OPEN, if_bitmap);
-	wxBitmapButton* m_nf_btn = new wxBitmapButton(panel, wxID_NEW, nf_bitmap);
-	wxBitmapButton* m_del_btn = new wxBitmapButton(panel, wxID_DELETE, del_bitmap);
-#endif
-
-	//m_nf_btn = new wxButton(panel, wxID_NEW, _L("New Folder"));
-	m_if_btn = new wxButton(panel, wxID_ADD, _L("Import File"));
-	m_of_btn = new wxButton(panel, wxID_OPEN, _("Open File"));
-	m_del_btn = new wxButton(panel, wxID_DELETE, _L("Delete"));
-
-	wxBoxSizer* hsizer = new wxBoxSizer(wxHORIZONTAL);
-	//hsizer->Add(m_nf_btn, 0, wxRIGHT, 5);
-	hsizer->Add(m_if_btn, 0, wxLEFT | wxRIGHT, 5);
-	hsizer->Add(m_of_btn, 0, wxLEFT | wxRIGHT, 5);
-	hsizer->Add(m_del_btn, 0, wxLEFT | wxRIGHT, 5);
-	panel->SetSizer(hsizer);
-
-	m_sizer->Add(panel, 0, wxEXPAND | wxALL, 5);
+	auto* panel = new wxPanel(parent);
+	DialogStyle::StyleFooter(*panel);
+	auto* row = new wxBoxSizer(wxHORIZONTAL);
+	auto add_action = [panel, row](wxWindowID id, const wxString& label) {
+		auto* action = new Button(panel, label, wxEmptyString, 0, 0, id);
+		DialogStyle::StyleAction(*action, id == wxID_ADD);
+		row->Add(action, 0, wxALIGN_CENTER_VERTICAL);
+		return action;
+	};
+	m_del_btn = add_action(wxID_DELETE, _L("Delete"));
+	row->AddStretchSpacer();
+	m_of_btn = add_action(wxID_OPEN, _L("Open File"));
+	row->AddSpacer(FromDIP(8));
+	auto* import_file = add_action(wxID_ADD, _L("Import File"));
+	m_del_btn->Disable();
+	m_of_btn->Disable();
+	DialogStyle::SetFooterActions(*panel, row, 12);
+	m_sizer->Add(panel, 0, wxEXPAND);
 
 	EnableDragSource(wxDF_UNICODETEXT);
 	EnableDropTarget(wxDF_UNICODETEXT);
@@ -59,8 +54,7 @@ AuxiliaryList::AuxiliaryList(wxWindow* parent)
 	Bind(wxEVT_CHAR, [this](wxKeyEvent& event) { this->handle_key_event(event); });
 
 	// Button events
-	//m_nf_btn->Bind(wxEVT_BUTTON, &AuxiliaryList::on_create_folder, this, wxID_NEW);
-	m_if_btn->Bind(wxEVT_BUTTON, &AuxiliaryList::on_import_file, this, wxID_ADD);
+	import_file->Bind(wxEVT_BUTTON, &AuxiliaryList::on_import_file, this, wxID_ADD);
 	m_del_btn->Bind(wxEVT_BUTTON, &AuxiliaryList::on_delete, this, wxID_DELETE);
 	m_of_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent& evt) {
 		wxDataViewItem sel_item = this->GetSelection();
@@ -88,10 +82,9 @@ AuxiliaryList::AuxiliaryList(wxWindow* parent)
 	Bind(wxEVT_DATAVIEW_SELECTION_CHANGED, [this](wxDataViewEvent& event) {
 		wxDataViewItem sel_item = event.GetItem();
 		AuxiliaryModelNode* sel_node = (AuxiliaryModelNode*)sel_item.GetID();
-		if (sel_node == nullptr)
-			return;
-
-		m_del_btn->Enable(!sel_node->IsContainer());
+		const bool file_selected = sel_node && !sel_node->IsContainer();
+		m_del_btn->Enable(file_selected);
+		m_of_btn->Enable(file_selected);
 	});
 }
 
@@ -157,6 +150,7 @@ void AuxiliaryList::do_import_file(AuxiliaryModelNode* folder)
 				}
 				Select(file_item);
 				m_del_btn->Enable(true);
+				m_of_btn->Enable(true);
 			}
 		}
 	}

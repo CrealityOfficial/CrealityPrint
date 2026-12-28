@@ -1,0 +1,86 @@
+{
+    "alias": "CR-PLA Carbon",
+    "compatible_printers": [
+        "Creality K3 0.6 nozzle"
+    ],
+    "complete_print_exhaust_fan_speed": [
+        "80"
+    ],
+    "cool_plate_temp": [
+        "55"
+    ],
+    "cool_plate_temp_initial_layer": [
+        "55"
+    ],
+    "cool_special_cds_fan_speed": [
+        "100"
+    ],
+    "during_print_exhaust_fan_speed": [
+        "60"
+    ],
+    "eng_plate_temp": [
+        "55"
+    ],
+    "eng_plate_temp_initial_layer": [
+        "55"
+    ],
+    "filament_cost": [
+        "25"
+    ],
+    "filament_density": [
+        "1.25"
+    ],
+    "filament_deretraction_speed": [
+        "35"
+    ],
+    "filament_end_gcode": [
+        ";filament end gcode \n"
+    ],
+    "filament_flow_ratio": [
+        "0.93"
+    ],
+    "filament_id": "13001",
+    "filament_max_volumetric_speed": [
+        "23"
+    ],
+    "filament_retract_before_wipe": [
+        "90%"
+    ],
+    "filament_retraction_length": [
+        "1"
+    ],
+    "filament_retraction_minimum_travel": [
+        "1"
+    ],
+    "filament_retraction_speed": [
+        "35"
+    ],
+    "filament_start_gcode": [
+        ";filament start gcode\n{if (position[2] > first_layer_height) }\nM104 S[nozzle_temperature]\n{else} \nM104 S[first_layer_temperature]\n{endif}"
+    ],
+    "filament_vendor": [
+        "Creality"
+    ],
+    "filament_wipe_distance": [
+        "5"
+    ],
+    "filament_z_hop_types": [
+        "Slope Lift"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_pla_cf_k3",
+    "instantiation": "true",
+    "material_flow_temp_graph": "[[0.5,195],[1.0,195],[1.5,215]]",
+    "name": "CR-PLA Carbon @Creality K3 0.6 nozzle",
+    "nozzle_temperature": [
+        "215"
+    ],
+    "nozzle_temperature_initial_layer": [
+        "215"
+    ],
+    "pressure_advance": [
+        "0.028"
+    ],
+    "setting_id": "CPF-d0fdc908f5fa332cd54dff8900eabbb8",
+    "type": "filament"
+}

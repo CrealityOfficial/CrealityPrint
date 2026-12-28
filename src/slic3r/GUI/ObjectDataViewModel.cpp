@@ -178,11 +178,6 @@ bool ObjectDataViewModelNode::valid()
 
 #endif /* NDEBUG */
 
-void ObjectDataViewModelNode::sys_color_changed()
-{
-    m_printable_icon = m_printable == piUndef ? m_empty_bmp : create_scaled_bitmap(m_printable == piPrintable ? "check_on" : "check_off_focused");
-}
-
 void ObjectDataViewModelNode::set_icons()
 {
     set_action_icon(false);
@@ -205,11 +200,7 @@ void ObjectDataViewModelNode::set_extruder_icon()
 
 void ObjectDataViewModelNode::set_printable_icon(PrintIndicator printable)
 {
-    if (m_printable == printable)
-        return;
     m_printable = printable;
-    m_printable_icon = m_printable == piUndef ? m_empty_bmp :
-                       create_scaled_bitmap(m_printable == piPrintable ? "check_on" : "check_off_focused");
 }
 
 void ObjectDataViewModelNode::set_action_icon(bool enable)
@@ -309,9 +300,6 @@ void ObjectDataViewModelNode::msw_rescale()
     if (!m_action_icon_name.empty())
         m_action_icon = create_scaled_bitmap(m_action_icon_name);
 
-    if (m_printable != piUndef)
-        m_printable_icon = create_scaled_bitmap(m_printable == piPrintable ? "obj_printable" : "obj_unprintable");
-
     if (!m_opt_categories.empty())
         update_settings_digest_bitmaps();
 
@@ -323,7 +311,9 @@ bool ObjectDataViewModelNode::SetValue(const wxVariant& variant, unsigned col)
     switch (col)
     {
     case colPrint:
-        m_printable_icon << variant;
+        if (!variant.IsType("long") || variant.GetLong() < piUndef || variant.GetLong() > piUnprintable)
+            return false;
+        m_printable = static_cast<PrintIndicator>(variant.GetLong());
         return true;
     case colName: {
         DataViewBitmapText data;
@@ -414,14 +404,18 @@ void ObjectDataViewModelNode::UpdateExtruderAndColorIcon(wxString extruder /*= "
     }
 
     if (extruder_idx > 0) --extruder_idx;
-    // Create the bitmap with color bars.
-    std::vector<wxBitmap*> bmps = get_extruder_color_icons(false);// use wide icons
-    if (bmps.empty()) {
+    // Resolve just this node's wide icon. Building every physical, mixed
+    // and texture icon for every tree node repeats the same palette work.
+    const auto colors = wxGetApp().plater()->get_extruder_colors_from_plater_config();
+    if (colors.empty()) {
         m_extruder_bmp = wxNullBitmap;
         return;
     }
 
-    m_extruder_bmp = *bmps[extruder_idx >= bmps.size() ? 0 : extruder_idx];
+    const size_t slot = extruder_idx < colors.size() ? extruder_idx : 0;
+    const double em = wxGetApp().em_unit();
+    m_extruder_bmp = *get_extruder_color_icon(colors[slot], std::to_string(slot + 1),
+                                               lround(4.4 * em), lround(2 * em), int(slot));
 }
 
 // *****************************************************************************
@@ -562,12 +556,24 @@ void ObjectDataViewModel::UpdateBitmapForNode(ObjectDataViewModelNode *node)
             bmps.emplace_back(node->warning_icon_name() == WarningIcon ? m_warning_bmp : m_warning_manifold_bmp);
         if (node->has_lock()) {
             if (!bmps.empty()) // ORCA: Add spacing between icons if there are multiple
+                // GTK3: px count is logical DIP; em_unit() is already physical there, so the
+// old expression would be scaled twice (CrealityPrint GitHub #440 follow-up).
+#ifdef __WXGTK3__
+                bmps.emplace_back(create_scaled_bitmap("dot", nullptr, 4));
+#else
                 bmps.emplace_back(create_scaled_bitmap("dot", nullptr, int(wxGetApp().em_unit() / 10) * 4));
+#endif
             bmps.emplace_back(m_lock_bmp);
         }
         if (is_volume_node) {
             if (!bmps.empty()) // ORCA: Add spacing between icons if there are multiple
+                // GTK3: px count is logical DIP; em_unit() is already physical there, so the
+// old expression would be scaled twice (CrealityPrint GitHub #440 follow-up).
+#ifdef __WXGTK3__
+                bmps.emplace_back(create_scaled_bitmap("dot", nullptr, 4));
+#else
                 bmps.emplace_back(create_scaled_bitmap("dot", nullptr, int(wxGetApp().em_unit() / 10) * 4));
+#endif
             bmps.emplace_back(
                 node->is_text_volume() ? m_text_volume_bmps[vol_type] :
                 node->is_svg_volume() ? m_svg_volume_bmps[vol_type] : 
@@ -1591,7 +1597,6 @@ void ObjectDataViewModel::search_object(wxString search_text)
 void ObjectDataViewModel::sys_color_changed()
 {
     for (ObjectDataViewModelNode *item : m_objects) {
-        item->sys_color_changed();
         ItemChanged(wxDataViewItem((void *) item));
     }
 }
@@ -1742,7 +1747,9 @@ wxString ObjectDataViewModel::GetColumnType(unsigned int col) const
     if (col == colName || col == colFilament)
         return wxT("DataViewBitmapText");
     // BBS
-    if (/*col == colPrint || */col == colEditing)
+    if (col == colPrint)
+        return wxT("long");
+    if (col == colEditing)
         return wxT("DataViewBitmap");
     return wxT("string");
 }
@@ -1755,7 +1762,7 @@ void ObjectDataViewModel::GetValue(wxVariant &variant, const wxDataViewItem &ite
 	switch (col)
 	{
 	case colPrint:
-		variant << node->m_printable_icon;
+		variant = static_cast<long>(node->IsPrintable());
 		break;
 	case colName:
         variant << DataViewBitmapText(node->m_name, node->m_bmp);

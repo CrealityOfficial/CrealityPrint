@@ -1,0 +1,212 @@
+{
+  "rear": [
+    {
+      "wall_s": 14.578,
+      "tower_ms": 8002.39,
+      "exit": 0,
+      "commands": 141871,
+      "sha256": "5badb884aa4d6817e782d92f8cb86573d01250c41b1190cb9b6c122d7336cd46",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=38061 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "68d0c979ee72d4ed0026214dede883d8931be1684481cde8df01dd8b45f0e6c0"
+    },
+    {
+      "wall_s": 13.829,
+      "tower_ms": 7647.71,
+      "exit": 0,
+      "commands": 141871,
+      "sha256": "5badb884aa4d6817e782d92f8cb86573d01250c41b1190cb9b6c122d7336cd46",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=38061 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "68d0c979ee72d4ed0026214dede883d8931be1684481cde8df01dd8b45f0e6c0"
+    },
+    {
+      "wall_s": 13.812,
+      "tower_ms": 7734.88,
+      "exit": 0,
+      "commands": 141871,
+      "sha256": "5badb884aa4d6817e782d92f8cb86573d01250c41b1190cb9b6c122d7336cd46",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=38061 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "68d0c979ee72d4ed0026214dede883d8931be1684481cde8df01dd8b45f0e6c0"
+    }
+  ],
+  "interior": [
+    {
+      "wall_s": 14.688,
+      "tower_ms": 7889.98,
+      "exit": 0,
+      "commands": 157440,
+      "sha256": "ce6e6cecbd86725f8a0f5e655fdb4c51df6408583b11ddd5ca6cf931bd907d2e",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=35443 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "16ca268fd5fab434a20333a5804ee4c5e6a35bf461d7238ddd147e1a84bf9c73"
+    },
+    {
+      "wall_s": 14.094,
+      "tower_ms": 7784.35,
+      "exit": 0,
+      "commands": 157440,
+      "sha256": "ce6e6cecbd86725f8a0f5e655fdb4c51df6408583b11ddd5ca6cf931bd907d2e",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=35443 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "16ca268fd5fab434a20333a5804ee4c5e6a35bf461d7238ddd147e1a84bf9c73"
+    },
+    {
+      "wall_s": 14.0,
+      "tower_ms": 7654.33,
+      "exit": 0,
+      "commands": 157440,
+      "sha256": "ce6e6cecbd86725f8a0f5e655fdb4c51df6408583b11ddd5ca6cf931bd907d2e",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=35443 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "16ca268fd5fab434a20333a5804ee4c5e6a35bf461d7238ddd147e1a84bf9c73"
+    }
+  ],
+  "fixed_width": [
+    {
+      "wall_s": 11.531,
+      "tower_ms": 5435.32,
+      "exit": 0,
+      "commands": 139269,
+      "sha256": "f8f5197ca11c832df8f84ce185cdee9b90144290672e86ab42e121eb318a2dbd",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=37498 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "8ab04e987d5104e949db59e68d345a769208f0dd3d7fd82040d9365da707bbb4"
+    },
+    {
+      "wall_s": 12.047,
+      "tower_ms": 5633.66,
+      "exit": 0,
+      "commands": 139269,
+      "sha256": "f8f5197ca11c832df8f84ce185cdee9b90144290672e86ab42e121eb318a2dbd",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=37498 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "8ab04e987d5104e949db59e68d345a769208f0dd3d7fd82040d9365da707bbb4"
+    },
+    {
+      "wall_s": 12.156,
+      "tower_ms": 5707.78,
+      "exit": 0,
+      "commands": 139269,
+      "sha256": "f8f5197ca11c832df8f84ce185cdee9b90144290672e86ab42e121eb318a2dbd",
+      "order": "existing",
+      "plan": "events=6659 transactions=520 tower_bands=736 device_mm3=206371 tower_mm3=37498 purge_mm3=23355 credited_mm3=11655",
+      "failure": null,
+      "gcode_sha256": "8ab04e987d5104e949db59e68d345a769208f0dd3d7fd82040d9365da707bbb4"
+    }
+  ],
+  "two_materials": [
+    {
+      "wall_s": 15.234,
+      "tower_ms": 7412.86,
+      "exit": 0,
+      "commands": 203133,
+      "sha256": "57be6a16a832be5da6926d32bb293da8c21da120dc0e7c8387b4e024607cbc03",
+      "order": "loaded_nozzle",
+      "plan": "events=9001 transactions=260 tower_bands=518 device_mm3=1298.85 tower_mm3=20651.7 purge_mm3=11655 credited_mm3=0",
+      "failure": null,
+      "gcode_sha256": "08fab3a93716d1d4ff16922b2165699ce6f736af73ba2a1a60295c10ea5f77c4"
+    },
+    {
+      "wall_s": 15.375,
+      "tower_ms": 7652.4,
+      "exit": 0,
+      "commands": 203133,
+      "sha256": "57be6a16a832be5da6926d32bb293da8c21da120dc0e7c8387b4e024607cbc03",
+      "order": "loaded_nozzle",
+      "plan": "events=9001 transactions=260 tower_bands=518 device_mm3=1298.85 tower_mm3=20651.7 purge_mm3=11655 credited_mm3=0",
+      "failure": null,
+      "gcode_sha256": "08fab3a93716d1d4ff16922b2165699ce6f736af73ba2a1a60295c10ea5f77c4"
+    },
+    {
+      "wall_s": 15.343,
+      "tower_ms": 7604.45,
+      "exit": 0,
+      "commands": 203133,
+      "sha256": "57be6a16a832be5da6926d32bb293da8c21da120dc0e7c8387b4e024607cbc03",
+      "order": "loaded_nozzle",
+      "plan": "events=9001 transactions=260 tower_bands=518 device_mm3=1298.85 tower_mm3=20651.7 purge_mm3=11655 credited_mm3=0",
+      "failure": null,
+      "gcode_sha256": "08fab3a93716d1d4ff16922b2165699ce6f736af73ba2a1a60295c10ea5f77c4"
+    }
+  ],
+  "single_material": [
+    {
+      "wall_s": 2.546,
+      "tower_ms": null,
+      "exit": 0,
+      "commands": 179387,
+      "sha256": "8c1cef566e82566caf493b0062c3b6a385b7156e81f07a72b40721ec55193a37",
+      "order": null,
+      "plan": null,
+      "failure": null,
+      "gcode_sha256": "aec9d08520f01d2dcc7941630c41a650acb64b2248f24f027d02c2f64750eb28"
+    },
+    {
+      "wall_s": 2.453,
+      "tower_ms": null,
+      "exit": 0,
+      "commands": 179387,
+      "sha256": "8c1cef566e82566caf493b0062c3b6a385b7156e81f07a72b40721ec55193a37",
+      "order": null,
+      "plan": null,
+      "failure": null,
+      "gcode_sha256": "aec9d08520f01d2dcc7941630c41a650acb64b2248f24f027d02c2f64750eb28"
+    },
+    {
+      "wall_s": 2.453,
+      "tower_ms": null,
+      "exit": 0,
+      "commands": 179387,
+      "sha256": "8c1cef566e82566caf493b0062c3b6a385b7156e81f07a72b40721ec55193a37",
+      "order": null,
+      "plan": null,
+      "failure": null,
+      "gcode_sha256": "aec9d08520f01d2dcc7941630c41a650acb64b2248f24f027d02c2f64750eb28"
+    }
+  ],
+  "outside_bed": [
+    {
+      "wall_s": 19.391,
+      "tower_ms": 17003.1,
+      "exit": 4294967196,
+      "commands": 0,
+      "sha256": null,
+      "order": null,
+      "plan": null,
+      "failure": "dab62be2d92115055767647cc541f7fa3c15c2d7f20a728d37d8c6e804166365",
+      "gcode_sha256": null
+    },
+    {
+      "wall_s": 19.593,
+      "tower_ms": 17280.2,
+      "exit": 4294967196,
+      "commands": 0,
+      "sha256": null,
+      "order": null,
+      "plan": null,
+      "failure": "dab62be2d92115055767647cc541f7fa3c15c2d7f20a728d37d8c6e804166365",
+      "gcode_sha256": null
+    },
+    {
+      "wall_s": 19.813,
+      "tower_ms": 17349.3,
+      "exit": 4294967196,
+      "commands": 0,
+      "sha256": null,
+      "order": null,
+      "plan": null,
+      "failure": "dab62be2d92115055767647cc541f7fa3c15c2d7f20a728d37d8c6e804166365",
+      "gcode_sha256": null
+    }
+  ]
+}

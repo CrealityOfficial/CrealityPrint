@@ -1,4 +1,6 @@
 #include "libslic3r/libslic3r.h"
+#include "libslic3r/ArrangeGrid.hpp"
+#include "libslic3r/AssemblyModelSupport.hpp"
 #include "Selection.hpp"
 
 #include "3DScene.hpp"
@@ -18,6 +20,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/ModelArrange.hpp"
 #include "libslic3r/Arrange.hpp"
+#include "libslic3r/WipeTowerPlacement.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/ModelVolume.hpp"
@@ -162,6 +165,50 @@ int Selection::query_real_volume_idx_from_other_view(unsigned int object_idx, un
         }
     }
     return -1;
+}
+
+int Selection::query_real_volume_idx_by_part_guid(const std::string& part_guid, unsigned int instance_idx)
+{
+    if (part_guid.empty() || m_model == nullptr)
+        return -1;
+
+    int fallback = -1;
+    for (int i = 0; i < int(m_volumes->size()); ++i) {
+        const GLVolume* volume = (*m_volumes)[i];
+        if (volume == nullptr || volume->object_idx() < 0 || volume->volume_idx() < 0 ||
+            volume->object_idx() >= int(m_model->objects.size()))
+            continue;
+        const ModelObject* object = m_model->objects[volume->object_idx()];
+        if (object == nullptr || volume->volume_idx() >= int(object->volumes.size()))
+            continue;
+        const ModelVolume* model_volume = object->volumes[volume->volume_idx()];
+        if (model_volume == nullptr ||
+            (model_volume->part_guid() != part_guid && model_volume->assembly_src_guid() != part_guid))
+            continue;
+        if (unsigned(volume->instance_idx()) == instance_idx)
+            return i;
+        if (fallback < 0)
+            fallback = i;
+    }
+    return fallback;
+}
+
+int Selection::query_real_volume_idx_from_other_model_volume(const GLVolume* source_volume,
+                                                              const Model& source_model,
+                                                              bool use_assembly_src_guid)
+{
+    if (source_volume == nullptr || source_volume->object_idx() < 0 || source_volume->volume_idx() < 0 ||
+        source_volume->object_idx() >= int(source_model.objects.size()))
+        return -1;
+    const ModelObject* object = source_model.objects[source_volume->object_idx()];
+    if (object == nullptr || source_volume->volume_idx() >= int(object->volumes.size()))
+        return -1;
+    const ModelVolume* volume = object->volumes[source_volume->volume_idx()];
+    if (volume == nullptr)
+        return -1;
+    const std::string& guid = use_assembly_src_guid && !volume->assembly_src_guid().empty() ?
+                                  volume->assembly_src_guid() : volume->part_guid();
+    return query_real_volume_idx_by_part_guid(guid, unsigned(source_volume->instance_idx()));
 }
 
 void Selection::add(unsigned int volume_idx, bool as_single_selection, bool check_for_already_contained)
@@ -409,6 +456,23 @@ void Selection::remove_volumes(EMode mode, const std::vector<unsigned int>& volu
 
     update_type();
     this->set_bounding_boxes_dirty();
+}
+
+ModelVolume* Selection::get_selected_single_volume(int& out_object_idx, int& out_volume_idx)
+{
+    if (is_single_volume() || is_single_modifier()) {
+        const GLVolume* gl_volume = get_volume(*get_volume_idxs().begin());
+        if (gl_volume == nullptr)
+            return nullptr;
+        out_object_idx = gl_volume->object_idx();
+        out_volume_idx = gl_volume->volume_idx();
+        if (out_object_idx >= 0 && out_object_idx < static_cast<int>(get_model()->objects.size())) {
+            ModelObject* object = get_model()->objects[out_object_idx];
+            if (object != nullptr && out_volume_idx >= 0 && out_volume_idx < static_cast<int>(object->volumes.size()))
+                return object->volumes[out_volume_idx];
+        }
+    }
+    return nullptr;
 }
 
 void Selection::add_curr_plate()
@@ -1298,6 +1362,23 @@ void Selection::translate(const Vec3d& displacement, TransformationType transfor
                     relative_disp = volume_data.get_instance_transform().get_scaling_factor_matrix().inverse() * relative_disp;
 
                 transform_volume_relative(v, volume_data, transformation_type, Geometry::translation_transform(relative_disp), m_cache.dragging_center);
+            }
+            if (v.is_wipe_tower) {
+                PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_plate(v.object_idx() - 1000);
+                Polygon footprint = v.convex_hull()->convex_hull(); // Includes the brim.
+                footprint.rotate(v.get_volume_rotation().z());
+                const Vec3d requested = v.get_volume_offset();
+                const Vec3d origin = plate->get_origin();
+                Polygon bed;
+                for (const Vec2d& point : plate->get_shape())
+                    bed.points.emplace_back(Point::new_scale(point.x() - origin.x(), point.y() - origin.y()));
+                const Point target = Point::new_scale(requested.x() - origin.x(), requested.y() - origin.y());
+                const auto& tower = static_cast<const GLWipeTowerVolume&>(v);
+                const auto anchor = dragged_wipe_tower_position(footprint, std::move(bed), target, tower.is_sliced);
+                if (anchor)
+                    v.set_volume_offset(Vec3d(origin.x() + unscaled<double>(anchor->x()), origin.y() + unscaled<double>(anchor->y()), requested.z()));
+                else
+                    v.set_volume_offset(volume_data.get_volume_position());
             }
         }
     }
@@ -2273,7 +2354,7 @@ void Selection::calculate_model_object_clone_preview_offsets(int numbers)
                                                                                     extra_offset);
             }
 
-            // 如果当前找到的空单元格不足，则沿着 boundingbox 周围一圈一圈扩展
+            // 如果当前找到的空单元格不足，则沿着 boundingbox 周围一圈一圈扩�?
             if (object_plate_idx >= 0 && all_empty_cells.size() < numbers) {
                 BoundingBoxf3 object_plate_bbox = object_plate->get_build_volume();
                 auto expanded_cells = wxGetApp().plater()->canvas3D()->get_expand_cells(Vec2f(start_point.x(), start_point.y()),
@@ -2457,24 +2538,15 @@ void Selection::calculate_checkerboard_preview_offsets(float distance)
     PrintSequence current_plate_seq = plate->get_print_seq();
     Model& model = plater->model();
     BoundingBox plate_bb = plate->get_bounding_box_crd();
-    int plate_cols = plate_list.get_plate_cols();
-    int cur_plate_index = plate->get_index();
 
     ModelObject* model_object = plater->model().objects[sel_object_idx];
     if (model_object->instances.empty()) return;
 
-    BoundingBoxf3 bbox = model_object->instance_convex_hull_bounding_box(size_t(0));
+    BoundingBoxf3 bbox = model_object->instance_convex_hull_bounding_box(size_t(sel_id));
     auto  start_point = bbox.center();
-    auto obj_bbox_size = bbox.size();
 
-    auto start_offset = model_object->instances.front()->get_offset();
+    auto start_offset = model_object->instances[sel_id]->get_offset();
     auto point_offset = start_offset - start_point;
-
-    GLCanvas3D::WipeTowerInfo wti = plater->canvas3D()->get_wipe_tower_info(cur_plate_index);
-    Vec2d wti_bb_size = wti.bb_size();
-    Vec2d wti_pos = wti.pos();
-    // 根据 wti_pos 和 wti_bb_size 构建 BoundingBoxf
-    BoundingBoxf wti_bbox(wti_pos, wti_pos + wti_bb_size);
 
     const Slic3r::DynamicPrintConfig& global_config = wxGetApp().preset_bundle->full_config();
     auto global_print_sequence_type = global_config.option<ConfigOptionEnum<PrintSequence>>("print_sequence")->value;
@@ -2486,7 +2558,7 @@ void Selection::calculate_checkerboard_preview_offsets(float distance)
         ModelObject* mo = model.objects[oidx];
         for (size_t inst_idx = 0; inst_idx < mo->instances.size(); ++inst_idx)
         {
-            bool selected = (oidx == sel_object_idx);
+            bool selected = (oidx == sel_object_idx && inst_idx == size_t(sel_id));
 
             Slic3r::arrangement::ArrangePolygon ap = get_instance_arrange_poly(mo->instances[inst_idx], global_config);
 
@@ -2502,7 +2574,8 @@ void Selection::calculate_checkerboard_preview_offsets(float distance)
             }
 
             BoundingBox ap_bb = ap.transformed_poly().contour.bounding_box();
-            ap.height = 1;
+            if (plate->get_real_print_seq() != PrintSequence::ByObject)
+                ap.height = 1;
             ap.name = mo->name;
 
             if (selected)
@@ -2513,6 +2586,11 @@ void Selection::calculate_checkerboard_preview_offsets(float distance)
                     ap.itemid = ap_selected.size();
                     ap_selected.emplace_back(ap);
                 }
+            }
+            else if (plate_bb.overlap(ap_bb)) {
+                ap.bed_idx = 0;
+                ap.translation -= scaled<coord_t>(Vec2d(plate->get_origin().head<2>()));
+                ap_unselected.emplace_back(std::move(ap));
             }
         }
     }
@@ -2545,9 +2623,9 @@ void Selection::calculate_checkerboard_preview_offsets(float distance)
     double poly_area = poly.area() / sc;
     double unsel_area = std::accumulate(ap_unselected.begin(),
         ap_unselected.end(), 0.,
-        [cur_plate_index](double s, const auto& ap) {
+        [](double s, const auto& ap) {
             //BBS: m_unselected instance is in the same partplate
-            return s + (ap.bed_idx == cur_plate_index) * ap.poly.area();
+            return s + (ap.bed_idx == 0) * ap.poly.area();
             //return s + (ap.bed_idx == 0) * ap.poly.area();
         }) / sc;
 
@@ -2567,7 +2645,7 @@ void Selection::calculate_checkerboard_preview_offsets(float distance)
         ArrangePolygon ap = template_ap;
         ap.poly = ap_selected.front().poly;
         ap.bed_idx = PartPlateList::MAX_PLATES_COUNT;
-        ap.height = 1;
+        ap.height = ap_selected.front().height;
         ap.itemid = -1;
         //ap.setter = [this, mi](const ArrangePolygon& p) {
         //    ModelObject* mo = plater->model().objects[sel_object_idx];
@@ -2607,40 +2685,17 @@ void Selection::calculate_checkerboard_preview_offsets(float distance)
         }
         // ======== calculate volume offset in world space ========
 
-        //Vec2f       base_step = unscaled<float>(get_extents(ap_selected.front().poly).size());
-        Vec2f base_step = Vec2f(bbox.size()(0), bbox.size()(1));
-
-        float       brim      = ap_selected.front().brim_width;
-        const float epsilon   = 1e-6f;
-        float       distance  = settings.distance > epsilon ? settings.distance : brim;
-
-        // For by-object printing, brim_width 需要加上 extruder_clearance_radius
-        const Slic3r::DynamicPrintConfig& global_config = wxGetApp().preset_bundle->full_config();
-        auto global_print_seq                        = global_config.option<ConfigOptionEnum<PrintSequence>>("print_sequence")->value;
-        if(current_plate_seq == PrintSequence::ByObject && global_print_seq != PrintSequence::ByObject) {
-             // extruder_clearance_radius 只在 ByObject 时考虑
-            // 如果 distance 小于 brim_width，则用 brim_width，否则用 distance
-            distance = (settings.distance < brim) ? brim : settings.distance;
-        }
-        Vec2f step = base_step + Vec2f(distance, distance);
-
-        std::vector<Vec2f> empty_cells = Plater::get_empty_cells(step);
-        size_t n = std::min(ap_selected.size(), empty_cells.size());
-        Vec2f first_cell = empty_cells[0];
-        for (size_t i = 0; i < n; i++) {
-
-            if(wti_bbox.area() > 0.0f) {
-                // filter cells overlap with  wipe tower
-                Vec2d pmin = empty_cells[i].cast<double>() - to_2d(obj_bbox_size) / 2.0f;
-                Vec2d pmax = empty_cells[i].cast<double>() + to_2d(obj_bbox_size) / 2.0f;
-                BoundingBoxf virtual_2d_bbox(pmin, pmax);
-                if(wti_bbox.overlap(virtual_2d_bbox)) {
-                    continue;
-                }
-            }
-
-            Vec3f a_displacement = { empty_cells[i].x(), empty_cells[i].y(), static_cast<float>(start_offset(2)) };
-
+        update_arrange_params(params, plater->config(), ap_selected);
+        tmp_bedpts = get_shrink_bedpts(plater->config(), params);
+        update_selected_items_inflation(ap_selected, plater->config(), params);
+        update_unselected_items_inflation(ap_unselected, plater->config(), params);
+        arrangement::arrange_grid(ap_selected, ap_unselected, tmp_bedpts, params);
+        for (const auto& ap : ap_selected) {
+            if (ap.bed_idx != 0)
+                continue;
+            const Vec2d position = unscaled<double>(ap.translation) + plate->get_origin().head<2>();
+            const Vec3f a_displacement(position.x(), position.y(), start_offset.z());
+            const Vec3f center = a_displacement - point_offset.cast<float>();
             m_clone_offsets[0].emplace_back(a_displacement);
 
             if(1) {
@@ -2650,8 +2705,8 @@ void Selection::calculate_checkerboard_preview_offsets(float distance)
 
                     const Transform3d world_matrix = volume.world_matrix();
 
-                    Vec3f volume_displacement = {empty_cells[i].x() + static_cast<float>(volume_point_offset[volume_idx].x()),
-                                                    empty_cells[i].y() + static_cast<float>(volume_point_offset[volume_idx].y()),
+                    Vec3f volume_displacement = {center.x() + static_cast<float>(volume_point_offset[volume_idx].x()),
+                                                    center.y() + static_cast<float>(volume_point_offset[volume_idx].y()),
                                                     static_cast<float>(volume_start_offset[volume_idx](2))};
 
                     Vec3f one_volume_preview_offset = volume_displacement - Vec3f(volume_start_offset[volume_idx].x(), volume_start_offset[volume_idx].y(), volume_start_offset[volume_idx].z());
@@ -2718,8 +2773,10 @@ void Selection::paste_objects_from_checkerboard_layout()
 
     ModelObject* selected_object = wxGetApp().plater()->model().objects[sel_object_idx];
     if (selected_object->instances.empty()) return;
+    ModelInstance* source_instance = selected_object->instances[std::max(get_instance_idx(), 0)];
 
     wxGetApp().plater()->take_snapshot((_u8L("CheckerboardArrange")));
+    m_model->set_assembly_pos(selected_object);
 
     std::vector<size_t> object_idxs;
 
@@ -2728,14 +2785,9 @@ void Selection::paste_objects_from_checkerboard_layout()
         //assume only one object is selected, and this object has only one volumn
         //const ModelObject* src_object = src_objects[i];
         ModelObject* dst_object = m_model->add_object(*selected_object);
-
-        for (ModelInstance* inst : dst_object->instances) {
-            inst->set_offset(m_clone_offsets[0][k].cast<double>());
-
-            //BBS init asssmble transformation
-            Geometry::Transformation t = inst->get_transformation();
-            inst->set_assemble_transformation(t);
-        }
+        dst_object->clear_instances();
+        dst_object->add_instance(*source_instance)->set_offset(m_clone_offsets[0][k].cast<double>());
+        place_prepare_copy_in_assembly(*m_model, *dst_object);
 
         object_idxs.push_back(m_model->objects.size() - 1);
 
@@ -2745,13 +2797,7 @@ void Selection::paste_objects_from_checkerboard_layout()
 
     }
 
-    for (ModelInstance* inst : selected_object->instances) {
-        inst->set_offset(m_clone_offsets[0][0].cast<double>());
-
-        //BBS init asssmble transformation
-        Geometry::Transformation t = inst->get_transformation();
-        inst->set_assemble_transformation(t);
-    }
+    source_instance->set_offset(m_clone_offsets[0][0].cast<double>());
 
     wxGetApp().obj_list()->paste_objects_into_list(object_idxs);
 
@@ -2856,13 +2902,9 @@ void Selection::paste_objects_from_clipboard_and_set_offsets()
 
             ModelObject* dst_object = m_model->add_object(*src_object);
 
-            for (ModelInstance* inst : dst_object->instances) {
+            for (ModelInstance* inst : dst_object->instances)
                 inst->set_offset(m_clone_offsets[obj_idx][k].cast<double>());
-
-                //BBS init asssmble transformation
-                Geometry::Transformation t = inst->get_transformation();
-                inst->set_assemble_transformation(t);
-            }
+            place_prepare_copy_in_assembly(*m_model, *dst_object);
 
             object_idxs.push_back(m_model->objects.size() - 1);
 
@@ -3974,7 +4016,9 @@ void Selection::synchronize_unselected_instances(SyncRotationType sync_rotation_
             }
             else if (sync_rotation_type != SyncRotationType::NONE || mirrored)
                 new_inst_trafo_j.linear() = (old_inst_trafo_j.linear() * old_inst_trafo_i.linear().inverse()) * curr_inst_trafo_i.linear();
-            if (wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() != ptSLA)
+            const auto& instances = m_model->objects[object_idx]->instances;
+            if (instances[instance_idx]->auto_drop && instances[volume_j->instance_idx()]->auto_drop &&
+                wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() != ptSLA)
                 new_inst_trafo_j.translation().z() = curr_inst_trafo_i.translation().z();
             assert(is_rotation_xy_synchronized(curr_inst_trafo_i, new_inst_trafo_j));
             volume_j->set_instance_transformation(new_inst_trafo_j);
@@ -4021,6 +4065,9 @@ void Selection::ensure_on_bed()
         GLVolume* volume = (*m_volumes)[i];
         if (!volume->is_wipe_tower && !volume->is_modifier &&
             std::find(m_cache.sinking_volumes.begin(), m_cache.sinking_volumes.end(), i) == m_cache.sinking_volumes.end()) {
+            const ModelInstance* model_instance = get_model_instance(*volume, *m_model);
+            if (!model_instance || !model_instance->auto_drop)
+                continue;
             const double min_z = volume->transformed_convex_hull_bounding_box().min.z();
             std::pair<int, int> instance = std::make_pair(volume->object_idx(), volume->instance_idx());
             InstancesToZMap::iterator it = instances_min_z.find(instance);
@@ -4220,11 +4267,7 @@ void Selection::paste_objects_from_clipboard()
         if (!source_is_sunk)
             dst_object->ensure_on_bed();
 
-        for (ModelInstance* inst : dst_object->instances) {
-            //BBS init asssmble transformation
-            Geometry::Transformation t = inst->get_transformation();
-            inst->set_assemble_transformation(t);
-        }
+        place_prepare_copy_in_assembly(*m_model, *dst_object);
 
         object_idxs.push_back(m_model->objects.size() - 1);
 #ifdef _DEBUG

@@ -1,4 +1,5 @@
 #include "StateHandler.hpp"
+#include "ControlAppearance.hpp"
 #include <wx/window.h>
 
 wxDEFINE_EVENT(EVT_ENABLE_CHANGED, wxCommandEvent);
@@ -7,8 +8,6 @@ StateHandler::StateHandler(wxWindow * owner)
     : owner_(owner)
 {
     owner_->PushEventHandler(this);
-    if (owner->IsEnabled())
-        states_ |= Enabled;
     if (owner->HasFocus())
         states_ |= Focused;
 }
@@ -70,8 +69,19 @@ void StateHandler::update_binds()
     for (auto &c : children_) c->update_binds();
 }
 
+int StateHandler::states() const
+{
+    int result = states_ | states2_;
+    if (!parent_ && Slic3r::GUI::enabled_for_paint(*owner_))
+        result |= Enabled;
+    if ((result & (Hovered | Pressed | Focused)) && !owner_->IsEnabled())
+        result &= ~(Hovered | Pressed | Focused);
+    return result;
+}
+
 void StateHandler::set_state(int state, int mask)
 {
+    mask &= ~Enabled;
     if ((states_ & mask) == (state & mask)) return;
     int old = states_;
     states_ = states_ & ~mask | state & mask;
@@ -86,13 +96,18 @@ void StateHandler::set_state(int state, int mask)
 StateHandler::StateHandler(StateHandler *parent, wxWindow *owner)
     : StateHandler(owner)
 {
-    states_ &= ~Enabled;
     parent_ = parent;
 }
 
 void StateHandler::changed(wxEvent &event)
 {
     event.Skip();
+    if (event.GetEventType() == EVT_ENABLE_CHANGED) {
+        if (event.GetEventObject() == owner_)
+            owner_->Refresh(false);
+        return;
+    }
+
     wxEventType events[] = {EVT_ENABLE_CHANGED, wxEVT_CHECKBOX, wxEVT_SET_FOCUS, wxEVT_ENTER_WINDOW, wxEVT_LEFT_DOWN};
     wxEventType events2[] = {0, 0, wxEVT_KILL_FOCUS, wxEVT_LEAVE_WINDOW, wxEVT_LEFT_UP};
     int old = states_;

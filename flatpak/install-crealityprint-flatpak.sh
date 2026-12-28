@@ -36,6 +36,13 @@ case "$install_scope" in
         ;;
 esac
 
+flathub_repo_url="https://dl.flathub.org/repo/flathub.flatpakrepo"
+if ! flatpak remote-add "${flatpak_install_args[@]}" --if-not-exists flathub "$flathub_repo_url"; then
+    echo "Warning: could not add the flathub remote ($flathub_repo_url)."
+    echo "If installation fails with a missing org.gnome.Platform runtime, run:"
+    echo "  flatpak remote-add ${flatpak_install_args[*]} --if-not-exists flathub $flathub_repo_url"
+fi
+
 echo "Installing $APP_NAME from $bundle_path..."
 flatpak install "${flatpak_install_args[@]}" -y "$bundle_path"
 

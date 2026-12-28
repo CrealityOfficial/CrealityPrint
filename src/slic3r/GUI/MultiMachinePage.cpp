@@ -117,9 +117,6 @@ DevicePickItem::DevicePickItem(wxWindow* parent, MachineObject* obj)
     : DeviceItem(parent, obj)
 {
     SetBackgroundColour(*wxWHITE);
-    m_bitmap_check_disable = ScalableBitmap(this, "check_off_disabled", 18);
-    m_bitmap_check_off = ScalableBitmap(this, "check_off_focused", 18);
-    m_bitmap_check_on = ScalableBitmap(this, "check_on", 18);
 
 
     SetMinSize(wxSize(FromDIP(400), FromDIP(30)));
@@ -128,8 +125,9 @@ DevicePickItem::DevicePickItem(wxWindow* parent, MachineObject* obj)
     Bind(wxEVT_PAINT, &DevicePickItem::paintEvent, this);
     Bind(wxEVT_ENTER_WINDOW, &DevicePickItem::OnEnterWindow, this);
     Bind(wxEVT_LEAVE_WINDOW, &DevicePickItem::OnLeaveWindow, this);
-    Bind(wxEVT_LEFT_DOWN, &DevicePickItem::OnLeftDown, this);
-    Bind(wxEVT_MOTION, &DevicePickItem::OnMove, this);
+    bind_selection_box(PICK_LEFT_PADDING_LEFT,
+        [] { return true; },
+        [this] { post_event(wxCommandEvent(EVT_MULTI_DEVICE_SELECTED)); });
     Bind(EVT_MULTI_DEVICE_SELECTED, &DevicePickItem::OnSelectedDevice, this);
     wxGetApp().UpdateDarkUIWin(this);
 }
@@ -203,38 +201,6 @@ void DevicePickItem::OnSelectedDevice(wxCommandEvent& evt)
     post_event(wxCommandEvent(EVT_MULTI_DEVICE_SELECTED_FINHSH));
 }
 
-void DevicePickItem::OnLeftDown(wxMouseEvent& evt)
-{
-    int left = FromDIP(15);
-    auto mouse_pos = ClientToScreen(evt.GetPosition());
-    auto item = this->ClientToScreen(wxPoint(0, 0));
-
-    if (mouse_pos.x > (item.x + left) &&
-        mouse_pos.x < (item.x + left + m_bitmap_check_disable.GetBmpWidth()) &&
-        mouse_pos.y > item.y &&
-        mouse_pos.y < (item.y + DEVICE_ITEM_MAX_HEIGHT)) {
-
-        post_event(wxCommandEvent(EVT_MULTI_DEVICE_SELECTED));
-    }
-}
-
-void DevicePickItem::OnMove(wxMouseEvent& evt)
-{
-    int left = FromDIP(15);
-    auto mouse_pos = ClientToScreen(evt.GetPosition());
-    auto item = this->ClientToScreen(wxPoint(0, 0));
-
-    if (mouse_pos.x > (item.x + left) &&
-        mouse_pos.x < (item.x + left + m_bitmap_check_disable.GetBmpWidth()) &&
-        mouse_pos.y > item.y &&
-        mouse_pos.y < (item.y + DEVICE_ITEM_MAX_HEIGHT)) {
-        SetCursor(wxCURSOR_HAND);
-    }
-    else {
-        SetCursor(wxCURSOR_ARROW);
-    }
-}
-
 void DevicePickItem::paintEvent(wxPaintEvent& evt)
 {
     wxPaintDC dc(this);
@@ -268,15 +234,7 @@ void DevicePickItem::doRender(wxDC& dc)
     dc.SetPen(wxPen(*wxBLACK));
 
     int left = FromDIP(PICK_LEFT_PADDING_LEFT);
-
-
-    //checkbox
-    if (state_selected == 0) {
-        dc.DrawBitmap(m_bitmap_check_off.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2));
-    }
-    else if (state_selected == 1) {
-        dc.DrawBitmap(m_bitmap_check_on.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2));
-    }
+    draw_selection_box(dc);
 
     left += FromDIP(PICK_LEFT_PRINTABLE);
 
@@ -491,7 +449,7 @@ bool MultiMachinePickPage::Show(bool show)
             dev->subscribe_device_list(std::vector<std::string>());
         }
     }
-    return wxDialog::Show(show);
+    return DialogWindow::Show(show);
 }
 
 } // namespace GUI

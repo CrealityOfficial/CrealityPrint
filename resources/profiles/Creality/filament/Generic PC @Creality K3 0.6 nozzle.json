@@ -1,0 +1,13 @@
+{
+    "alias": "Generic PC",
+    "compatible_printers": [
+        "Creality K3 0.6 nozzle"
+    ],
+    "filament_id": "00021",
+    "from": "system",
+    "inherits": "fdm_filament_pc_k3",
+    "instantiation": "true",
+    "name": "Generic PC @Creality K3 0.6 nozzle",
+    "setting_id": "CPF-5c090dc0317e3b367f74d6c9261802d1",
+    "type": "filament"
+}

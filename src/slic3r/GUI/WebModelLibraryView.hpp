@@ -29,6 +29,7 @@ public:
     void open_default_page();
     void search(const wxString& query);
     bool UpdateUserAgent();
+    void UpdateDownloadDirectory();
     void LoadURL(const wxString& url) { load_url(url); }  // Alias for compatibility
     void SetStartPage(const wxString& url);
     void RunScript(const wxString& javascript);

@@ -257,11 +257,12 @@ void KlipperGCodeStream::consume_line(const std::string& line, int line_idx)
         emit_aux(GCodeAuxKind::NozzleFan, false, 0.0);
         return;
     }
-    if (starts_command(line, s, "M104") || starts_command(line, s, "M109")) {
+    const bool wait_for_nozzle = starts_command(line, s, "M109") || starts_command(line, s, "M8109");
+    if (wait_for_nozzle || starts_command(line, s, "M104")) {
         double target = -1.0;
         if (parse_word_value(line, 'S', target))
             emit_aux(GCodeAuxKind::NozzleHeater, target > 0.0, target);
-        if (starts_command(line, s, "M109"))
+        if (wait_for_nozzle)
             emit_barrier(SimulationBarrierKind::TemperatureWait, 0.0, false);
         return;
     }

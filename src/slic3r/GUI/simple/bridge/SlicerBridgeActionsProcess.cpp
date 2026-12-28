@@ -656,8 +656,7 @@ json SlicerBridge::DoStartSlice(const json& params)
     // existing slice-valid flag before its own update, so without this sync a
     // just-modified object config can be mistaken for an unchanged plate and
     // the slice request silently does nothing.
-    plater->apply_background_progress();
-    if (!mainframe->get_enable_slice_status()) {
+    if (!plater->apply_background_progress() || !mainframe->get_enable_slice_status()) {
         return {
             {"success", false},
             {"code", "SLICE_NOT_STARTED"},

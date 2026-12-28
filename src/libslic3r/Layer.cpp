@@ -6,6 +6,8 @@
 #include "SVG.hpp"
 #include "BoundingBox.hpp"
 #include "libslic3r/AABBTreeLines.hpp"
+#include <algorithm>
+#include <cmath>
 #include <boost/log/trivial.hpp>
 static const int Continuitious_length = scale_(0.01);
 static const int dist_scale_threshold = 1.2;
@@ -36,6 +38,19 @@ LayerRegion* Layer::add_region(const PrintRegion *print_region)
     return m_regions.back();
 }
 
+ExPolygons Layer::merge_region_slices(const Polygons &region_slices)
+{
+    ExPolygons islands = union_safety_offset_ex(region_slices);
+    // #17177: Pinholes at painted boundaries can look like unsupported contours.
+    // Filter only the merged islands, leaving the individual region slices intact.
+    const double micro_hole_area = Slic3r::sqr(scale_(0.03));
+    for (ExPolygon &island : islands)
+        island.holes.erase(std::remove_if(island.holes.begin(), island.holes.end(), [micro_hole_area](const Polygon &hole) {
+            return std::abs(hole.area()) < micro_hole_area;
+        }), island.holes.end());
+    return islands;
+}
+
 // merge all regions' slices to get islands
 void Layer::make_slices()
 {
@@ -47,7 +62,7 @@ void Layer::make_slices()
         Polygons slices_p;
         for (LayerRegion *layerm : m_regions)
             polygons_append(slices_p, to_polygons(layerm->slices.surfaces));
-        slices = union_safety_offset_ex(slices_p);
+        slices = merge_region_slices(slices_p);
     }
     
     this->lslices.clear();
@@ -77,11 +92,16 @@ static inline bool layer_needs_raw_backup(const Layer *layer)
 void Layer::backup_untyped_slices()
 {
     if (layer_needs_raw_backup(this)) {
-        for (LayerRegion *layerm : m_regions)
+        for (LayerRegion *layerm : m_regions) {
             layerm->raw_slices = to_expolygons(layerm->slices.surfaces);
+            layerm->unmodulated_raw_slices = layerm->raw_slices;
+            layerm->perimeter_path_modulation_v2_applied = false;
+        }
     } else {
         assert(m_regions.size() == 1);
         m_regions.front()->raw_slices.clear();
+        m_regions.front()->unmodulated_raw_slices.clear();
+        m_regions.front()->perimeter_path_modulation_v2_applied = false;
     }
 }
 
@@ -143,7 +163,9 @@ bool Layer::is_perimeter_compatible(const PrintRegion& a, const PrintRegion& b)
     const PrintRegionConfig& config       = a.config();
     const PrintRegionConfig& other_config = b.config();
 
-    return config.wall_filament == other_config.wall_filament && config.wall_loops == other_config.wall_loops &&
+    return config.wall_filament == other_config.wall_filament &&
+           config.wall_loops == other_config.wall_loops &&
+           config.wall_wall_overlap == other_config.wall_wall_overlap &&
            config.wall_sequence == other_config.wall_sequence && config.is_infill_first == other_config.is_infill_first &&
            config.inner_wall_speed == other_config.inner_wall_speed && config.outer_wall_speed == other_config.outer_wall_speed &&
            config.small_perimeter_speed == other_config.small_perimeter_speed &&
@@ -169,12 +191,14 @@ bool Layer::is_perimeter_compatible(const PrintRegion& a, const PrintRegion& b)
 }
 
 // Here the perimeters are created cummulatively for all layer regions sharing the same parameters influencing the perimeters.
-// The perimeter paths and the thin fills (ExtrusionEntityCollection) are assigned to the first compatible layer region.
+// The perimeter paths and the thin fills (ExtrusionEntityCollection) are assigned to the compatible layer region with the highest infill density.
 // The resulting fill surface is split back among the originating regions.
 void Layer::make_perimeters()
 {
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id();
     
+    for (LayerRegion *region : m_regions)
+        region->perimeters_shared_with_regions = false;
     // keep track of regions whose perimeters we have already generated
     std::vector<unsigned char> done(m_regions.size(), false);
     
@@ -190,6 +214,13 @@ void Layer::make_perimeters()
 	        BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id() << ", region " << region_id;
 	        done[region_id] = true;
             const PrintRegion& this_region = (*layerm)->region();
+            const int wall_filament = this_region.config().wall_filament.value;
+            const TextureMappingZone *texture_zone = wall_filament > 0 ?
+                this->object()->print()->texture_mapping_manager().zone_from_runtime_id(
+                    static_cast<unsigned int>(wall_filament)) : nullptr;
+            const bool mapped_wall = this_region.config().wall_loops.value > 0 &&
+                texture_zone != nullptr && texture_zone->ready_for_assignment() &&
+                texture_zone->component_ids.size() > 1;
 	        
 	        // find compatible regions
 	        LayerRegionPtrs layerms;
@@ -198,7 +229,11 @@ void Layer::make_perimeters()
 	            if (! (*it)->slices.empty()) {
 		            LayerRegion* other_layerm = *it;
                     const PrintRegion&       other_region = other_layerm->region();
-                    if (is_perimeter_compatible(this_region, other_region))
+                    // Repaired Mapping regions retain nominal flow, while adjacent
+                    // original regions reserve Wmax. They cannot share a wall tree.
+                    if (is_perimeter_compatible(this_region, other_region) &&
+                        (!mapped_wall || (*layerm)->native_slices_repaired ==
+                                            other_layerm->native_slices_repaired))
 		            {
 			 			other_layerm->perimeters.clear();
 			 			other_layerm->fills.clear();
@@ -213,8 +248,10 @@ void Layer::make_perimeters()
 	            (*layerm)->make_perimeters((*layerm)->slices, {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons, this->loop_nodes);
 	            (*layerm)->fill_expolygons = to_expolygons((*layerm)->fill_surfaces.surfaces);
 	        } else {
+                for (LayerRegion *region : layerms)
+                    region->perimeters_shared_with_regions = true;
 	            SurfaceCollection new_slices;
-	            // Use the region with highest infill rate, as the make_perimeters() function below decides on the gap fill based on the infill existence.
+	            // Use the region with the highest infill density for the shared perimeter paths.
 	            LayerRegion *layerm_config = layerms.front();
 	            {
 	                // group slices (surfaces) according to number of extra perimeters
@@ -246,6 +283,12 @@ void Layer::make_perimeters()
                         //BBS: Separate fill_no_overlap
                         (*l)->fill_no_overlap_expolygons = intersection_ex((*l)->slices.surfaces, fill_no_overlap);
 	                }
+	            } else {
+                    for (LayerRegion *region : layerms) {
+                        region->fill_surfaces.clear();
+                        region->fill_expolygons.clear();
+                        region->fill_no_overlap_expolygons.clear();
+                    }
 	            }
 	        }
 	    }
@@ -396,18 +439,31 @@ void Layer::calculate_perimeter_continuity(std::vector<LoopNode>& prev_nodes)
 void Layer::record_cooling_node_for_each_extrusion()
 {
     for (LayerRegion* region : this->regions()) {
+        std::pair<int, int> previous_range {-1, -1};
+        int entity_offset = 0;
         for (int extrusion_idx = 0; extrusion_idx < region->perimeters.entities.size(); extrusion_idx++) {
             const auto* extrusions = static_cast<const ExtrusionEntityCollection*>(region->perimeters.entities[extrusion_idx]);
             int         start      = extrusions->loop_node_range.first;
             int         end        = extrusions->loop_node_range.second;
-            if (start >= end)
+            if (extrusions->loop_node_range != previous_range) {
+                previous_range = extrusions->loop_node_range;
+                entity_offset = 0;
+            }
+            if (start >= end) {
+                entity_offset += int(extrusions->entities.size());
                 continue;
+            }
 
             int cooling_node = this->loop_nodes[start].merged_id;
-            int pos          = this->loop_nodes[start].loop_id;
             int next_pos     = start + 1 < end ? this->loop_nodes[start + 1].loop_id : -1;
+            while (next_pos > 0 && next_pos <= entity_offset) {
+                ++start;
+                cooling_node = this->loop_nodes[start].merged_id;
+                next_pos = start + 1 < end ? this->loop_nodes[start + 1].loop_id : -1;
+            }
             for (int idx = 0; idx < extrusions->entities.size(); idx++) {
-                if (idx == next_pos && next_pos > 0) {
+                const int original_idx = entity_offset + idx;
+                if (original_idx == next_pos && next_pos > 0) {
                     start++;
                     cooling_node = this->loop_nodes[start].merged_id;
                     next_pos     = start + 1 < end ? this->loop_nodes[start + 1].loop_id : -1;
@@ -415,6 +471,7 @@ void Layer::record_cooling_node_for_each_extrusion()
 
                 extrusions->entities[idx]->set_cooling_node(cooling_node);
             }
+            entity_offset += int(extrusions->entities.size());
         }
     }
 }

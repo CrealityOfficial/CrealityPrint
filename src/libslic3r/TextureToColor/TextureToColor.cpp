@@ -1394,19 +1394,7 @@ bool TextureToColor(const TriMesh& texture_mesh, const std::vector<std::vector<V
     }
     {
         // Estimate total iterations and map each iteration's sub-progress to the [5, 25] range
-        size_t estimated_iters = 0;
-        if (settings.oversampling_iters > 0) {
-            estimated_iters = settings.oversampling_iters;
-        } else {
-            size_t fc = color_mesh.facets_count();
-            while (fc < settings.oversampling_min_face_count) {
-                fc *= 4;
-                ++estimated_iters;
-            }
-            if (estimated_iters == 0) {
-                estimated_iters = 1;
-            }
-        }
+        const size_t estimated_iters = texture_oversampling_iterations(color_mesh.facets_count(), settings);
 
         auto make_iter_progress = [&](size_t iter) {
             return [&, iter, estimated_iters](int pct) {
@@ -1417,18 +1405,15 @@ bool TextureToColor(const TriMesh& texture_mesh, const std::vector<std::vector<V
             };
         };
 
-        if (settings.oversampling_iters > 0) {
-            for (size_t i = 0; i < settings.oversampling_iters && color_mesh.facets_count() * 4.0 < settings.oversampling_max_face_count; ++i) {
-                if (cancelled()) return false;
-                linear_subdivision(color_mesh, color_mesh_uv_coords, make_iter_progress(i));
-            }
-        } else {
-            size_t iter = 0;
-            while (color_mesh.facets_count() < settings.oversampling_min_face_count) {
-                if (cancelled()) return false;
-                linear_subdivision(color_mesh, color_mesh_uv_coords, make_iter_progress(iter++));
-            }
+        for (size_t i = 0; i < estimated_iters; ++i) {
+            if (cancelled()) return false;
+            if (!linear_subdivision(color_mesh, color_mesh_uv_coords, make_iter_progress(i)))
+                return false;
         }
+        BOOST_LOG_TRIVIAL(debug) << "TextureToColor: sampling target=" << settings.oversampling_min_face_count
+                                 << " limit=" << settings.oversampling_max_face_count
+                                 << " iterations=" << estimated_iters
+                                 << " faces=" << color_mesh.facets_count();
     }
 
     lap("Oversampling");

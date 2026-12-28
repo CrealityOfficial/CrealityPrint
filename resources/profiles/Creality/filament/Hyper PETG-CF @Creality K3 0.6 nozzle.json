@@ -1,0 +1,92 @@
+{
+    "alias": "Hyper PETG-CF",
+    "compatible_printers": [
+        "Creality K3 0.6 nozzle"
+    ],
+    "cool_plate_temp": [
+        "75"
+    ],
+    "cool_plate_temp_initial_layer": [
+        "75"
+    ],
+    "customized_plate_temp": [
+        "75"
+    ],
+    "customized_plate_temp_initial_layer": [
+        "75"
+    ],
+    "eng_plate_temp": [
+        "75"
+    ],
+    "eng_plate_temp_initial_layer": [
+        "75"
+    ],
+    "epoxy_resin_plate_temp": [
+        "75"
+    ],
+    "epoxy_resin_plate_temp_initial_layer": [
+        "75"
+    ],
+    "fan_max_speed": [
+        "60"
+    ],
+    "filament_density": [
+        "1.24"
+    ],
+    "filament_deretraction_speed": [
+        "0"
+    ],
+    "filament_end_gcode": [
+        ";filament end gcode \n"
+    ],
+    "filament_id": "06003",
+    "filament_max_volumetric_speed": [
+        "16"
+    ],
+    "filament_retract_before_wipe": [
+        "100%"
+    ],
+    "filament_retraction_length": [
+        "0.8"
+    ],
+    "filament_retraction_minimum_travel": [
+        "2"
+    ],
+    "filament_retraction_speed": [
+        "30"
+    ],
+    "filament_start_gcode": [
+        ";filament start gcode\n{if (position[2] > first_layer_height) }\nM104 S[nozzle_temperature]\n{else} \nM104 S[first_layer_temperature]\n{endif}"
+    ],
+    "filament_vendor": [
+        "Creality"
+    ],
+    "filament_wipe_distance": [
+        "2"
+    ],
+    "from": "system",
+    "hot_plate_temp": [
+        "75"
+    ],
+    "hot_plate_temp_initial_layer": [
+        "75"
+    ],
+    "inherits": "fdm_filament_petg_cf_k3",
+    "instantiation": "true",
+    "material_flow_temp_graph": "[[0.5,220],[1.0,220],[1.5,245]]",
+    "name": "Hyper PETG-CF @Creality K3 0.6 nozzle",
+    "overhang_fan_speed": [
+        "60"
+    ],
+    "pressure_advance": [
+        "0.04"
+    ],
+    "setting_id": "CPF-2c0408f829c5a998048fe8146f2d0fa1",
+    "textured_plate_temp": [
+        "75"
+    ],
+    "textured_plate_temp_initial_layer": [
+        "75"
+    ],
+    "type": "filament"
+}

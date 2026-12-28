@@ -9,6 +9,8 @@
 #include "test_data.hpp"
 
 #include <algorithm>
+#include <optional>
+#include <sstream>
 #include <boost/regex.hpp>
 
 using namespace Slic3r;
@@ -274,13 +276,18 @@ SCENARIO( "PrintGCode basic functionality", "[PrintGCode]") {
 }
 
 
-TEST_CASE("Smooth timelapse keeps automatic no-tower infill material changes", "[PrintGCode][timelapse][no_wipe_tower]")
+static DynamicPrintConfig two_filament_timelapse_config()
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
-    config.set_num_filaments(2);
+    // Define both physical material slots on the default single nozzle.
+    config.set_key_value("filament_diameter", new ConfigOptionFloats{1.75, 1.75});
+    config.set_key_value("filament_colour", new ConfigOptionStrings{"#F2754E", "#F2754E"});
+    config.set_key_value("filament_type", new ConfigOptionStrings{"PLA", "PLA"});
+    config.set_key_value("filament_soluble", new ConfigOptionBools{false, false});
+    config.set_key_value("filament_is_support", new ConfigOptionBools{false, false});
+    config.set_key_value("filament_map", new ConfigOptionInts{1, 1});
+    config.set_key_value("filament_map_2", new ConfigOptionInts{0, 0});
     config.set_deserialize_strict({
-        {"printer_model", "SPARKX i7"},
-        {"enable_prime_tower", "0"},
         {"timelapse_type", "1"},
         {"multicolor_method", "1"},
         {"single_extruder_multi_material", "1"},
@@ -308,29 +315,43 @@ TEST_CASE("Smooth timelapse keeps automatic no-tower infill material changes", "
         {"prime_tower_brim_width", "0"},
         {"wipe_tower_x", "10"},
         {"wipe_tower_y", "10"},
-        // These prime-tower preferences must not change the camera tower's tool or height.
-        {"wipe_tower_filament", "1"},
-        {"wipe_tower_no_sparse_layers", "1"},
         {"machine_start_gcode", "G90\nM83\n"},
         {"machine_end_gcode", ""},
-        {"change_filament_gcode", "; OUTSIDE_PURGE\nT[next_extruder]\n"},
-        {"time_lapse_gcode", "; CAMERA_SHOT\nG1 X267 Y110 F24000\n"},
         {"filament_start_gcode", ";,;"},
         {"filament_end_gcode", ";,;"}
     });
+    return config;
+}
 
-    Print print;
-    Model model;
+static void add_timelapse_cubes(Model& model, double width, double height, std::optional<double> second_height = std::nullopt)
+{
     for (int tool = 1; tool <= 2; ++tool) {
         ModelObject* object = model.add_object();
         object->name = "timelapse_" + std::to_string(tool);
-        TriangleMesh mesh = make_cube(30., 30., 3.);
+        TriangleMesh mesh = make_cube(width, width, tool == 1 ? height : second_height.value_or(height));
         mesh.translate(Vec3f(60.f + 45.f * (tool - 1), 60.f, 0.f));
         object->add_volume(std::move(mesh));
         object->add_instance();
         object->config.set_key_value("extruder", new ConfigOptionInt(tool));
         object->volumes.front()->config.set_key_value("extruder", new ConfigOptionInt(tool));
     }
+}
+
+TEST_CASE("Smooth timelapse keeps automatic no-tower infill material changes", "[PrintGCode][timelapse][no_wipe_tower]")
+{
+    DynamicPrintConfig config = two_filament_timelapse_config();
+    config.set_deserialize_strict({
+        {"printer_model", "SPARKX i7"},
+        {"enable_prime_tower", "0"},
+        // These prime-tower preferences must not change the camera tower's tool or height.
+        {"wipe_tower_filament", "1"},
+        {"wipe_tower_no_sparse_layers", "1"},
+        {"change_filament_gcode", "; OUTSIDE_PURGE\nT[next_extruder]\n"},
+        {"time_lapse_gcode", "; CAMERA_SHOT\nG1 X267 Y110 F24000\n"}
+    });
+    Print print;
+    Model model;
+    add_timelapse_cubes(model, 30., 3.);
     print.apply(model, config);
     print.set_status_silent();
 
@@ -382,4 +403,382 @@ TEST_CASE("Smooth timelapse keeps automatic no-tower infill material changes", "
         layer_begin = next;
     }
     CHECK(camera_count == tower_layer);
+}
+
+TEST_CASE("Standalone time flush returns to the zero-offset tower entry before changing tools",
+          "[PrintGCode][time_flush][standalone_flush_return]")
+{
+    DynamicPrintConfig config = two_filament_timelapse_config();
+    config.set_deserialize_strict({
+        {"printer_model", "SPARKX i8"},
+        {"enable_prime_tower", "1"},
+        {"prime_tower_toolchange_at_start", "1"},
+        {"prime_tower_start_offset", "2"},
+        // Pre-flush places the purge start 2 mm inside the toolchange entry.
+        {"filament_pre_flush_volume", "20,20"},
+        {"wipe_tower_no_sparse_layers", "0"},
+        {"timelapse_type", "-1"},
+        {"z_hop", "3"},
+        {"travel_slope", "1"},
+        {"time_flush_interval", "1"},
+        {"time_flush_gcode", "G0 X266 Y110 F30000\nM400\n"},
+        {"change_filament_gcode", "T[next_extruder]\n"}
+    });
+    Print print;
+    Model model;
+    add_timelapse_cubes(model, 20., 0.4);
+    print.apply(model, config);
+    const std::string output = Test::gcode(print);
+
+    const size_t layer = output.find(";LAYER_CHANGE\n;Z:0.4\n");
+    REQUIRE(layer != std::string::npos);
+    const size_t flush = output.find("; TIME_FLUSH_START\n", layer);
+    REQUIRE(flush != std::string::npos);
+    const size_t end = output.find("; TIME_FLUSH_END\n", flush);
+    REQUIRE(end != std::string::npos);
+    const size_t change = output.find("\nT", flush);
+    REQUIRE(change != std::string::npos);
+    REQUIRE(change > end);
+    const size_t prime = output.find("\nG1 E", change);
+    REQUIRE(prime != std::string::npos);
+
+    // The short ramp reaches the entry before the flush, so cooling can remove
+    // the otherwise redundant XY move between the flush and the descent.
+    GCodeReader reader;
+    reader.parse_buffer(output.substr(layer, flush - layer));
+    REQUIRE(reader.z() == Approx(3.4));
+    const Vec2f entry(reader.x(), reader.y());
+    reader.parse_buffer(output.substr(flush, end - flush));
+    CHECK(reader.x() == Approx(entry.x()));
+    CHECK(reader.y() == Approx(entry.y()));
+    reader.parse_buffer(output.substr(end, change - end));
+    CHECK(reader.z() == Approx(0.4));
+    CHECK(reader.x() == Approx(entry.x()));
+    CHECK(reader.y() == Approx(entry.y()));
+    reader.parse_buffer(output.substr(change, prime - change));
+    CHECK((Vec2f(reader.x(), reader.y()) - entry).norm() == Approx(2.));
+}
+
+static DynamicPrintConfig in_tower_timelapse_config()
+{
+    DynamicPrintConfig config = two_filament_timelapse_config();
+    config.set_deserialize_strict({
+        {"printer_model", "SPARKX i8"},
+        {"printable_area", "0x0,260x0,260x260,0x260"},
+        {"enable_prime_tower", "1"},
+        {"prime_tower_toolchange_at_start", "1"},
+        {"change_filament_gcode", "; IN_TOWER_CHANGE\nT[next_extruder]\n"},
+        {"time_lapse_gcode", R"({if !spiral_mode && print_sequence != "by object" && layer_num != 0}
+;don't support timelapse gcode in spiral_mode and by object sequence for I3 structure printer
+;time lapse begin
+M5001 G92 E0
+M5001 G17
+M5001 G2 Z{layer_z + 0.4} I0.86 J0.86 P1 F20000 ; spiral lift a little
+M5001 G1 X267 Y110 F24000 ; move to safe pos
+M5001 P15
+M5001 M400 P300
+M5001 G92 E0
+;time lapse end
+{endif})"}
+    });
+    return config;
+}
+
+TEST_CASE("In-tower lift aims at the camera only when the ramp stays on the plate",
+          "[PrintGCode][timelapse][in_tower_timelapse]")
+{
+    enum class Approach { Normal, RampOutside, ArcOutside, Vertical };
+    const auto approach = GENERATE(Approach::Normal, Approach::RampOutside, Approach::ArcOutside, Approach::Vertical);
+    const bool vertical = approach == Approach::Vertical;
+    const bool long_ramp = approach == Approach::RampOutside || approach == Approach::ArcOutside;
+    // At X259 the ramp fits, but the following I0.86 J0.86 circle reaches X261.08.
+    const std::string camera_x = approach == Approach::ArcOutside ? "259" : "267";
+    CAPTURE(vertical, long_ramp, camera_x);
+    DynamicPrintConfig config = in_tower_timelapse_config();
+    auto& script = config.opt_string("time_lapse_gcode");
+    script.replace(script.find("267"), 3, camera_x);
+    config.set_deserialize_strict({
+        {"wipe_tower_no_sparse_layers", "0"},
+        {"travel_speed", "500"},
+        // 5 mm at 1 degree gives a 286 mm run, even from the far end of the tower wipe.
+        {"z_hop", long_ramp ? "5" : "0.4"},
+        {"travel_slope", vertical ? "90" : "1"}
+    });
+    Print print;
+    Model model;
+    add_timelapse_cubes(model, 8., 0.4);
+    print.apply(model, config);
+    const std::string output = Test::gcode(print);
+    REQUIRE(print.has_wipe_tower());
+    CHECK(output.find("_TIMELAPSE_TOWER_RETURN") == std::string::npos);
+
+    // The first layer expands to an empty script. Its lift still belongs to the tower block.
+    const size_t first = output.find("; CP TOOLCHANGE START\n");
+    const size_t first_change = output.find("; IN_TOWER_CHANGE\n", first);
+    const size_t second = output.find(";LAYER_CHANGE\n;Z:0.4\n");
+    REQUIRE(second != std::string::npos);
+    REQUIRE(first < first_change);
+    REQUIRE(first_change < second);
+    GCodeReader reader;
+    float first_lift_z = 0.f;
+    reader.parse_buffer(output.substr(first, first_change - first), [&](GCodeReader&, const GCodeReader::GCodeLine& line) {
+        if (line.travel() && line.has_z())
+            first_lift_z = std::max(first_lift_z, line.z());
+    });
+    const double hop = long_ramp ? 5. : 0.4;
+    CHECK(first_lift_z == Approx(0.2 + hop));
+
+    const size_t camera = output.find("\nM5001 ");
+    REQUIRE(camera > second);
+    const size_t change = output.find("; IN_TOWER_CHANGE\n", second);
+    REQUIRE(change != std::string::npos);
+    REQUIRE(camera < change);
+    CHECK(output.find("\nM5001 G92 E0\nM5001 G17\n"
+                      "M5001 G2 Z0.8 I0.86 J0.86 P1 F20000 ; spiral lift a little\n"
+                      "M5001 G1 X" + camera_x + " Y110 F24000 ; move to safe pos\n"
+                      "M5001 P15\nM5001 M400 P300\nM5001 G92 E0\n", second) == camera);
+
+    // Derive the real entry from a camera-off slice, independently of the ramp direction.
+    config.set_deserialize_strict({{"timelapse_type", "-1"}});
+    Print control;
+    control.apply(model, config);
+    const std::string reference = Test::gcode(control);
+    const size_t reference_layer = reference.find(";LAYER_CHANGE\n;Z:0.4\n");
+    REQUIRE(reference_layer != std::string::npos);
+    const size_t reference_change = reference.find("; IN_TOWER_CHANGE\n", reference_layer);
+    REQUIRE(reference_change != std::string::npos);
+    reader.parse_buffer(reference.substr(reference_layer, reference_change - reference_layer));
+    const Vec2f tower(reader.x(), reader.y());
+
+    // Keep only positioning after the last extrusion or wipe.
+    reader.reset();
+    Vec2f departure = Vec2f::Zero();
+    std::vector<GCodeReader::GCodeLine> moves;
+    reader.parse_buffer(output.substr(second, camera - second), [&](GCodeReader& pos, const GCodeReader::GCodeLine& line) {
+        if (line.has_e() && (line.has_x() || line.has_y()))
+            moves.clear();
+        else if ((line.travel() || line.cmd_is("G0")) && (line.has_x() || line.has_y() || line.has_z())) {
+            departure = Vec2f(pos.x(), pos.y());
+            moves.push_back(line);
+        }
+    });
+    REQUIRE(moves.size() == 1);
+    const auto& lift = moves.front();
+    REQUIRE(lift.has_z());
+    CHECK(lift.z() == Approx(0.4 + hop));
+    if (vertical) {
+        CHECK_FALSE(lift.has_x());
+        CHECK_FALSE(lift.has_y());
+    } else {
+        REQUIRE(lift.has_x());
+        REQUIRE(lift.has_y());
+        const Vec2f top(lift.x(), lift.y());
+        CAPTURE(departure.x(), departure.y(), top.x(), top.y(), tower.x(), tower.y());
+        CHECK(top.minCoeff() >= 0.f);
+        CHECK(top.maxCoeff() <= 260.f);
+        const Vec2f target = long_ramp ? tower : Vec2f(267.f, 110.f);
+        CHECK((top - departure).normalized().dot((target - departure).normalized()) == Approx(1.).margin(1e-6));
+        if (long_ramp) {
+            const Vec2f park(std::stof(camera_x), 110.f);
+            REQUIRE((park - departure).norm() < hop / std::tan(PI / 180.));
+            CHECK((top - tower).norm() < 0.001f);
+        }
+    }
+
+    // Even when the ramp reached the tower, firmware may have executed M5001.
+    moves.clear();
+    reader.parse_buffer(output.substr(camera, change - camera), [&](GCodeReader&, const GCodeReader::GCodeLine& line) {
+        if ((line.travel() || line.cmd_is("G0")) && (line.has_x() || line.has_y() || line.has_z()))
+            moves.push_back(line);
+    });
+    REQUIRE(moves.size() == 2);
+    const auto& entry = moves.front();
+    REQUIRE(entry.has_x());
+    REQUIRE(entry.has_y());
+    REQUIRE(entry.has_f());
+    CHECK(entry.x() == Approx(tower.x()));
+    CHECK(entry.y() == Approx(tower.y()));
+    CHECK(entry.f() == Approx(30000.));
+    CHECK_FALSE(entry.has_z());
+    CHECK_FALSE(moves.back().has_x());
+    CHECK_FALSE(moves.back().has_y());
+    CHECK(moves.back().z() == Approx(0.4));
+}
+
+TEST_CASE("In-tower timelapse returns directly to the tower whether or not a merged flush is due",
+          "[PrintGCode][timelapse][time_flush][in_tower_timelapse][timelapse_flush_return]")
+{
+    const bool due = GENERATE(false, true);
+    const bool long_ramp = GENERATE(false, true);
+    CAPTURE(due, long_ramp);
+    // The longer ramp would reach the off-plate camera, so the lift ends at the tower instead.
+    const double top_z = long_ramp ? 5.4 : 0.8;
+    const double prime_speed = long_ramp ? 100. : 30.;
+    DynamicPrintConfig config = in_tower_timelapse_config();
+    config.set_key_value("deretraction_speed", new ConfigOptionFloats{prime_speed});
+    config.set_deserialize_strict({
+        {"wipe_tower_no_sparse_layers", "0"},
+        {"prime_tower_start_offset", "0"},
+        {"retraction_speed", "30"},
+        {"retract_length_toolchange", "0.8"},
+        {"travel_speed", "500"},
+        {"z_hop", long_ramp ? "5" : "0.4"},
+        {"travel_slope", long_ramp ? "1" : "3"},
+        {"time_flush_interval", due ? "1" : "10800"},
+        {"change_filament_gcode", "{if !time_flush_has_toolchange}\nT[next_extruder]\n{endif}\n"},
+        {"time_flush_gcode", "{if time_flush_has_toolchange}\nG0 X266 F30000\nT[next_extruder]\n"
+                             "G0 X{return_x} F30000\n{endif}\n"}
+    });
+    Print print;
+    Model model;
+    add_timelapse_cubes(model, 20., 0.4);
+    print.apply(model, config);
+    const std::string output = Test::gcode(print);
+
+    const size_t layer = output.find(";LAYER_CHANGE\n;Z:0.4\n");
+    REQUIRE(layer != std::string::npos);
+    const size_t camera = output.find("\nM5001 ", layer);
+    REQUIRE(camera != std::string::npos);
+    const size_t change = output.find("\nT", camera);
+    REQUIRE(change != std::string::npos);
+    // With zero offset, both branches must reach the same entry listed in the candidate marker.
+    const size_t marker = output.find(";TIME_FLUSH_TOOLCHANGE: ", camera);
+    REQUIRE(marker < change);
+    std::istringstream target(output.substr(marker, output.find('\n', marker) - marker));
+    std::string tag;
+    size_t id;
+    float tower_x, tower_y;
+    REQUIRE(static_cast<bool>(target >> tag >> id >> tower_x >> tower_y));
+
+    GCodeReader reader;
+    reader.parse_buffer(output.substr(layer, camera - layer));
+    REQUIRE(reader.z() == Approx(top_z));
+    if (long_ramp) {
+        REQUIRE(reader.x() == Approx(tower_x));
+        REQUIRE(reader.y() == Approx(tower_y));
+    }
+    const size_t flush = output.find("; TIME_FLUSH_START\n", marker);
+    REQUIRE((flush < change) == due);
+    const size_t end = due ? output.find("; TIME_FLUSH_END\n", change) : change;
+    REQUIRE(end != std::string::npos);
+    std::vector<GCodeReader::GCodeLine> moves;
+    reader.parse_buffer(output.substr(camera, end - camera), [&](GCodeReader&, const GCodeReader::GCodeLine& line) {
+        if ((line.cmd_is("G0") || line.cmd_is("G1")) && (line.has_x() || line.has_y() || line.has_z()))
+            moves.push_back(line);
+    });
+    if (due) {
+        // M5001 can leave Z at 0.8 and Y at 110. The script restores only X.
+        REQUIRE(moves.size() >= 4);
+        if (long_ramp)
+            CHECK(moves.front().z() == Approx(top_z));
+        for (const auto& move : moves)
+            if (move.has_z())
+                CHECK(move.z() <= top_z + 0.001);
+        CHECK_FALSE(moves[moves.size() - 3].has_y());
+    } else {
+        REQUIRE(moves.size() == 2);
+    }
+    const auto& entry = moves[moves.size() - 2];
+    REQUIRE(entry.has_x());
+    REQUIRE(entry.has_y());
+    CHECK(entry.x() == Approx(tower_x));
+    CHECK(entry.y() == Approx(tower_y));
+    CHECK_FALSE(entry.has_z());
+    CHECK(moves.back().z() == Approx(0.4));
+
+    // Cooling may omit a repeated F when the replaced approach and prime both run at 100 mm/s.
+    const size_t prime = output.find("\nG1 E", end);
+    REQUIRE(prime != std::string::npos);
+    reader.parse_buffer(output.substr(end, output.find('\n', prime + 1) - end));
+    CHECK(reader.f() == Approx(prime_speed * 60.));
+}
+
+TEST_CASE("A timelapse lift from a low tower clears the model before moving sideways",
+          "[PrintGCode][timelapse][in_tower_timelapse][low_tower_camera]")
+{
+    const double z_offset = GENERATE(0., 0.12);
+    const bool due = GENERATE(false, true);
+    CAPTURE(z_offset, due);
+    DynamicPrintConfig config = in_tower_timelapse_config();
+    config.set_deserialize_strict({
+        {"timelapse_type", "0"},
+        {"wipe_tower_no_sparse_layers", "1"},
+        {"wipe_tower_extra_interlayer_wipe_layers", "0"},
+        {"travel_slope", "3"},
+        {"z_hop", "0.4"},
+        {"time_flush_interval", due ? "1" : "10800"},
+        {"change_filament_gcode", "{if !time_flush_has_toolchange}\nT[next_extruder]\n{endif}\n"},
+        {"time_flush_gcode", "{if time_flush_has_toolchange}\nG0 X266 F30000\nT[next_extruder]\n"
+                             "G0 X{return_x} F30000\n{endif}\n"}
+    });
+    config.set_key_value("z_offset", new ConfigOptionFloat(z_offset));
+    Print print;
+    Model model;
+    add_timelapse_cubes(model, 12., 3.2);
+    // Print both cubes in one filament for ten layers, leaving the tower below the model.
+    for (auto* object : model.objects)
+        object->layer_config_ranges[{0.6, 2.6}].set("extruder", 1);
+    print.apply(model, config);
+    const std::string output = Test::gcode(print);
+    const size_t layer = output.find(";LAYER_CHANGE\n;Z:2.8\n");
+    REQUIRE(layer != std::string::npos);
+    const size_t next = output.find(";LAYER_CHANGE\n", layer + 1);
+    const size_t camera = output.find("\nM5001 ", layer);
+    REQUIRE(next != std::string::npos);
+    REQUIRE(camera < next);
+    const size_t wiped = output.rfind("; WIPE_TOWER_END", camera);
+    REQUIRE(wiped != std::string::npos);
+    REQUIRE(wiped > layer);
+
+    GCodeReader reader;
+    reader.parse_buffer(output.substr(layer, wiped - layer));
+    REQUIRE(reader.z() == Approx(1.0 + z_offset));
+    reader.parse_buffer(output.substr(wiped, camera - wiped), [&](GCodeReader&, const GCodeReader::GCodeLine& line) {
+        if (line.has_x() || line.has_y() || line.has_z()) {
+            CHECK(line.cmd_is("G1"));
+            CHECK_FALSE(line.has_x());
+            CHECK_FALSE(line.has_y());
+        }
+    });
+    CHECK(reader.z() == Approx(3.2 + z_offset));
+    CHECK((output.find("; TIME_FLUSH_START\n", camera) < next) == due);
+}
+
+TEST_CASE("In-tower timelapse uses the new model layer when the tool changes before the first extrusion",
+          "[PrintGCode][timelapse][in_tower_timelapse][timelapse_layer_z]")
+{
+    const double z_offset = GENERATE(0., 0.12);
+    CAPTURE(z_offset);
+    DynamicPrintConfig config = in_tower_timelapse_config();
+    config.set_deserialize_strict({
+        {"timelapse_type", "0"},
+        {"wipe_tower_no_sparse_layers", "1"},
+        {"wipe_tower_extra_interlayer_wipe_layers", "0"},
+        {"z_hop", "0.4"}
+    });
+    config.set_key_value("z_offset", new ConfigOptionFloat(z_offset));
+    Print print;
+    Model model;
+    // The T1 cube ends on layer three. Layer four starts with a change to T0
+    // before any model move advances the writer from Z0.6 to Z0.8.
+    add_timelapse_cubes(model, 12., 3., 0.6);
+    print.apply(model, config);
+    const std::string output = Test::gcode(print);
+
+    const size_t layer = output.find(";LAYER_CHANGE\n;Z:0.8\n");
+    REQUIRE(layer != std::string::npos);
+    const size_t next = output.find(";LAYER_CHANGE\n", layer + 1);
+    REQUIRE(next != std::string::npos);
+    const size_t camera = output.find("M5001 G2 ", layer);
+    REQUIRE(camera < next);
+    REQUIRE(output.find("; IN_TOWER_CHANGE\nT0", camera) < next);
+
+    GCodeReader reader;
+    reader.parse_buffer(output.substr(layer, camera - layer));
+    CHECK(reader.z() == Approx(1.2 + z_offset));
+    reader.parse_line(output.substr(camera, output.find('\n', camera) - camera),
+                      [&](GCodeReader&, const GCodeReader::GCodeLine& arc) {
+                          REQUIRE(arc.has_z());
+                          CHECK(arc.z() == Approx(1.2 + z_offset));
+                      });
 }

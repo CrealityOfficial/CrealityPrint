@@ -166,6 +166,7 @@ if exist "%BUILD_DEPLIB%" (
 echo "Workspace deps directory does not exist, build deps: %BUILD_DEPLIB%"
 
 :DepBuild
+set REBUILD_DEPS_REQUESTED=1
 echo "Current ACTION = DepBuild"
 echo "build dep release"
 call "%ROOT_C3D%\build_deps.bat" Release %BUILD_DEPS_ARG% || exit /b 1
@@ -184,25 +185,29 @@ if [%5] == [] (
 
 SET C3D_BUILD_DIR=%ROOT_C3D%\build_Release
 
-@REM build orca
-echo "%ROOT_C3D%"
-cd %ROOT_C3D%
-mkdir %C3D_BUILD_DIR%
-cd %C3D_BUILD_DIR%
-echo cmake .. -G "Ninja Multi-Config" -DBBL_RELEASE_TO_PUBLIC=1 -DCMAKE_PREFIX_PATH="%BUILD_DEPLIB%\usr\local" -DCMAKE_INSTALL_PREFIX=".\CrealityPrint" -DPROCESS_NAME=%APPNAME% -DCREALITYPRINT_VERSION=%TAG_NAME% -DCUSTOM_TYPE=%CUSTOM_TYPE%
+if /I "%CREALITY_WINDOWS_INCREMENTAL%"=="ON" (
+    python "%ROOT_C3D%\scripts\prepare_windows_build.py" || exit /b 1
+) else (
+    set "CREALITY_WINDOWS_INCREMENTAL=OFF"
+)
+if not exist "%C3D_BUILD_DIR%" (
+    mkdir "%C3D_BUILD_DIR%" || exit /b 1
+)
+cd /d "%C3D_BUILD_DIR%" || exit /b 1
 
+@REM Release dependency bundles do not contain wxWidgets Debug headers or libraries.
 cmake .. -G "Ninja Multi-Config" "-DCMAKE_MAKE_PROGRAM:FILEPATH=%NINJA_EXE%" -DBBL_RELEASE_TO_PUBLIC=1 -DUPDATE_ONLINE_MACHINES=1 ^
+-DCMAKE_CONFIGURATION_TYPES=%build_type% ^
 -DCMAKE_PREFIX_PATH="%BUILD_DEPLIB%\usr\local" ^
 -DCMAKE_INSTALL_PREFIX=".\%APPNAME%"  ^
 -DSLIC3R_MSVC_COMPILE_PARALLEL=OFF ^
+-DCREALITY_WINDOWS_INCREMENTAL=%CREALITY_WINDOWS_INCREMENTAL% ^
 -DPROCESS_NAME=%APPNAME% ^
 -DCREALITYPRINT_VERSION=%TAG_NAME% ^
 -DPROJECT_VERSION_EXTRA=%VERSION_EXTRA% ^
 -DCUSTOM_TYPE=%CUSTOM_TYPE%
 if errorlevel 1 exit /b 1
 
-cd ..
-cd %C3D_BUILD_DIR%
 if not defined WINDOWS_NINJA_JOBS set WINDOWS_NINJA_JOBS=12
 echo Windows build parallelism: Ninja jobs=%WINDOWS_NINJA_JOBS%
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT_C3D%\scripts\build_windows_with_retry.ps1" ^
@@ -211,7 +216,17 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT_C3D%\scri
     -Parallel %WINDOWS_NINJA_JOBS%
 if errorlevel 1 exit /b 1
 
+if /I "%CREALITY_WINDOWS_INCREMENTAL%"=="ON" (
+    move /y ".jenkins-pending" ".jenkins-build" >nul || exit /b 1
+)
+
 if not defined WINDOWS_SIGN_SERVICE_URL set WINDOWS_SIGN_SERVICE_URL=http://172.20.180.14:3001
+echo Signing AI calculation worker before packaging...
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT_C3D%\scripts\sign_windows_file.ps1" ^
+    -FilePath "%C3D_BUILD_DIR%\ai_parameter_recommendation\native\%build_type%\ai_parameter_calculation_worker.exe" ^
+    -SignServiceUrl "%WINDOWS_SIGN_SERVICE_URL%"
+if errorlevel 1 exit /b 1
+
 echo Checking and signing DLLs before packaging...
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT_C3D%\scripts\sign_windows_dlls.ps1" ^
     -SearchRoot "%C3D_BUILD_DIR%\src\%build_type%" ^
@@ -222,8 +237,6 @@ if errorlevel 1 exit /b 1
 
 for /f "tokens=1-3 delims=/ " %%1 in ("%date%") do set currentdate=%%1%%2%%3
 echo currentdate=%currentdate%
-@REM set JOB_NAME=CrealityPrint_Release_Package
-echo JOB_NAME=%JOB_NAME%
 set zipName=CrealityPrint_%TAG_NAME%_%currentdate%.zip
 set EXE_NAME=%APPNAME%_%TAG_NAME%_%VERSION_EXTRA%.exe
 set CrealityPrint_EXE=%C3D_BUILD_DIR%\src\%build_type%\%APPNAME%.exe
@@ -252,34 +265,20 @@ if [%INSTALL_TYPE%]==[nsis] (
         ) else (
             call "%SIGNTOOL_CMD%" verify /pa /q "%EXE_NAME%" || exit /b 1
         )
-        echo SIGN_PACKAGE_PATH=%APPNAME%> %ROOT_C3D%\var.prop
-        echo SIGN_PACKAGE_NAME=%EXE_NAME%>> %ROOT_C3D%\var.prop
-        mkdir %JOB_NAME%
-        scp -P 9122 -r %JOB_NAME% cxsw@172.20.180.14:/vagrant_data/www/shared/build
-        scp -P 9122 %EXE_NAME% cxsw@172.20.180.14:/vagrant_data/www/shared/build/%JOB_NAME%/%EXE_NAME%
+        > "%ROOT_C3D%\var.prop" echo SIGN_PACKAGE_NAME=%EXE_NAME%
     )
     cmake --build . --target install --config %build_type% --parallel %WINDOWS_NINJA_JOBS%
     if errorlevel 1 exit /b 1
     echo zipname=%zipName%
     %ROOT_C3D%\tools\7z.exe a -tzip %zipName% %C3D_BUILD_DIR%\%APPNAME% -xr!MicrosoftEdgeWebView2RuntimeInstallerX64.exe
     echo zipfinished : %zipName%
-    if [%LOCAL_BUILD%]==[OFF] (
-        scp -P 9122 %zipName% cxsw@172.20.180.14:/vagrant_data/www/shared/build/%JOB_NAME%/%zipName%
-    )
 ) else if [%INSTALL_TYPE%]==[zip] (
     cmake --build . --target install --config %build_type% --parallel %WINDOWS_NINJA_JOBS%
     if errorlevel 1 exit /b 1
     echo zipname=%zipName%
     %ROOT_C3D%\tools\7z.exe a -tzip %zipName% %C3D_BUILD_DIR%\%APPNAME%
     echo zipfinished : %zipName%
-    set EXE_NAME=%zipName%
-    echo SIGN_PACKAGE_PATH=%JOB_NAME%> %ROOT_C3D%\var.prop
-    echo SIGN_PACKAGE_NAME=%EXE_NAME%>> %ROOT_C3D%\var.prop
-    if [%LOCAL_BUILD%]==[OFF] (
-        mkdir %JOB_NAME%
-        scp -P 9122 -r %JOB_NAME% cxsw@172.20.180.14:/vagrant_data/www/shared/build
-        scp -P 9122 %EXE_NAME% cxsw@172.20.180.14:/vagrant_data/www/shared/build/%JOB_NAME%/%EXE_NAME%
-    )
+    > "%ROOT_C3D%\var.prop" echo SIGN_PACKAGE_NAME=%zipName%
 )
 cd ..
 exit /b 0

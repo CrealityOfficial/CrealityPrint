@@ -1,4 +1,7 @@
 #include "UnsavedChangesDialog.hpp"
+#include "Widgets/DialogRaster.hpp"
+#include "Widgets/ButtonPaint.hpp"
+#include "Widgets/DialogScroll.hpp"
 
 #include <cstddef>
 #include <exception>
@@ -10,6 +13,8 @@
 #include <boost/log/trivial.hpp>
 
 #include <wx/tokenzr.h>
+#include <wx/display.h>
+#include <wx/dcclient.h>
 
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -629,6 +634,7 @@ void DiffViewCtrl::AppendToggleColumn_(const wxString& label, unsigned model_col
 {
     m_columns_width.emplace(this->GetColumnCount(), width);
     AppendToggleColumn(label, model_column, wxDATAVIEW_CELL_ACTIVATABLE, width * m_em_unit);
+    bind_checkbox_column(*this, model_column);
 }
 
 void DiffViewCtrl::Rescale(int em /*= 0*/)
@@ -646,9 +652,11 @@ void DiffViewCtrl::Rescale(int em /*= 0*/)
 
 void DiffViewCtrl::Append(  const std::string& opt_key, Preset::Type type,
                             wxString category_name, wxString group_name, wxString option_name,
-                            wxString old_value, wxString new_value, const std::string category_icon_name)
+                            wxString old_value, wxString new_value, const std::string category_icon_name,
+                            bool preserve_option_index)
 {
     ItemData item_data = { opt_key, option_name, old_value, new_value, type };
+    item_data.preserve_option_index = preserve_option_index;
 
     wxString old_val = get_short_string(item_data.old_val);
     wxString new_val = get_short_string(item_data.new_val);
@@ -707,7 +715,7 @@ void DiffViewCtrl::context_menu(wxDataViewEvent& event)
     size_t column_cnt = this->GetColumnCount();
     const wxString old_value_header = this->GetColumn(column_cnt - 2)->GetTitle();
     const wxString new_value_header = this->GetColumn(column_cnt - 1)->GetTitle();
-    FullCompareDialog(it->second.opt_name, it->second.old_val, it->second.new_val,
+    FullCompareDialog(wxGetTopLevelParent(this), it->second.opt_name, it->second.old_val, it->second.new_val,
                       old_value_header, new_value_header).ShowModal();
 
 #ifdef __WXOSX__
@@ -749,7 +757,7 @@ std::vector<std::string> DiffViewCtrl::options(Preset::Type type, bool selected)
 
     for (auto item : m_items_map) {
         if (item.second.type == type && model->IsEnabledItem(item.first) == selected)
-            ret.emplace_back(get_pure_opt_key(item.second.opt_key));
+            ret.emplace_back(item.second.preserve_option_index ? item.second.opt_key : get_pure_opt_key(item.second.opt_key));
     }
 
     return ret;
@@ -761,7 +769,7 @@ std::vector<std::string> DiffViewCtrl::selected_options()
 
     for (auto item : m_items_map)
         if (model->IsEnabledItem(item.first))
-            ret.emplace_back(get_pure_opt_key(item.second.opt_key));
+            ret.emplace_back(item.second.preserve_option_index ? item.second.opt_key : get_pure_opt_key(item.second.opt_key));
 
     return ret;
 }
@@ -772,19 +780,62 @@ std::vector<std::string> DiffViewCtrl::selected_options()
 //------------------------------------------
 
 static std::string none{"none"};
-#define UNSAVE_CHANGE_DIALOG_SCROLL_WINDOW_SIZE wxSize(FromDIP(490), FromDIP(374))
-#define UNSAVE_CHANGE_DIALOG_ACTION_LINE_SIZE wxSize(FromDIP(490), FromDIP(60))
-#define UNSAVE_CHANGE_DIALOG_FIRST_VALUE_WIDTH FromDIP(190)
-#define UNSAVE_CHANGE_DIALOG_VALUE_WIDTH FromDIP(150)
-#define UNSAVE_CHANGE_DIALOG_ITEM_HEIGHT FromDIP(24)
 #define UNSAVE_CHANGE_DIALOG_BUTTON_SIZE wxSize(FromDIP(70), FromDIP(24))
 
-#define THUMB_COLOR wxColor(196, 196, 196)
-#define GREY900 wxColour(38, 46, 48)
-#define GREY700 wxColour(107,107,107)
-#define GREY400 wxColour(206,206,206)
-#define GREY300 wxColour(238,238,238)
-#define GREY200 wxColour(248,248,248)
+namespace {
+constexpr int changes_scrollbar_width = 12;
+
+class ChangesList final : public SettingsScrolledWindow
+{
+public:
+    ChangesList(wxWindow* parent, wxWindow* scrollbar)
+        : SettingsScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE | wxVSCROLL)
+    {
+        SetBackgroundColour(DialogStyle::Surface());
+        AttachScrollbar(scrollbar, 1, true, ScrollBackground::Solid);
+#ifdef __WXMSW__
+        SetScrollRate(0, 1);
+        const auto wheel = [this](wxMouseEvent& event) {
+            if (!HandlePixelScrollWheel(event)) event.Skip();
+        };
+        Bind(wxEVT_MOUSEWHEEL, wheel);
+        scrollbar->Bind(wxEVT_MOUSEWHEEL, wheel);
+#else
+        SetScrollRate(0, FromDIP(8));
+#endif
+    }
+};
+
+wxPanel* change_row(wxWindow* parent, const wxColour& background, int height)
+{
+    auto* row = new wxPanel(parent);
+    row->SetBackgroundColour(background);
+    row->SetMinSize(wxSize(0, parent->FromDIP(height)));
+    row->SetSizer(new wxBoxSizer(wxHORIZONTAL));
+    return row;
+}
+
+void change_cell(wxPanel* row, const wxString& value, const wxFont& font, const wxColour& colour,
+                 int weight, int inset = 0, bool centered = false)
+{
+    auto* text = new wxStaticText(row, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                                  wxST_ELLIPSIZE_END | (centered ? wxALIGN_CENTER_HORIZONTAL : wxALIGN_LEFT));
+    wxString label = value;
+    label.Replace("\r", "");
+    label.Replace("\n", " ");
+    text->SetFont(font);
+    text->SetLabelText(label);
+    text->SetForegroundColour(colour);
+    text->SetBackgroundColour(row->GetBackgroundColour());
+    text->SetMinSize(wxSize(0, -1));
+    if (!value.empty()) text->SetToolTip(value);
+    // Indent inside the column so category depth never moves the value columns.
+    auto* cell = new wxBoxSizer(wxHORIZONTAL);
+    if (inset) cell->AddSpacer(row->FromDIP(inset));
+    cell->Add(text, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, row->FromDIP(6));
+    row->GetSizer()->Add(cell, weight, wxEXPAND);
+}
+} // namespace
 
 static size_t printer_extruder_count(const Preset& preset)
 {
@@ -794,7 +845,7 @@ static size_t printer_extruder_count(const Preset& preset)
 
 
 UnsavedChangesDialog::UnsavedChangesDialog(const wxString &caption, const wxString &header, const std::string &app_config_key, int act_buttons)
-    : DPIDialog(static_cast<wxWindow *>(wxGetApp().mainframe),
+    : StyledDialog(static_cast<wxWindow *>(wxGetApp().mainframe),
                 wxID_ANY,
                 caption + ": " + _L("Unsaved Changes"),
                 wxDefaultPosition,
@@ -805,17 +856,16 @@ UnsavedChangesDialog::UnsavedChangesDialog(const wxString &caption, const wxStri
 {
     build(Preset::TYPE_INVALID, nullptr, "", header);
     this->CenterOnScreen();
-    wxGetApp().UpdateDlgDarkUI(this);
 }
 
 UnsavedChangesDialog::UnsavedChangesDialog(Preset::Type type, PresetCollection *dependent_presets, const std::string &new_selected_preset, bool no_transfer)
-    : m_new_selected_preset_name(new_selected_preset)
-    , DPIDialog(static_cast<wxWindow *>(wxGetApp().mainframe),
+    : StyledDialog(static_cast<wxWindow *>(wxGetApp().mainframe),
                 wxID_ANY,
                 _L("Transfer or discard changes"),
                 wxDefaultPosition,
                 wxDefaultSize,
                 wxCAPTION | wxCLOSE_BOX)
+    , m_new_selected_preset_name(new_selected_preset)
 {
     if (new_selected_preset.empty() || no_transfer)
         m_buttons &= ~ActionButtons::TRANSFER;
@@ -823,7 +873,6 @@ UnsavedChangesDialog::UnsavedChangesDialog(Preset::Type type, PresetCollection *
     this->CenterOnScreen();
     // 绑定窗口关闭事件
     Bind(wxEVT_CLOSE_WINDOW, &UnsavedChangesDialog::OnClose, this);
-    wxGetApp().UpdateDlgDarkUI(this);
 }
 
 
@@ -851,7 +900,7 @@ inline int UnsavedChangesDialog::ShowModal()
     }
 
     int r = wxDialog::ShowModal();
-    if (r != wxID_CANCEL && dynamic_cast<::CheckBox*>(FindWindowById(wxID_APPLY))->GetValue()) {
+    if (r != wxID_CANCEL && m_remember_choice && m_remember_choice->GetValue()) {
         wxGetApp().app_config->set(choise_key, std::to_string(int(m_exit_action)));
     }
     return r;
@@ -863,177 +912,60 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
         dependent_presets->type() == Preset::TYPE_PRINT && wxGetApp().preset_bundle != nullptr) {
         const Preset& current_printer = wxGetApp().preset_bundle->printers.get_edited_preset();
         const Preset* target_printer = wxGetApp().preset_bundle->printers.find_preset(new_selected_preset);
+        // Type-aware switches report unmatched process and filament changes together.
         m_warn_process_transfer_to_single_extruder = target_printer != nullptr &&
+            !has_nozzle_type_parameters(current_printer.config) && !has_nozzle_type_parameters(target_printer->config) &&
             printer_extruder_count(current_printer) > 1 && printer_extruder_count(*target_printer) == 1;
     }
 
-    SetBackgroundColour(*wxWHITE);
-    // icon
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
-    SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
-
-    wxBoxSizer *m_sizer_main = new wxBoxSizer(wxVERTICAL);
-
-    m_top_line = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1), wxTAB_TRAVERSAL);
-    m_top_line->SetBackgroundColour(wxColour(166, 169, 170));
-
-    m_sizer_main->Add(m_top_line, 0, wxEXPAND, 0);
-
-    m_sizer_main->Add(0, 0, 0, wxTOP, 20);
-
-    m_action_line = new wxStaticText(this, wxID_ANY, wxEmptyString, wxDefaultPosition, UNSAVE_CHANGE_DIALOG_ACTION_LINE_SIZE, 0);
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    auto* content = new wxBoxSizer(wxVERTICAL);
+    m_action_line = new wxStaticText(this, wxID_ANY, wxEmptyString);
     m_action_line->SetFont(::Label::Body_13);
-    m_action_line->SetForegroundColour(GREY900);
-    m_action_line->Wrap(-1);
-    m_sizer_main->Add(m_action_line, 0, wxLEFT | wxRIGHT, 20);
+    m_action_line->SetForegroundColour(DialogStyle::Text());
+    m_action_line->SetBackgroundColour(DialogStyle::Surface());
+    content->Add(m_action_line, 0, wxEXPAND | wxBOTTOM, FromDIP(14));
 
-    m_sizer_main->Add(0, 0, 0, wxTOP, 12);
+    auto* columns = change_row(this, DialogStyle::Sidebar(), 32);
+    change_cell(columns, _L("Settings"), ::Label::Head_13, DialogStyle::Text(), 4, 6);
+    change_cell(columns, _L("Old Value"), ::Label::Head_13, DialogStyle::Text(), 3, 0, true);
+    change_cell(columns, _L("New Value"), ::Label::Head_13, DialogStyle::Text(), 3, 0, true);
+    columns->GetSizer()->AddSpacer(FromDIP(changes_scrollbar_width));
+    content->Add(columns, 0, wxEXPAND);
 
-    m_panel_tab = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(UNSAVE_CHANGE_DIALOG_SCROLL_WINDOW_SIZE.x, -1), wxTAB_TRAVERSAL);
-    m_panel_tab->SetBackgroundColour(GREY200);
-    wxBoxSizer *m_sizer_tab = new wxBoxSizer(wxVERTICAL);
+    auto* body = new wxBoxSizer(wxHORIZONTAL);
+    auto* scrollbar = new wxWindow(this, wxID_ANY);
+    scrollbar->SetBackgroundColour(DialogStyle::Surface());
+    scrollbar->SetMinSize(wxSize(FromDIP(changes_scrollbar_width), -1));
+    m_scrolledWindow = new ChangesList(this, scrollbar);
+    body->Add(m_scrolledWindow, 1, wxEXPAND);
+    body->Add(scrollbar, 0, wxEXPAND);
+    content->Add(body, 1, wxEXPAND);
+    layout->Add(content, 1, wxEXPAND | wxALL, FromDIP(16));
 
-    m_table_top = new wxPanel(m_panel_tab, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
-    m_table_top->SetBackgroundColour(wxColour(107, 107, 107));
-
-    wxBoxSizer *m_sizer_top = new wxBoxSizer(wxHORIZONTAL);
-
-    //m_sizer_top->Add(0, 0, 0, wxLEFT, UNSAVE_CHANGE_DIALOG_FIRST_VALUE_WIDTH);
-    auto        m_panel_temp   = new wxPanel(m_table_top, wxID_ANY, wxDefaultPosition, wxSize(UNSAVE_CHANGE_DIALOG_FIRST_VALUE_WIDTH, -1), wxTAB_TRAVERSAL);
-    wxBoxSizer *top_title_temp_v = new wxBoxSizer(wxVERTICAL);
-    top_title_temp_v->SetMinSize(wxSize(UNSAVE_CHANGE_DIALOG_VALUE_WIDTH, -1));
-    wxBoxSizer *top_title_temp_h = new wxBoxSizer(wxHORIZONTAL);
-    static_temp_title            = new wxStaticText(m_panel_temp, wxID_ANY, _L("Settings"), wxDefaultPosition, wxDefaultSize, 0);
-    static_temp_title->SetFont(::Label::Body_13);
-    static_temp_title->Wrap(-1);
-    static_temp_title->SetForegroundColour(*wxWHITE);
-    top_title_temp_h->Add(static_temp_title, 0, wxALIGN_CENTER | wxBOTTOM | wxTOP, 5);
-    top_title_temp_v->Add(top_title_temp_h, 1, wxALIGN_CENTER, 0);
-    m_panel_temp->SetSizer(top_title_temp_v);
-    m_panel_temp->Layout();
-    m_sizer_top->Add(m_panel_temp, 1, wxALIGN_CENTER, 0);
-
-
-    title_block_middle = new wxPanel(m_table_top, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
-    title_block_middle->SetBackgroundColour(wxColour(172, 172, 172));
-
-    m_sizer_top->Add(title_block_middle, 0, wxBOTTOM | wxEXPAND | wxTOP, 2);
-    auto m_panel_oldv = new wxPanel( m_table_top, wxID_ANY, wxDefaultPosition, wxSize(UNSAVE_CHANGE_DIALOG_VALUE_WIDTH,-1), wxTAB_TRAVERSAL );
-    wxBoxSizer *top_title_oldv = new wxBoxSizer(wxVERTICAL);
-    wxBoxSizer *top_title_oldv_h = new wxBoxSizer(wxHORIZONTAL);
-
-    static_oldv_title = new wxStaticText(m_panel_oldv, wxID_ANY, _L("Old Value"), wxDefaultPosition, wxDefaultSize, 0);
-    static_oldv_title->SetFont(::Label::Body_13);
-    static_oldv_title->Wrap(-1);
-    static_oldv_title->SetForegroundColour(*wxWHITE);
-    top_title_oldv_h->Add(static_oldv_title, 0, wxALIGN_CENTER | wxBOTTOM | wxTOP, 5);
-    top_title_oldv->Add(top_title_oldv_h, 1, wxALIGN_CENTER, 0);
-    m_panel_oldv->SetSizer(top_title_oldv);
-    m_panel_oldv->Layout();
-    m_sizer_top->Add(m_panel_oldv, 0, wxALIGN_CENTER, 0);
-
-    title_block_right = new wxPanel(m_table_top, wxID_ANY, wxDefaultPosition, wxSize(1, -1), wxTAB_TRAVERSAL);
-    title_block_right->SetBackgroundColour(wxColour(172, 172, 172));
-
-    m_sizer_top->Add(title_block_right, 0, wxBOTTOM | wxEXPAND | wxTOP, 2);
-
-    auto m_panel_newv = new wxPanel( m_table_top, wxID_ANY, wxDefaultPosition, wxSize( UNSAVE_CHANGE_DIALOG_VALUE_WIDTH,-1 ), wxTAB_TRAVERSAL );
-    wxBoxSizer *top_title_newv = new wxBoxSizer(wxVERTICAL);
-    wxBoxSizer *top_title_newv_h = new wxBoxSizer(wxHORIZONTAL);
-
-    static_newv_title = new wxStaticText(m_panel_newv, wxID_ANY, _L("New Value"), wxDefaultPosition, wxDefaultSize, 0);
-    static_newv_title->SetFont(::Label::Body_13);
-    static_newv_title->Wrap(-1);
-    static_newv_title->SetForegroundColour(*wxWHITE);
-
-    top_title_newv_h->Add(static_newv_title, 0, wxALIGN_CENTER | wxBOTTOM | wxTOP, 5);
-
-    top_title_newv->Add(top_title_newv_h, 1, wxALIGN_CENTER, 0);
-
-    m_panel_newv->SetSizer(top_title_newv);
-    m_panel_newv->Layout();
-    m_sizer_top->Add(m_panel_newv, 0, wxALIGN_CENTER, 0);
-    //m_sizer_top->Add(top_title_newv, 1, wxALIGN_CENTER, 0);
-
-    m_table_top->SetSizer(m_sizer_top);
-    m_table_top->Layout();
-    m_sizer_top->Fit(m_table_top);
-    m_sizer_tab->Add(m_table_top, 1, 0, 0);
-
-    m_scrolledWindow = new wxScrolledWindow(m_panel_tab, wxID_ANY, wxDefaultPosition, UNSAVE_CHANGE_DIALOG_SCROLL_WINDOW_SIZE,  wxNO_BORDER|wxVSCROLL);
-    m_scrolledWindow->SetScrollRate(0, 5);
-    m_scrolledWindow->SetBackgroundColour(GREY200);
-    m_sizer_bottom = new wxBoxSizer(wxVERTICAL);
-    m_sizer_bottom->Add(m_scrolledWindow, 1, wxEXPAND, 0);
-    m_sizer_tab->Add(m_sizer_bottom, 0, wxEXPAND, 0);
-
-    m_panel_tab->SetSizer(m_sizer_tab);
-    m_panel_tab->Layout();
-    m_sizer_tab->Fit(m_panel_tab);
-    m_sizer_main->Add(m_panel_tab, 0, wxEXPAND | wxLEFT | wxRIGHT, 20);
-
-    m_sizer_main->Add(0, 0, 0, wxTOP, 9);
-
-   /* m_info_line = new wxStaticText(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(-1, 44), 0);
-     m_info_line->SetFont(::Label::Body_13);
-     m_info_line->Wrap(-1);
-     m_info_line->SetForegroundColour(wxColour(255, 111, 0));
-     m_sizer_main->Add(m_info_line, 0, wxLEFT | wxRIGHT, 20);*/
-
-    wxBoxSizer *m_sizer_button = new wxBoxSizer(wxHORIZONTAL);
-
-    auto checkbox_sizer = new wxBoxSizer(wxHORIZONTAL);
-    auto checkbox       = new ::CheckBox(this, wxID_APPLY);
-    checkbox_sizer->Add(checkbox, 0, wxALL | wxALIGN_CENTER, FromDIP(2));
-
-    auto checkbox_text = new wxStaticText(this, wxID_ANY, _L("Remember my choice."), wxDefaultPosition, wxDefaultSize, 0);
-    checkbox_sizer->Add(checkbox_text, 0, wxALL | wxALIGN_CENTER, FromDIP(2));
-    checkbox_text->SetFont(::Label::Body_13);
-    checkbox_text->SetForegroundColour(StateColor::darkModeColorFor(wxColour("#323A3D")));
-    m_sizer_button->Add(checkbox_sizer, 0, wxLEFT, FromDIP(22));
-    checkbox_sizer->Show(bool(m_buttons & REMEMBER_CHOISE));
-
-    m_sizer_button->Add(0, 0, 1, 0, 0);
-
-     // Add Buttons
-    wxFont      btn_font = this->GetFont().Scaled(1.4f);
-
-    StateColor btn_bg_green(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Disabled),
-        std::pair<wxColour, int>(wxColour(21, 191, 89), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(21, 191, 89), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(110, 110, 115), StateColor::Normal));
-
-    auto add_btn = [this, m_sizer_button, btn_font, dependent_presets, btn_bg_green](Button **btn, int &btn_id, const std::string &icon_name, Action close_act, const wxString &label,
-                                                                              bool focus, bool process_enable = true) {
-        *btn = new Button(this, _L(label));
-
-        if (focus) {
-            (*btn)->SetBackgroundColor(btn_bg_green);
-            (*btn)->SetBorderColor(wxColour(255, 255, 255));
-            (*btn)->SetTextColor(wxColour("#FFFFFE"));
-        } else {
-            (*btn)->SetBackgroundColor(btn_bg_green);
-            (*btn)->SetBorderColor(wxColour(255, 255, 255));
-            (*btn)->SetTextColor(wxColour("#FFFFFE"));
-        }
-
-        //(*btn)->SetMinSize(UNSAVE_CHANGE_DIALOG_BUTTON_SIZE);
-        (*btn)->SetMinSize(wxSize(-1,-1));
-        (*btn)->SetCornerRadius(FromDIP(12));
-
-        (*btn)->Bind(wxEVT_BUTTON, [this, close_act, dependent_presets](wxEvent &) {
-            bool save_names_and_types = close_act == Action::Save || (close_act == Action::Transfer && ActionButtons::KEEP & m_buttons);
+    auto* footer = new wxPanel(this);
+    DialogStyle::StyleFooter(*footer);
+    auto* actions = new wxBoxSizer(wxHORIZONTAL);
+    if (m_buttons & REMEMBER_CHOISE) {
+        m_remember_choice = new ::CheckBox(footer, wxID_APPLY);
+        m_remember_choice->SetFont(::Label::Body_13);
+        m_remember_choice->SetLabel(_L("Remember my choice."));
+        m_remember_choice->SetParameterSwitch();
+        actions->Add(m_remember_choice, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(16));
+    }
+    actions->AddStretchSpacer();
+    auto add_btn = [this, footer, actions, dependent_presets](Button*& btn, Action close_act, const wxString& label) {
+        btn = new Button(footer, label);
+        DialogStyle::StyleAction(*btn, close_act == Action::Save);
+        btn->SetPaddingSize(FromDIP(wxSize(10, 0)));
+        btn->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
+        btn->Bind(wxEVT_BUTTON, [this, close_act, dependent_presets](wxCommandEvent&) {
+            const bool save_names_and_types = close_act == Action::Save ||
+                (close_act == Action::Transfer && (ActionButtons::KEEP & m_buttons));
             if (save_names_and_types && !save(dependent_presets, close_act == Action::Save)) return;
             close(close_act);
         });
-
-        // if (process_enable) (*btn)->Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent &evt) { evt.Enable(m_tree->has_selection()); });
-        (*btn)->Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent &e) {
-            show_info_line(Action::Undef);
-            e.Skip();
-        });
-
-        m_sizer_button->Add(*btn, 0, wxLEFT, 5);
+        actions->Add(btn, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(8));
     };
 
     // "Transfer" / "Keep" button
@@ -1047,81 +979,19 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
         if (dependent_presets && switched_presets && new_selected && (type == dependent_presets->type() ?
             dependent_presets->get_edited_preset().printer_technology() == new_selected->printer_technology() :
             switched_presets->get_edited_preset().printer_technology() == new_selected->printer_technology()))
-            add_btn(&m_transfer_btn, m_move_btn_id, "menu_paste", Action::Transfer, switched_presets->get_edited_preset().name == new_selected_preset ? _L("Transfer") : _L("Transfer"), true);
+            add_btn(m_transfer_btn, Action::Transfer, _L("Transfer"));
     }
     if (!m_transfer_btn && (ActionButtons::KEEP & m_buttons))
-        add_btn(&m_transfer_btn, m_move_btn_id, "menu_paste", Action::Transfer, _L("Transfer"), true);
+        add_btn(m_transfer_btn, Action::Transfer, _L("Transfer"));
+    add_btn(m_discard_btn, Action::Discard, (ActionButtons::DONT_SAVE & m_buttons) ? _L("Don't save") : _L("Discard"));
+    if (ActionButtons::SAVE & m_buttons)
+        add_btn(m_save_btn, Action::Save, _L("Save"));
 
-    { // "Don't save" / "Discard" button
-        std::string btn_icon    = (ActionButtons::DONT_SAVE & m_buttons) ? "" : (dependent_presets || (ActionButtons::KEEP & m_buttons)) ? "blank_16" : "exit";
-        wxString    btn_label   = (ActionButtons::DONT_SAVE & m_buttons) ? _L("Don't save") : _L("Discard");
-        add_btn(&m_discard_btn, m_continue_btn_id, btn_icon, Action::Discard, btn_label, false);
-    }
-
-    // "Save" button
-    if (ActionButtons::SAVE & m_buttons) add_btn(&m_save_btn, m_save_btn_id, "save", Action::Save, _L("Save"), false);
-
-    /* ScalableButton *cancel_btn = new ScalableButton(this, wxID_CANCEL, "cross", _L("Cancel"), wxDefaultSize, wxDefaultPosition, wxBORDER_DEFAULT, true, 24);
-      buttons->Add(cancel_btn, 1, wxLEFT | wxRIGHT, 5);
-      cancel_btn->SetFont(btn_font);*/
-    /* m_cancel_btn = new Button(this, _L("Cancel"));
-     m_cancel_btn->SetTextColor(wxColour(107, 107, 107));
-     m_cancel_btn->Bind(wxEVT_LEFT_DOWN, [this](wxEvent &) { this->EndModal(wxID_CANCEL); });
-     m_cancel_btn->SetMinSize(UNSAVE_CHANGE_DIALOG_BUTTON_SIZE);
-     m_cancel_btn->SetCornerRadius(12);
-     m_sizer_button->Add(m_cancel_btn, 0, wxLEFT, 5);
-     m_sizer_button->Add(0,0,0,wxRIGHT,20);*/
-
-    if (!m_app_config_key.empty()) {}
-
-    m_sizer_button->Add(0, 0, 0, wxRIGHT, 20);
-    m_sizer_main->Add(m_sizer_button, 0, wxEXPAND | wxTOP, 6);
-    m_sizer_main->Add(0, 0, 1, wxTOP, 18);
-
-    SetSizer(m_sizer_main);
-    Layout();
-    Fit();
-    Centre(wxBOTH);
-
-
+    actions->AddSpacer(FromDIP(12));
+    DialogStyle::SetFooterActions(*footer, actions);
+    layout->Add(footer, 0, wxEXPAND);
+    SetDialogContentSizer(layout, true, HeaderSize::Compact);
     update(type, dependent_presets, new_selected_preset, header);
-
-    //SetSizer(topSizer);
-    //topSizer->SetSizeHints(this);
-
-    show_info_line(Action::Undef);
-}
-
-void UnsavedChangesDialog::show_info_line(Action action, std::string preset_name)
-{
-    return;
-    if (action == Action::Undef && !m_has_long_strings)
-        m_info_line->SetLabel(wxEmptyString);
-    else {
-        wxString text;
-        if (action == Action::Undef)
-            text = _L("Click the right mouse button to display the full text.");
-        else if (action == Action::Discard)
-            text = ActionButtons::DONT_SAVE & m_buttons ? _L("All changes will not be saved") :_L("All changes will be discarded.");
-        else {
-            if (preset_name.empty())
-                text = action == Action::Save           ? _L("Save the selected options.") :
-                       ActionButtons::KEEP & m_buttons  ? _L("Keep the selected options.") :
-                                                          _L("Transfer the selected options to the newly selected preset.");
-            else
-                text = format_wxstr(
-                    action == Action::Save ?
-                        _L("Save the selected options to preset \n\"%1%\".") :
-                        _L("Transfer the selected options to the newly selected preset \n\"%1%\"."),
-                    preset_name);
-            //text += "\n" + _L("Unselected options will be reverted.");
-        }
-        m_info_line->SetLabel(text);
-        m_info_line->Show();
-    }
-
-    //Layout();
-    //Refresh();
 }
 
 void UnsavedChangesDialog::close(Action action)
@@ -1406,45 +1276,6 @@ void UnsavedChangesDialog::update(Preset::Type type, PresetCollection* dependent
 {
     PresetCollection* presets = dependent_presets;
 
-    // activate buttons and labels
-    if (m_save_btn)
-        m_save_btn->Bind(wxEVT_ENTER_WINDOW, [this, presets](wxMouseEvent &e) {
-            show_info_line(Action::Save, presets ? presets->get_selected_preset().name : "");
-            e.Skip();
-        });
-
-
-    if (m_transfer_btn) {
-        bool is_empty_name = dependent_presets && type != dependent_presets->type();
-        m_transfer_btn->Bind(wxEVT_ENTER_WINDOW, [this, new_selected_preset, is_empty_name](wxMouseEvent& e) { show_info_line(Action::Transfer, is_empty_name ? "" : new_selected_preset); e.Skip(); });
-    }
-    if (m_discard_btn)
-        m_discard_btn ->Bind(wxEVT_ENTER_WINDOW, [this]                                    (wxMouseEvent& e) { show_info_line(Action::Discard); e.Skip(); });
-
-    if (type == Preset::TYPE_INVALID) {
-        PrinterTechnology printer_technology = wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology();
-        int presets_cnt = 0;
-        for (Tab* tab : wxGetApp().tabs_list)
-            if (tab->supports_printer_technology(printer_technology) && tab->current_preset_is_dirty())
-                presets_cnt++;
-        /*m_action_line->SetLabel((header.IsEmpty() ? "" : header + "\n\n") +
-                                _L_PLURAL("The following preset was modified",
-                                          "The following presets were modified", presets_cnt));*/
-    }
-    else {
-        wxString action_msg;
-        if (type == dependent_presets->type()) {
-            action_msg = format_wxstr(_L("Preset \"%1%\" contains the following unsaved changes:"), presets->get_edited_preset().name);
-        }
-        else {
-            action_msg = format_wxstr(type == Preset::TYPE_PRINTER ?
-                _L("Preset \"%1%\" is not compatible with the new printer profile and it contains the following unsaved changes:") :
-                _L("Preset \"%1%\" is not compatible with the new process profile and it contains the following unsaved changes:"),
-                presets->get_edited_preset().name);
-        }
-        //m_action_line->SetLabel(action_msg);
-    }
-
     wxString action_msg;
     if (dependent_presets) {
         action_msg = format_wxstr(_L("You have changed some settings of preset \"%1%\". "), dependent_presets->get_edited_preset().name);
@@ -1461,7 +1292,7 @@ void UnsavedChangesDialog::update(Preset::Type type, PresetCollection* dependent
             action_msg += _L("\nYou can save or discard the preset values you have modified.");
     }
 
-    m_action_line->SetLabel(action_msg);
+    m_action_message = action_msg;
 
     update_tree(type, presets);
     update_list();
@@ -1469,194 +1300,61 @@ void UnsavedChangesDialog::update(Preset::Type type, PresetCollection* dependent
 
 void UnsavedChangesDialog::update_list()
 {
-    std::map<wxString, std::vector<PresetItem>> class_g_list;
-    std::map<wxString, std::vector<wxString>>   class_c_list;
+    auto* rows = new wxBoxSizer(wxVERTICAL);
+    const wxColour muted(wxGetApp().dark_mode() ? "#B2BAC6" : "#546275");
+    const wxColour category_bg(wxGetApp().dark_mode() ? "#303740" : "#F5F7FA");
+    std::map<wxString, std::vector<const PresetItem*>> categories;
+    for (const auto& item : m_presetitems)
+        categories[item.category_name].push_back(&item);
 
-    // group
-    for (auto i = 0; i < m_presetitems.size(); i++) {
-        if (class_g_list.count(m_presetitems[i].group_name) <= 0) {
-            std::vector<PresetItem> vp;
-            vp.push_back(m_presetitems[i]);
-            class_g_list.emplace(m_presetitems[i].group_name, vp);
-        } else {
-            //for (auto iter = class_g_list.begin(); iter != class_g_list.end(); iter++) iter->second.push_back(m_presetitems[i]);
-            class_g_list[m_presetitems[i].group_name].push_back(m_presetitems[i]);
-        }
-    }
+    for (const auto& category : categories) {
+        auto* heading = change_row(m_scrolledWindow, category_bg, 28);
+        change_cell(heading, category.first, ::Label::Head_13, DialogStyle::Text(), 1, 6);
+        rows->Add(heading, 0, wxEXPAND);
 
-    // category
-    for (auto i = 0; i < m_presetitems.size(); i++) {
-        if (class_c_list.count(m_presetitems[i].category_name) <= 0) {
-            std::vector<wxString> vp;
-            vp.push_back(m_presetitems[i].group_name);
-            class_c_list.emplace(m_presetitems[i].category_name, vp);
-        } else {
-            /*for (auto iter = class_c_list.begin(); iter != class_c_list.end(); iter++)
-                iter->second.push_back(m_presetitems[i].group_name);*/
-            //class_c_list[m_presetitems[i].category_name].push_back(m_presetitems[i].group_name);
-            std::vector<wxString>::iterator it;
-            it = find(class_c_list[m_presetitems[i].category_name].begin(), class_c_list[m_presetitems[i].category_name].end(), m_presetitems[i].group_name);
-            if (it == class_c_list[m_presetitems[i].category_name].end()) {
-                class_c_list[m_presetitems[i].category_name].push_back(m_presetitems[i].group_name);
+        // Keep the original group order, scoped to this category.
+        std::set<wxString> seen;
+        for (const auto* first : category.second) {
+            if (!seen.insert(first->group_name).second) continue;
+            if (!first->group_name.empty()) {
+                auto* group = change_row(m_scrolledWindow, DialogStyle::Surface(), 26);
+                change_cell(group, first->group_name, ::Label::Head_13, DialogStyle::Text(), 1, 16);
+                rows->Add(group, 0, wxEXPAND);
+            }
+            for (const auto* item : category.second) {
+                if (item->group_name != first->group_name) continue;
+                auto* row = change_row(m_scrolledWindow, DialogStyle::Surface(), 26);
+                change_cell(row, item->option_name, ::Label::Body_13, DialogStyle::Text(), 4, 26);
+                change_cell(row, item->old_value, ::Label::Body_13, muted, 3, 0, true);
+                change_cell(row, item->new_value, ::Label::Body_13, DialogStyle::Text(), 3, 0, true);
+                rows->Add(row, 0, wxEXPAND);
             }
         }
     }
-
-
-
-    auto m_listsizer = new wxBoxSizer(wxVERTICAL);
-    for (auto iter = class_c_list.begin(); iter != class_c_list.end(); iter++) {
-
-        //category
-        auto panel_category = new wxPanel(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxSize(-1, UNSAVE_CHANGE_DIALOG_ITEM_HEIGHT), wxTAB_TRAVERSAL);
-        panel_category->SetBackgroundColour(GREY300);
-
-        wxBoxSizer *sizer_category   = new wxBoxSizer(wxHORIZONTAL);
-        wxBoxSizer *sizer_category_v = new wxBoxSizer(wxHORIZONTAL);
-
-        auto text_category = new wxStaticText(panel_category, wxID_ANY, iter->first, wxDefaultPosition, wxSize(-1, -1), 0);
-        text_category->SetFont(::Label::Head_13);
-        text_category->SetForegroundColour(GREY900);
-        text_category->Wrap(-1);
-
-        sizer_category_v->Add(text_category, 0, wxALIGN_CENTER | wxLEFT, 23);
-
-        sizer_category->Add(sizer_category_v, 1, wxEXPAND, 0);
-
-        panel_category->SetSizer(sizer_category);
-        panel_category->Layout();
-        m_listsizer->Add(panel_category, 0, wxEXPAND, 0);
-
-        /*auto item_line = new wxStaticLine(list, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
-        item_line->SetForegroundColour(wxColour(206, 206, 206));
-        item_line->SetBackgroundColour(wxColour(206, 206, 206));
-        sizer_list->Add(item_line, 0, wxALL, 0); */
-
-        // isset group
-        for (auto i = 0; i < iter->second.size(); i++) {
-            auto gname = iter->second[i];
-            for (auto g = 0; g < class_g_list[gname].size(); g++) {
-
-                 //first group
-                if (g == 0) {
-                     auto panel_item = new wxWindow(m_scrolledWindow, -1, wxDefaultPosition, wxSize(-1, UNSAVE_CHANGE_DIALOG_ITEM_HEIGHT));
-                     panel_item->SetBackgroundColour(GREY200);
-
-                     wxBoxSizer *sizer_item = new wxBoxSizer(wxHORIZONTAL);
-
-                     auto panel_left = new wxPanel(panel_item, wxID_ANY, wxDefaultPosition, wxSize(UNSAVE_CHANGE_DIALOG_FIRST_VALUE_WIDTH, -1), wxTAB_TRAVERSAL);
-                     panel_left->SetBackgroundColour(GREY200);
-
-                     wxBoxSizer *sizer_left_v = new wxBoxSizer(wxVERTICAL);
-
-                     auto text_left = new wxStaticText(panel_left, wxID_ANY, gname, wxDefaultPosition, wxSize(-1, -1), 0);
-                     text_left->SetFont(::Label::Head_13);
-                     text_left->Wrap(-1);
-                     text_left->SetForegroundColour(GREY700);
-
-                     sizer_left_v->Add(text_left, 0, wxLEFT, 37);
-
-                     panel_left->SetSizer(sizer_left_v);
-                     panel_left->Layout();
-                     sizer_item->Add(panel_left, 0, wxALIGN_CENTER, 0);
-
-                     panel_item->SetSizer(sizer_item);
-                     panel_item->Layout();
-                     m_listsizer->Add(panel_item, 0, wxEXPAND, 0);
-                }
-
-                auto data = class_g_list[gname][g];
-
-                auto panel_item = new wxWindow(m_scrolledWindow, -1, wxDefaultPosition, wxSize(-1, UNSAVE_CHANGE_DIALOG_ITEM_HEIGHT));
-                panel_item->SetBackgroundColour(GREY200);
-
-                wxBoxSizer *sizer_item = new wxBoxSizer(wxHORIZONTAL);
-
-                auto panel_left = new wxPanel(panel_item, wxID_ANY, wxDefaultPosition, wxSize(UNSAVE_CHANGE_DIALOG_FIRST_VALUE_WIDTH , -1), wxTAB_TRAVERSAL);
-                panel_left->SetBackgroundColour(GREY200);
-
-                wxBoxSizer *sizer_left_v = new wxBoxSizer(wxVERTICAL);
-
-                auto text_left = new wxStaticText(panel_left, wxID_ANY, data.option_name, wxDefaultPosition, wxSize(-1, -1), 0);
-                text_left->SetFont(::Label::Body_13);
-                text_left->Wrap(-1);
-                text_left->SetForegroundColour(GREY700);
-
-                sizer_left_v->Add(text_left, 0, wxLEFT, 51 );
-
-                panel_left->SetSizer(sizer_left_v);
-                panel_left->Layout();
-                sizer_item->Add(panel_left, 0, wxALIGN_CENTER, 0);
-
-                auto        panel_oldv  = new wxPanel(panel_item, wxID_ANY, wxDefaultPosition, wxSize(UNSAVE_CHANGE_DIALOG_VALUE_WIDTH, -1), wxTAB_TRAVERSAL);
-                wxBoxSizer *sizer_old_v = new wxBoxSizer(wxVERTICAL);
-
-
-                data.old_value = subreplace(data.old_value.ToStdString(), "\n", " ");
-                auto text_oldv = new wxStaticText(panel_oldv, wxID_ANY, data.old_value, wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
-                text_oldv->SetToolTip(data.old_value);
-                text_oldv->SetFont(::Label::Body_13);
-                text_oldv->Wrap(-1);
-                text_oldv->SetForegroundColour(GREY700);
-                sizer_old_v->Add(text_oldv, 0, wxALIGN_CENTER|wxLEFT|wxRIGHT, 5);
-
-                panel_oldv->SetSizer(sizer_old_v);
-                panel_oldv->Layout();
-                sizer_item->Add(panel_oldv, 0, wxALIGN_CENTER, 0);
-
-                auto        panel_newv  = new wxPanel(panel_item, wxID_ANY, wxDefaultPosition, wxSize(UNSAVE_CHANGE_DIALOG_VALUE_WIDTH, -1), wxTAB_TRAVERSAL);
-                wxBoxSizer *sizer_new_v = new wxBoxSizer(wxVERTICAL);
-
-                data.new_value = subreplace(data.new_value.ToStdString(), "\n", " ");
-                auto text_newv = new wxStaticText(panel_newv, wxID_ANY, data.new_value, wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
-                text_newv->SetToolTip(data.new_value);
-                text_newv->SetFont(::Label::Body_13);
-                text_newv->Wrap(-1);
-                text_newv->SetForegroundColour(GREY700);
-
-                sizer_new_v->Add(text_newv, 0, wxALIGN_CENTER|wxLEFT|wxRIGHT, 5);
-
-                panel_newv->SetSizer(sizer_new_v);
-                panel_newv->Layout();
-                sizer_item->Add(panel_newv, 0, wxALIGN_CENTER, 0);
-
-                panel_item->SetSizer(sizer_item);
-                panel_item->Layout();
-                m_listsizer->Add(panel_item, 0, wxEXPAND, 0);
-
-
-
-                ////if (g == class_g_list[gname].size() - 1) {
-                //    auto item_line = new wxStaticLine(list, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_HORIZONTAL);
-                //    item_line->SetForegroundColour(wxColour(206, 206, 206));
-                //    item_line->SetBackgroundColour(wxColour(206, 206, 206));
-                //    sizer_list->Add(item_line, 0, wxALL, 0);
-                ////}
-            }
-        }
-    }
-
-       m_scrolledWindow->SetSizer(m_listsizer);
-    // m_scrolledWindow->Layout();
-       wxSize text_size = m_action_line->GetTextExtent(m_action_line->GetLabel());
-       int    width     = UNSAVE_CHANGE_DIALOG_ACTION_LINE_SIZE.GetWidth();
-       // +2: Ensure that there is at least one line and that the content contains '\n'
-       int    rows      = int(text_size.GetWidth() / width) + 2; 
-       int    height    = rows * text_size.GetHeight();
-       m_action_line->SetMinSize(wxSize(width, height));
-       Layout();
-       Fit();
+    m_scrolledWindow->SetSizer(rows);
+    fit_content();
 }
 
-std::string UnsavedChangesDialog::subreplace(std::string resource_str, std::string sub_str, std::string new_str)
+void UnsavedChangesDialog::fit_content()
 {
-    std::string            dst_str = resource_str;
-    std::string::size_type pos     = 0;
-    while ((pos = dst_str.find(sub_str)) != std::string::npos)
-    {
-        dst_str.replace(pos, sub_str.length(), new_str);
-    }
-    return dst_str;
+    const int width = FromDIP(520);
+    wxClientDC dc(m_action_line);
+    dc.SetFont(m_action_line->GetFont());
+    wxString wrapped;
+    const auto extent = ::Label::split_lines(dc, width, m_action_message, wrapped);
+    m_action_line->SetLabelText(wrapped);
+    m_action_line->SetMinSize(wxSize(width, extent.y));
+    const int content_height = m_scrolledWindow->GetSizer()->GetMinSize().y;
+    const int display = wxDisplay::GetFromWindow(this);
+    const int available = wxDisplay(display == wxNOT_FOUND ? 0 : display).GetClientArea().height;
+    const int limit = std::min(FromDIP(374), available - FromDIP(190) - extent.y);
+    const int height = std::max(FromDIP(80), std::min(content_height, limit));
+    m_scrolledWindow->SetMinSize(wxSize(0, height));
+    Fit();
+    Layout();
+    m_scrolledWindow->FitInside();
+    m_scrolledWindow->Layout();
+    m_scrolledWindow->RefreshScrollbar();
 }
 
 static wxString unsaved_changes_nozzle_volume_label(NozzleVolumeType type)
@@ -1676,6 +1374,27 @@ struct PresetVariantRowDisplay
     wxString    label;
 };
 
+static PresetVariantRowDisplay shared_nozzle_row_display(
+    const DynamicPrintConfig& config, const DynamicPrintConfig& printer,
+    NozzleParameterTable table, const std::string& option_key, size_t value_index)
+{
+    const size_t stride = nozzle_parameter_option_stride(config, table, option_key);
+    const size_t row = stride == 0 ? value_index : value_index / stride;
+    const size_t mode = stride == 0 ? 0 : value_index % stride;
+    PresetVariantRowDisplay result{
+        "row:" + std::to_string(row) + ":mode:" + std::to_string(mode),
+        _L("Variant") + wxString::Format(" %d", int(row + 1))
+    };
+    const auto* variants = config.option<ConfigOptionStrings>(nozzle_type_parameter_key(table));
+    if (variants != nullptr && row < variants->size()) {
+        result.key = variants->values[row] + ":mode:" + std::to_string(mode);
+        result.label = from_u8(variants->values[row]);
+    }
+    if (stride > 1)
+        result.label += " / " + (mode == 0 ? _L("Normal") : _L("Silent"));
+    return result;
+}
+
 static PresetVariantRowDisplay preset_variant_row_display(
     const DynamicPrintConfig& config, Preset::Type type, size_t row)
 {
@@ -1685,8 +1404,7 @@ static PresetVariantRowDisplay preset_variant_row_display(
     };
 
     const bool is_filament = type == Preset::TYPE_FILAMENT;
-    const auto* extruder_ids = is_filament ? nullptr :
-        config.option<ConfigOptionInts>("print_extruder_id");
+    const auto* extruder_ids = is_filament ? nullptr : config.option<ConfigOptionInts>("print_extruder_id");
     const auto* nozzle_variants = config.option<ConfigOptionInts>(
         is_filament ? "filament_nozzle_variant" : "print_nozzle_variant");
     const auto* extruder_variants = config.option<ConfigOptionStrings>(
@@ -1716,10 +1434,33 @@ static PresetVariantRowDisplay preset_variant_row_display(
         }
     };
 
-    if (physical_extruder >= 0 && physical_extruder < extruder_count)
-        find_variant(wxGetApp().preset_bundle->get_nozzle_variants(size_t(physical_extruder)));
-    for (int extruder = 0; !found && extruder < extruder_count; ++extruder)
-        find_variant(wxGetApp().preset_bundle->get_nozzle_variants(size_t(extruder)));
+    ExtruderType matched_drive = etDirectDrive;
+    if (is_filament) {
+        const auto& printer = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+        const auto* drives = printer.option<ConfigOptionEnumsGeneric>("extruder_type");
+        try {
+            for (int extruder = 0; !found && extruder < extruder_count; ++extruder) {
+                const auto drive = drives == nullptr || drives->empty() ? etDirectDrive : ExtruderType(drives->get_at(size_t(extruder)));
+                for (const auto& candidate : wxGetApp().preset_bundle->get_nozzle_variants(size_t(extruder))) {
+                    if (get_extruder_variant_string(drive, candidate.nozzle_volume_type) == extruder_variant &&
+                        filament_nozzle_variant_index(printer, size_t(extruder), candidate.variant_index) == variant_index) {
+                        matched_variant = candidate;
+                        matched_drive = drive;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        } catch (const std::exception&) {
+            // An invalid machine catalog cannot supply a trustworthy row label.
+            return result;
+        }
+    } else {
+        if (physical_extruder >= 0 && physical_extruder < extruder_count)
+            find_variant(wxGetApp().preset_bundle->get_nozzle_variants(size_t(physical_extruder)));
+        for (int extruder = 0; !found && extruder < extruder_count; ++extruder)
+            find_variant(wxGetApp().preset_bundle->get_nozzle_variants(size_t(extruder)));
+    }
     if (!found)
         return result;
 
@@ -1731,6 +1472,12 @@ static PresetVariantRowDisplay preset_variant_row_display(
 
     result.label = wxString::Format("%s-%s", diameter,
                                     unsaved_changes_nozzle_volume_label(matched_variant.nozzle_volume_type));
+    if (is_filament) {
+        wxString drive = matched_drive == etBowden ? _L("Bowden") : _L("Direct Drive");
+        if (matched_drive == etDirectDrive4IN1)
+            drive += " 4IN1";
+        result.label = wxString::Format("%s / %s", drive, result.label);
+    }
     return result;
 }
 
@@ -1755,7 +1502,9 @@ void UnsavedChangesDialog::update_tree(Preset::Type type, PresetCollection* pres
     // Display a dialog showing the dirty options in a human readable form.
     for (PresetCollection* presets : presets_list)
     {
-        const DynamicPrintConfig& old_config = presets->get_selected_preset().config;
+        std::optional<Preset> storage;
+        const Preset &reference = presets->current_dirty_reference(storage);
+        const DynamicPrintConfig& old_config = reference.config;
         const PrinterTechnology&  old_pt     = presets->get_selected_preset().printer_technology();
         const DynamicPrintConfig& new_config = presets->get_edited_preset().config;
         type = presets->type();
@@ -1766,7 +1515,7 @@ void UnsavedChangesDialog::update_tree(Preset::Type type, PresetCollection* pres
 
         // Collect dirty options.
         const bool deep_compare = (type == Preset::TYPE_PRINTER || type == Preset::TYPE_SLA_MATERIAL);
-        auto dirty_options = presets->current_dirty_options(deep_compare);
+        auto dirty_options = presets->dirty_options(&presets->get_edited_preset(), &reference, deep_compare);
 
         // process changes of extruders count
         if (type == Preset::TYPE_PRINTER && old_pt == ptFFF &&
@@ -1783,12 +1532,53 @@ void UnsavedChangesDialog::update_tree(Preset::Type type, PresetCollection* pres
             m_presetitems.push_back(pi);
         }
 
-        for (const std::string& opt_key : dirty_options) {
+        const bool shared_schema = has_nozzle_type_parameters(new_config) &&
+            (type == Preset::TYPE_PRINTER || type == Preset::TYPE_PRINT || type == Preset::TYPE_FILAMENT);
+        const NozzleParameterTable table = type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+            type == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+        std::set<std::string> displayed_shared_options;
+        for (const std::string& dirty_key : dirty_options) {
+            const std::string base_key = get_pure_opt_key(dirty_key);
+            const bool shared_option = shared_schema && nozzle_parameter_option_stride(new_config, table, base_key) != 0;
+            const std::string opt_key = shared_option ? base_key : dirty_key;
+            if (shared_option && !displayed_shared_options.emplace(opt_key).second)
+                continue;
             const Search::Option& option = searcher.get_option(opt_key, type);
-            if (option.opt_key() != opt_key) {
+            if (shared_option ? get_pure_opt_key(option.opt_key()) != opt_key : option.opt_key() != opt_key) {
                 // When founded option isn't the correct one.
                 // It can be for dirty_options: "default_print_profile", "printer_model", "printer_settings_id",
                 // because of they don't exist in searcher
+                continue;
+            }
+
+            if (shared_option && wxGetApp().preset_bundle != nullptr) {
+                const DynamicPrintConfig& printer = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+                const DynamicPrintConfig& reference_printer = type == Preset::TYPE_PRINTER ? old_config : printer;
+                const DynamicPrintConfig& edited_printer = type == Preset::TYPE_PRINTER ? new_config : printer;
+                std::vector<PresetVariantOptionDiff> differences;
+                if (compare_nozzle_parameter_option_by_identity(old_config, reference_printer,
+                    new_config, edited_printer, table, opt_key, differences)) {
+                    const size_t stride = nozzle_parameter_option_stride(new_config, table, opt_key);
+                    for (const PresetVariantOptionDiff& difference : differences) {
+                        const size_t row = difference.edited_index / stride;
+                        const size_t mode = difference.edited_index % stride;
+                        const int value_index = nozzle_parameter_value_index(new_config, table, opt_key, row, mode);
+                        if (value_index < 0)
+                            continue;
+                        const PresetVariantRowDisplay variant = shared_nozzle_row_display(
+                            new_config, edited_printer, table, opt_key, difference.edited_index);
+                        const std::string changed_key = opt_key + "#" + std::to_string(difference.edited_index);
+                        const wxString option_name = wxString(option.label_local) + "(" + variant.label + ")";
+                        m_presetitems.push_back({type, changed_key, option.category_local, option.group_local,
+                            option_name, get_string_value(opt_key + "#" + std::to_string(difference.reference_index), old_config),
+                            get_string_value(opt_key + "#" + std::to_string(value_index), new_config)});
+                    }
+                    continue;
+                }
+                // Keep an unmatched complete table visible without inventing row
+                // correspondence or transferring a value to an unrelated identity.
+                m_presetitems.push_back({type, opt_key, option.category_local, option.group_local, option.label_local,
+                    get_string_value(opt_key, old_config), get_string_value(opt_key, new_config)});
                 continue;
             }
 
@@ -1858,30 +1648,18 @@ void UnsavedChangesDialog::update_tree(Preset::Type type, PresetCollection* pres
     searcher.sort_options_by_label();
 }
 
-void UnsavedChangesDialog::on_dpi_changed(const wxRect& suggested_rect)
+void UnsavedChangesDialog::on_dpi_changed(const wxRect&)
 {
-    int em = em_unit();
-
-    msw_buttons_rescale(this, em, { wxID_CANCEL, m_move_btn_id, m_continue_btn_id });
-    for (auto btn : {m_transfer_btn, m_discard_btn, m_save_btn})
-        if (btn) btn->SetMinSize(UNSAVE_CHANGE_DIALOG_BUTTON_SIZE);
-
-    //m_cancel_btn->SetMinSize(UNSAVE_CHANGE_DIALOG_BUTTON_SIZE);
-    const wxSize& size = wxSize(70 * em, 30 * em);
-    SetMinSize(size);
-    //m_tree->Rescale(em);
-
-    Fit();
-    Refresh();
+    for (auto* btn : {m_transfer_btn, m_discard_btn, m_save_btn})
+        if (btn) btn->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
+    if (m_scrolledWindow && m_scrolledWindow->GetSizer())
+        fit_content();
+    RefreshDialogChrome();
 }
 
 void UnsavedChangesDialog::on_sys_color_changed()
 {
-    //for (auto btn : { m_save_btn, m_transfer_btn, m_discard_btn } )
-        //btn->msw_rescale();
-    // msw_rescale updates just icons, so use it
-    //m_tree->Rescale();
-
+    RefreshDialogChrome();
     Refresh();
 }
 
@@ -1895,16 +1673,13 @@ bool UnsavedChangesDialog::check_option_valid()
 //          FullCompareDialog
 //------------------------------------------
 
-FullCompareDialog::FullCompareDialog(const wxString& option_name, const wxString& old_value, const wxString& new_value,
+FullCompareDialog::FullCompareDialog(wxWindow* parent, const wxString& option_name, const wxString& old_value, const wxString& new_value,
                                      const wxString& old_value_header, const wxString& new_value_header)
-    : wxDialog(nullptr, wxID_ANY, option_name, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+    : DialogWindow(parent, wxID_ANY, option_name, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
 {
-    SetBackgroundColour(*wxWHITE);
-
-    int border = 10;
-
-    wxStaticBoxSizer* sizer = new wxStaticBoxSizer(wxVERTICAL, this);
-
+    SetFont(::Label::Body_14);
+    SetBackgroundColour(DialogStyle::Surface());
+    const int border = FromDIP(8);
     wxFlexGridSizer* grid_sizer = new wxFlexGridSizer(2, 2, 1, 0);
     grid_sizer->SetFlexibleDirection(wxBOTH);
     grid_sizer->AddGrowableCol(0,1);
@@ -1913,7 +1688,7 @@ FullCompareDialog::FullCompareDialog(const wxString& option_name, const wxString
 
     auto add_header = [grid_sizer, border, this](wxString label) {
         wxStaticText* text = new wxStaticText(this, wxID_ANY, label);
-        text->SetFont(this->GetFont().Bold());
+        text->SetFont(::Label::Head_14);
         grid_sizer->Add(text, 0, wxALL, border);
     };
 
@@ -1942,9 +1717,12 @@ FullCompareDialog::FullCompareDialog(const wxString& option_name, const wxString
     std::set_difference(new_set.begin(), new_set.end(), old_set.begin(), old_set.end(), std::inserter(new_old_diff_set, new_old_diff_set.begin()));
 
     auto add_value = [grid_sizer, border, this](wxString label, const std::set<wxString>& diff_set, bool is_colored = false) {
-        wxTextCtrl* text = new wxTextCtrl(this, wxID_ANY, label, wxDefaultPosition, wxSize(400, 400), wxTE_MULTILINE | wxTE_READONLY | wxBORDER_DEFAULT | wxTE_RICH);
-        wxGetApp().UpdateDarkUI(text);
-        text->SetStyle(0, label.Len(), wxTextAttr(is_colored ? wxColour(orange) : wxNullColour, wxNullColour, this->GetFont()));
+        auto* text = DialogStyle::MultilineText(this, label, wxTE_READONLY | wxBORDER_NONE | wxTE_RICH);
+        text->SetMinSize(FromDIP(wxSize(200, 120)));
+        text->SetBackgroundColour(DialogStyle::Chrome());
+        text->SetForegroundColour(DialogStyle::Text());
+        text->SetFont(GetFont());
+        text->SetStyle(0, label.Len(), wxTextAttr(is_colored ? wxColour(orange) : DialogStyle::Text(), wxNullColour, GetFont()));
 
         for (const wxString& str : diff_set) {
             int pos = label.First(str);
@@ -1953,25 +1731,18 @@ FullCompareDialog::FullCompareDialog(const wxString& option_name, const wxString
             text->SetStyle(pos, pos + (int)str.Len(), wxTextAttr(is_colored ? wxColour(orange) : wxNullColour, wxNullColour, this->GetFont().Bold()));
         }
 
-        grid_sizer->Add(text, 1, wxALL | wxEXPAND, border);
+        grid_sizer->Add(DialogStyle::ScrollArea(*text), 1, wxALL | wxEXPAND, border);
     };
     add_value(old_value, old_new_diff_set);
     add_value(new_value, new_old_diff_set, true);
 
-    sizer->Add(grid_sizer, 1, wxEXPAND);
+    auto* topSizer = new wxBoxSizer(wxVERTICAL);
+    topSizer->Add(grid_sizer, 1, wxEXPAND | wxALL, border);
+    topSizer->Add(CreateStdDialogButtonSizer(wxOK), 0, wxEXPAND | wxALL, border);
 
-    wxStdDialogButtonSizer* buttons = this->CreateStdDialogButtonSizer(wxOK);
-    wxGetApp().UpdateDarkUI(static_cast<wxButton*>(this->FindWindowById(wxID_OK, this)), true);
-
-    wxBoxSizer* topSizer = new wxBoxSizer(wxVERTICAL);
-
-    topSizer->Add(sizer,   1, wxEXPAND | wxLEFT | wxTOP | wxRIGHT, border);
-    topSizer->Add(buttons, 0, wxEXPAND | wxALL, border);
-
-    SetSizer(topSizer);
-    topSizer->SetSizeHints(this);
-
-    wxGetApp().UpdateDlgDarkUI(this);
+    SetSizerAndFit(topSizer);
+    SetSize(FromDIP(wxSize(760, 440)));
+    CentreOnParent();
 }
 
 
@@ -2019,13 +1790,13 @@ void DiffPresetDialog::create_presets_sizer()
             if (collection->get_selected_idx() != (size_t)-1)
                 cb->update(collection->get_selected_preset().name);
 
-            sizer->Add(cb, 1);
+            sizer->Add(cb, 1, wxALIGN_CENTER_VERTICAL);
             cb->Show(new_type == Preset::TYPE_PRINTER);
         };
         add_preset_combobox(&presets_left, m_preset_bundle_left.get());
-        sizer->Add(equal_bmp, 0, wxRIGHT | wxLEFT | wxALIGN_CENTER_VERTICAL, 5);
+        sizer->Add(equal_bmp, 0, wxRIGHT | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(6));
         add_preset_combobox(&presets_right, m_preset_bundle_right.get());
-        m_presets_sizer->Add(sizer, 1, wxTOP, 5);
+        m_presets_sizer->Add(sizer, 0, wxTOP | wxEXPAND, FromDIP(6));
         equal_bmp->Show(new_type == Preset::TYPE_PRINTER);
 
         m_preset_combos.push_back({ presets_left, equal_bmp, presets_right });
@@ -2043,7 +1814,8 @@ void DiffPresetDialog::create_presets_sizer()
 void DiffPresetDialog::create_show_all_presets_chb()
 {
     m_show_all_presets = new ::CheckBox(this);
-    m_show_all_presets_text = new wxStaticText(this, wxID_ANY, _L("Show all presets (including incompatible)"));
+    m_show_all_presets->SetFont(::Label::Body_14);
+    m_show_all_presets->SetLabel(_L("Show all presets (including incompatible)"));
     m_show_all_presets->setItemClickedCb([this]() {
         bool show_all = m_show_all_presets->GetValue();
         for (auto preset_combos : m_preset_combos) {
@@ -2055,24 +1827,16 @@ void DiffPresetDialog::create_show_all_presets_chb()
         if (m_view_type == Preset::TYPE_INVALID)
             update_tree();
     });
-    wxFont basic_font = m_show_all_presets->GetFont();
-    basic_font.SetPointSize(10);
-    m_show_all_presets->SetFont(basic_font);
-    m_show_all_presets_text->SetFont(basic_font);
+    m_show_all_presets->SetParameterSwitch();
 }
 
 void DiffPresetDialog::create_info_lines()
 {
-    const wxFont font = wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT).Bold();
-
     m_top_info_line = new wxStaticText(this, wxID_ANY, _L("Select presets to compare"));
-    m_top_info_line->SetFont(font);
-    wxFont basic_font = m_top_info_line->GetFont();
-    basic_font.SetPointSize(10);
-    m_top_info_line->SetFont(basic_font);
+    m_top_info_line->SetFont(::Label::Head_14);
 
     m_bottom_info_line = new wxStaticText(this, wxID_ANY, "");
-    m_bottom_info_line->SetFont(font);
+    m_bottom_info_line->SetFont(::Label::Body_14);
 }
 
 void DiffPresetDialog::create_tree()
@@ -2084,7 +1848,6 @@ void DiffPresetDialog::create_tree()
     m_tree->AppendBmpTextColumn(_L("Right Preset Value"), DiffModel::colNewValue, 15);
     m_tree->Hide();
     m_tree->GetColumn(DiffModel::colToggle)->SetHidden(true);
-    wxGetApp().UpdateDVCDarkUI(m_tree);
 }
 
 std::array<Preset::Type, 3> DiffPresetDialog::types_list() const
@@ -2094,22 +1857,14 @@ std::array<Preset::Type, 3> DiffPresetDialog::types_list() const
 
 void DiffPresetDialog::create_buttons()
 {
-    wxFont font = this->GetFont().Scaled(1.4f);
-    m_buttons   = new wxBoxSizer(wxHORIZONTAL);
+    m_buttons = new wxBoxSizer(wxHORIZONTAL);
 
-    auto show_in_bottom_info = [this](const wxString& ext_line, wxEvent* e = nullptr) {
-        m_bottom_info_line->SetLabel(ext_line);
-        m_bottom_info_line->Show(true);
-        Layout();
-        if (e) e->Skip();
-    };
-
-    // Transfer 
-    m_transfer_btn = new Button(this, L("Transfer"));
-    m_transfer_btn->SetBorderColor(wxColour(0, 150, 136));
-    m_transfer_btn->SetTextColor(wxColour("#FFFFFE"));
-    m_transfer_btn->SetMinSize(wxSize(-1, -1));
-    m_transfer_btn->SetCornerRadius(FromDIP(12));
+    // Transfer
+    m_transfer_btn = new Button(this, _L("Transfer"));
+    DialogStyle::StyleAction(*m_transfer_btn, true);
+    // Hover help must not move the button out from under the mouse.
+    m_transfer_btn->SetToolTip(_L("Transfer the selected options from left preset to the right.\n"
+                                  "Note: New modified presets will be selected in settings tabs after close this dialog."));
 
     m_transfer_btn->Bind(wxEVT_BUTTON, [this](wxEvent&) { button_event(Action::Transfer);});
 
@@ -2120,7 +1875,7 @@ void DiffPresetDialog::create_buttons()
             return main_edited_preset.name == get_right_preset_name(type);
         return true;
     };
-    m_transfer_btn->Bind(wxEVT_UPDATE_UI, [this, enable_transfer, show_in_bottom_info](wxUpdateUIEvent& evt) {
+    m_transfer_btn->Bind(wxEVT_UPDATE_UI, [this, enable_transfer](wxUpdateUIEvent& evt) {
         bool enable = m_tree->has_selection();
         if (enable) {
             if (m_view_type == Preset::TYPE_INVALID) {
@@ -2132,46 +1887,73 @@ void DiffPresetDialog::create_buttons()
             }
             else
                 enable = enable_transfer(m_view_type);
-
-            if (!enable && m_transfer_btn->IsShown()) {
-                show_in_bottom_info(_L("You can only transfer to current active profile because it has been modified."));
-            }
+        }
+        const bool blocked = m_tree->has_selection() && !enable && m_transfer_btn->IsShown();
+        if (m_tree->IsShown() && blocked != m_bottom_info_line->IsShown()) {
+            if (blocked)
+                m_bottom_info_line->SetLabel(_L("You can only transfer to current active profile because it has been modified."));
+            m_bottom_info_line->Show(blocked);
+            Layout();
         }
         evt.Enable(enable);
     });
-    m_transfer_btn->Bind(wxEVT_ENTER_WINDOW, [show_in_bottom_info](wxMouseEvent& e) {
-        show_in_bottom_info(_L("Transfer the selected options from left preset to the right.\n"
-                            "Note: New modified presets will be selected in settings tabs after close this dialog."), &e); });
 
     // Cancel
-    m_cancel_btn = new Button(this, L("Cancel"));
-    m_cancel_btn->SetTextColor(wxColour(107, 107, 107));
-    m_cancel_btn->SetMinSize(wxSize(-1, -1));
-    m_cancel_btn->SetCornerRadius(FromDIP(12));
+    m_cancel_btn = new Button(this, _L("Cancel"));
+    DialogStyle::StyleAction(*m_cancel_btn);
 
     m_cancel_btn->Bind(wxEVT_BUTTON, [this](wxEvent&) { button_event(Action::Discard);});
 
-    for (Button* btn : { m_transfer_btn, m_cancel_btn }) {
-        btn->Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent& e) { update_bottom_info(); Layout(); e.Skip(); });
-        m_buttons->Add(btn, 1, wxLEFT, 5);
-        btn->SetFont(font);
-    }
+    for (Button* btn : {m_cancel_btn, m_transfer_btn})
+        m_buttons->Add(btn, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(8));
 
     m_buttons->Show(false);
+}
+
+// A difference can add a full table below an already centred, compact dialog.
+// Keep its actions on the current monitor and let the table scroll instead.
+static void fit_comparison(wxDialog& dialog, wxDataViewCtrl& tree)
+{
+    const wxDisplay display(dialog.IsShown() ? &dialog : dialog.GetParent());
+    wxRect work = display.IsOk() ? display.GetClientArea() : wxGetClientDisplayRect();
+    work.Deflate(dialog.FromDIP(12));
+    const int row_height = dialog.FromDIP(26);
+    tree.SetMinSize(wxSize(0, 5 * row_height));
+    wxSize size = dialog.ClientToWindowSize(dialog.GetSizer()->GetMinSize());
+    size.DecTo(work.GetSize());
+    dialog.SetMinSize(size);
+    if (tree.IsShown()) {
+        int header = row_height;
+#ifdef __WXMSW__
+        header = tree.GetMainWindow()->GetPosition().y + tree.GetWindowBorderSize().y;
+#endif
+        const int available = work.height - size.y - header;
+        size.y += std::max(0, std::min(9, available / row_height)) * row_height + header;
+    }
+    if (dialog.IsShown())
+        size.x = std::max(size.x, dialog.GetSize().x);
+    size.DecTo(work.GetSize());
+    wxPoint pos = dialog.GetPosition();
+    pos.x = std::clamp(pos.x, work.x, work.x + work.width - size.x);
+    pos.y = std::clamp(pos.y, work.y, work.y + work.height - size.y);
+    dialog.SetSize(wxRect(pos, size));
+    dialog.Layout();
 }
 
 void DiffPresetDialog::create_edit_sizer()
 {
     // Add check box for the edit mode
-    m_use_for_transfer = new wxCheckBox(this, wxID_ANY, _L("Transfer values from left to right"));
+    m_use_for_transfer = new ::CheckBox(this);
+    m_use_for_transfer->SetFont(::Label::Body_14);
+    m_use_for_transfer->SetLabel(_L("Transfer values from left to right"));
+    m_use_for_transfer->SetParameterSwitch();
     m_use_for_transfer->SetToolTip(_L("If enabled, this dialog can be used for transfer selected values from left to right preset."));
-    m_use_for_transfer->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+    m_use_for_transfer->setItemClickedCb([this]() {
         bool use = m_use_for_transfer->GetValue();
         m_tree->GetColumn(DiffModel::colToggle)->SetHidden(!use);
         if (m_tree->IsShown()) {
             m_buttons->Show(use);
-            Fit();
-            Refresh();
+            fit_comparison(*this, *m_tree);
         }
         else
             this->Layout();
@@ -2182,9 +1964,9 @@ void DiffPresetDialog::create_edit_sizer()
 
     // Create and fill edit sizer
     m_edit_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_edit_sizer->Add(m_use_for_transfer, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, 5);
-    m_edit_sizer->AddSpacer(em_unit() * 10);
-    m_edit_sizer->Add(m_buttons, 1, wxLEFT, 5);
+    m_edit_sizer->Add(m_use_for_transfer, 0, wxALIGN_CENTER_VERTICAL);
+    m_edit_sizer->AddStretchSpacer();
+    m_edit_sizer->Add(m_buttons, 0, wxALIGN_CENTER_VERTICAL);
     m_edit_sizer->Show(false);
 }
 
@@ -2192,33 +1974,26 @@ void DiffPresetDialog::complete_dialog_creation()
 {
     wxBoxSizer* topSizer = new wxBoxSizer(wxVERTICAL);
 
-    int border = 10;
-    topSizer->Add(m_top_info_line,      0, wxEXPAND | wxLEFT | wxTOP | wxRIGHT, 2 * border);
-    topSizer->Add(m_presets_sizer,      0, wxEXPAND | wxLEFT | wxTOP | wxRIGHT, border);
-    wxBoxSizer* showAllPresetsSizer = new wxBoxSizer(wxHORIZONTAL);
-    topSizer->Add(showAllPresetsSizer);
-    showAllPresetsSizer->Add(m_show_all_presets,   0, wxEXPAND | wxALL, border);
-    showAllPresetsSizer->Add(m_show_all_presets_text, 0, wxEXPAND | wxTOP | wxBOTTOM, border);
-    topSizer->Add(m_tree,               1, wxEXPAND | wxALL, border);
-    topSizer->Add(m_bottom_info_line,   0, wxEXPAND | wxALL, 2 * border);
-    topSizer->Add(m_edit_sizer,         0, wxEXPAND | wxLEFT | wxBOTTOM | wxRIGHT, 2 * border);
+    const int border = FromDIP(16);
+    const int sides = wxLEFT | wxRIGHT;
+    topSizer->Add(m_top_info_line,    0, wxEXPAND | sides | wxTOP, border);
+    topSizer->Add(m_presets_sizer,    0, wxEXPAND | sides, border);
+    topSizer->Add(m_show_all_presets, 0, sides | wxTOP, border);
+    topSizer->Add(DialogStyle::ScrollArea(*m_tree, true), 1, wxEXPAND | sides | wxTOP, border);
+    topSizer->Add(m_bottom_info_line, 0, wxEXPAND | sides | wxTOP, border);
+    topSizer->Add(m_edit_sizer,       0, wxEXPAND | sides | wxTOP, border);
+    topSizer->AddSpacer(border);
+    m_bottom_info_line->Hide();
 
-    this->SetMinSize(wxSize(80 * em_unit(), 30 * em_unit()));
-    this->SetSizer(topSizer);
-    topSizer->SetSizeHints(this);
-    wxGetApp().UpdateDlgDarkUI(this);
+    SetDialogContentSizer(topSizer);
+    GetSizer()->SetSizeHints(this);
 }
 
 DiffPresetDialog::DiffPresetDialog(MainFrame* mainframe)
-    : DPIDialog(mainframe, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+    : StyledDialog(mainframe, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
     m_pr_technology(wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology())
 {
-#if defined(__WXMSW__)
-    // ys_FIXME! temporary workaround for correct font scaling
-    // Because of from wxWidgets 3.1.3 auto rescaling is implemented for the Fonts,
-    // From the very beginning set dialog font to the wxSYS_DEFAULT_GUI_FONT
-    this->SetFont(wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT));
-#endif // __WXMSW__
+    SetFont(::Label::Body_14);
 
     // Init bundles
 
@@ -2227,9 +2002,7 @@ DiffPresetDialog::DiffPresetDialog(MainFrame* mainframe)
     m_preset_bundle_left  = std::make_unique<PresetBundle>(*wxGetApp().preset_bundle);
     m_preset_bundle_right = std::make_unique<PresetBundle>(*wxGetApp().preset_bundle);
 
-    // Create UI items
-
-    SetBackgroundColour(*wxWHITE);
+    SetBackgroundColour(DialogStyle::Surface());
 
     create_info_lines();
 
@@ -2275,21 +2048,21 @@ void DiffPresetDialog::update_bundles_from_app()
 
 void DiffPresetDialog::show(Preset::Type type /* = Preset::TYPE_INVALID*/)
 {
+    if (IsShown()) {
+        Raise();
+        return;
+    }
+
     this->SetTitle(_L("Compare presets"));
     m_view_type = type;
 
     update_bundles_from_app();
     update_controls_visibility(type);
-    if (type == Preset::TYPE_INVALID)
-        Fit();
-
+    update_appearance();
     update_tree();
-    wxGetApp().UpdateDlgDarkUI(this);
-
-    // if this dialog is shown it have to be Hide and show again to be placed on the very Top of windows
-    if (IsShown())
-        Hide();
-    Show();
+    fit_comparison(*this, *m_tree);
+    CentreOnParent();
+    ShowModal();
 }
 
 void DiffPresetDialog::update_presets(Preset::Type type)
@@ -2319,7 +2092,7 @@ void DiffPresetDialog::update_presets(Preset::Type type)
 
 void DiffPresetDialog::update_bottom_info(wxString bottom_info)
 {
-    const bool show_bottom_info = !m_tree->IsShown();
+    const bool show_bottom_info = !m_tree->IsShown() && !bottom_info.empty();
     if (show_bottom_info)
         m_bottom_info_line->SetLabel(bottom_info);
     m_bottom_info_line->Show(show_bottom_info);
@@ -2353,6 +2126,14 @@ void DiffPresetDialog::update_tree()
         const DynamicPrintConfig& left_config   = left_preset->config;
         const PrinterTechnology&  left_pt       = left_preset->printer_technology();
         const DynamicPrintConfig& right_congig  = right_preset->config;
+        const bool shared_schema = has_nozzle_type_parameters(left_config) &&
+            (type == Preset::TYPE_PRINTER || type == Preset::TYPE_PRINT || type == Preset::TYPE_FILAMENT);
+        const NozzleParameterTable table = type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+            type == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+        const DynamicPrintConfig& source_printer = type == Preset::TYPE_PRINTER ? left_config :
+            m_preset_bundle_left->printers.get_edited_preset().config;
+        const DynamicPrintConfig& target_printer = type == Preset::TYPE_PRINTER ? right_congig :
+            m_preset_bundle_right->printers.get_edited_preset().config;
 
         if (left_pt != right_preset->printer_technology()) {
             bottom_info = "Compared presets has different printer technology";
@@ -2367,6 +2148,21 @@ void DiffPresetDialog::update_tree()
                              left_config.opt<ConfigOptionStrings>("extruder_colour")->values.size() < right_congig.opt<ConfigOptionStrings>("extruder_colour")->values.size() ?
                              presets->dirty_options(right_preset, left_preset, deep_compare) :
                              presets->dirty_options(left_preset, right_preset, deep_compare);
+        if (shared_schema) {
+            // The comparison dialog may select different printers on each side.
+            // Recompare shared rows against those catalogs, not the active printer.
+            dirty_options.erase(std::remove_if(dirty_options.begin(), dirty_options.end(), [&](const std::string& key) {
+                return nozzle_parameter_option_stride(left_config, table, get_pure_opt_key(key)) != 0;
+            }), dirty_options.end());
+            for (const std::string& key : left_config.keys()) {
+                if (nozzle_parameter_option_stride(left_config, table, key) == 0)
+                    continue;
+                std::vector<PresetVariantOptionDiff> differences;
+                if (!compare_nozzle_parameter_option_by_identity(right_congig, target_printer,
+                    left_config, source_printer, table, key, differences) || !differences.empty())
+                    dirty_options.emplace_back(key);
+            }
+        }
 
         if (dirty_options.empty()) {
             //bottom_info = _L("Presets are the same");
@@ -2383,7 +2179,11 @@ void DiffPresetDialog::update_tree()
 
         preset_combos.equal_bmp->SetToolTip(wxEmptyString);
 
-        m_tree->model->AddPreset(type, "\"" + from_u8(left_preset->name) + "\" vs \"" + from_u8(right_preset->name) + "\"", left_pt);
+        // The two full names are already in the selectors above the table.
+        const wxString group = type == Preset::TYPE_PRINTER ? _L("Printer") :
+                               type == Preset::TYPE_FILAMENT ? _L("Filament") :
+                               type == Preset::TYPE_SLA_MATERIAL ? _L("Material") : _L("Process");
+        m_tree->model->AddPreset(type, group, left_pt);
 
         const std::map<wxString, std::string>& category_icon_map = wxGetApp().get_tab(type)->get_category_icon_map();
 
@@ -2399,12 +2199,18 @@ void DiffPresetDialog::update_tree()
             m_tree->Append("extruders_count", type, "General", "Capabilities", local_label, left_val, right_val, icon);
         }
 
-        for (const std::string& opt_key : dirty_options) {
+        std::set<std::string> displayed_shared_options;
+        for (const std::string& dirty_key : dirty_options) {
+            const std::string base_key = get_pure_opt_key(dirty_key);
+            const bool shared_option = shared_schema && nozzle_parameter_option_stride(left_config, table, base_key) != 0;
+            const std::string opt_key = shared_option ? base_key : dirty_key;
+            if (shared_option && !displayed_shared_options.emplace(opt_key).second)
+                continue;
             wxString left_val = get_string_value(opt_key, left_config);
             wxString right_val = get_string_value(opt_key, right_congig);
 
             Search::Option option = searcher.get_option(opt_key, get_full_label(opt_key, left_config), type);
-            if (option.opt_key() != opt_key) {
+            if (shared_option ? get_pure_opt_key(option.opt_key()) != opt_key : option.opt_key() != opt_key) {
                 // temporary solution, just for testing
                 m_tree->Append(opt_key, type, "Undef category", "Undef group", opt_key, left_val, right_val, "undefined"); // ORCA: use low resolution compatible icon
                 // When founded option isn't the correct one.
@@ -2415,6 +2221,28 @@ void DiffPresetDialog::update_tree()
             std::string icon = "";
             if(category_icon_map.count(option.category))
                 icon = category_icon_map.at(option.category);
+            if (shared_option) {
+                std::vector<PresetVariantOptionDiff> differences;
+                // Transfer goes from left to right. Keep source logical indices so
+                // the receiver can resolve each selected row by its real identity.
+                if (compare_nozzle_parameter_option_by_identity(right_congig, target_printer,
+                    left_config, source_printer, table, opt_key, differences)) {
+                    const size_t stride = nozzle_parameter_option_stride(left_config, table, opt_key);
+                    for (const PresetVariantOptionDiff& difference : differences) {
+                        const int source_index = nozzle_parameter_value_index(left_config, table, opt_key,
+                            difference.edited_index / stride, difference.edited_index % stride);
+                        if (source_index < 0)
+                            continue;
+                        const PresetVariantRowDisplay variant = shared_nozzle_row_display(
+                            left_config, source_printer, table, opt_key, difference.edited_index);
+                        m_tree->Append(opt_key + "#" + std::to_string(difference.edited_index), type,
+                            option.category_local, option.group_local, wxString(option.label_local) + "(" + variant.label + ")",
+                            get_string_value(opt_key + "#" + std::to_string(source_index), left_config),
+                            get_string_value(opt_key + "#" + std::to_string(difference.reference_index), right_congig), icon, true);
+                    }
+                    continue;
+                }
+            }
             m_tree->Append(opt_key, type, option.category_local, option.group_local, option.label_local,
                 left_val, right_val, icon);
         }
@@ -2429,57 +2257,67 @@ void DiffPresetDialog::update_tree()
    
     update_bottom_info(bottom_info);
 
-    if (tree_was_shown == m_tree->IsShown())
+    if (IsShown() && tree_was_shown != m_tree->IsShown())
+        fit_comparison(*this, *m_tree);
+    else
         Layout();
-    else {
-        Fit();
-        Refresh();
-    }
 
     // Revert sort of searcher back
     searcher.sort_options_by_label();
 }
 
+void DiffPresetDialog::update_appearance()
+{
+    // This dialog is created at startup and can be reopened after a theme change.
+    wxGetApp().UpdateDlgDarkUI(this);
+    SetBackgroundColour(DialogStyle::Surface());
+    SetForegroundColour(DialogStyle::Text());
+    for (auto* label : {m_top_info_line, m_bottom_info_line}) {
+        label->SetBackgroundColour(GetBackgroundColour());
+        label->SetForegroundColour(GetForegroundColour());
+    }
+    for (const auto& row : m_preset_combos)
+        row.equal_bmp->SetBackgroundColour(GetBackgroundColour());
+
+    m_tree->SetFont(::Label::Body_14);
+    wxGetApp().UpdateDVCDarkUI(m_tree);
+    m_tree->SetHeaderAttr(wxItemAttr(DialogStyle::Text(), DialogStyle::Chrome(), ::Label::Body_14));
+    m_tree->SetRowHeight(FromDIP(26));
+    m_tree->SetBackgroundColour(DialogStyle::Chrome());
+    m_tree->SetAlternateRowColour(DialogStyle::Surface());
+    m_tree->SetForegroundColour(DialogStyle::Text());
+    for (Button* button : {m_cancel_btn, m_transfer_btn}) {
+        const int width = button->GetTextExtent(button->GetLabel()).x + FromDIP(20);
+        const wxSize size = FromDIP(DialogStyle::action_size_dip());
+        button->SetMinSize(wxSize(std::max(size.x, width), size.y));
+    }
+    RefreshDialogChrome();
+}
+
 void DiffPresetDialog::on_dpi_changed(const wxRect&)
 {
-    int em = em_unit();
-
-    msw_buttons_rescale(this, em, {wxID_CANCEL});
-    for (auto btn : {m_transfer_btn, m_cancel_btn})
-        if (btn) btn->SetMinSize(UNSAVE_CHANGE_DIALOG_BUTTON_SIZE);
-
-    const wxSize& size = wxSize(80 * em, 30 * em);
-    SetMinSize(size);
-
-    for (auto preset_combos : m_preset_combos) {
-        preset_combos.presets_left->msw_rescale();
-        preset_combos.equal_bmp->msw_rescale();
-        preset_combos.presets_right->msw_rescale();
+    for (const auto& row : m_preset_combos) {
+        row.presets_left->msw_rescale();
+        row.equal_bmp->msw_rescale();
+        row.presets_right->msw_rescale();
     }
 
-    m_tree->Rescale(em);
-
-    Fit();
-    Refresh();
+    m_show_all_presets->Rescale();
+    m_use_for_transfer->Rescale();
+    m_tree->Rescale(em_unit());
+    update_appearance();
+    fit_comparison(*this, *m_tree);
 }
 
 void DiffPresetDialog::on_sys_color_changed()
 {
-#ifdef _WIN32
-    wxGetApp().UpdateAllStaticTextDarkUI(this);
-    wxGetApp().UpdateDarkUI(m_show_all_presets);
-    wxGetApp().UpdateDVCDarkUI(m_tree);
-#endif
-
-    for (auto preset_combos : m_preset_combos) {
-        preset_combos.presets_left->msw_rescale();
-        preset_combos.equal_bmp->msw_rescale();
-        preset_combos.presets_right->msw_rescale();
+    for (const auto& row : m_preset_combos) {
+        row.presets_left->msw_rescale();
+        row.equal_bmp->msw_rescale();
+        row.presets_right->msw_rescale();
     }
-
-    // msw_rescale updates just icons, so use it
     m_tree->Rescale();
-    Refresh();
+    update_appearance();
 }
 
 void DiffPresetDialog::update_compatibility(const std::string& preset_name, Preset::Type type, PresetBundle* preset_bundle)
@@ -2542,7 +2380,7 @@ void DiffPresetDialog::update_compatibility(const std::string& preset_name, Pres
 
 void DiffPresetDialog::button_event(Action act)
 {
-    Hide();
+    EndModal(act == Action::Transfer ? wxID_OK : wxID_CANCEL);
     if (act == Action::Transfer)
         wxPostEvent(this, SimpleEvent(EVT_DIFF_DIALOG_TRANSFER));
 }

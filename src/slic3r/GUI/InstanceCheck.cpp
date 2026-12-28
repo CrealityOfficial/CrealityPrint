@@ -1,6 +1,7 @@
 #include "Auxiliary.hpp"
 #include "GUI_App.hpp"
 #include "InstanceCheck.hpp"
+#include "SoftwareWakeup.hpp"
 #include "Plater.hpp"
 #include <boost/regex.hpp>
 
@@ -519,6 +520,7 @@ void OtherInstanceMessageHandler::handle_message(const std::string& message)
 		// The printer catalogue is region specific: refetch it so the add-printer tree
 		// does not keep the previous region's series.
 		wxGetApp().refresh_machine_list_for_region();
+		return;
 	}
 	if(message.find("dark_mode|") != std::string::npos) {
 		std::string dark_color_mode = wxGetApp().app_config->get("dark_color_mode");
@@ -550,27 +552,38 @@ void OtherInstanceMessageHandler::handle_message(const std::string& message)
 		wxGetApp().reload_homepage();
 		return;
 	}
+	// Account and preference broadcasts are not user-initiated launches.
+	if (message.empty() || message.rfind("CP_", 0) == 0)
+		return;
 	std::vector<std::string> args;
-	bool parsed = unescape_strings_cstyle(message, args);
-	assert(parsed);
-	if (! parsed) {
+	if (!unescape_strings_cstyle(message, args) || args.empty() || args.front().empty()) {
 		BOOST_LOG_TRIVIAL(error) << "message from other instance is incorrectly formatted: " << message;
 		return;
 	}
 
 	std::vector<boost::filesystem::path> paths;
 	std::vector<std::string> downloads;
-	boost::regex re(R"(^(crealityprint|prusaslicer|cura|bambustudio):\/\/open[\/]?\?file=)", boost::regbase::icase);
+	boost::regex re(R"(^(crealityprintlink|crealityprint|prusaslicer|cura|bambustudio):\/\/open[\/]?\?file=)", boost::regbase::icase);
 	boost::smatch results;
 
 	// Skip the first argument, it is the path to the slicer executable.
 	auto it = args.begin();
 	for (++ it; it != args.end(); ++ it) {
-		boost::filesystem::path p = MessageHandlerInternal::get_path(*it);
-		if (! p.string().empty())
-			paths.emplace_back(p);
-		else if (boost::regex_search(*it, results, re))
+		// An encoded download URL is not a filesystem path.
+		if (boost::regex_search(*it, results, re)) {
 			downloads.emplace_back(*it);
+			continue;
+		}
+		boost::filesystem::path p = MessageHandlerInternal::get_path(*it);
+		if (!p.empty())
+			paths.emplace_back(p);
+	}
+	// Keep one activation per command line, even when it generates both file
+	// and download events. The Linux listener runs off the UI thread.
+	if (m_callback_evt_handler && (args.size() == 1 || !paths.empty() || !downloads.empty())) {
+		const auto source = paths.empty() ? wakeup_source(downloads) :
+		                    downloads.empty() ? WakeupSource::Other : WakeupSource::Unknown;
+		m_callback_evt_handler->CallAfter([source] { wxGetApp().queue_software_wakeup(source); });
 	}
 	if (! paths.empty()) {
 		//wxEvtHandler* evt_handler = wxGetApp().plater(); //assert here?

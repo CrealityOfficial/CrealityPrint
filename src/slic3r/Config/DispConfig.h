@@ -32,6 +32,8 @@ namespace GUI {
             e_tt_cancle,
             e_tt_error,
             e_tt_warning,
+            e_tt_ask_ai_error,
+            e_tt_ask_ai_warning,
             e_tt_normal,
             e_tt_layer,
             e_tt_collapse,
@@ -55,7 +57,7 @@ namespace GUI {
          *      path/to/image/hover_name.png
          *      path/to/image/none_name.png
          */        
-        GLTexture* getTexture(TextureType, bool hover = false, bool sel = false, int half_top = -1);
+        GLTexture* getTexture(TextureType, bool hover = false, bool sel = false, int half_top = -1, unsigned int svg_height_px = 0);
         void* getTextureId(TextureType, bool hover = false, bool sel = false);
 
         enum ColorType {
@@ -135,13 +137,7 @@ namespace GUI {
         int  popupButton(const std::string& name, ButtonConfig bcfg, const std::vector<std::string>& list, ButtonConfig pcfg);
         bool checkBox(const std::string& name, bool check, ButtonConfig = {});
 
-        struct ComboConfig
-        {
-            ComboConfig() noexcept{};
-            float bgalpha = 0.6;
-            ColorType hgc = e_ct_btnBgSel;
-        };
-        int combo(const std::vector<std::string>& list, int current,ComboConfig = {});
+        int combo(const std::vector<std::string>& list, int current, float scale);
         
         ImVec2 boldText(const std::string&,float scale = 1);
         ImVec2 boldTextWrapped(const std::string& str, float scale, float wrap_start_x);

@@ -1,7 +1,10 @@
 #ifndef slic3r_Plater_hpp_
 #define slic3r_Plater_hpp_
 
+#include <chrono>
 #include <memory>
+#include <optional>
+#include <functional>
 #include <vector>
 #include <boost/filesystem/path.hpp>
 #include <unordered_map>
@@ -23,6 +26,7 @@
 #include "Search.hpp"
 #include "3DBed.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/SurfacePaint/SurfacePaintPaletteAppend.hpp"
 #include "libslic3r/PrintBase.hpp"
 
 #include "libslic3r/calib.hpp"
@@ -43,19 +47,24 @@ class HoverBorderIcon;
 
 namespace Slic3r {
 
+enum class PaintReprojectRefinement;
 class BuildVolume;
 enum class BuildVolume_Type : unsigned char;
 class Model;
 class ModelObject;
 class ModelInstance;
+struct NozzleVariantInfo;
 class Print;
 class SLAPrint;
+struct WipeTowerPreview;
+struct WipeTowerPreviewInput;
 //BBS: add partplatelist and SlicingStatusEvent
 class PartPlateList;
 class SlicingStatusEvent;
 enum SLAPrintObjectStep : unsigned int;
 enum class ConversionType : int;
 class Ams;
+enum class TextureMappingModulationMode : uint8_t;
 namespace csg {
 enum class BooleanFailReason;
 }
@@ -70,6 +79,9 @@ namespace UndoRedo {
 
 namespace GUI {
 
+class GpuPaintCanonicalStoreOwner;
+class GpuPaintProjectSave;
+struct GpuPaintApplicationHistoryNavigation;
 enum class ZaaUiChangeScope;
 enum class ZaaUiReentryAction;
 struct ZaaUiNormalizationRequest;
@@ -89,6 +101,8 @@ class PlaterPresetComboBox;
 class PartPlateList;
 class DeviceDataEvent;
 class View3D;
+struct ImageProjectionEditRequest;
+struct MixedFilamentResult;
 
 using t_optgroups = std::vector <std::shared_ptr<ConfigOptionsGroup>>;
 
@@ -165,8 +179,9 @@ public:
     void jump_to_option(const std::string& opt_key);
     void jump_to_option(const std::string& opt_key, Preset::Type type, const std::wstring& category);
     // BBS. Add on_filaments_change() method.
-    void on_filaments_change(size_t num_filaments, int deleted_filament_id = -1);
+    void on_filaments_change(size_t num_filaments, int deleted_filament_id = -1, bool persist_changes = true);
     void add_filament();
+    bool can_add_filament() const;
     void delete_filament(size_t filament_id = size_t(-1), int replace_filament_id = -1);    // 0 base, -1 means default
     void add_custom_filament(wxColour new_col);
     // Batch version: add multiple filaments in a single call. Avoids O(N^2) UI update cost
@@ -175,7 +190,7 @@ public:
     // version which overwrites all new colors with the last one.
     // target_count: final physical filament count after this call
     // new_colors: colors for the new filaments, must have exactly (target_count - current) entries
-    void add_filaments_batch(int target_count, const std::vector<wxColour>& new_colors,
+    bool add_filaments_batch(int target_count, const std::vector<wxColour>& new_colors,
                              const std::vector<std::string>& preset_names = {});
     //new 
     void delete_filament_bbl(size_t filament_id = size_t(-1), int replace_filament_id = -1); // 0 base, -1 means default
@@ -190,13 +205,44 @@ public:
     void show_SEMM_buttons(bool bshow);
     void update_dynamic_filament_list();
     // Creality
-    void update_filament_panel();
+    void update_filament_panel(bool persist_changes = true);
     void update_mixed_filament_panel(bool sync_manager = true);  // <- 添加在这里
+    bool append_mixed_filament_results(
+        const std::vector<MixedFilamentResult> &results,
+        const std::vector<wxColour> &new_physical_colors = {},
+        const std::vector<std::string> &new_physical_preset_names = {},
+        std::vector<unsigned int> *appended_ids = nullptr);
+    bool append_mixed_filament_result(
+        const MixedFilamentResult &result,
+        const std::vector<wxColour> &new_physical_colors = {},
+        const std::vector<std::string> &new_physical_preset_names = {});
+    void schedule_texture_mapping_panel_refresh();
+    void refresh_texture_mapping_object_list();
+    void update_texture_mapping_panel();
+    void open_texture_mapping_dialog();
+    bool bind_texture_mapping_object(uint64_t stable_id, std::optional<ObjectID> object_id);
+    bool add_texture_mapping_zone();
+    bool set_texture_mapping_zone_components(
+        uint64_t stable_id, const std::vector<unsigned int> &component_ids);
+    bool set_texture_mapping_zone_modulation_mode(
+        uint64_t stable_id, TextureMappingModulationMode mode);
+    void set_texture_mapping_preview_result_colors(uint64_t stable_id, bool enabled);
+    bool project_texture_mapping_image(uint64_t stable_id);
+    bool project_texture_mapping_image_direct(uint64_t stable_id,
+                                              const wxString &image_path,
+                                              bool auto_project = false);
+    bool show_texture_mapping_advanced_options(uint64_t stable_id);
+    bool duplicate_texture_mapping_zone(uint64_t stable_id);
+    bool rename_texture_mapping_zone(uint64_t stable_id, const std::string &name);
+    bool toggle_texture_mapping_zone(uint64_t stable_id);
+    bool delete_texture_mapping_zone(uint64_t stable_id);
+    void refresh_filament_add_button_states();
     // Push project_config's mixed_filament_definitions into AppConfig (3mf load adopts as new global state),
     // then refresh the panel. Empty value clears AppConfig.
     void adopt_mixed_definitions_from_project_config();
     void show_mixed_filament_merge_menu(wxWindow* anchor, uint64_t source_stable_id);
     void merge_mixed_filament(uint64_t source_stable_id, int target_type, int target_index);
+    void delete_mixed_filament(uint64_t stable_id);
     void show_flushDialog();
     void merge_physical_to_mixed(size_t physical_index, uint64_t mixed_stable_id);
     void show_auto_mapping(bool bshow);
@@ -251,8 +297,11 @@ public:
     void clear_all_filament();
 
 private:
-    bool can_add_filament() const;
+    void DoEnable(bool enable) override;
+    bool can_create_mixed_filament() const;
+    bool can_one_click_mix() const;
     void update_filament_add_button_states();
+    void update_mixed_filament_fold_icon();
     void begin_auto_mapping_feedback();
     void finish_auto_mapping_feedback(uint64_t generation, bool success, const std::string& error = {});
 
@@ -268,32 +317,32 @@ private:
 class GCodeLoadingGuard
 {
 private:
-    bool& m_flagRef;      // ���� Plater �ı�־λ��Ա
-    bool  m_acquiredLock; // ����Ƿ�ɹ���ȡ����
+    bool& m_flagRef;      // 引用 Plater 的加载标志位
+    bool  m_acquiredLock; // 标记是否成功获取锁
 
 public:
-    // ���캯�������Ի�ȡ��
+    // 构造时尝试获取锁
     explicit GCodeLoadingGuard(bool& flag) : m_flagRef(flag), m_acquiredLock(false)
     {
-        if (!m_flagRef) {          // �������ǰδ������
-            m_flagRef      = true; // ��ȡ��
-            m_acquiredLock = true; // ����ѳɹ���ȡ
+        if (!m_flagRef) {          // 当前尚未加锁
+            m_flagRef      = true; // 获取锁
+            m_acquiredLock = true; // 标记获取成功
         }
-        // ������ѱ����У�m_acquiredLock ���� false
+        // 锁已被占用时，m_acquiredLock 保持 false
     }
 
-    // �����������������ʱ�ɹ���ȡ���������ͷ���
+    // 只有构造时成功获取锁，析构时才释放
     ~GCodeLoadingGuard()
     {
-        if (m_acquiredLock) { // ֻ�гɹ���ȡ����������Ҫ�ͷ�
+        if (m_acquiredLock) { // 只有成功获取锁的实例才需要释放
             m_flagRef = false;
         }
     }
 
-    // �ṩһ������������Ƿ�ɹ���ȡ����
+    // 查询是否成功获取锁
     bool IsLockAcquired() const { return m_acquiredLock; }
 
-    // ��ֹ�����͸�ֵ��Guard ����Ӧ�ñ�����
+    // 禁止拷贝和赋值，Guard 不应被复制
     GCodeLoadingGuard(const GCodeLoadingGuard&)            = delete;
     GCodeLoadingGuard& operator=(const GCodeLoadingGuard&) = delete;
 };
@@ -348,15 +397,19 @@ public:
     SidebarPrinter& sidebar_printer();
     const Model& model() const;
     Model& model();
+    const Model& assemble_model() const;
+    Model& assemble_model();
     Bed3D& bed();
     const Print& fff_print() const;
     Print& fff_print();
     const SLAPrint& sla_print() const;
     SLAPrint& sla_print();
 
+    bool begin_image_projection_edit(std::unique_ptr<ImageProjectionEditRequest> request);
+
     int new_project(bool skip_confirm = false, bool silent = false, const wxString& project_name = wxString());
     // BBS: save & backup
-    void load_project(wxString const & filename = "", wxString const & originfile = "-");
+    bool load_project(wxString const & filename = "", wxString const & originfile = "-");
     int  save_project(bool saveAs = false, FileType ft = FileType::FT_3MF, En3mfType type_3mf = En3mfType::From_Creality, bool with_gcode = false);
     int  save_project_nogcode(bool saveAs = false, FileType ft = FileType::FT_3MF, En3mfType type_3mf = En3mfType::From_Creality);
     //BBS download project by project id
@@ -367,10 +420,11 @@ public:
     // BBS: check snapshot
     bool up_to_date(bool saved, bool backup);
 
-    bool open_3mf_file(const fs::path &file_path,bool isModelAndConfig = false);
+    bool open_3mf_file(const fs::path &file_path, bool isModelAndConfig = false, bool* opened_project = nullptr);
     int  get_3mf_file_count(std::vector<fs::path> paths);
     void add_file();
-    void add_model(bool imperial_units = false, std::string fname = "");
+    bool add_files(std::vector<fs::path> paths, bool* opened_project = nullptr); // Shared by menu import and completed cloud batches.
+    void add_model(bool imperial_units = false, std::string fname = "", LoadStrategy extra_flags = LoadStrategy::Default);
     
     // Fire analytics event for model import
     void import_model_event(const std::vector<fs::path>& paths);
@@ -388,7 +442,7 @@ public:
     void import_sl1_archive();
     void extract_config_from_project();
     void load_gcode();
-    void load_gcode(const wxString& filename);
+    bool load_gcode(const wxString& filename);
     bool isLoadingGCode() { return m_isLoadingGCode; }
     void reload_gcode_from_disk();
     void refresh_print();
@@ -511,6 +565,19 @@ public:
     Sidebar::DockingState get_sidebar_docking_state() const;
 
     void reset_window_layout();
+    // Describes a completed native import; independent of chat and file extension.
+    struct AIImportContext {
+        enum class Kind { None, Model, Project };
+        Kind kind{Kind::None};
+        size_t revision{0};
+        std::vector<std::string> object_uids;
+    };
+    const AIImportContext& get_ai_import_context() const;
+    void set_ai_sidebar_visible(bool visible);
+    // Move the existing dock to a page with a horizontal sizer; nullptr restores it to the scene.
+    void set_ai_sidebar_host(wxWindow* host = nullptr);
+    bool is_ai_sidebar_visible() const;
+    std::pair<int, int> get_prepare_toolbar_edges(const wxWindow& canvas) const;
     bool isSliceAll() const;
 
     // Called after the Preferences dialog is closed and the program settings are saved.
@@ -524,6 +591,9 @@ public:
     void select_all();
     void deselect_all();
     void exit_gizmo();
+    // Returns true when conversion owns this action; resume only after the
+    // current painter has published its Model data and closed successfully.
+    bool defer_gizmo_action(std::function<void()> continuation, bool require_closed = false);
     void remove(size_t obj_idx);
     void reset(bool apply_presets_change = false);
     void reset_with_confirm();
@@ -559,7 +629,7 @@ public:
     void export_gcode_3mf(bool export_all = false);
     int export_gcode_3mf_headless(const fs::path& output_path_in, bool export_all, std::string& err); // Creality
     void send_gcode_finish(wxString name);
-    void export_core_3mf();
+    void export_core_3mf(wxString requested_path = {});
     void export_cxprj();
     static TriangleMesh combine_mesh_fff(const ModelObject& mo, int instance_id, std::function<void(const std::string&)> notify_func = {});
     void export_stl(bool extended = false, bool selection_only = false, bool multi_stls = false, bool get_obj_name_idx_is_zero = false);
@@ -632,6 +702,7 @@ public:
 	void eject_drive();
 
     void check_object_need_repair(int obj_idx, const wxString& op_name = wxEmptyString);
+    void check_object_need_repair(int obj_idx, const wxString& op_name, PaintReprojectRefinement refinement);
 
     void take_snapshot(const std::string &snapshot_name);
     //void take_snapshot(const wxString &snapshot_name);
@@ -645,24 +716,57 @@ public:
     void   undo_redo_to(size_t time_to_load);
     bool undo_redo_string_getter(const bool is_undo, int idx, const char** out_text);
     void undo_redo_topmost_string_getter(const bool is_undo, std::string& out_text);
+    bool gpu_paint_history_crosses_application_boundary(size_t source, size_t target) const;
+    // Available only inside the actual application Undo/Redo restore scope.
+    bool gpu_paint_imported_snapshot_navigation(uint64_t project, uint64_t object, uint64_t volume,
+        GpuPaintApplicationHistoryNavigation& navigation,
+        std::shared_ptr<GpuPaintCanonicalStoreOwner>& seed) const;
     int update_print_required_data(Slic3r::DynamicPrintConfig config, Slic3r::Model model, Slic3r::PlateDataPtrs plate_data_list, std::string file_name, std::string file_path);
     bool search_string_getter(int idx, const char** label, const char** tooltip);
     // For the memory statistics.
     const Slic3r::UndoRedo::Stack& undo_redo_stack_main() const;
+    bool is_assemble_undo_stack_active() const;
+    // Pure active-stack metadata access; no snapshot loading or navigation.
+    const Slic3r::UndoRedo::Stack& undo_redo_stack_active() const;
+    GpuPaintProjectSave& gpu_paint_project_save();
+    // Manual saves only. Prompts are deferred until the paint input lock is released.
+    void offer_paint_recovery_copy(const wxString& requested = wxEmptyString);
+    bool gpu_paint_preparation_pending() const;
+    bool is_plater_dirty() const;
+    void restore_gpu_paint_preparation_history(Slic3r::UndoRedo::Stack& checkpoint, bool dirty);
     void clear_undo_redo_stack_main();
     // Enter / leave the Gizmos specific Undo / Redo stack. To be used by the SLA support point editing gizmo.
     void enter_gizmos_stack();
     // BBS: return false if not changed
     bool leave_gizmos_stack();
 
-    void on_filaments_change(size_t extruders_count, int deleted_filament_id = -1);
+    void on_filaments_change(size_t extruders_count, int deleted_filament_id = -1, bool persist_changes = true);
+
+    // Apply one authoritative old->new N+M+T runtime namespace transaction to
+    // every model, plate, structured-event, and live print-config reference.
+    bool apply_runtime_filament_id_remap(const std::vector<unsigned int> &remap,
+        const SurfacePaintPhysicalPaletteAppend &palette_append = {}, bool *roles_changed = nullptr);
+
+    // Replace model assignments of one physical color with a physical filament
+    // or public mixture. IDs are 1-based; palette entries and recipes stay intact.
+    void replace_filament_on_model(unsigned int from_id, unsigned int to_id);
 
     void on_filaments_delete(size_t extruders_count, size_t filament_id, int replace_filament_id = -1);
+    bool gpu_paint_legacy_annotation_consumer_admitted();
+    bool recover_gpu_paint_history_before_entry();
+    bool can_change_gpu_paint_mode();
+    bool change_gpu_paint_mode(bool enabled, wxWindow* dialog_parent, wxString& error);
+    bool gpu_paint_filament_change_admitted();
     // BBS
     void on_bed_type_change(BedType bed_type);
     bool update_filament_colors_in_full_config();
     void config_change_notification(const DynamicPrintConfig &config, const std::string& key);
     void on_config_change(const DynamicPrintConfig &config);
+    // Backend entry points for the diameter-mode UI; source changes are transactional.
+    void refresh_nozzle_configuration(const DynamicPrintConfig *validated_config = nullptr);
+    bool set_nozzle_diameter_mode(bool multi, const std::string &single_diameter = {}, const std::string &printer_name = {},
+                                  const std::vector<NozzleVariantInfo> *physical_nozzles = nullptr);
+    bool set_filament_nozzle_variant(size_t filament, const NozzleVariantInfo &variant);
     void force_filament_colors_update();
     void force_print_bed_update();
     // On activating the parent window.
@@ -690,6 +794,8 @@ public:
     GLCanvas3D* get_view3D_canvas3D();
     GLCanvas3D* get_preview_canvas3D();
     GLCanvas3D* get_assmeble_canvas3D();
+    wxWindow* get_assemble_wxglcanvas();
+    bool is_allow_x_ray_in_assembly();
     wxWindow* get_select_machine_dialog();
     View3D*  get_vew3D();
     void reset_scene_filament_source_snapshot();
@@ -698,6 +804,7 @@ public:
     nlohmann::json get_scene_filament_source_snapshot() const;
     bool has_scene_filament_source_snapshot() const;
 
+    bool import_downloaded_models(const std::vector<boost::filesystem::path>& files);
     void arrange();
     void orient();
     void find_new_position(const ModelInstancePtrs  &instances);
@@ -805,15 +912,19 @@ public:
 
     //BBS: partplate list related functions
     PartPlateList& get_partplate_list();
+    std::shared_ptr<const WipeTowerPreview> request_wipe_tower_preview(int plate_index, WipeTowerPreviewInput input, bool for_shell = false);
     void validate_current_plate(bool& model_fits, bool& validate_error);
+    bool is_tower_validation_pending() const;
     //BBS: select the plate by index
     int select_plate(int plate_index, bool need_slice = false);
     //BBS: update progress result
-    void apply_background_progress();
+    bool apply_background_progress();
     //BBS: select the plate by hover_id
     int select_plate_by_hover_id(int hover_id, bool right_click = false, bool isModidyPlateName = false);
     //BBS: delete the plate, index= -1 means the current plate
     int delete_plate(int plate_index = -1);
+    bool can_delete_plate_pause() const;
+    void delete_plate_pause();
     //BBS: select the sliced plate by index
     int select_sliced_plate(int plate_index);
     //BBS: set bed positions
@@ -991,6 +1102,9 @@ public:
     wxMenu* instance_menu();
     wxMenu* layer_menu();
     wxMenu* multi_selection_menu();
+    wxMenu* assemble_object_menu();
+    wxMenu* assemble_part_menu();
+    wxMenu* assemble_multi_selection_menu();
     wxMenu*     filament_action_menu(int active_filament_menu_id);
     int     GetPlateIndexByRightMenuInLeftUI();
     void    SetPlateIndexByRightMenuInLeftUI(int);
@@ -1010,6 +1124,9 @@ public:
 private:
     struct priv;
     std::unique_ptr<priv> p;
+
+    int save_project_nogcode_to(const wxString& filename, En3mfType type_3mf);
+    int export_core_3mf_to(const wxString& path);
 
     // Set true during PopupMenu() tracking to suppress immediate error message boxes.
     // The error messages are collected to m_tracking_popup_menu_error_message instead and these error messages
@@ -1039,7 +1156,11 @@ private:
     void single_snapshots_enter(SingleSnapshot *single);
     void single_snapshots_leave(SingleSnapshot *single);
     // BBS: add project slice related functions
+    bool try_validate_current_plate(bool& model_fits, bool& validate_error);
     int start_next_slice();
+    void continue_reslice(std::chrono::steady_clock::time_point reslice_started_at,
+                          std::chrono::steady_clock::time_point update_background_started_at);
+    void abort_preflight_timing(std::chrono::steady_clock::time_point reslice_started_at, const char* reason);
 
     bool _calib_pa_pattern(const Calib_Params& params);
     void _calib_pa_tower(const Calib_Params& params);
@@ -1047,6 +1168,9 @@ private:
 
     void cut_horizontal(size_t obj_idx, size_t instance_idx, double z, ModelObjectCutAttributes attributes);
     void save_the_popup_successfully(const string& strPath);
+
+    void apply_config_change(const DynamicPrintConfig &config, bool invalidate_slices);
+    void invalidate_slice_results_and_update(bool force_background_processing_update);
 
     friend class SuppressBackgroundProcessingUpdate;
     friend class PlaterDropTarget;
