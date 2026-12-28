@@ -1290,6 +1290,10 @@ msgstr ""
 msgid "Empty"
 msgstr ""
 
+#: src/slic3r/GUI/ParamsPanel.cpp:2232
+msgid "No matching presets"
+msgstr ""
+
 msgid "CFS"
 msgstr ""
 
@@ -1470,6 +1474,9 @@ msgid "Your model needs support ! Please make support material enable."
 msgstr ""
 
 msgid "Gcode path overlap"
+msgstr ""
+
+msgid "Log in"
 msgstr ""
 
 msgid "Sign in"
@@ -1855,6 +1862,9 @@ msgid "(LAN)"
 msgstr ""
 
 msgid "Search"
+msgstr ""
+
+msgid "Search parameters"
 msgstr ""
 
 msgid "My Device"
@@ -4679,6 +4689,63 @@ msgstr ""
 msgid "Add Mixed Filament"
 msgstr ""
 
+msgid "One-click Mix"
+msgstr ""
+
+msgid "Matching Settings"
+msgstr ""
+
+msgid "Choose a matching mode and preview the mixed-color result in real time"
+msgstr ""
+
+msgid "Original"
+msgstr ""
+
+msgid "Translucent"
+msgstr ""
+
+msgid "Translucent filament data is unavailable."
+msgstr ""
+
+msgid "Matching Mode"
+msgstr ""
+
+msgid "Smart (Recommended)"
+msgstr ""
+
+msgid "Model Preview"
+msgstr ""
+
+msgid "View the original model colors and the mixed-color result"
+msgstr ""
+
+msgid "Plate %u - %s"
+msgstr ""
+
+msgid "Unnamed Plate"
+msgstr ""
+
+msgid "Original Model"
+msgstr ""
+
+msgid "Preview - Mixed Color"
+msgstr ""
+
+msgid "Filament Configuration"
+msgstr ""
+
+msgid "Configure the filaments already in the project"
+msgstr ""
+
+msgid "Target Colors"
+msgstr ""
+
+msgid "Original to preview color"
+msgstr ""
+
+msgid "Preview changes in real time. Click OK to apply them to the project."
+msgstr ""
+
 msgid "Pellets"
 msgstr ""
 
@@ -6912,6 +6979,9 @@ msgid ""
 "to extruder or multi-nozzle related settings will be discarded or reset."
 msgstr ""
 
+msgid "Some changes to the following settings could not be transferred. The selected printer kept its original values for those changes."
+msgstr ""
+
 msgid "Use modified values of process preset"
 msgstr ""
 
@@ -7968,6 +8038,25 @@ msgstr ""
 msgid ""
 "Automatically determine the optimal color count only and recompute filament "
 "mapping"
+msgstr ""
+
+msgid "Mesh precision"
+msgstr ""
+
+msgid "Fast (10k triangle target)"
+msgstr ""
+
+msgid "Fine (100k triangle target)"
+msgstr ""
+
+msgid "Extra fine (400k triangle target)"
+msgstr ""
+
+msgid ""
+"Controls texture sampling detail, independently of color count and "
+"smoothing. Higher precision uses more time and memory. Subdivision stops "
+"before exceeding 1,000,000 triangles, so the target may not be reached. "
+"Existing denser meshes are not reduced. Applies only to textured models."
 msgstr ""
 
 msgid ""
@@ -9383,7 +9472,43 @@ msgstr ""
 msgid "Drag filaments to reassign them to different nozzles."
 msgstr ""
 
+msgid "Drag filaments only to nozzles with the same diameter and flow type. To change the specification, use the filament list."
+msgstr ""
+
+#, c-format
+msgid "Filament %s: %s"
+msgstr ""
+
+#, c-format
+msgid "Selected %s does not match nozzle %d (%s)."
+msgstr ""
+
+#, c-format
+msgid "Selected flow type %s does not match nozzle %d (%s)."
+msgstr ""
+
+#, c-format
+msgid "Reassign to nozzle %d."
+msgstr ""
+
+msgid "The assigned nozzle does not match the selected diameter and flow type."
+msgstr ""
+
+msgid "No matching nozzle is installed. Check the nozzle settings or select another specification in the filament list."
+msgstr ""
+
+msgid "The filament preset has no parameters for this nozzle type."
+msgstr ""
+
+#, c-format
+msgid "Current effective first layer height: %s mm, layer height: %s mm"
+msgstr ""
+
 msgid "The current process layer heights are incompatible with this nozzle."
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "This nozzle does not support the current filament."
 msgstr ""
 
 msgid "Outside recommended range"
@@ -10080,7 +10205,7 @@ msgstr ""
 msgid "Loading..."
 msgstr ""
 
-msgid "Obj file Import color"
+msgid "Import Model: Simplify Colors"
 msgstr ""
 
 msgid ""
@@ -13361,6 +13486,12 @@ msgstr ""
 msgid "No extrusions under current settings."
 msgstr ""
 
+msgid "K3 multi-diameter: "
+msgstr ""
+
+msgid "Multi-diameter execution does not support smooth timelapse_type."
+msgstr ""
+
 msgid ""
 "Smooth timelapse is not compatible with spiral vase mode. Please switch "
 "timelapse to traditional mode or disable spiral vase mode."
@@ -13384,6 +13515,32 @@ msgstr ""
 msgid ""
 "The spiral vase mode does not work when an object contains more than one "
 "materials."
+msgstr ""
+
+#, boost-format
+msgid "Multi-diameter printing by object requires one physical filament per object. Assign a single filament to \"%1%\" or switch to By layer."
+msgstr ""
+
+#, boost-format
+msgid "Use the same filament for \"%1%\", its supports and support interfaces, or switch to By layer."
+msgstr ""
+
+msgid "Multi-diameter printing by object does not support belt printing or flushing into the object skeleton."
+msgstr ""
+
+msgid "Remove layer-based filament changes before using multi-diameter printing by object."
+msgstr ""
+
+msgid "Unable to determine the print order of all objects. Check the object spacing and slice again."
+msgstr ""
+
+msgid "Multi-diameter spiral vase requires one print region per object, without supports, raft or flushing into the object."
+msgstr ""
+
+msgid "Spiral vase requires one wall, no extra walls, no top shell layers and zero sparse infill."
+msgstr ""
+
+msgid "Remove layer-based filament changes before printing in spiral vase mode."
 msgstr ""
 
 #, possible-boost-format
@@ -13507,6 +13664,47 @@ msgid ""
 "can continue."
 msgstr ""
 
+#: src/slic3r/GUI/Tab.cpp
+#, c-format
+msgid ""
+"The layer height of %.5g mm is outside the recommended range for multi-diameter printing (%.2f to %.2f mm).\n\n"
+"The slicer may adjust the layer height for some nozzles. This can increase print time or affect print quality.\n\n"
+"Adjust to the recommended range?"
+msgstr ""
+
+#: src/slic3r/GUI/Tab.cpp
+#, c-format
+msgid "Adjust to %.2f mm"
+msgstr ""
+
+#: src/slic3r/GUI/Tab.cpp
+msgid "Keep current setting"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterRecovery.cpp
+#, c-format
+msgid "Nozzle %d cannot print part of the model on consecutive layers between Z = %.3f mm and Z = %.3f mm. Change the layer height or nozzle and slice again."
+msgstr ""
+
+#: src/libslic3r/GCode/PrintExecutionModel.cpp
+msgid "Object replanning failed."
+msgstr ""
+
+#: src/libslic3r/Print.cpp
+#, boost-format
+msgid "Object \"%1%\" has an invalid layer height at Z = %2% mm. Set a positive layer height no greater than %3% mm in the height range modifier."
+msgstr ""
+
+#: src/libslic3r/PrintObjectSlice.cpp
+#, boost-format
+msgid "The variable layer height profile for object \"%1%\" exceeds the printable range. This slice uses the process layer height and any height range overrides."
+msgstr ""
+
+#: src/libslic3r/Print.cpp
+#, c-format
+msgid "In multi-diameter mode, layer height and first layer height must both be greater than 0 and no more than %.2f mm."
+msgstr ""
+
 msgid "Layer height cannot exceed nozzle diameter"
 msgstr ""
 
@@ -13582,6 +13780,9 @@ msgstr ""
 msgid "Detect overhangs for auto-lift"
 msgstr ""
 
+msgid "Analyzing support collapse risk"
+msgstr ""
+
 msgid ""
 "The print is empty. The model is not printable with current print settings."
 msgstr ""
@@ -13652,9 +13853,7 @@ msgid ""
 "current process layer heights."
 msgstr ""
 
-msgid ""
-"AutoForMatch requires device filament data and is not supported by Creality "
-"K3."
+msgid "AutoForMatch requires device filament data and is unavailable for this mapping."
 msgstr ""
 
 msgid "Printable area"
@@ -13974,7 +14173,7 @@ msgstr ""
 msgid "Cooling overhang threshold"
 msgstr ""
 
-#, possible-c-format
+#, no-c-format
 msgid ""
 "Force cooling fan to be specific speed when overhang degree of printed part "
 "exceeds this value. Expressed as percentage which indicides how much width "
@@ -14697,6 +14896,12 @@ msgid "Only used as a visual help on UI"
 msgstr ""
 
 msgid "Extruder offset"
+msgstr ""
+
+msgid "Multiple values"
+msgstr ""
+
+msgid "Changing X or Y applies that coordinate to all nozzles."
 msgstr ""
 
 msgid "Flow ratio"
@@ -17733,6 +17938,21 @@ msgstr ""
 msgid "Validation and Repair Support"
 msgstr ""
 
+msgid "Support enhancement"
+msgstr ""
+
+msgid "Island detection"
+msgstr ""
+
+msgid "Acceleration reduction factor"
+msgstr ""
+
+msgid "Acceleration multiplier in high-risk regions, decreasing linearly with island height. For example, 0.25 changes 8000 mm/s² to 2000 mm/s²; 1 leaves acceleration unchanged."
+msgstr ""
+
+msgid "Detect islands that print separately before joining the main body. Reduce printing and travel acceleration in high-risk regions. When disabled, detection and protection are off."
+msgstr ""
+
 msgid ""
 "After the base support region is generated, validate the continuity of the "
 "organic tree support contours.When enabled, additional support paths are "
@@ -19067,6 +19287,14 @@ msgstr ""
 msgid "Generating walls"
 msgstr ""
 
+#, possible-boost-format
+msgid "Generating walls: preparing layer %1%/%2%"
+msgstr ""
+
+#, possible-boost-format
+msgid "Generating walls: layer %1%/%2%"
+msgstr ""
+
 msgid "Generating infill regions"
 msgstr ""
 
@@ -19165,6 +19393,551 @@ msgstr ""
 msgid "Canceled"
 msgstr ""
 
+
+#: src/libslic3r/PrintConfig.cpp
+msgid "Additional wall overlap"
+msgstr ""
+
+#: src/libslic3r/PrintConfig.cpp
+msgid "Reduce the spacing between adjacent walls by this amount without reducing their extrusion width. Applies to outer/inner and inner/inner wall pairs. Zero keeps the original spacing. The overlap is limited to half the smaller nominal wall spacing. Increased overlap may change printed dimensions and transmitted colors. Does not apply to spiral mode."
+msgstr ""
+
+#. TRN %1% is the name of a preference.
+#: src/slic3r/GUI/Preferences.cpp
+#, possible-boost-format
+msgid "%1% (effective after restart)"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "The following settings have changed and require a restart to take effect:"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Restart Creality Print now?"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Restart application"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Remove moire"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Reduce moire patterns in G-code preview. When enabled, this takes priority over preview LOD."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Changing moire removal requires application restart."
+msgstr ""
+
+#: src/slic3r/GUI/NotificationManager.cpp
+msgid "The model may be at risk of layer lines caused by changes in cross-section. Review the affected areas and adjust the relevant print settings."
+msgstr ""
+
+#: src/slic3r/GUI/NotificationManager.cpp
+msgid "Ask AI"
+msgstr ""
+
+# Assembly Overview migration
+msgid "Export file Settings"
+msgstr ""
+
+msgid "Homepage  title"
+msgstr ""
+
+msgid "For privacy reasons, image paths are not saved or restored.Just for pdf/md file."
+msgstr ""
+
+msgid "Homepage image"
+msgstr ""
+
+msgid "Second page image"
+msgstr ""
+
+msgid "Image files"
+msgstr ""
+
+msgid "All files"
+msgstr ""
+
+msgid "Open image file"
+msgstr ""
+
+msgid "Install parts"
+msgstr ""
+
+msgid "Inherited Step"
+msgstr ""
+
+msgid "start frame"
+msgstr ""
+
+msgid "Final assembly"
+msgstr ""
+
+msgid "Merged Step"
+msgstr ""
+
+msgid "end frame"
+msgstr ""
+
+msgid "Apply the final assembly pose to the objects or parts added in the current step?"
+msgstr ""
+
+msgid "Apply final assembly pose"
+msgstr ""
+
+msgid "The export file is in use by the system. Please close it or export with a different file name, then try again."
+msgstr ""
+
+msgid "PDF files"
+msgstr ""
+
+msgid "Markdown files"
+msgstr ""
+
+msgid "MP4 files"
+msgstr ""
+
+msgid "Export Assembly Guide to PDF"
+msgstr ""
+
+msgid "Export Assembly Guide to Markdown"
+msgstr ""
+
+msgid "Export Assembly Guide to MP4"
+msgstr ""
+
+msgid "Exporting file"
+msgstr ""
+
+msgid "Saving project will automatically switch to end frame"
+msgstr ""
+
+msgid "Are you sure you want to delete all assembly steps?"
+msgstr ""
+
+msgid "Delete all steps"
+msgstr ""
+
+msgid "New Step"
+msgstr ""
+
+msgid "Overall preview"
+msgstr ""
+
+msgid "Assembly Structure"
+msgstr ""
+
+msgctxt "AssemblyStructure"
+msgid "Default"
+msgstr ""
+
+msgid "Contain"
+msgstr ""
+
+msgid "Assembly Module"
+msgstr ""
+
+msgid "Volume"
+msgstr ""
+
+msgid "Click to add objects to the current step"
+msgstr ""
+
+msgid "_copy"
+msgstr ""
+
+msgid "Are you sure you want to delete the current step?"
+msgstr ""
+
+msgid "Delete step"
+msgstr ""
+
+msgid "transition frame"
+msgstr ""
+
+msgid "Label"
+msgstr ""
+
+msgid "Explosion"
+msgstr ""
+
+msgid "Unassembled"
+msgstr ""
+
+msgid "Assembly Step"
+msgstr ""
+
+msgid "Start frame"
+msgstr ""
+
+msgid "End frame"
+msgstr ""
+
+msgid "Transition frame"
+msgstr ""
+
+msgid "Frame"
+msgstr ""
+
+msgid "step"
+msgstr ""
+
+msgid "Show Current Step Parts Only"
+msgstr ""
+
+msgid "X-Ray Other Parts"
+msgstr ""
+
+msgid "Play from the current step."
+msgstr ""
+
+msgid "Play all frames for all steps."
+msgstr ""
+
+msgid "Toggle playback speed."
+msgstr ""
+
+msgid "Play previous frame."
+msgstr ""
+
+msgid "Play next frame."
+msgstr ""
+
+msgid "Display Mode"
+msgstr ""
+
+msgid "Show world axes"
+msgstr ""
+
+msgid "Show explosion state column"
+msgstr ""
+
+msgid "Allow modify text note foreground"
+msgstr ""
+
+msgid "Allow modify text note background"
+msgstr ""
+
+msgid "Camera margin factor for the current frame. The larger the value, the more margin."
+msgstr ""
+
+msgid "Modify camera margin"
+msgstr ""
+
+msgid "Edit step name"
+msgstr ""
+
+msgid "Insert step before"
+msgstr ""
+
+msgid "Insert step after"
+msgstr ""
+
+msgid "Expand"
+msgstr ""
+
+msgid "Delete all assembly steps"
+msgstr ""
+
+msgid "There’s no step to delete"
+msgstr ""
+
+msgid "Go to Wiki"
+msgstr ""
+
+msgid "Inherit the state of Step"
+msgstr ""
+
+msgid "Assembled parts are not exploded"
+msgstr ""
+
+msgid "Copy and inherit this step"
+msgstr ""
+
+msgid "Add objects to this step before copying"
+msgstr ""
+
+msgid "Delete current step"
+msgstr ""
+
+msgid "Add some objects to current step"
+msgstr ""
+
+#, boost-format
+msgid "No more than %1% steps are allowed."
+msgstr ""
+
+msgid "Add Step"
+msgstr ""
+
+msgid "Only add empty steps. This has nothing to do with the selected objects on the canvas."
+msgstr ""
+
+msgid "Merge and add steps."
+msgstr ""
+
+msgid "Click to exit assembly step editing, or press Esc."
+msgstr ""
+
+msgid "Not"
+msgstr ""
+
+msgid "Please click Confirm first. After labels are generated on the canvas, this label control can be used."
+msgstr ""
+
+msgid "Click to add Cyber Brick"
+msgstr ""
+
+msgid "Delete this keyframe"
+msgstr ""
+
+msgid "Export PDF"
+msgstr ""
+
+msgid "Export Markdown"
+msgstr ""
+
+msgid "Export MP4"
+msgstr ""
+
+msgid "Set export file parameters"
+msgstr ""
+
+msgid "After exporting the Markdown document, you can edit it in third-party software such as Zettlr and then export it to PDF."
+msgstr ""
+
+msgid "Auto recommend"
+msgstr ""
+
+msgid "Model objects only"
+msgstr ""
+
+msgid "Model parts only"
+msgstr ""
+
+msgid "Automatically choose object-or-part-level labels: objects already shown in earlier steps are collapsed into a single object label, while the rest are labeled per individual part."
+msgstr ""
+
+msgid "Show one label per model object."
+msgstr ""
+
+msgid "Show one label per model part."
+msgstr ""
+
+msgid "Label settings"
+msgstr ""
+
+msgid "Reset all closed labels"
+msgstr ""
+
+msgid "Show Object/Part labels"
+msgstr ""
+
+msgid "Show object and part names  on models"
+msgstr ""
+
+msgid "Automatically select the optimal camera perspective and auto-arrange auto recommend labels each time the checkbox is re-ticked."
+msgstr ""
+
+msgid "Auto layout"
+msgstr ""
+
+msgid "Auto-arrange labels in current view"
+msgstr ""
+
+msgid "Current view labels"
+msgstr ""
+
+msgid "Label Settings"
+msgstr ""
+
+msgid "Font size"
+msgstr ""
+
+msgid "Display mode"
+msgstr ""
+
+msgid "Automatically choose object-or-part-level labels: a fully-used object already shown in earlier steps is collapsed into a single object label; partial objects and first appearances are labeled per individual part."
+msgstr ""
+
+msgid "Please create an assembly step before exporting."
+msgstr ""
+
+msgid "Export assembly guide PDF, Markdown or MP4"
+msgstr ""
+
+msgid "Screw"
+msgstr ""
+
+msgid "Connection Type"
+msgstr ""
+
+msgid "Clip"
+msgstr ""
+
+msgid "Glue"
+msgstr ""
+
+msgid "Add Clip"
+msgstr ""
+
+msgid "Add Glue"
+msgstr ""
+
+msgid "Add Screw"
+msgstr ""
+
+msgid "Add Notes"
+msgstr ""
+
+msgid "Add Rectangle"
+msgstr ""
+
+msgid "Add Circle"
+msgstr ""
+
+msgid "Add Arrow"
+msgstr ""
+
+msgid "Add Text"
+msgstr ""
+
+msgid "Background"
+msgstr ""
+
+msgid "Timeline"
+msgstr ""
+
+msgid "Play all frames for current step"
+msgstr ""
+
+msgid "At least two keyframes are required to play."
+msgstr ""
+
+msgid "Add the selected object or part to the current step first"
+msgstr ""
+
+msgid "Add a new object to the current step first"
+msgstr ""
+
+msgid "Apply the final assembly pose to the currently selected object or part(if none is selected, apply it to all objects added in the current frame)"
+msgstr ""
+
+msgid "Automatically explode objects that are new to this step. Objects already assembled in earlier steps stay together."
+msgstr ""
+
+msgid "Automatically explode new parts. Objects inherited or already assembled in earlier steps stay together as one whole."
+msgstr ""
+
+msgid "Apply current camera angle to all frames of the current step"
+msgstr ""
+
+msgid "Add keyframe"
+msgstr ""
+
+msgid "Click to select this frame"
+msgstr ""
+
+msgid "Save update"
+msgstr ""
+
+msgid "Save current frame"
+msgstr ""
+
+msgid "Assembly tree"
+msgstr ""
+
+msgid "Expand all objects"
+msgstr ""
+
+msgid "Collapse all objects"
+msgstr ""
+
+msgid "List"
+msgstr ""
+
+msgid "Assembly list"
+msgstr ""
+
+msgid "Show all objects"
+msgstr ""
+
+msgid "Show unassembled only"
+msgstr ""
+
+msgid "Select all parts in a step"
+msgstr ""
+
+msgid "Face and face assembly"
+msgstr ""
+
+msgid "Point and point assembly"
+msgstr ""
+
+msgid "Parallel distance"
+msgstr ""
+
+msgid "Rotate around face normal"
+msgstr ""
+
+msgid "Flip by Face 2"
+msgstr ""
+
+msgid "Please select features on two different parts."
+msgstr ""
+
+msgid "Please select two planar faces."
+msgstr ""
+
+msgid "Please select two points or circle centers."
+msgstr ""
+
+msgid "Please confirm explosion ratio = 1 and select at least two volumes."
+msgstr ""
+
+msgid "PDF export is unavailable because libharu is not installed."
+msgstr ""
+
+msgid "Failed to export the assembly guide."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "Some assembly guide data could not be restored. The affected data was safely reset. Backup details are shown below."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "Assembly Guide Recovery"
+msgstr ""
+
+msgid "Add to New Step"
+msgstr ""
+
+msgid "Add to Current Step"
+msgstr ""
+
+msgid "Add to Existing Step"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Display overview"
+msgstr ""
+
+#: src/slic3r/GUI/GLCanvas3D.cpp
+msgid "Click to open Assembly View"
+msgstr ""
+
+#: src/slic3r/GUI/GLCanvas3D.cpp
+msgid "Change camera perspective"
+msgstr ""
+
+#: src/slic3r/GUI/GLCanvas3D.cpp
+msgid "Isometric"
+msgstr ""
+
 msgid "Pre-flush length slowdown"
 msgstr ""
 
@@ -19173,12 +19946,12 @@ msgstr ""
 
 
 #: src/libslic3r/PrintConfig.cpp
-msgid "Minimum estimated printing time in seconds between time flushes. With a wipe tower, flushing runs before a filament change or before a normal tower visit on a sparse tower layer. The nozzle flushes outside the plate, then continues directly to the tower entry. Towers without sparse layers still flush only before filament changes. Without a tower, including single-color printing, flushing waits for an internal infill path boundary. Small or narrow model islands suppress time flushing. The actual interval may be longer. Set to 0 to disable time flushing."
+msgid "Minimum estimated printing time in minutes between time flushes. With a wipe tower, flushing runs before a filament change or before a normal tower visit on a sparse tower layer. The nozzle flushes outside the plate, then continues directly to the tower entry. Towers without sparse layers still flush only before filament changes. Without a tower, including single-color printing, standalone flushing waits for a sparse infill path endpoint in a model island with a 2 mm inset. The actual interval may be longer. Set to 0 to disable time flushing."
 msgstr ""
 
 
 #: src/libslic3r/PrintConfig.cpp
-msgid "Runs when overdue before a tower filament change, before a normal tower visit on a sparse tower layer, or at an internal infill path boundary without a tower. Towers without sparse layers still flush only before filament changes. Time keeps accumulating outside these nodes. Layers with model islands smaller than 25 square millimeters or without a 2 mm inset suppress time flushing. Tower flushes continue directly to the tower entry; other flushes return to the model. The interval may be exceeded while waiting for a safe node. Like Time lapse G-code, supports [layer_num], [layer_z] and [max_layer_z] with the same layer values and expression syntax. Use [return_x], [return_y] and [return_z] for the final tower entry position on a normal tower visit, or the nozzle position at other triggers, [current_tool] for the zero-based tool index, and [time_flush_elapsed] for estimated seconds since the previous flush. Expressions such as {layer_z + 0.4} and {if time_flush_elapsed > 0}...{endif} are evaluated before G-code comments, even when preceded by a semicolon. The script must preserve coordinate origin, positioning modes and units; independent flushes must also preserve the active tool. The slicer restores position and absolute E for moves it can parse. Commands wrapped in M950 are passed through without tracking their motion, E resets or duration; firmware or the script must handle recovery. With or without a tower, use time_flush_has_toolchange in both Filament change G-code and Time flush G-code to combine an overdue flush with a filament change. It is true only for that combined event: skip the ordinary change and let Time flush G-code select [next_extruder] at the flush station using [new_filament_temp]. No-tower combined changes resume at the first new-filament print path. The active no-tower change branch must use this state; phased skeleton flushes keep their original flow."
+msgid "Runs when overdue before a tower filament change, before a normal tower visit on a sparse tower layer, or at an internal infill path boundary without a tower. Towers without sparse layers still flush only before filament changes. Time keeps accumulating outside these nodes. A standalone no-tower flush checks the model island at the sparse infill path endpoint. That island must retain an area after a 2 mm inset. Tower flushes and combined filament changes require every model island on the layer to pass the inset check. Tower flushes continue directly to the tower entry; other flushes return to the model. The interval may be exceeded while waiting for a safe node. Like Time lapse G-code, supports [layer_num], [layer_z] and [max_layer_z] with the same layer values and expression syntax. Use [return_x], [return_y] and [return_z] for the final tower entry position on a normal tower visit, or the nozzle position at other triggers, [current_tool] for the zero-based tool index, and [time_flush_elapsed] for estimated seconds since the previous flush. Expressions such as {layer_z + 0.4} and {if time_flush_elapsed > 0}...{endif} are evaluated before G-code comments, even when preceded by a semicolon. The script must preserve coordinate origin, positioning modes and units; independent flushes must also preserve the active tool. The slicer restores position and absolute E for moves it can parse. Commands wrapped in M950 are passed through without tracking their motion, E resets or duration; firmware or the script must handle recovery. With or without a tower, use time_flush_has_toolchange in both Filament change G-code and Time flush G-code to combine an overdue flush with a filament change. It is true only for that combined event: skip the ordinary change and let Time flush G-code select [next_extruder] at the flush station using [new_filament_temp]. No-tower combined changes resume at the first new-filament print path. The active no-tower change branch must use this state; phased skeleton flushes keep their original flow."
 msgstr ""
 
 #: src/slic3r/GUI/GUI_App.cpp:8124 src/slic3r/GUI/GUI_App.cpp:8131 src/slic3r/GUI/GUI_App.cpp:8493
@@ -19260,8 +20033,2279 @@ msgstr ""
 msgid "The printer list or account has changed. Please check again."
 msgstr ""
 
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:133 src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:1447
+msgid "Flushing purpose"
+msgstr ""
+
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:161
+msgid "Support flush receiver"
+msgstr ""
+
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:162
+msgid "Skeleton flush receiver"
+msgstr ""
+
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:163
+msgid "Ordinary paths"
+msgstr ""
+
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:525
+msgid "Purpose"
+msgstr ""
+
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:1623
+msgid "No flushing receivers allocated:"
+msgstr ""
+
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:1628
+msgid "Receiver volumes are included in the model and support totals. They are not additional consumption or saved flushing volume."
+msgstr ""
+
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:1629
+msgid "Line type and filament views retain the actual role and filament. Use the move slider to inspect each path purpose."
+msgstr ""
+
+#: src/slic3r/GUI/GCodeRenderer/BaseRenderer.cpp:1631
+msgid "Lite Mode simplifies ordinary internal paths. Disable Lite Mode to inspect all ordinary paths."
+msgstr ""
+
+
+msgid "Mapped Object"
+msgstr ""
+
+msgid "Target Object"
+msgstr ""
+
+msgid "Select Object"
+msgstr ""
+
+msgid "No active project."
+msgstr ""
+
+msgid "Add Texture Mapping Zone"
+msgstr ""
+
+msgid "Add Region"
+msgstr ""
+
+msgid "These Texture Mapping definitions use an unsupported schema and are preserved read-only."
+msgstr ""
+
+msgid "No Texture Mapping zones. Add a zone to begin."
+msgstr ""
+
+msgid "Texture Mapping"
+msgstr ""
+
+msgid "Texture Region"
+msgstr ""
+
+msgid " (Disabled)"
+msgstr ""
+
+msgid "Duplicate"
+msgstr ""
+
+msgid "Enter a new name for this Texture Mapping zone:"
+msgstr ""
+
+msgid "Rename Texture Mapping Zone"
+msgstr ""
+
+msgid "Edit Texture"
+msgstr ""
+
+msgid "Project image..."
+msgstr ""
+
+msgid "Project Texture"
+msgstr ""
+
+msgid "Unnamed Object"
+msgstr ""
+
+msgid "Load projection image"
+msgstr ""
+
+msgid "Unable to decode the selected image."
+msgstr ""
+
+msgid "Image Projection"
+msgstr ""
+
+msgid "Select an object before projecting the image."
+msgstr ""
+
+msgid "Print Mode"
+msgstr ""
+
+msgid "Perimeter path modulation v2"
+msgstr ""
+
+msgid "Line width modulation"
+msgstr ""
+
+msgid "Preview Result Colors"
+msgstr ""
+
+msgid "Texture Mapping Regions"
+msgstr ""
+
+msgid "Projection in progress..."
+msgstr ""
+
+msgid "Canceling projection..."
+msgstr ""
+
+msgid "The target is not visible from the current view."
+msgstr ""
+
+msgid "Unable to display the selected image."
+msgstr ""
+
+msgid "Preparing projection..."
+msgstr ""
+
+msgid "Edit image"
+msgstr ""
+
+msgid "Canceling..."
+msgstr ""
+
+msgid "Drag the image to position it. Rotate the camera to change projection direction."
+msgstr ""
+
+msgid "Preview Opacity"
+msgstr ""
+
+msgid "x"
+msgstr ""
+
+msgid "Fit to Model"
+msgstr ""
+
+msgid "Apply to Model"
+msgstr ""
+
+msgid "Projecting image colors onto the selected object..."
+msgstr ""
+
+msgid "Select a printable object in Mapped Object before projecting."
+msgstr ""
+
+msgid "The Image Projection target or selection changed. The edit session was discarded."
+msgstr ""
+
+msgid "PNG/JPEG images (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg"
+msgstr ""
+
+msgid "Delete Texture Mapping zone"
+msgstr ""
+
+msgid "Deleting releases this zone's runtime slot. Existing references will be remapped to a safe physical default. Continue?"
+msgstr ""
+
+msgid "Texture Mapping Zones"
+msgstr ""
+
+msgid "Choose one to four physical filaments."
+msgstr ""
+
 msgid "The prime tower extends outside the printable area. Move it inside the plate or reduce its size."
 msgstr ""
 
 msgid "Estimating idle purge timing (%1%/%2%)"
+msgstr ""
+
+
+#: src/libslic3r/GCode.cpp
+msgid "Some double-wall mixed regions lack inner walls, which may affect the expected colors."
+msgstr ""
+
+#: src/libslic3r/GCode.cpp
+msgid "Object: %1%\nAffected height: Z %2% to %3% mm"
+msgstr ""
+
+#: src/slic3r/GUI/OneClickMixDialog.cpp
+msgid "Overwrite existing filaments?"
+msgstr ""
+
+#: src/slic3r/GUI/OneClickMixDialog.cpp
+msgid "The official full-spectrum filament set is not configured. The existing filaments in the filament bar will be overwritten."
+msgstr ""
+
+#: src/libslic3r/Fill/Tower/FillLayerFilamentWipePacking.cpp:2053
+msgid "Planning flushing into infill and support"
+msgstr ""
+
+#: src/libslic3r/PrintConfig.cpp:2704
+msgid "After a filament change, apply this speed limit to the extrusion volume specified by Filament pre-flush volume. For example, a pre-flush volume of 10 limits the first 10 mm³ of eligible deposition, then restores normal speed. The volumetric flow limit is this percentage of the filament's maximum volumetric speed. With a prime tower, model infill speed limiting requires Flush into objects' infill to be enabled. Without a tower, participating support flush receivers and internal infill share one volume budget per filament change. Normal support and support interfaces do not consume it. Travel, retraction and retraction recovery do not count toward the volume. This percentage also applies to coarse pre-flushing on the prime tower; tower purging does not reduce the model infill volume budget. Lower model printing speeds are preserved. Set to 0 to disable this additional speed limit."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Requires macOS 15.0 or later"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "If your Mac supports it, update macOS and try again."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Update Creality Print to use GPU painting"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "This build lacks Metal support for GPU painting."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Disabled by the launch environment"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Check CREALITY_GPU_PAINT and restart Creality Print."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "3D view not ready. Try again shortly."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Return to Prepare, then reopen Preferences."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "No Metal device available"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "GPU painting requires a compatible Metal device and OpenGL 3.2."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Requires OpenGL 3.2"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Requires OpenGL 4.3"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Update your graphics driver and restart Creality Print."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "NVIDIA driver 385.69 is incompatible with the Quadro P1000."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Required graphics features unavailable"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Incompatible graphics driver"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Check for macOS updates and restart Creality Print."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "GPU shader initialization failed"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "GPU initialization failed"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Insufficient GPU compute resources"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "GPU acceleration unavailable"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "You can still paint using the CPU."
+msgstr ""
+
+msgid "GPU-accelerated painting is unavailable on this system. CPU painting will be used."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+#: src/slic3r/GUI/Plater.cpp
+msgid "GPU-accelerated painting"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+#: src/slic3r/GUI/Plater.cpp
+msgid "On supported devices with sufficient system memory and GPU memory, GPU acceleration can speed up color, support, seam and fuzzy skin painting. When disabled, painting uses the CPU."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Applies in Prepare after painting"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Applies on return to Prepare"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Applies after editing"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Applies when the current task finishes"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Setting saved. The new painting mode takes effect in Prepare when editing and other tasks are complete."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "GPU-accelerated painting has been disabled by the environment."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+#: src/slic3r/GUI/Plater.cpp
+msgid "Switch painting mode"
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+#: src/slic3r/GUI/Plater.cpp
+msgid "Preparing CPU painting data..."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "GPU painting is still on. The painting does not match the current history. In Prepare, return to the last working undo or redo step and try again."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "Painting data could not be synchronized. The current mode is unchanged. Keep the project open and try Save As to save a recovery copy."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "There is not enough memory to verify the painting. GPU painting is still on. Free some memory and try again."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "The model display is unavailable. The current painting mode is unchanged. Return to Prepare and try again when the model is visible."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+#: src/slic3r/GUI/Plater.cpp
+msgid "Painting mode could not be changed. Your painting and current mode have been retained."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "There is not enough memory to switch to CPU painting. Your painting and current mode have been retained."
+msgstr ""
+
+#: src/slic3r/GUI/Gizmos/GLGizmoMmuSegmentation.cpp
+msgid "Gap fill could not be prepared."
+msgstr ""
+
+#: src/slic3r/GUI/Gizmos/GLGizmoFdmSupports.cpp
+msgid "Gap fill could not be prepared for this model's complex paint data. Your painting is retained. Exit painting, turn off \"GPU-accelerated painting\" in Preferences, and try again."
+msgstr ""
+
+#: src/slic3r/GUI/Gizmos/GLGizmoMmuSegmentation.cpp
+#: src/slic3r/GUI/Gizmos/GLGizmoFdmSupports.cpp
+msgid "Preparing gap fill..."
+msgstr ""
+
+#: src/slic3r/GUI/Preferences.cpp
+msgid "Changes take effect in Prepare when no editing tool is active. No restart is required."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterIntegration.cpp
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterProjectSave.cpp
+msgid "Could not prepare the project preview. Your painting is retained. Retry saving or exit painting and save again."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterHistory.cpp
+msgid "The painting preview is incomplete. Your painting is retained."
+msgstr ""
+
+msgid "This filament is not recommended for the support base. Do you want to use it anyway?"
+msgstr ""
+
+msgid "PETG is selected for the support base or interface. See the Wiki for recommended PLA/PETG support settings."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "There is not enough memory available for painting to complete this stroke."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "This stroke exceeds the current painting processing limit."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "This stroke took too long to process."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "A problem with the model's local data prevented this stroke from completing."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "Unfinished painting was cancelled automatically. Previously completed painting has been retained."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "Try painting in shorter strokes."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "Automatic painting recovery could not be completed. Successful painting has been retained."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "The painting source changed during processing."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "GPU painting execution or display failed."
+msgstr ""
+
+#: src/slic3r/GUI/GLCanvas3D.cpp
+msgid "Finishing the previous stroke. Paint again when the cursor returns to normal."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "The circular brush skipped hidden areas. The rest of the stroke was applied."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "The circular brush could not reach the hidden surface."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "Rotate the model to expose the area, or try the Sphere brush."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "Show skipped area"
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+msgid "The painting operation could not be completed."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "GPU painting is off. To reduce memory use, the current scene keeps its existing display. Further painting uses the CPU; available memory will be checked for the selected model."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Integration/PainterLegacyConversion.cpp src/slic3r/GUI/GpuSurfacePaint/Compatibility/PainterCompatibility.cpp
+msgid "There is not enough memory to open this model for CPU painting. Your painting is retained. You can edit a smaller model, free memory, or enable GPU painting and try again."
+msgstr ""
+
+#: src/slic3r/GUI/GpuSurfacePaint/Rendering/SceneOverlayRenderer.cpp
+msgid "There is not enough memory to display all painting colors. Your painting is retained. You can edit a smaller model or save the project and free memory."
+msgstr ""
+
+#: src/slic3r/GUI/WipeTowerPreviewCache.hpp src/slic3r/GUI/Plater.cpp
+msgid "Failed to generate the wipe tower."
+msgstr ""
+
+#: src/slic3r/GUI/WipeTowerPreviewCache.hpp
+msgid "Could not queue the wipe tower preview."
+msgstr ""
+
+#, c-format, boost-format
+msgid "Mixed filament %d uses different nozzle diameters (%s)."
+msgstr ""
+
+msgid ""
+"Set the filaments used on the plate to the same nozzle diameter in the "
+"filament list, then switch to single-diameter mode."
+msgstr ""
+
+msgid "The current plate uses mixed filament and more than one nozzle diameter."
+msgstr ""
+
+msgid "Planning wipe tower"
+msgstr ""
+
+msgid "Building tower paths, round %1%"
+msgstr ""
+
+msgid "Checking purge volumes, round %1%"
+msgstr ""
+
+msgid "Scheduling tower paths, round %1%"
+msgstr ""
+
+msgid "Preparing tower obstacles"
+msgstr ""
+
+msgid "Merging obstacles %1%/%2%"
+msgstr ""
+
+msgid "Retrying tower layout %1%"
+msgstr ""
+
+msgid "Checking model, support and adhesion paths"
+msgstr ""
+
+msgid "Checking final print order"
+msgstr ""
+
+msgid "Validating print paths"
+msgstr ""
+
+msgid "Validating tower paths"
+msgstr ""
+
+msgid "Tower filament order %1%/%2%"
+msgstr ""
+
+msgid "Estimating filament use"
+msgstr ""
+
+msgid "Planning filament order"
+msgstr ""
+
+msgid "Checking tower width"
+msgstr ""
+
+msgid "Checking redundant purges"
+msgstr ""
+
+msgid "Choosing tower wall material"
+msgstr ""
+
+msgid "Checking sparse tower structure"
+msgstr ""
+
+msgid "Wipe nozzle on tower before switching"
+msgstr ""
+
+msgid ""
+"Before a filament change that uses the prime tower, wipe the nozzle on an "
+"already printed part of the tower."
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "Single-diameter mode"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "Multi-diameter mode"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "Nozzle settings"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "Filament supply"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "Direct feed (no CFS)"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "CFS attached"
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "Uses the printer's report when available. You can change the saved setting offline."
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+#, c-format
+msgid "The current printer has no %s mm nozzle configured. Configure it in Settings before slicing."
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "Not used at the selected single diameter."
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "No installed nozzle matches the selected diameter."
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "Set the diameter and flow type actually installed at each nozzle position."
+msgstr ""
+
+#: src/slic3r/GUI/GUI_ObjectList.cpp
+msgid "The nozzle configuration changed. Close and reopen settings."
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "Select nozzle specification"
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "Choose a nozzle specification installed on this printer and supported by this filament."
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "No available specification. Change the installed nozzle or filament."
+msgstr ""
+
+#: src/slic3r/GUI/PresetComboBoxes.cpp
+msgid "Multi-diameter"
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "The current nozzle settings do not match this filament."
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "To select this nozzle, change the nozzle settings first."
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "This filament does not support this nozzle specification."
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "The currently assigned nozzle does not support this filament."
+msgstr ""
+
+#: src/slic3r/GUI/FilamentPanel.cpp
+msgid "Invalid nozzle parameter configuration."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+#, c-format
+msgid "This 3MF was saved with version %s. Your %s version is %s."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+#, c-format
+msgid "The current version will skip %u unrecognized setting. This may affect slicing."
+msgid_plural "The current version will skip %u unrecognized settings. This may affect slicing."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/slic3r/GUI/Plater.cpp
+#, c-format
+msgid "%u setting could not be fully restored. Review it before slicing."
+msgid_plural "%u settings could not be fully restored. Review them before slicing."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/slic3r/GUI/Plater.cpp
+#, c-format
+msgid "Rows %s"
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "Confirm filament grouping before slicing."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+#, c-format
+msgid "View %u skipped setting"
+msgid_plural "View %u skipped settings"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "Hide details"
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "Continue opening"
+msgstr ""
+
+#: src/slic3r/GUI/MsgDialog.cpp
+msgid "Choose settings for this 3MF"
+msgstr ""
+
+#: src/slic3r/GUI/MsgDialog.cpp
+msgid "The old project saved several values for the same local setting. Select one value for each setting to continue."
+msgstr ""
+
+#: src/slic3r/GUI/MsgDialog.cpp
+msgid "Inherit from the parent setting"
+msgstr ""
+
+#: src/slic3r/GUI/MsgDialog.cpp
+msgid "Shared across nozzle types"
+msgstr ""
+
+#: src/slic3r/GUI/MsgDialog.cpp
+msgid "Continue import"
+msgstr ""
+
+msgid "The prime tower overlaps the model, support, brim or skirt. Move the prime tower and slice again."
+msgstr ""
+
+#, c-format
+msgid "Check the material and nozzle for these filament slots before slicing: %s"
+msgstr ""
+
+#, c-format
+msgid "The following process settings use local defaults: %s"
+msgstr ""
+
+#: src/libslic3r/PresetBundle.cpp
+#, boost-format
+msgid "Cannot apply the nozzle settings with printer preset %1% and process preset %2%. Choose compatible presets or update the system profiles.\n\n%3%"
+msgstr ""
+
+msgid "Maximum clear span verified by printing a two-ended bridge with this filament and nozzle. Zero means the span has not been measured. A positive value and the process bridging distance both limit the unsupported span."
+msgstr ""
+
+#, boost-format
+msgid "Object \"%1%\" has %2% small gaps in solid infill. Printing can continue."
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Reading wall contours"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Planning wall bands"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Assigning wall materials"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Planning wall patches"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Recovering wall patches"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Checking wall geometry"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Finalizing wall geometry"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Generating wall paths"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Classifying infill surfaces"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Planning infill bands"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+msgid "Checking infill geometry"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterModel.cpp
+#, boost-format
+msgid "Planning wall patches (round %3%): %1% / %2%"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterFillPlan.cpp
+#, boost-format
+msgid "Partitioning infill bands: %1% / %2%"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterFillPlan.cpp
+#, boost-format
+msgid "Checking bridge flow: %1% / %2%"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterValidation.cpp
+#, boost-format
+msgid "Checking infill bands: %1% / %2%"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterValidation.cpp
+#, boost-format
+msgid "Checking infill surfaces: %1% / %2%"
+msgstr ""
+
+#: src/libslic3r/MultiDiameterValidation.cpp
+#, boost-format
+msgid "Checking infill coverage: %1% / %2%"
+msgstr ""
+
+#: src/libslic3r/GCode/PrintExecutionTower.cpp
+msgid "No sparse layers: the print head has insufficient clearance above the lowered prime tower. Move the tower farther from the model, or turn off the 'No sparse layers' option."
+msgstr ""
+
+msgid "Mixed filaments and texture mapping are not supported in multi-diameter mode. Use physical filaments or switch to single-diameter mode."
+msgstr ""
+
+msgid "Simplified layer bands were used for object \"%1%\". Check color boundaries and infill in the preview."
+msgstr ""
+
+msgid "This filament is forbidden at this nozzle position."
+msgstr ""
+
+msgid "This filament has a compatibility risk at this nozzle position. Printing may continue."
+msgstr ""
+
+msgid "This filament has a severe compatibility risk at this nozzle position. Printing may continue."
+msgstr ""
+
+msgid "This nozzle specification is not supported."
+msgstr ""
+
+msgid "Invalid filament_extruder_compatibility. Use levels 0 to 3 only for existing nozzle positions."
+msgstr ""
+
+msgid "Invalid filament_allowed_nozzle_variants: expected positive diameter:flow entries, such as 0.4:Standard."
+msgstr ""
+
+#: src/libslic3r/PrintConfig.cpp
+msgid "Filament compatibility requires between 1 and %1% physical nozzles."
+msgstr ""
+
+msgid "The mapped nozzle position is outside the configured nozzle range."
+msgstr ""
+
+msgid "The selected physical nozzle diameter is invalid."
+msgstr ""
+
+msgid "The selected physical nozzle flow type is invalid."
+msgstr ""
+
+msgid "Invalid filament compatibility configuration."
+msgstr ""
+
+msgid "Nozzle position: %1%."
+msgstr ""
+
+msgid "Specification entry: %1%."
+msgstr ""
+
+msgid "Filament %1% (%2%), nozzle %3% (%4% mm, %5%):"
+msgstr ""
+
+msgid "Change the filament assignment, nozzle specification or filament before slicing."
+msgstr ""
+
+msgid "The physical nozzle flow types do not match the nozzle count."
+msgstr ""
+
+msgid "Filament nozzle mapping has invalid filament compatibility data."
+msgstr ""
+
+msgid "Filament %1% cannot use nozzle %2% according to its compatibility rules."
+msgstr ""
+
+msgid "Filament %1% has no compatible nozzle. Change the nozzle specification or filament."
+msgstr ""
+
+msgid "Filament preset not found:"
+msgstr ""
+
+msgid "Filament %d (%s), nozzle %d:"
+msgstr ""
+
+msgid "Cannot slice: filament %d (%s) has no usable nozzle. Change the nozzle specification or filament."
+msgstr ""
+
+msgid "Compatibility will be checked again if this filament is used by the generated paths."
+msgstr ""
+
+msgid "%s (Not supported)"
+msgstr ""
+
+msgid "This filament cannot use any selected nozzle with this specification."
+msgstr ""
+
+msgid "Direct Drive"
+msgstr ""
+
+msgid "Invalid filament nozzle parameter configuration."
+msgstr ""
+
+msgid "Filament nozzle parameter identities do not match the filament count."
+msgstr ""
+
+msgid "Filament nozzle parameters do not match the final assignment. Confirm the filament grouping again."
+msgstr ""
+
+msgid "Available Nozzles"
+msgstr ""
+
+msgctxt "Nozzle diameter mode"
+msgid "Single"
+msgstr ""
+
+msgctxt "Nozzle diameter mode"
+msgid "Multiple"
+msgstr ""
+
+msgid "Set printer nozzle status"
+msgstr ""
+
+msgid "Object \"%1%\": the variable layer height profile exceeds the printable layer height range for this nozzle setup. This slice uses the process layer height."
+msgstr ""
+
+msgid "Printer model mismatch"
+msgstr ""
+
+msgid "The printer model in the 3MF differs from the current one. Select a printer preset for slicing.\nThe preset saved in the 3MF is selected by default."
+msgstr ""
+
+msgid "Could not apply the selected printer preset. Check the printer before slicing."
+msgstr ""
+
+msgid "Tower settings for this plate are pending until the model and nozzle mapping are ready."
+msgstr ""
+
+msgid "Square mode or corner ribs set the tower width automatically. The manual width is saved."
+msgstr ""
+
+msgid "Mixed-diameter towers need closed walls to support the next wall. Gaps are disabled on this plate."
+msgstr ""
+
+msgid "Nozzles print at different layer heights on this plate. There is no shared layer count for extra interlayer wipes."
+msgstr ""
+
+msgid "Corner ribs and the stabilizing cone require a shared outer wall. The selected filaments need separate walls."
+msgstr ""
+
+msgid "This plate needs no prime tower. The process settings are kept."
+msgstr ""
+
+msgid "This plate uses a mixed-diameter tower. Switch to a plate with a regular tower to edit settings unavailable here."
+msgstr ""
+
+msgid "Corner ribs and the cone follow the shared wall. A chamfer tapers inward from the brim by one loop per wall layer, starting within 3 mm."
+msgstr ""
+
+msgid "Separate walls support a chamfer where the brim is present. The taper stops when the wall depth changes. Corner ribs and the cone require a shared wall."
+msgstr ""
+
+msgid "Keeps each partition at its full depth and retains the support grid even where the purge lines alone could support the next layer."
+msgstr ""
+
+msgid "The cone extends beyond the wall only where its radius exceeds half the wall depth. Each layer must rest on the wall below."
+msgstr ""
+
+msgid "For a normal filament change, the minimum volume on the tower is the larger of this value and the filament's minimum purge volume."
+msgstr ""
+
+msgid "This is a speed limit. The tower also respects path speed, first-layer speed and the filament flow limit."
+msgstr ""
+
+msgid "Enable (pending)"
+msgstr ""
+
+msgid "Enable (unused)"
+msgstr ""
+
+msgid "Enable (mixed diameters)"
+msgstr ""
+
+msgid "Prime tower placement is awaiting confirmation."
+msgstr ""
+
+msgid "an excluded area"
+msgstr ""
+
+msgid "a cutout in the plate"
+msgstr ""
+
+msgid "The actual prime tower paths overlap %1% (X %2% mm, Y %3% mm). Move the tower."
+msgstr ""
+
+msgid "The estimated prime tower may overlap %1% (X %2% mm, Y %3% mm). Slicing can continue."
+msgstr ""
+
+msgid "right edge (+X)"
+msgstr ""
+
+msgid "left edge (-X)"
+msgstr ""
+
+msgid "back edge (+Y)"
+msgstr ""
+
+msgid "front edge (-Y)"
+msgstr ""
+
+msgid "The minimum required prime tower extends past the %1% by at least %2% mm. Move the tower."
+msgstr ""
+
+msgid "The actual prime tower paths extend past the %1% by %2% mm. Move the tower."
+msgstr ""
+
+msgid "After a tool change the prime tower may grow past the %1% by %2% mm. Slicing can continue."
+msgstr ""
+
+msgid "The estimated prime tower may extend past the %1% by %2% mm. Slicing can continue."
+msgstr ""
+
+msgid "No suitable position was found. Move the tower manually or free up space on the plate."
+msgstr ""
+
+msgid "The prime tower has insufficient capacity with the selected wall filament. Try automatic wall filament selection."
+msgstr ""
+
+msgid "Suggested move (X %1% mm, Y %2% mm). The rotation stays the same."
+msgstr ""
+
+msgid "Move and continue slicing"
+msgstr ""
+
+msgid "Move prime tower"
+msgstr ""
+
+msgid "This plate uses the saved brim width on the first layer of the mixed-diameter tower. Set it to 0 mm to disable the brim."
+msgstr ""
+
+msgid "On a mixed-diameter tower, the purge starts inside the first line. The nozzle fills the short end first. Short lines limit the offset."
+msgstr ""
+
+msgid "Sets the target spacing above the first layer. Rows stay aligned for support. Material changes and uneven partitions may require closer spacing."
+msgstr ""
+
+msgid "Wider purge lines and support tracks above the first layer may reduce print speed. The target purge volume and outer wall width stay the same."
+msgstr ""
+
+msgid "The nozzle moves back and forth over the printed start of the first purge line without adding material."
+msgstr ""
+
+msgid "The mixed-diameter prime tower now includes a first-layer brim (estimated width %1% mm). Check the footprint or set the brim width to 0 mm."
+msgstr ""
+
+msgid "AI Agent"
+msgstr ""
+
+msgid "Filament Library"
+msgstr ""
+
+msgid "Add Inner/Outer Wall Mixed Filament"
+msgstr ""
+
+msgid "Outer Wall"
+msgstr ""
+
+msgid "Inner Wall"
+msgstr ""
+
+msgid "Outer Wall Filament"
+msgstr ""
+
+msgid "Inner Wall Filaments"
+msgstr ""
+
+msgid "Select a color to apply its outer-wall filament and inner-wall mixture."
+msgstr ""
+
+msgid "Select the outer and inner wall filaments, or choose a recommendation."
+msgstr ""
+
+msgid "Standard Double-wall Mode"
+msgstr ""
+
+msgid "Two-wall CMYW"
+msgstr ""
+
+msgid "Transform"
+msgstr ""
+
+msgid "Top paint penetration layers"
+msgstr ""
+
+msgid "Bottom paint penetration layers"
+msgstr ""
+
+msgid "Detect floating vertical shells"
+msgstr ""
+
+msgid "Vertical shell speed"
+msgstr ""
+
+msgid "Fillet wall"
+msgstr ""
+
+msgid "Time flush"
+msgstr ""
+
+msgid "Time flush interval"
+msgstr ""
+
+msgid "Time flush G-code"
+msgstr ""
+
+msgid "Timed pre-flush into prime tower time"
+msgstr ""
+
+msgid "Timed pre-flush into prime tower volume"
+msgstr ""
+
+msgid "Double-wall CMYW"
+msgstr ""
+
+msgid "Two-wall RYBW"
+msgstr ""
+
+msgid "Plate 1"
+msgstr ""
+
+#, c-format
+msgid "Filament %u"
+msgstr ""
+
+msgid "Reset view"
+msgstr ""
+
+msgid "Edit Inner/Outer Wall Mixed Filament"
+msgstr ""
+
+msgid "No compatible Hyper PLA-Translucent preset is available for the current printer."
+msgstr ""
+
+msgid "Controls how many layers the top-surface color penetrates downward, keeping other filament colors inside from showing through.\n\nFewer layers make color bleed-through more likely.\nMore layers reduce bleed-through but increase the number of filament changes.\nTo keep the downward penetration from affecting the model's side colors, the penetrated area shrinks layer by layer."
+msgstr ""
+
+msgid "Controls how many layers the bottom-surface color penetrates upward, keeping other filament colors inside from showing through.\n\nFewer layers make color bleed-through more likely.\nMore layers reduce bleed-through but increase the number of filament changes.\nTo keep the upward penetration from affecting the model's side colors, the penetrated area shrinks layer by layer."
+msgstr ""
+
+msgid "Identify floating paths in narrow internal solid infill regions above sparse infill or internal voids, and print those paths at the internal bridge speed. Unmarked paths, or all paths when this option is disabled, use the vertical shell speed. Requires \"Detect narrow internal solid infill\" to be enabled."
+msgstr ""
+
+msgid "Speed for narrow internal solid infill regions that overlap sparse infill or internal voids in the layer below. Requires \"Detect narrow internal solid infill\" to be enabled. Percentages are relative to the internal solid infill speed. When \"Detect floating vertical shells\" is enabled, paths identified as floating use the internal bridge speed instead."
+msgstr ""
+
+msgid "The wall of prime tower will fillet"
+msgstr ""
+
+msgid "After a filament change, the pre-flush volume of the new filament. With a prime tower, used for coarse pre-flushing on the tower. If Flush into objects' infill is enabled, the initial model infill is also printed at a reduced speed for this volume. Without a tower, participating support flush receivers and internal infill share this initial reduced-speed volume in print order. The speed limit is controlled by Pre-flush length slowdown. Set to 0 to disable these features."
+msgstr ""
+
+msgid "Estimated idle time in minutes at which the time-based prime tower purge reaches its maximum. The amount grows linearly from the target filament's Minimal purge on wipe tower. Periodic off-plate flushing does not reset the filament's idle time. Set to 0 to disable."
+msgstr ""
+
+msgid "Maximum time-based purge volume on the prime tower. The tower uses the greater of the time-based amount and the color-change volume routed to the tower. A positive value below the target filament's Minimal purge on wipe tower uses that minimum. Set to 0 to disable."
+msgstr ""
+
+msgid "Floating vertical shell"
+msgstr ""
+
+msgid "The rounded wipe tower wall does not fit on layer "
+msgstr ""
+
+msgid "Unable to find a wipe tower opening on the rounded outer wall."
+msgstr ""
+
+msgid "No model filament is available for the support base. Please select a support filament."
+msgstr ""
+
+msgid "Flush into infill and flush into skeleton cannot be enabled at the same time. Disable one of them before slicing."
+msgstr ""
+
+msgid "Unable to verify idle purge timing without a prime tower."
+msgstr ""
+
+msgid "Unable to verify idle purge timing for the prime tower."
+msgstr ""
+
+msgid "Verified tower bridge span with 0.2 mm nozzle"
+msgstr ""
+
+msgid "Verified tower bridge span with 0.4 mm nozzle"
+msgstr ""
+
+msgid "Verified tower bridge span with 0.6 mm nozzle"
+msgstr ""
+
+msgid "Verified tower bridge span with 0.8 mm nozzle"
+msgstr ""
+
+msgid "Filament nozzle compatibility"
+msgstr ""
+
+msgid "Compatibility levels for each physical nozzle, encoded in three bits per nozzle. Zero allows all nozzle positions."
+msgstr ""
+
+msgid "Allowed nozzle variants"
+msgstr ""
+
+msgid "Allowed nozzle diameter and flow type combinations, separated by semicolons. An empty value adds no nozzle specification restriction."
+msgstr ""
+
+msgid "Inner walls"
+msgstr ""
+
+msgid "Filament to print inner walls. Select Default to use the wall filament."
+msgstr ""
+
+msgid "Single-color time flush wipe tower"
+msgstr ""
+
+msgid "When a single-color print needs a timed flush, print a wipe tower from the first layer. After flushing, print on the tower before returning to the model. Works without sparse infill."
+msgstr ""
+
+msgid "Purging after filament change will be done inside objects' infills. This may lower the amount of waste and decrease the print time. If the walls are printed with transparent filament, the mixed color infill will be seen outside. This option is disabled when the prime tower is off. With a prime tower, it cannot be enabled together with flushing into objects' skeleton."
+msgstr ""
+
+msgid "Purging after filament change will be done inside objects' support. This may lower the amount of waste and decrease the print time. Without a prime tower, in-plate filament changes must be enabled. Only selected, eligible native support paths may receive flushing; unfilled demand does not use the model unless flushing into skeleton is also selected."
+msgstr ""
+
+msgid "Purging after filament change will be done inside objects' skeleton area. This may lower the amount of waste and decrease the print time. Enabling this option links the infill pattern to Locked Zag and sets infill interlock depth to zero. Without a prime tower, in-plate filament changes must be enabled. This option applies the automatic no-tower model settings; disabling it restores the linked system process settings. Flushing into infill and skeleton are mutually exclusive only when the prime tower is enabled."
+msgstr ""
+
+msgid "Texture mapping object binding"
+msgstr ""
+
+msgid "Stable Texture Mapping zone bound to this object."
+msgstr ""
+
+msgid "Texture mapping zone definitions"
+msgstr ""
+
+msgid "Serialized sidewall texture mapping zones."
+msgstr ""
+
+msgid "Texture mapping preview settings"
+msgstr ""
+
+msgid "Serialized preview-only texture mapping settings."
+msgstr ""
+
+msgid "Texture mapping global strength"
+msgstr ""
+
+msgid "Scales sidewall texture modulation without changing the solved color ratio."
+msgstr ""
+
+msgid "Texture mapping maximum outer wall line width"
+msgstr ""
+
+msgid "Maximum deposited width used by Texture Mapping sidewall modulation."
+msgstr ""
+
+msgid "Texture mapping minimum outer wall line width"
+msgstr ""
+
+msgid "Minimum deposited width used by Texture Mapping sidewall modulation."
+msgstr ""
+
+msgid "Texture Mapping wall widths must satisfy 0.05 <= minimum <= maximum <= 2.00 mm."
+msgstr ""
+
+msgid " not in range "
+msgstr ""
+
+msgid "Log in now"
+msgstr ""
+
+msgid "Log out"
+msgstr ""
+
+msgid "Login status expired"
+msgstr ""
+
+msgid "Log in again"
+msgstr ""
+
+msgid "Masked SLA file exported to %1%"
+msgstr ""
+
+msgid "Cancelling..."
+msgstr ""
+
+msgid "Unzipping..."
+msgstr ""
+
+#, c-format
+msgid "Inner wall first, then the outer wall, each with the recipe it prints. Wall count: 2; outer-wall width: %.2f mm."
+msgstr ""
+
+msgid "%1% cannot exceed the shell layers (%2%), otherwise the painted color would reach the sparse infill."
+msgstr ""
+
+msgid "Machine Cost"
+msgstr ""
+
+msgid "Total Cost"
+msgstr ""
+
+msgid "object selection"
+msgstr ""
+
+msgid "part selection"
+msgstr ""
+
+msgid "number keys"
+msgstr ""
+
+msgid "number keys can quickly change the color of objects"
+msgstr ""
+
+msgid "This border is used to distinguish it from the background"
+msgstr ""
+
+msgid "Selection Mode"
+msgstr ""
+
+#, c-format
+msgid "A new version %s is available. Open the Mac App Store to update?"
+msgstr ""
+
+msgid "Creality Print"
+msgstr ""
+
+msgid "Open App Store"
+msgstr ""
+
+msgid "Later"
+msgstr ""
+
+msgid "You are running the latest version."
+msgstr ""
+
+msgid "Download incomplete, please check your network and try again"
+msgstr ""
+
+msgid "Download Failed"
+msgstr ""
+
+msgid "Parameter package update failed. The existing profiles have been kept."
+msgstr ""
+
+#, c-format
+msgid "The nozzle configuration of %s requires a native parameter package. The existing profiles have been kept."
+msgstr ""
+
+msgid "Updates for TestFlight builds are delivered through the TestFlight app."
+msgstr ""
+
+msgid "Open File"
+msgstr ""
+
+#, c-format
+msgid "Texture Mapping %d"
+msgstr ""
+
+msgid "unavailable"
+msgstr ""
+
+msgid "Entering Assembly gizmo"
+msgstr ""
+
+msgid "Leaving Assembly gizmo"
+msgstr ""
+
+msgid "Assembly gizmo editing"
+msgstr ""
+
+msgid "Connected same color"
+msgstr ""
+
+msgid "Preparing paint display"
+msgstr ""
+
+msgid "Paint colors may be incomplete"
+msgstr ""
+
+msgid "Rotate horizontally"
+msgstr ""
+
+msgid "View: keep horizontal"
+msgstr ""
+
+msgid "Pending paint strokes"
+msgstr ""
+
+msgid "Restoring the last successful painting..."
+msgstr ""
+
+msgid "Finishing pending strokes before leaving painting."
+msgstr ""
+
+msgid "Finishing pending strokes before clearing painting."
+msgstr ""
+
+msgid "Preparing painting geometry..."
+msgstr ""
+
+msgid "Preparing GPU painting data..."
+msgstr ""
+
+msgid "Embossing or applying fuzzy skin to a double-wall mixed-color region may change wall thickness and the color blending effect. The printed color and surface appearance may be unpredictable. Please check the sliced preview and make a test print."
+msgstr ""
+
+msgid "Preparing painting"
+msgstr ""
+
+msgid "Finishing painting"
+msgstr ""
+
+msgid "Preparing painting data. Please wait."
+msgstr ""
+
+msgid "Cancelling painting preparation..."
+msgstr ""
+
+msgid "Preparing scene display..."
+msgstr ""
+
+msgid "This model exceeds the current memory limits for painting. Your painting is retained."
+msgstr ""
+
+msgid "This model could not be prepared for painting. Your painting is retained."
+msgstr ""
+
+msgid "Publishing painting data..."
+msgstr ""
+
+msgid "Converting painting data..."
+msgstr ""
+
+msgid "Completing paint strokes..."
+msgstr ""
+
+msgid "GPU painting is unavailable for this model. CPU painting is ready; your painting is retained."
+msgstr ""
+
+msgid "Not enough memory to finish painting. Your painting is retained. Free some memory, then retry the operation."
+msgstr ""
+
+msgid "Painting data could not be prepared. Your painting is retained. Please retry the operation."
+msgstr ""
+
+msgid "Unable to prepare painting history. This stroke was not applied; previous painting is retained. Try a smaller stroke."
+msgstr ""
+
+msgid "Validating painting data..."
+msgstr ""
+
+msgid "This tool operation must wait until pending painting finishes."
+msgstr ""
+
+msgid "Painting input is full. The accepted strokes are being processed; please wait before continuing."
+msgstr ""
+
+msgid "The image raster is invalid."
+msgstr ""
+
+msgid "A target mesh is invalid."
+msgstr ""
+
+msgid "The camera or projection parameters are invalid."
+msgstr ""
+
+msgid "The model is too detailed for the fixed texture-atlas budget."
+msgstr ""
+
+msgid "Projection canceled. You may adjust the image and try again."
+msgstr ""
+
+msgid "Image Projection failed while building the texture atlas."
+msgstr ""
+
+msgid "Image Projection failed unexpectedly."
+msgstr ""
+
+msgid "The active project is no longer available."
+msgstr ""
+
+msgid "Filament or Texture Mapping state changed. The uncommitted projection was discarded."
+msgstr ""
+
+msgid "The selected Texture Mapping zone is no longer valid."
+msgstr ""
+
+msgid "Apply Texture Mapping zone layout changes before starting Image Projection, then reopen the editor."
+msgstr ""
+
+msgid "The projection target project is no longer current."
+msgstr ""
+
+msgid "The Image Projection selection changed. The uncommitted projection was discarded."
+msgstr ""
+
+msgid "The projection target changed or was deleted."
+msgstr ""
+
+msgid "The target material, layer-range, modifier, or MMU assignments changed."
+msgstr ""
+
+msgid "The projection target volumes changed."
+msgstr ""
+
+msgid "The target geometry, transform, surface colors, MMU painting, or volume settings changed."
+msgstr ""
+
+msgid "An Image Projection task is already running."
+msgstr ""
+
+msgid "The image placement or Prepare viewport is invalid."
+msgstr ""
+
+msgid "Unable to freeze the target geometry for projection."
+msgstr ""
+
+msgid "Unable to start the Image Projection worker."
+msgstr ""
+
+msgid "The Image Projection selection changed before the result could be committed. The edit session was discarded."
+msgstr ""
+
+msgid "The projection could not be committed safely."
+msgstr ""
+
+msgid "The mapped object is not visible from the current view."
+msgstr ""
+
+msgid "Unable to start the Image Projection event timer."
+msgstr ""
+
+msgid "Unable to start automatic image projection."
+msgstr ""
+
+msgid "Finish or cancel the current Image Projection task before starting another one."
+msgstr ""
+
+msgid "The Prepare image editor is unavailable."
+msgstr ""
+
+msgid "Close the current tool and try opening Image Projection again."
+msgstr ""
+
+#, c-format
+msgid "Object %s has zero size and can't be arranged."
+msgstr ""
+
+msgid "Failed to initialize web browser component.\nPlease ensure Microsoft Edge WebView2 is installed."
+msgstr ""
+
+msgid "Failed to initialize web browser component."
+msgstr ""
+
+msgid "Login Error"
+msgstr ""
+
+msgid "AI chat history could not be saved. Finish any active AI operation and retry, or close without saving the latest messages?"
+msgstr ""
+
+msgid "AI chat history"
+msgstr ""
+
+msgid "Create Inner Wall Mixed Filament"
+msgstr ""
+
+msgid "Edit Inner Wall Mixed Filament"
+msgstr ""
+
+msgid "Manual Mixing"
+msgstr ""
+
+msgid "Color Matching"
+msgstr ""
+
+msgid "Target Filament"
+msgstr ""
+
+msgid "Target color filament"
+msgstr ""
+
+msgid "Select Target Color"
+msgstr ""
+
+msgid "Mixing Result"
+msgstr ""
+
+msgid "Use official translucent filaments"
+msgstr ""
+
+msgid "Load the Hyper PLA-Translucent CMYW set into the project filament list before matching."
+msgstr ""
+
+msgid "How to use standard mixing kits"
+msgstr ""
+
+msgid "Choose a mixing kit"
+msgstr ""
+
+msgid "Each kit uses its own measured color recipes. Choose the kit that matches your physical filaments."
+msgstr ""
+
+msgid "Standard CMYW - Creality Hyper PLA-Translucent"
+msgstr ""
+
+msgid "4-color CMYW"
+msgstr ""
+
+msgid "Creality Hyper PLA Translucent"
+msgstr ""
+
+msgid "Cyan / Magenta / Yellow / White"
+msgstr ""
+
+msgid "After adding the kit, you can match colors using its filaments and their mixes."
+msgstr ""
+
+msgid "The mixing kit is already in the project filament list. Use it now?"
+msgstr ""
+
+msgid "Use now"
+msgstr ""
+
+msgid "Add to project filament list"
+msgstr ""
+
+msgid "Could not add the official filament set."
+msgstr ""
+
+msgid "The official translucent filament color data is unavailable."
+msgstr ""
+
+msgid "Not enough filament slots for this kit and a new mixture."
+msgstr ""
+
+msgid "No matching result"
+msgstr ""
+
+msgid "Replace the target color on models with the mixing result"
+msgstr ""
+
+msgid "Mixed result preview"
+msgstr ""
+
+msgid "New Mix"
+msgstr ""
+
+msgid "The current process has no inner walls."
+msgstr ""
+
+msgid "Select a filament whose color differs from the outer wall."
+msgstr ""
+
+msgid "Select a physical or mixed filament for this inner wall."
+msgstr ""
+
+msgid "This inner wall filament is no longer available. Select a replacement."
+msgstr ""
+
+msgid "Add a filament whose color differs from the outer wall."
+msgstr ""
+
+msgid "The mixed color matches the outer wall. Select different filaments or ratios."
+msgstr ""
+
+msgid "Inner Wall Color"
+msgstr ""
+
+msgid "The inner wall mixed filament could not be saved. Check the filament recipe and available slots, then try again."
+msgstr ""
+
+msgid "No compatible filament combinations are available."
+msgstr ""
+
+msgid "No recipe found. Add at least two compatible filaments of other colors."
+msgstr ""
+
+msgid "Select at least two different filaments to build an inner wall color."
+msgstr ""
+
+msgid "Select a filament for at least one inner wall."
+msgstr ""
+
+msgid "The selected inner wall filament is no longer available. Select another one."
+msgstr ""
+
+msgid "Select an inner wall color that differs from the outer wall."
+msgstr ""
+
+msgid "Select at least two different filaments"
+msgstr ""
+
+msgid "Select another filament for the inner wall"
+msgstr ""
+
+msgid "The inner wall color must differ from the outer wall"
+msgstr ""
+
+msgid "Remove the last material"
+msgstr ""
+
+msgid "Go"
+msgstr ""
+
+msgid "Ejecting."
+msgstr ""
+
+msgid "Playback speed"
+msgstr ""
+
+msgid "There's no step to delete"
+msgstr ""
+
+msgid "Orange"
+msgstr ""
+
+msgid "Black"
+msgstr ""
+
+msgid "Grey"
+msgstr ""
+
+msgid "Used Filament (mm3)"
+msgstr ""
+
+msgid "The prospective filament layout is not executable for Image Projection."
+msgstr ""
+
+msgid "The selected Texture Mapping zone is unavailable in the prospective filament layout."
+msgstr ""
+
+msgid "Image Projection cannot safely override an explicit '"
+msgstr ""
+
+msgid "' assignment at "
+msgstr ""
+
+msgid "."
+msgstr ""
+
+#, c-format
+msgid "target volume %zu"
+msgstr ""
+
+msgid "Image Projection found a missing material at "
+msgstr ""
+
+msgid " material"
+msgstr ""
+
+#, c-format
+msgid "target layer range %zu"
+msgstr ""
+
+msgid "Invalid negative filament assignment at "
+msgstr ""
+
+msgid "Invalid filament assignment at "
+msgstr ""
+
+msgid "Unavailable virtual filament assignment at "
+msgstr ""
+
+msgid "Texture Mapping zones may be assigned only to sidewalls. Invalid assignment at "
+msgstr ""
+
+msgid "Invalid negative filament ID at "
+msgstr ""
+
+msgid "Invalid filament ID at "
+msgstr ""
+
+msgid "Texture Mapping zones are not valid print-sequence entries at "
+msgstr ""
+
+msgid "Wipe tower filament must reference a physical filament."
+msgstr ""
+
+msgid "The Image Projection target object is no longer in the active project."
+msgstr ""
+
+msgid "The Image Projection target has no printable instance on a plate."
+msgstr ""
+
+msgid "Structured ColorChange must reference a physical filament at "
+msgstr ""
+
+msgid "Image Projection found a missing model material at "
+msgstr ""
+
+msgid "Texture Mapping is unavailable for editing."
+msgstr ""
+
+msgid "The selected Texture Mapping zone is unavailable."
+msgstr ""
+
+msgid "The selected object is no longer available."
+msgstr ""
+
+msgid "The active project changed before projection completed."
+msgstr ""
+
+msgid "Filament, FullSpectrum, or Texture Mapping state changed. Nothing was committed."
+msgstr ""
+
+msgid "The projected Texture Mapping zone is no longer valid."
+msgstr ""
+
+msgid "The Texture Mapping runtime IDs cannot be remapped safely. Nothing was committed."
+msgstr ""
+
+msgid "Apply Texture Mapping zone layout changes first, then reopen Image Projection. Nothing was committed."
+msgstr ""
+
+msgid "The projection target changed or was deleted. Nothing was committed."
+msgstr ""
+
+msgid "The target material, layer-range, modifier, or MMU assignments changed. Nothing was committed."
+msgstr ""
+
+msgid "The complete multi-volume projection result is unavailable."
+msgstr ""
+
+msgid "The projection output no longer matches its target volumes."
+msgstr ""
+
+msgid "The target geometry, transform, surface colors, MMU painting, or volume settings changed. Nothing was committed."
+msgstr ""
+
+msgid "The existing and new raw offset atlases cannot be merged."
+msgstr ""
+
+msgid "The projected raw offset atlas failed final validation."
+msgstr ""
+
+msgid "The projected texture atlas failed final validation. Nothing was committed."
+msgstr ""
+
+msgid "The active project configuration cannot store Texture Mapping definitions. Nothing was committed."
+msgstr ""
+
+msgid "Texture Mapping definitions are protected and cannot be edited."
+msgstr ""
+
+msgid "Texture Mapping data is out of sync with the active project. Reload the project before editing Texture Mapping zones."
+msgstr ""
+
+msgid "The Texture Mapping change cannot be committed because the runtime filament layout is unavailable."
+msgstr ""
+
+msgid "The Texture Mapping change cannot be committed because runtime IDs cannot be remapped safely."
+msgstr ""
+
+msgid "Filament, FullSpectrum, or Texture Mapping state changed while the dialog was open. Nothing was committed; reopen the dialog and try again."
+msgstr ""
+
+msgid "The texture zone change was rejected:\n"
+msgstr ""
+
+msgid "A Texture Mapping zone needs at least one physical filament."
+msgstr ""
+
+msgid "No runtime filament channel is available for another Texture Mapping zone."
+msgstr ""
+
+msgid "Texture Mapping state changed while Advanced Options was open. Nothing was committed."
+msgstr ""
+
+msgid "Disabling keeps existing assignments to this zone and will block slicing until it is enabled again or those assignments are changed. Continue?"
+msgstr ""
+
+msgid "Disable Texture Mapping zone"
+msgstr ""
+
+msgid "Check the flushing volumes and confirm the filament grouping before editing."
+msgstr ""
+
+msgid "Too many mixed filaments. Reduce the number of target colors and try again."
+msgstr ""
+
+msgid "Unable to apply the double-wall recipes. Please match the colors again."
+msgstr ""
+
+msgid "Texture Mapping preview settings are invalid or out of sync with the active project. Reload the project before editing them."
+msgstr ""
+
+msgid "FullSpectrum data is out of sync with the active project. Reload the project before editing Texture Mapping zones."
+msgstr ""
+
+msgid "The selected Texture Mapping zone is not ready for image projection."
+msgstr ""
+
+msgid "The active project changed while Texture Mapping was open. Nothing was committed."
+msgstr ""
+
+msgid "Texture Mapping preview settings changed while the dialog was open. Nothing was committed; reopen the dialog and try again."
+msgstr ""
+
+msgid "Select an enabled, valid Texture Mapping zone and a readable image before projecting."
+msgstr ""
+
+msgid "The Prepare view is unavailable."
+msgstr ""
+
+msgid "Select exactly one model instance (or one or more volumes from that instance) before projecting."
+msgstr ""
+
+msgid "The selected model instance is no longer available."
+msgstr ""
+
+msgid "The selected model instance is invalid."
+msgstr ""
+
+msgid "Unable to resize the selected image."
+msgstr ""
+
+msgid "The selected image has invalid pixel data."
+msgstr ""
+
+msgid "The selected image could not be converted to an RGBA raster."
+msgstr ""
+
+msgid "The atlas channel count must match the selected Texture Mapping zone."
+msgstr ""
+
+msgid "The selected zone must contain the physical filament slots encoded in this atlas."
+msgstr ""
+
+msgid "Unable to preview the raw offset atlas."
+msgstr ""
+
+msgid "A projection volume references a missing material."
+msgstr ""
+
+msgid "A selected model volume has no mesh."
+msgstr ""
+
+msgid "The selected object has no printable model-part volumes."
+msgstr ""
+
+msgid "The Texture Mapping change cannot be committed because its old and new runtime IDs cannot be remapped safely. Protected definitions must remain unchanged."
+msgstr ""
+
+msgid "CFS filament sync is unavailable while Texture Mapping definitions are protected. Reset or repair the Texture Mapping data first."
+msgstr ""
+
+msgid "3MF color references are invalid. Geometry was imported without color mapping."
+msgstr ""
+
+msgid "3MF color transparency is ignored for printing."
+msgstr ""
+
+msgid "3MF color"
+msgstr ""
+
+msgid "No filament is available for 3MF color mapping."
+msgstr ""
+
+msgid "3MF colors could not be mapped to filaments."
+msgstr ""
+
+msgid "The model references material/texture files next to it. Please grant access to the folder containing the model so they can be loaded."
+msgstr ""
+
+msgid "The no-tower algorithm for plate %1% requires %2% external purge visits, exceeding 100.\nThe model has limited internal infill available for purging. Enabling a prime tower may reduce external purge travel and improve print quality.\n\nEnable the prime tower and slice again, or keep the current no-tower result?"
+msgstr ""
+
+msgid "No-tower infill"
+msgstr ""
+
+msgid "Enable prime tower and slice again"
+msgstr ""
+
+msgid "Continue without prime tower"
+msgstr ""
+
+msgid "Undo/Redo was blocked because the physical or FullSpectrum filament layout changed. This protects Texture Mapping runtime IDs from being reassigned to the wrong zone."
+msgstr ""
+
+msgid "The paint conversion history could not be verified. The previous state has been restored."
+msgstr ""
+
+msgid "3MF export was cancelled because painting could not be completed. Your painting has been retained."
+msgstr ""
+
+msgid "Failed to export the 3MF file."
+msgstr ""
+
+msgid "The mixed filament was created, but no model uses the selected target filament. Select the filament used by the model."
+msgstr ""
+
+msgid "The mixed filament was created, but the target color could not be replaced on models."
+msgstr ""
+
+msgid "Replace filament on models"
+msgstr ""
+
+msgid "For support enforcers only"
+msgstr ""
+
+msgid "Support on build plate only"
+msgstr ""
+
+msgid "Around object"
+msgstr ""
+
+msgid "Below object"
+msgstr ""
+
+msgid "Cannot transfer nozzle parameters between different configuration formats."
+msgstr ""
+
+msgid "Outer wall line width"
+msgstr ""
+
+msgid "Inner wall line width"
+msgstr ""
+
+msgid "Changing %1% will change the expected color of the double-wall mixed filament.\n\nConfirm to recalculate and update its color in the filament panel."
+msgstr ""
+
+msgid "Flushing options were adapted to the target printer."
+msgstr ""
+
+msgid "Newly available no-tower plates use skeleton flushing, with infill flushing off and support flushing set to the target process default."
+msgstr ""
+
+msgid "Existing available no-tower selections are preserved; unavailable options cannot receive flushing."
+msgstr ""
+
+msgid "Color decomposition"
+msgstr ""
+
+msgid "One-click CMYW double-wall mix (Beta)"
+msgstr ""
+
+msgid "One-click RYBW double-wall mix (Beta)"
+msgstr ""
+
+msgid "One-click CMYW translucent filament double-wall mix (Beta)"
+msgstr ""
+
+msgid "One-click CMYW translucent filament auto-mix"
+msgstr ""
+
+#, c-format
+msgid "%d color(s) could not be mapped to Translucent cmyw two-wall recipes because the recipe data was unavailable or the filament limit was reached."
+msgstr ""
+
+#, c-format
+msgid "%d color(s) could not be mapped to RYBW two-wall recipes because the recipe data was unavailable or the filament limit was reached."
+msgstr ""
+
+#, c-format
+msgid "%d color(s) could not be mapped to CMYW two-wall recipes because the recipe data was unavailable or the filament limit was reached."
+msgstr ""
+
+#, c-format
+msgid "%d color(s) are outside the %s printable gamut and were approximated with the closest base color; the printed color may deviate noticeably from the original texture."
+msgstr ""
+
+#, c-format
+msgid "%d color(s) could not be decomposed (%s data unavailable or filament limit reached) and keep their original filament mapping."
+msgstr ""
+
+msgid "One-click auto-mix"
+msgstr ""
+
+msgid "Choose one to four physical filaments. Component order follows physical ID."
+msgstr ""
+
+#, c-format
+msgid "%zu components selected."
+msgstr ""
+
+msgid "Select at least one physical filament."
+msgstr ""
+
+msgid "Select no more than four physical filaments."
+msgstr ""
+
+msgid "Texture zones use physical filament IDs only. FullSpectrum virtual slots remain reserved before these zones."
+msgstr ""
+
+msgid "Stable ID"
+msgstr ""
+
+msgid "Physical components"
+msgstr ""
+
+msgid "Runtime ID"
+msgstr ""
+
+msgid "Definition"
+msgstr ""
+
+msgid "Edit components"
+msgstr ""
+
+msgid "Show predicted printable mixture colors in the Prepare preview."
+msgstr ""
+
+msgid "Reset protected data"
+msgstr ""
+
+msgid "Ready"
+msgstr ""
+
+msgid "Needs repair"
+msgstr ""
+
+msgid "Read-only protection is active. The original definitions are preserved byte-for-byte. Only an explicit reset can discard them."
+msgstr ""
+
+msgid "Texture zones cannot be applied: "
+msgstr ""
+
+msgid "One or more zone definitions need repair before Apply or OK is available."
+msgstr ""
+
+#, c-format
+msgid "Ready: %zu physical + %zu FullSpectrum virtual + %zu texture zone channels."
+msgstr ""
+
+msgid "Add a Texture Mapping zone, then use 'Project image...' to open the Prepare editor."
+msgstr ""
+
+msgid "Image Projection needs at least one physical filament before a Texture Mapping zone can be added."
+msgstr ""
+
+msgid "Select a ready Texture Mapping zone to project an image."
+msgstr ""
+
+msgid "Enable or repair the selected zone before projecting an image."
+msgstr ""
+
+msgid "The runtime filament channel limit is reached; delete a zone before adding or duplicating one."
+msgstr ""
+
+msgid "Apply zone deletions or reordering before projecting an image, then reopen this editor."
+msgstr ""
+
+msgid "Add texture zone"
+msgstr ""
+
+msgid "Duplicate texture zone"
+msgstr ""
+
+msgid "Edit texture zone"
+msgstr ""
+
+msgid "Disabling keeps every existing assignment to this zone. Slicing will be blocked until the zone is enabled again or those assignments are changed. Continue?"
+msgstr ""
+
+msgid "Deleting releases this zone's runtime slot. When the draft is applied, existing references to the deleted zone are cleared or restored to a safe physical default. Continue?"
+msgstr ""
+
+msgid "Resetting permanently discards the protected texture mapping definitions. Continue?"
+msgstr ""
+
+msgid "Texture Mapping Options"
+msgstr ""
+
+msgid "Image Options"
+msgstr ""
+
+msgid "Filament Calibration"
+msgstr ""
+
+msgid "Modulation Mode"
+msgstr ""
+
+msgid "Interpret texture color as"
+msgstr ""
+
+msgid "Target color"
+msgstr ""
+
+msgid "Color distance"
+msgstr ""
+
+msgid "Oklab soft cap dark correction"
+msgstr ""
+
+msgid "Oklab"
+msgstr ""
+
+msgid "RGB"
+msgstr ""
+
+msgid "Tone gamma"
+msgstr ""
+
+msgid "Enable dithering"
+msgstr ""
+
+msgid "Ordered Bayer"
+msgstr ""
+
+msgid "Absolute TD"
+msgstr ""
+
+msgid "Neighbour TD"
+msgstr ""
+
+#, c-format
+msgid "F%u transmission distance"
+msgstr ""
+
+msgid "All TD values are zero. Calibration has no optical effect until non-zero values are entered."
+msgstr ""
+
+msgid "Choose how perimeter geometry carries the sidewall color signal."
+msgstr ""
+
+msgid "Cancel import and exit"
+msgstr ""
+
+msgid "Cancelling import and closing..."
+msgstr ""
+
+msgid "Editing or recalculating this table and clicking OK will merge different saved flushing volumes using the current filament grouping."
+msgstr ""
+
+msgid "Recalculation keeps the current values for unassigned filaments until grouping is confirmed."
+msgstr ""
+
+msgid "Failed to save the project."
+msgstr ""
+
+msgid "Calibration is not yet supported for this printer configuration."
+msgstr ""
+
+msgid "This filament cannot use the selected nozzle. Choose a compatible nozzle specification or change the filament."
+msgstr ""
+
+msgid "No compatible nozzle is available at this diameter. Change the nozzle settings or the filament."
+msgstr ""
+
+#, c-format
+msgid "Use the suggested filament with a %g mm nozzle."
+msgstr ""
+
+msgid "Review these replacements for the imported project before slicing."
+msgstr ""
+
+msgid "A larger nozzle may reduce fine detail."
+msgstr ""
+
+msgid "Confirm project replacements"
+msgstr ""
+
+msgid "Confirm replacement"
+msgstr ""
+
+msgid "Slicing canceled. Check the filament and nozzle settings or slice again to confirm the replacement."
+msgstr ""
+
+msgid "Confirm the replacement before slicing, or change the filament or nozzle settings."
+msgstr ""
+
+msgid "No compatible nozzle supports this process. Check the layer heights and nozzle parameters."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "No model uses the selected target filament."
+msgstr ""
+
+#: src/slic3r/GUI/Plater.cpp
+msgid "The target color could not be replaced on models."
+msgstr ""
+
+msgid "Z-layer anti-aliasing is not currently supported. Disable it before slicing."
+msgstr ""
+
+#: src/libslic3r/PrintApply.cpp
+#, boost-format
+msgid "Filament %1% was not found. Please select another filament before slicing."
 msgstr ""

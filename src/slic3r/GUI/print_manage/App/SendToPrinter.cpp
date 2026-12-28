@@ -55,6 +55,7 @@
 #include "video/RTSPDecoder.h"
 #endif
 #include "libslic3r/common_header/common_header.h"
+
 namespace Slic3r {
 namespace GUI {
 namespace pt = boost::property_tree;
@@ -67,6 +68,24 @@ struct SendToPrinterUiGate {
 };
 
 namespace {
+
+void append_bed_type(nlohmann::json& plate_json, BedType bed_type)
+{
+    const auto* def = print_config_def.get("curr_bed_type");
+    if (!def || !def->enum_keys_map)
+        return;
+
+    // Match the slicer's label by enum value, independent of the vendor-filtered dropdown order.
+    for (size_t i = 0; i < def->enum_values.size() && i < def->enum_labels.size(); ++i) {
+        const auto& key = def->enum_values[i];
+        const auto it = def->enum_keys_map->find(key);
+        if (it != def->enum_keys_map->end() && it->second == bed_type) {
+            plate_json["bed_type"] = key;
+            plate_json["bed_type_name"] = _u8L(def->enum_labels[i]);
+            return;
+        }
+    }
+}
 
 void append_generated_filament_mapping(nlohmann::json& plate_json, const GCodeProcessorResult* result)
 {
@@ -119,7 +138,7 @@ nlohmann::json gcode_file_size_bytes(const std::string& file_path)
 
 CxSentToPrinterDialog::CxSentToPrinterDialog(Plater *plater,
                                              SendType sendtype,std::string mapString)
-    : DPIDialog(wxGetApp().mainframe,
+    : DPIWebDialog(wxGetApp().mainframe,
                 wxID_ANY,
                 _L("Send to Lan Printer"),
                 wxDefaultPosition,
@@ -146,21 +165,21 @@ CxSentToPrinterDialog::CxSentToPrinterDialog(Plater *plater,
 #endif //__WINDOWS__
 
     wxGetApp().UpdateDlgDarkUI(this);
+    WebView::ApplyDialogTheme(*this, wxGetApp().dark_mode());
 
-    wxSize minSize = wxSize(FromDIP(1170), FromDIP(500)); // 设置最小尺寸
-    wxSize initialSize = wxSize(FromDIP(1170), FromDIP(650));
+    // Size the WebView client area; native title bars and borders are added by wxWidgets.
+    const wxSize minClientSize = FromDIP(wxSize(812, 600));
+    const wxSize initialClientSize = FromDIP(wxSize(812, m_sendtype == Multi ? 784 : 640));
 
-    SetMinSize(minSize);
-    SetSize(initialSize);
-    // 将窗体移动到屏幕顶部
+    SetMinClientSize(minClientSize);
+    SetClientSize(initialClientSize);
+    // Correct the window position without changing the requested client size.
     Bind(wxEVT_SHOW, [this](wxShowEvent& event) {
         if (event.IsShown()) {
 #if defined(__WXGTK__)
             // Wayland top-level positions do not include reliable decoration offsets.
-            // Applying the X11 adjustment would shrink the dialog by the title-bar height.
+            // Skip the position correction on Wayland.
             if (is_running_on_wayland()) {
-                wxSize newSize = wxSize(FromDIP(1170), FromDIP(700));
-                SetSize(newSize);
                 event.Skip();
                 return;
             }
@@ -169,8 +188,6 @@ CxSentToPrinterDialog::CxSentToPrinterDialog(Plater *plater,
             wxPoint position = GetPosition();
             if (position.y < 0 && abs(position.y)<20)
             {
-                wxSize newSize = wxSize(FromDIP(1170), FromDIP(650) + position.y);
-                SetSize(newSize);
                 SetPosition(wxPoint(position.x, GetParent()->GetPosition().y));
             }
                 
@@ -185,7 +202,7 @@ CxSentToPrinterDialog::CxSentToPrinterDialog(Plater *plater,
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
 
     wxBoxSizer* topsizer = new wxBoxSizer(wxVERTICAL);
-    topsizer->SetMinSize(FromDIP(1170), FromDIP(600));
+    topsizer->SetMinSize(minClientSize);
 
     // Create the webview
     m_browser = WebView::CreateWebView(this, "");
@@ -511,10 +528,11 @@ run_script(strJS.ToStdString());
         });
 
     RegisterHandler("is_dark_theme", [this](const nlohmann::json& json_data) {
-        wxString lan = wxGetApp().current_language_code_safe();
+        const bool is_dark = wxGetApp().dark_mode();
+        WebView::ApplyDialogTheme(*this, is_dark);
         nlohmann::json commandJson;
         commandJson["command"] = "is_dark_theme";
-        commandJson["data"] =  wxGetApp().dark_mode();
+        commandJson["data"] = is_dark;
 
         wxString strJS = wxString::Format("window.handleStudioCmd('%s');", RemotePrint::Utils::url_encode(commandJson.dump()));
         run_script(strJS.ToStdString());
@@ -1277,7 +1295,7 @@ void CxSentToPrinterDialog::handle_send_gcode(const nlohmann::json& json_data)
     }
 
     PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_plate(plateIndex);
-    if (plate) {
+    if (plate && !plate->has_tower_overlap()) {
 
         m_last_send_format = "GCode";
         m_print_send_fired = false;
@@ -1568,7 +1586,6 @@ std::string CxSentToPrinterDialog::get_onlygcode_plate_data_on_show()
     nlohmann::json           colors_json     = nlohmann::json::array();
     nlohmann::json filament_types_json = nlohmann::json::array();
     nlohmann::json json_array = nlohmann::json::array();
-    nlohmann::json json_data;
 
     std::string printer_model = "";
     std::string printer_name = "";
@@ -1588,8 +1605,12 @@ std::string CxSentToPrinterDialog::get_onlygcode_plate_data_on_show()
         }
 
         GCodeProcessorResult* current_result = plate->get_slice_result();
-        
-        if (!current_result->filename.empty() && current_result->image_data.size() > 0) 
+        if (!current_result || current_result->filename.empty())
+            continue;
+
+        nlohmann::json json_data;
+        append_bed_type(json_data, current_result->bed_type);
+        if (!current_result->image_data.empty())
         {
             printer_model = current_result->printer_model;
             printer_name = current_result->printer_settings_id;
@@ -1673,7 +1694,7 @@ std::string CxSentToPrinterDialog::get_onlygcode_plate_data_on_show()
 
             json_array.push_back(json_data);
 
-        }else if (!current_result->filename.empty()){
+        } else {
             boost::filesystem::path gcode_path(current_result->filename);
             json_data["upload_gcode__name"] = gcode_path.filename().string();
             json_data["gcode_size"] = gcode_file_size_bytes(current_result->filename);
@@ -2407,12 +2428,10 @@ void CxSentToPrinterDialog::get_temperature_info(std::vector<int> plate_extruder
     if(!print) return;
 
     const PrintConfig& config = print->config();
-    const ConfigOption* bed_type_opt = config.option("curr_bed_type");
-    if (!bed_type_opt)
-        return ;
-    int curr_bed_type = bed_type_opt->getInt();
-    const ConfigOptionInts* bed_temp_1st_layer_opt = config.option<ConfigOptionInts>(get_bed_temp_1st_layer_key((BedType)curr_bed_type));
-    const ConfigOptionInts* bed_temp_other_layer = config.option<ConfigOptionInts>(get_bed_temp_key((BedType)curr_bed_type));
+    const BedType curr_bed_type = config.curr_bed_type.value;
+    append_bed_type(json_data, curr_bed_type);
+    const ConfigOptionInts* bed_temp_1st_layer_opt = config.option<ConfigOptionInts>(get_bed_temp_1st_layer_key(curr_bed_type));
+    const ConfigOptionInts* bed_temp_other_layer = config.option<ConfigOptionInts>(get_bed_temp_key(curr_bed_type));
     if(!bed_temp_1st_layer_opt || !bed_temp_other_layer)
     {
         return ;

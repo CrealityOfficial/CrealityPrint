@@ -1,13 +1,14 @@
 #include "Print.hpp"
 #include "../Color.hpp"
 #include "ToolOrdering.hpp"
+#include "ScopedToolQueries.hpp"
+#include "ToolOrderUtils.hpp"
 #include "Layer.hpp"
 #include "ClipperUtils.hpp"
 #include "ParameterUtils.hpp"
 #include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "ShortestPath.hpp"
-#include "libslic3r/FDM/MachineVender.hpp"
 #include "libslic3r/FDM/NoWipeTowerMaterialChange.hpp"
 
 // #define SLIC3R_DEBUG
@@ -74,6 +75,7 @@ static LayerSeq layer_sequence_mode(const DynamicPrintConfig* config, const char
             return flsCutomize;
         if (value == int(flsAuto))
             return flsAuto;
+        throw SlicingError(std::string("Invalid layer print sequence mode: ") + key);
     }
     // Projects created before the mode was persisted only have the sequence
     // array. Preserve that legacy representation as Customize.
@@ -216,9 +218,9 @@ struct MixedSlotComponents
     std::vector<double>       ratios;
 };
 
-// Decode the complete component/ratio definition of a mixed row. Two-color
-// rows use component_a/component_b; 3+ color rows use the explicit gradient
-// component list written by MixedFilamentDialog.
+// Decode the complete component/ratio definition of a mixed row. Single-color
+// custom rows contain one component, two-color rows use component_a/component_b,
+// and 3+ color rows use the explicit list written by MixedFilamentDialog.
 static MixedSlotComponents mixed_slot_components(const MixedFilament &mixed, size_t num_physical)
 {
     MixedSlotComponents out;
@@ -301,7 +303,10 @@ static MixedSlotComponents mixed_slot_components(const MixedFilament &mixed, siz
         out = {};
     }
 
-    if (mixed.component_a >= 1 && mixed.component_a <= num_physical &&
+    if (mixed.is_single_component() && mixed.component_a <= num_physical) {
+        out.components_0based = {mixed.component_a - 1u};
+        out.ratios             = {1.0};
+    } else if (mixed.component_a >= 1 && mixed.component_a <= num_physical &&
         mixed.component_b >= 1 && mixed.component_b <= num_physical &&
         mixed.component_a != mixed.component_b) {
         const double ratio_b = std::clamp(double(mixed.mix_b_percent) / 100.0, 0.05, 0.95);
@@ -309,6 +314,166 @@ static MixedSlotComponents mixed_slot_components(const MixedFilament &mixed, siz
         out.ratios             = {1.0 - ratio_b, ratio_b};
     }
     return out;
+}
+
+// Rebuild the logical order used by mixed-component block expansion. The
+// minimum-flush optimizer deliberately operates on one physical representative
+// per mixed slot; the logical token puts the complete component block back at
+// that representative's optimized position.
+static std::vector<unsigned int> logical_mixed_block_order(
+    const std::vector<unsigned int>            &physical_order,
+    const std::vector<unsigned int>            &raw_mixed_slots_0based,
+    const std::map<unsigned int, unsigned int> &slot_anchors_0based)
+{
+    std::vector<unsigned int> mixed_slots = raw_mixed_slots_0based;
+    std::sort(mixed_slots.begin(), mixed_slots.end());
+    mixed_slots.erase(std::unique(mixed_slots.begin(), mixed_slots.end()),
+                      mixed_slots.end());
+
+    std::vector<unsigned int> logical_order;
+    logical_order.reserve(physical_order.size() + mixed_slots.size());
+    std::unordered_set<unsigned int> emitted_slots;
+    emitted_slots.reserve(mixed_slots.size());
+
+    for (unsigned int physical : physical_order) {
+        for (unsigned int mixed_slot : mixed_slots) {
+            const auto anchor_it = slot_anchors_0based.find(mixed_slot);
+            if (anchor_it != slot_anchors_0based.end() &&
+                anchor_it->second == physical &&
+                emitted_slots.insert(mixed_slot).second)
+                logical_order.emplace_back(mixed_slot);
+        }
+        logical_order.emplace_back(physical);
+    }
+    for (unsigned int mixed_slot : mixed_slots)
+        if (slot_anchors_0based.count(mixed_slot) != 0 &&
+            emitted_slots.insert(mixed_slot).second)
+            logical_order.emplace_back(mixed_slot);
+
+    return logical_order;
+}
+
+// Expand logical FullSpectrum tokens into unique physical component blocks.
+// This is intentionally pure so the minimum-flush optimizer and the final
+// LayerTools mutation use exactly the same execution-order projection.
+static std::vector<unsigned int> expand_mixed_component_blocks(
+    const std::vector<unsigned int>                   &physical_order,
+    const std::vector<unsigned int>                   &logical_order,
+    const std::vector<LayerTools::MixedSubLayerGroup> &groups)
+{
+    std::set<unsigned int> executable_set(physical_order.begin(),
+                                          physical_order.end());
+    for (const LayerTools::MixedSubLayerGroup &group : groups)
+        executable_set.insert(group.components_0based.begin(),
+                              group.components_0based.end());
+
+    if (groups.empty()) {
+        std::vector<unsigned int> ordered;
+        ordered.reserve(executable_set.size());
+        std::set<unsigned int> emitted;
+        for (unsigned int physical : physical_order)
+            if (emitted.insert(physical).second)
+                ordered.emplace_back(physical);
+        return ordered;
+    }
+
+    const size_t group_count = groups.size();
+    std::vector<size_t> parent(group_count);
+    std::iota(parent.begin(), parent.end(), size_t(0));
+    auto find_root = [&parent](size_t node) {
+        size_t root = node;
+        while (parent[root] != root)
+            root = parent[root];
+        while (parent[node] != node) {
+            const size_t next = parent[node];
+            parent[node] = root;
+            node = next;
+        }
+        return root;
+    };
+    auto unite = [&parent, &find_root](size_t lhs, size_t rhs) {
+        lhs = find_root(lhs);
+        rhs = find_root(rhs);
+        if (lhs != rhs)
+            parent[rhs] = lhs;
+    };
+
+    std::map<unsigned int, size_t> first_group_for_component;
+    for (size_t group_idx = 0; group_idx < group_count; ++group_idx) {
+        for (unsigned int component : groups[group_idx].components_0based) {
+            auto [it, inserted] =
+                first_group_for_component.emplace(component, group_idx);
+            if (!inserted)
+                unite(group_idx, it->second);
+        }
+    }
+
+    std::map<size_t, std::set<unsigned int>> cluster_components;
+    std::map<unsigned int, size_t>           slot_to_cluster;
+    std::map<unsigned int, size_t>           component_to_cluster;
+    for (size_t group_idx = 0; group_idx < group_count; ++group_idx) {
+        const size_t root = find_root(group_idx);
+        const LayerTools::MixedSubLayerGroup &group = groups[group_idx];
+        slot_to_cluster[group.mixed_slot_0based] = root;
+        for (unsigned int component : group.components_0based) {
+            cluster_components[root].insert(component);
+            component_to_cluster[component] = root;
+        }
+    }
+
+    const std::vector<unsigned int> &effective_logical_order =
+        logical_order.empty() ? physical_order : logical_order;
+    std::set<size_t> clusters_with_logical_slot;
+    for (unsigned int logical_id : effective_logical_order) {
+        const auto slot_it = slot_to_cluster.find(logical_id);
+        if (slot_it != slot_to_cluster.end())
+            clusters_with_logical_slot.insert(slot_it->second);
+    }
+
+    std::vector<unsigned int> ordered;
+    ordered.reserve(executable_set.size());
+    std::set<unsigned int> emitted_components;
+    std::set<size_t>       emitted_clusters;
+    auto emit_physical = [&](unsigned int physical) {
+        if (executable_set.count(physical) != 0 &&
+            emitted_components.insert(physical).second)
+            ordered.emplace_back(physical);
+    };
+    auto emit_cluster = [&](size_t root) {
+        if (!emitted_clusters.insert(root).second)
+            return;
+        const auto cluster_it = cluster_components.find(root);
+        if (cluster_it == cluster_components.end())
+            return;
+        for (unsigned int component : cluster_it->second)
+            emit_physical(component);
+    };
+
+    for (unsigned int logical_id : effective_logical_order) {
+        const auto slot_it = slot_to_cluster.find(logical_id);
+        if (slot_it != slot_to_cluster.end()) {
+            emit_cluster(slot_it->second);
+            continue;
+        }
+
+        const auto component_it = component_to_cluster.find(logical_id);
+        if (component_it != component_to_cluster.end()) {
+            if (clusters_with_logical_slot.count(component_it->second) == 0)
+                emit_cluster(component_it->second);
+            continue;
+        }
+        emit_physical(logical_id);
+    }
+
+    // Malformed or legacy metadata must not make a component or an unrelated
+    // physical tool disappear.
+    for (size_t group_idx = 0; group_idx < group_count; ++group_idx)
+        emit_cluster(find_root(group_idx));
+    for (unsigned int physical : physical_order)
+        emit_physical(physical);
+
+    assert(ordered.size() == executable_set.size());
+    return ordered;
 }
 
 float flush_volume_from_matrix(const PrintConfig& config, unsigned int old_extruder, unsigned int new_extruder)
@@ -579,7 +744,7 @@ static unsigned int resolve_mixed_with_layer_heights(const MixedFilamentManager 
 }
 static bool can_flush_into_skeleton(const ExtrusionEntityCollection& eec, const PrintConfig& print_config, const PrintObject& object)
 {
-    return creality::is_k2_series_printer_from_string(print_config.printer_model.value)
+    return with_tower_skeleton_capability(print_config)
         && object.config().flush_into_skeleton.value
         && eec.role() == erInternalInfill;
 }
@@ -604,10 +769,40 @@ static ExtrusionEntityCollection* new_collection_like(const ExtrusionEntityColle
 {
     auto* out = new ExtrusionEntityCollection();
     out->no_sort = source.no_sort;
+    out->texture_mapping_extruder_override = source.texture_mapping_extruder_override;
     out->loop_node_range = source.loop_node_range;
     if (!source.can_reverse())
         out->set_reverse();
     return out;
+}
+
+// Texture Mapping intentionally keeps its virtual runtime ID in the region
+// config, while generated sidewall paths carry the executable physical tool.
+// Any scheduling logic operating on an already-generated layer must prefer
+// that path metadata and leave FullSpectrum's existing resolution unchanged.
+static int scheduled_wall_filament_1based(const LayerRegion& layer_region,
+                                          size_t             num_physical)
+{
+    const int physical_tool_0based =
+        layer_region.perimeters.texture_mapping_extruder_override;
+    if (physical_tool_0based < 0)
+        return layer_region.region().config().wall_filament.value;
+    if (size_t(physical_tool_0based) >= num_physical)
+        throw SlicingError("Texture Mapping wall contains a non-physical tool override.");
+    return physical_tool_0based + 1;
+}
+
+static unsigned int scheduled_wall_extruder_0based(const LayerTools&  layer_tools,
+                                                    const LayerRegion& layer_region)
+{
+    const int physical_tool_0based =
+        layer_region.perimeters.texture_mapping_extruder_override;
+    if (physical_tool_0based >= 0) {
+        if (size_t(physical_tool_0based) >= layer_tools.num_physical)
+            throw SlicingError("Texture Mapping wall contains a non-physical tool override.");
+        return unsigned(physical_tool_0based);
+    }
+    return layer_tools.wall_filament(layer_region.region());
 }
 
 static ExtrusionPath* clone_path_with_polyline(const ExtrusionPath& source, Polyline&& polyline)
@@ -913,7 +1108,8 @@ static std::vector<unsigned int> solve_extruder_order_with_lkh_local_search(cons
 
 
 // Shortest hamilton path problem
-static std::vector<unsigned int> solve_extruder_order(const std::vector<std::vector<float>>& wipe_volumes, std::vector<unsigned int> all_extruders, std::optional<unsigned int> start_extruder_id) 
+static std::vector<unsigned int> solve_extruder_order(const std::vector<std::vector<float>>& wipe_volumes, std::vector<unsigned int> all_extruders, std::optional<unsigned int> start_extruder_id,
+                                                    int exact_node_limit = k_tsp_exact_max_extruders)
 {
     if (all_extruders.empty())
         return all_extruders;
@@ -933,7 +1129,7 @@ static std::vector<unsigned int> solve_extruder_order(const std::vector<std::vec
     const float INF_COST = std::numeric_limits<float>::max();
 
     // LKH-style fallback for large n to avoid 2^n memory explosion.
-    if (n > k_tsp_exact_max_extruders) {
+    if (n > exact_node_limit) {
         std::vector<unsigned int> path = solve_extruder_order_with_lkh_local_search(wipe_volumes, all_extruders);
         if (add_start_extruder_flag && !path.empty())
             path.erase(path.begin()); // remove the virtual start node
@@ -995,6 +1191,27 @@ static std::vector<unsigned int> solve_extruder_order(const std::vector<std::vec
 
     std::reverse(path.begin(), path.end());
     return path;
+}
+
+// Bambu's per-nozzle solver uses exact directed costs up to twenty layer filaments.
+std::vector<unsigned int> minimum_flush_nozzle_order(const std::vector<std::vector<float>> &matrix,
+    std::vector<unsigned int> filaments, std::optional<unsigned int> resident)
+{
+    if (filaments.size() <= 1) return filaments;
+    if (filaments.size() <= k_tsp_exact_max_extruders)
+        return solve_extruder_order(matrix, std::move(filaments), resident, k_tsp_exact_max_extruders + 1);
+    unsigned previous = resident.value_or(filaments.front());
+    for (auto first = filaments.begin(); first != filaments.end(); ++first) {
+        auto best = first;
+        for (auto it = first + 1; it != filaments.end(); ++it) {
+            const float price = matrix[previous][*it];
+            if (price < matrix[previous][*best] || (price == matrix[previous][*best] && *it == previous))
+                best = it;
+        }
+        previous = *best;
+        std::rotate(first, best, best + 1);
+    }
+    return filaments;
 }
 
 std::vector<unsigned int> get_extruders_order(const std::vector<std::vector<float>> &wipe_volumes, std::vector<unsigned int> all_extruders, std::optional<unsigned int>start_extruder_id)
@@ -1196,9 +1413,27 @@ bool LayerTools::is_extruder_order(unsigned int a, unsigned int b) const
     return false;
 }
 
+static size_t inner_wall_index(const ExtrusionEntityCollection &extrusions)
+{
+    if (extrusions.inset_idx > 0)
+        return size_t(extrusions.inset_idx - 1);
+    for (const ExtrusionEntity *entity : extrusions.entities)
+        if (entity != nullptr && is_inner_wall_extrusion(*entity) && entity->inset_idx > 0)
+            return size_t(entity->inset_idx - 1);
+    return 0;
+}
+
 // Returns a zero based extruder this eec should be printed with, according to PrintRegion config or extruder_override if overriden.
 unsigned int LayerTools::extruder(const ExtrusionEntityCollection& extrusions, const PrintRegion& region) const
 {
+    if (extrusions.texture_mapping_extruder_override >= 0) {
+        const unsigned int physical_tool = unsigned(extrusions.texture_mapping_extruder_override);
+        assert(physical_tool < num_physical);
+        if (physical_tool >= num_physical)
+            throw SlicingError("Texture Mapping path contains a non-physical tool override.");
+        return physical_tool;
+    }
+
     assert(region.config().wall_filament.value > 0);
     assert(region.config().sparse_infill_filament.value > 0);
     assert(region.config().solid_infill_filament.value > 0);
@@ -1210,8 +1445,19 @@ unsigned int LayerTools::extruder(const ExtrusionEntityCollection& extrusions, c
                 extruder = region.config().solid_infill_filament;
             else
                 extruder = region.config().sparse_infill_filament;
-        } else
+            // Infill painted with a virtual mixed filament follows the
+            // inner-wall override so the fill matches the inner wall colour.
+            if (mixed_mgr != nullptr)
+                extruder = mixed_mgr->resolve_infill_filament(extruder, num_physical);
+        } else {
+            const bool only_inner_walls = !extrusions.entities.empty() &&
+                std::all_of(extrusions.entities.begin(), extrusions.entities.end(),
+                            [](const ExtrusionEntity *entity) { return is_inner_wall_extrusion(*entity); });
             extruder = region.config().wall_filament.value;
+            if (only_inner_walls && mixed_mgr != nullptr)
+                extruder = mixed_mgr->resolve_inner_wall_filament(
+                    extruder, num_physical, inner_wall_index(extrusions));
+        }
     } else
         extruder = this->extruder_override;
 
@@ -1248,6 +1494,7 @@ ToolOrdering::ToolOrdering(const PrintObject &object, unsigned int first_extrude
     m_initial_extruder = first_extruder;
     m_is_BBL_printer = object.print()->is_BBL_printer();
     m_print_full_config = &object.print()->full_print_config();
+    m_print_ptr = object.print();
     m_print_object_ptr = &object;
     // Mixed filament support.
     m_mixed_mgr   = &object.print()->mixed_filament_manager();
@@ -1316,11 +1563,12 @@ ToolOrdering::ToolOrdering(const PrintObject &object, unsigned int first_extrude
 
 // For the use case when all objects are printed at once.
 // (print->config().print_sequence == PrintSequence::ByObject is false).
-ToolOrdering::ToolOrdering(const Print &print, unsigned int first_extruder, bool prime_multi_material)
+ToolOrdering::ToolOrdering(const Print &print, unsigned int first_extruder, bool prime_multi_material, bool full_height_tower)
 {
     m_initial_extruder = first_extruder;
     m_is_BBL_printer = print.is_BBL_printer();
     m_print_full_config = &print.full_print_config();
+    m_print_ptr = &print;
     m_print_config_ptr = &print.config();
     // Mixed filament support.
     m_mixed_mgr   = &print.mixed_filament_manager();
@@ -1365,7 +1613,7 @@ ToolOrdering::ToolOrdering(const Print &print, unsigned int first_extruder, bool
 
     // BBS
 	if (auto num_filaments = unsigned(m_num_physical + (m_mixed_mgr != nullptr ? m_mixed_mgr->virtual_count() : 0));
-		num_filaments > 1 && print.object_extruders().size() == 1 
+		num_filaments > 1 && print.object_runtime_extruders().size() == 1
         // the current Print's configuration is CustomGCode::MultiAsSingle
         //BBS: replace model custom gcode with current plate custom gcode
         // && print.model().get_curr_plate_custom_gcodes().mode == CustomGCode::MultiAsSingle
@@ -1403,13 +1651,46 @@ ToolOrdering::ToolOrdering(const Print &print, unsigned int first_extruder, bool
     this->resolve_mixed_sublayers(print.config());
     this->enforce_mixed_component_order();
 
-    this->fill_wipe_tower_partitions(print.config(), object_bottom_z, max_layer_height);
+    this->fill_wipe_tower_partitions(print.config(), object_bottom_z, max_layer_height, full_height_tower);
     if (this->insert_wipe_tower_filament(print))
         this->count_wipe_tower_partitions();
 
     this->collect_extruder_statistics(prime_multi_material);
 
     this->mark_skirt_layers(print.config(), max_layer_height);
+}
+
+static bool other_layer_sequence_overrides_first_layer(
+    const DynamicPrintConfig &config)
+{
+    // Persisted modes make the first-layer choice independent of other-layer
+    // ranges. Keep the older array-only projects' overlapping-range priority.
+    if (config.has("first_layer_sequence_choice") ||
+        config.has("other_layers_sequence_choice"))
+        return false;
+
+    const ConfigOptionInts *sequence_op =
+        config.option<ConfigOptionInts>("other_layers_print_sequence");
+    const ConfigOptionInt *sequence_count_op =
+        config.option<ConfigOptionInt>("other_layers_print_sequence_nums");
+    if (sequence_op == nullptr || sequence_count_op == nullptr ||
+        sequence_count_op->value <= 0)
+        return false;
+
+    const size_t sequence_count = size_t(sequence_count_op->value);
+    if (sequence_op->values.empty() ||
+        sequence_op->values.size() % sequence_count != 0 ||
+        sequence_op->values.size() / sequence_count <= 2)
+        return false;
+
+    const std::vector<LayerPrintSequence> sequences =
+        get_other_layers_print_sequence(sequence_count_op->value,
+                                        sequence_op->values);
+    return std::any_of(sequences.begin(), sequences.end(),
+                       [](const LayerPrintSequence &sequence) {
+                           return sequence.first.first <= 1 &&
+                                  sequence.first.second >= 1;
+                       });
 }
 
 // BBS
@@ -1422,12 +1703,15 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
     for (auto object : print.objects()) {
         auto first_layer = object->get_layer(0);
         for (auto layerm : first_layer->regions()) {
-            int extruder_id = layerm->region().config().option("wall_filament")->getInt();
+            int extruder_id = scheduled_wall_filament_1based(*layerm, m_num_physical);
             
             for (auto expoly : layerm->raw_slices) {
-                const size_t nozzle_index = get_physical_nozzle_index(print.config(), extruder_id - 1);
+                const size_t nozzle_index = resolve_flow_nozzle_index(print, unsigned(extruder_id));
                 const double nozzle_diameter = print.config().nozzle_diameter.get_at(nozzle_index);
-                const coordf_t initial_layer_line_width = nozzle_variant_abs_value(print.config().initial_layer_line_width, nozzle_index, nozzle_diameter);
+                const coordf_t initial_layer_line_width = Flow::width_for_nozzle(
+                    nozzle_variant_option(print.config().initial_layer_line_width, nozzle_index),
+                    primary_nozzle_diameter(print.full_print_config()), nozzle_diameter,
+                    multi_nozzle_diameter_mode_enabled(print.full_print_config())).get_abs_value(nozzle_diameter);
 
                 if (offset_ex(expoly, -0.2 * scale_(initial_layer_line_width)).empty())
                     continue;
@@ -1458,8 +1742,13 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
     }
 
     const ConfigOptionInts* first_layer_print_sequence_op = print.full_print_config().option<ConfigOptionInts>("first_layer_print_sequence");
-    if (first_layer_print_sequence_op && layer_sequence_mode(
-            m_print_full_config, "first_layer_sequence_choice", sequence_has_filament_ids(first_layer_print_sequence_op)) == flsCutomize) {
+    if (first_layer_print_sequence_op &&
+        layer_sequence_mode(m_print_full_config, "first_layer_sequence_choice",
+                            sequence_has_filament_ids(first_layer_print_sequence_op)) == flsCutomize &&
+        !first_layer_print_sequence_op->values.empty() &&
+        first_layer_print_sequence_op->values.front() != 0 &&
+        !other_layer_sequence_overrides_first_layer(
+            print.full_print_config())) {
         const std::vector<int>& print_sequence_1st = first_layer_print_sequence_op->values;
         if (print_sequence_1st.size() >= tool_order.size()) {
             std::sort(tool_order.begin(), tool_order.end(), [&print_sequence_1st](int lh, int rh) {
@@ -1484,11 +1773,14 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
     std::map<int, double> min_areas_per_extruder;
     auto first_layer = object.get_layer(0);
     for (auto layerm : first_layer->regions()) {
-        int extruder_id = layerm->region().config().option("wall_filament")->getInt();
+        int extruder_id = scheduled_wall_filament_1based(*layerm, m_num_physical);
         for (auto expoly : layerm->raw_slices) {
-            const size_t nozzle_index = get_physical_nozzle_index(object.print()->config(), extruder_id - 1);
+            const size_t nozzle_index = resolve_flow_nozzle_index(*object.print(), unsigned(extruder_id));
             const double nozzle_diameter = object.print()->config().nozzle_diameter.get_at(nozzle_index);
-            const coordf_t line_width = nozzle_variant_abs_value(object.config().line_width, nozzle_index, nozzle_diameter);
+            const coordf_t line_width = Flow::width_for_nozzle(
+                nozzle_variant_option(object.config().line_width, nozzle_index),
+                primary_nozzle_diameter(object.print()->full_print_config()), nozzle_diameter,
+                multi_nozzle_diameter_mode_enabled(object.print()->full_print_config())).get_abs_value(nozzle_diameter);
 
             if (offset_ex(expoly, -0.2 * scale_(line_width)).empty())
                 continue;
@@ -1518,8 +1810,13 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
     }
 
     const ConfigOptionInts* first_layer_print_sequence_op = object.print()->full_print_config().option<ConfigOptionInts>("first_layer_print_sequence");
-    if (first_layer_print_sequence_op && layer_sequence_mode(
-            m_print_full_config, "first_layer_sequence_choice", sequence_has_filament_ids(first_layer_print_sequence_op)) == flsCutomize) {
+    if (first_layer_print_sequence_op &&
+        layer_sequence_mode(m_print_full_config, "first_layer_sequence_choice",
+                            sequence_has_filament_ids(first_layer_print_sequence_op)) == flsCutomize &&
+        !first_layer_print_sequence_op->values.empty() &&
+        first_layer_print_sequence_op->values.front() != 0 &&
+        !other_layer_sequence_overrides_first_layer(
+            object.print()->full_print_config())) {
         const std::vector<int>& print_sequence_1st = first_layer_print_sequence_op->values;
         if (print_sequence_1st.size() >= tool_order.size()) {
             std::sort(tool_order.begin(), tool_order.end(), [&print_sequence_1st](int lh, int rh) {
@@ -1555,7 +1852,9 @@ void ToolOrdering::initialize_layers(std::vector<coordf_t> &zs)
 void ToolOrdering::initialize_mixed_context()
 {
     const size_t total_layers = m_layer_tools.size();
-    for (LayerTools &layer_tools : m_layer_tools) {
+    for (size_t layer_index = 0; layer_index < total_layers; ++layer_index) {
+        LayerTools &layer_tools = m_layer_tools[layer_index];
+        layer_tools.layer_index             = int(layer_index);
         layer_tools.mixed_mgr                = m_mixed_mgr;
         layer_tools.num_physical             = m_num_physical;
         layer_tools.has_mixed_filaments      = m_has_mixed_filaments;
@@ -1570,7 +1869,9 @@ void ToolOrdering::initialize_mixed_context()
 // Collect extruders reuqired to print layers.
 void ToolOrdering::collect_extruders(const PrintObject &object, const std::vector<std::pair<double, unsigned int>> &per_layer_extruder_switches)
 {
-
+    // Configuration is fixed during this collection. Build the matrix only if
+    // support-tool selection needs it, and reuse it across support layers.
+    std::optional<std::vector<double>> support_flush_matrix;
     // Collect the support extruders.
     for (auto support_layer : object.support_layers()) 
     {
@@ -1584,20 +1885,30 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         {
             ExtrusionRole er = ee->role();
             if (er == erSupportMaterial || er == erSupportTransition) has_support = true;
-            if (er == erSupportMaterialInterface) has_interface = true;
+            if (er == erSupportMaterialInterface || er == erIroning) has_interface = true;
             if (has_support && has_interface) break;
         }
 
         unsigned int extruder_support = 0;
         unsigned int extruder_interface = 0;
+        const unsigned int configured_support =
+            object.config().support_filament.value;
+        const unsigned int configured_interface =
+            object.config().support_interface_filament.value;
+        if (has_support && configured_support > 0)
+            layer_tools.active_runtime_filament_ids_1based.push_back(
+                configured_support);
+        if (has_interface && configured_interface > 0)
+            layer_tools.active_runtime_filament_ids_1based.push_back(
+                configured_interface);
         if (has_support)
         {
-            extruder_support = resolve_mixed(object.config().support_filament.value,
+            extruder_support = resolve_mixed(configured_support,
                                              layer_tools.layer_index,
                                              float(support_layer->print_z),
                                              float(support_layer->height));
             if (has_interface)
-                extruder_interface = resolve_mixed(object.config().support_interface_filament.value,
+                extruder_interface = resolve_mixed(configured_interface,
                                                    layer_tools.layer_index,
                                                    float(support_layer->print_z),
                                                    float(support_layer->height));
@@ -1610,9 +1921,11 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
                 auto all_extruders = object.print()->extruders();
                 const PrintConfig& print_config = object.print()->config();
                 const size_t filament_count = print_config.filament_diameter.size();
-                const std::vector<double> flush_matrix =
-                    get_flush_volumes_matrix(print_config.flush_volumes_matrix.values, 0,
-                                             print_config.nozzle_diameter.values.size(), filament_count);
+                if (!support_flush_matrix)
+                    support_flush_matrix = get_flush_volumes_matrix(
+                        print_config.flush_volumes_matrix.values, 0,
+                        print_config.nozzle_diameter.values.size(), filament_count);
+                const auto& flush_matrix = *support_flush_matrix;
 
                 const unsigned int number_of_extruders = (unsigned int)filament_count;
                 if (flush_matrix.size() != filament_count * filament_count)
@@ -1675,7 +1988,7 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         if (has_interface)
         {
             if (extruder_interface == 0)
-                extruder_interface = resolve_mixed(object.config().support_interface_filament.value,
+                extruder_interface = resolve_mixed(configured_interface,
                                                    layer_tools.layer_index,
                                                    float(support_layer->print_z),
                                                    float(support_layer->height));
@@ -1704,8 +2017,9 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
     // Collect the object extruders.
     for (auto layer : object.layers()) {
         LayerTools &layer_tools = this->tools_for_layer(layer->print_z);
-        // Store the sequential layer index and mixed-filament context for resolution.
-        layer_tools.layer_index  = layerCount;
+        // The global layer ordinal was assigned once in
+        // initialize_mixed_context(). Keep it stable across support-only layers
+        // and multiple objects sharing this print_z.
         layer_tools.layer_height = layer->height;
 
         // Override extruder with the next 
@@ -1719,40 +2033,94 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         for (const LayerRegion *layerm : layer->regions()) {
             const PrintRegion &region = layerm->region();
 
-            if(ignore_inner_color && layerm->all_inner)
+            // ignore_inner_color is a legacy optimization for ordinary painted
+            // regions. A Texture layer already resolved one physical component;
+            // skipping it would omit that tool and silently repaint its paths.
+            const bool texture_mapped_layer =
+                layerm->perimeters.texture_mapping_extruder_override >= 0 ||
+                layerm->fills.texture_mapping_extruder_override >= 0;
+            if (ignore_inner_color && layerm->all_inner && !texture_mapped_layer)
                 continue;
                 
             if (layerm->has_printable_perimeters()) {
-                bool something_nonoverriddable = true;
-
-                if (m_print_config_ptr) { // in this case print->config().print_sequence != PrintSequence::ByObject (see ToolOrdering constructors)
-                    something_nonoverriddable = false;
-                    for (const auto& eec : layerm->perimeters.entities) // let's check if there are nonoverriddable entities
-                        if (!layer_tools.wiping_extrusions().is_overriddable_and_mark(dynamic_cast<const ExtrusionEntityCollection&>(*eec), *m_print_config_ptr, object, region))
-                            something_nonoverriddable = true;
+                // A mapped layer is intentionally monochromatic: the root
+                // collection is the scheduling authority even if a generator
+                // emitted a direct path next to nested collections.
+                if (layerm->perimeters.texture_mapping_extruder_override >= 0) {
+                    const unsigned int physical_tool =
+                        unsigned(layerm->perimeters.texture_mapping_extruder_override);
+                    assert(physical_tool < m_num_physical);
+                    if (physical_tool >= m_num_physical)
+                        throw SlicingError("Texture Mapping perimeter expansion produced a non-physical tool.");
+                    layer_tools.extruders.emplace_back(physical_tool + 1);
+                    if (layerCount == 0)
+                        firstLayerExtruders.emplace_back(int(physical_tool + 1));
                 } else {
-                    something_nonoverriddable = false;
-                    for (const auto &eec : layerm->perimeters.entities) // let's check if there are nonoverriddable entities
-                        if (!layer_tools.wiping_extrusions().is_obj_overriddable_and_mark(dynamic_cast<const ExtrusionEntityCollection &>(*eec), object))
-                            something_nonoverriddable = true;
-                }
+                    bool has_unexpanded_perimeters = false;
+                    bool something_nonoverriddable = false;
 
-                if (something_nonoverriddable){
-                    // Always push the raw (possibly virtual) 1-based filament ID into
-                    // lt.extruders.  After reorder_extruders() converts to 0-based, virtual
-                    // slots will be >= num_physical and resolve_mixed_sublayers() will pick
-                    // them up, build MixedSubLayerGroups, and append physical components.
-                    const unsigned int configured_wall = (extruder_override == 0) ? region.config().wall_filament.value : extruder_override;
-                    layer_tools.extruders.emplace_back(configured_wall);
-                    // Track raw mixed slot IDs for resolve_mixed_sublayers().
-                    if (m_mixed_mgr && configured_wall > m_num_physical &&
-                        m_mixed_mgr->is_mixed(configured_wall, m_num_physical)) {
-                        layer_tools.raw_mixed_filament_ids_0based.push_back(configured_wall - 1);
+                    for (const ExtrusionEntity *entity : layerm->perimeters.entities) {
+                        const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(entity);
+                        if (collection == nullptr) {
+                            has_unexpanded_perimeters = true;
+                            something_nonoverriddable = true;
+                            continue;
+                        }
+                        if (collection->texture_mapping_extruder_override >= 0) {
+                            const unsigned int physical_tool = unsigned(collection->texture_mapping_extruder_override);
+                            assert(physical_tool < m_num_physical);
+                            if (physical_tool >= m_num_physical)
+                                throw SlicingError("Texture Mapping perimeter expansion produced a non-physical tool.");
+                            layer_tools.extruders.emplace_back(physical_tool + 1);
+                            if (layerCount == 0)
+                                firstLayerExtruders.emplace_back(int(physical_tool + 1));
+                            continue;
+                        }
+
+                        has_unexpanded_perimeters = true;
+                        if (m_print_config_ptr) {
+                            if (!layer_tools.wiping_extrusions().is_overriddable_and_mark(*collection, *m_print_config_ptr, object, region))
+                                something_nonoverriddable = true;
+                        } else if (!layer_tools.wiping_extrusions().is_obj_overriddable_and_mark(*collection, object, region)) {
+                            something_nonoverriddable = true;
+                        }
                     }
-                    if (layerCount == 0) {
-                        // firstLayerExtruders must always carry a physical ID so the brim
-                        // generator and wipe-tower priming pick a real extruder for layer 0.
-                        firstLayerExtruders.emplace_back(resolve_mixed(configured_wall, layerCount, float(layer->print_z), float(layer->height)));
+
+                    if (has_unexpanded_perimeters && something_nonoverriddable) {
+                        std::vector<unsigned int> configured_walls;
+                        if (extruder_override != 0) {
+                            configured_walls.emplace_back(extruder_override);
+                        } else {
+                            for (const ExtrusionEntity *entity : layerm->perimeters.entities) {
+                                const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(entity);
+                                if (collection != nullptr && (collection->entities.empty() || collection->texture_mapping_extruder_override >= 0))
+                                    continue;
+                                const bool only_inner_walls = collection == nullptr ? is_inner_wall_extrusion(*entity) : std::all_of(
+                                    collection->entities.begin(), collection->entities.end(),
+                                    [](const ExtrusionEntity *wall) { return is_inner_wall_extrusion(*wall); });
+                                unsigned int configured_wall = region.config().wall_filament.value;
+                                if (only_inner_walls && m_mixed_mgr != nullptr)
+                                    configured_wall = m_mixed_mgr->resolve_inner_wall_filament(
+                                        configured_wall, m_num_physical, collection != nullptr ? inner_wall_index(*collection) :
+                                            (entity->inset_idx > 0 ? size_t(entity->inset_idx - 1) : 0));
+                                configured_walls.emplace_back(configured_wall);
+                            }
+                        }
+                        sort_remove_duplicates(configured_walls);
+                        for (const unsigned int configured_wall : configured_walls) {
+                            const bool is_mixed_wall = configured_wall > m_num_physical &&
+                                m_mixed_mgr != nullptr && m_mixed_mgr->is_mixed(configured_wall, m_num_physical);
+                            if (configured_wall > m_num_physical && !is_mixed_wall)
+                                throw SlicingError("An unexpanded Texture Mapping or invalid wall filament ID reached ToolOrdering.");
+                            // Keep raw virtual IDs so mixed sublayer resolution can build a
+                            // separate geometry replay group for inner and outer walls.
+                            layer_tools.extruders.emplace_back(configured_wall);
+                            if (m_mixed_mgr && configured_wall > m_num_physical &&
+                                m_mixed_mgr->is_mixed(configured_wall, m_num_physical))
+                                layer_tools.raw_mixed_filament_ids_0based.push_back(configured_wall - 1);
+                            if (layerCount == 0)
+                                firstLayerExtruders.emplace_back(resolve_mixed(configured_wall, layer_tools.layer_index, float(layer->print_z), float(layer->height)));
+                        }
                     }
                 }
 
@@ -1765,6 +2133,27 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
             for (const ExtrusionEntity *ee : layerm->fills.entities) {
                 // fill represents infill extrusions of a single island.
                 const auto *fill = dynamic_cast<const ExtrusionEntityCollection*>(ee);
+                if (fill == nullptr) {
+                    something_nonoverriddable = true;
+                    continue;
+                }
+                if (fill->texture_mapping_extruder_override >= 0) {
+                    const unsigned int physical_tool =
+                        unsigned(fill->texture_mapping_extruder_override);
+                    if (physical_tool >= m_num_physical)
+                        throw SlicingError("Texture Mapping thin fill contains a non-physical tool override.");
+                    layer_tools.extruders.emplace_back(physical_tool + 1);
+                    if (layerCount == 0)
+                        firstLayerExtruders.emplace_back(int(physical_tool + 1));
+                    // Keep the mapped tool for any fill not assigned to flushing,
+                    // while registering eligible infill with the ordinary wipe planner.
+                    if (m_print_config_ptr)
+                        layer_tools.wiping_extrusions().is_overriddable_and_mark(*fill, *m_print_config_ptr, object, region);
+                    else
+                        layer_tools.wiping_extrusions().is_obj_overriddable_and_mark(*fill, object, region);
+                    layer_tools.has_object = true;
+                    continue;
+                }
                 ExtrusionRole role = fill->entities.empty() ? erNone : fill->entities.front()->role();
                 if (is_solid_infill(role))
                     has_solid_infill = true;
@@ -1776,28 +2165,51 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
                     if (!overridable || can_flush_into_skeleton(*fill, *m_print_config_ptr, object))
                         something_nonoverriddable = true;
                 } else {
-                    bool overridable = layer_tools.wiping_extrusions().is_obj_overriddable_and_mark(*fill, object);
+                    bool overridable = layer_tools.wiping_extrusions().is_obj_overriddable_and_mark(*fill, object, region);
                     if (!overridable || can_flush_into_skeleton(*fill, object.print()->config(), object))
                         something_nonoverriddable = true;
                 }
             }
 
             if (something_nonoverriddable) {
-            	if (extruder_override == 0) {
-		                if (has_solid_infill) {
-		                    unsigned int cfg = region.config().solid_infill_filament.value;
-		                    layer_tools.extruders.emplace_back(cfg);
-		                    if (m_mixed_mgr && cfg > m_num_physical && m_mixed_mgr->is_mixed(cfg, m_num_physical))
-		                        layer_tools.raw_mixed_filament_ids_0based.push_back(cfg - 1);
-		                }
-		                if (has_infill) {
-		                    unsigned int cfg = region.config().sparse_infill_filament.value;
-		                    layer_tools.extruders.emplace_back(cfg);
-		                    if (m_mixed_mgr && cfg > m_num_physical && m_mixed_mgr->is_mixed(cfg, m_num_physical))
-		                        layer_tools.raw_mixed_filament_ids_0based.push_back(cfg - 1);
-		                }
-            	} else if (has_solid_infill || has_infill)
-            		layer_tools.extruders.emplace_back(extruder_override);
+                if (extruder_override == 0) {
+                    if (has_solid_infill) {
+                        unsigned int cfg =
+                            region.config().solid_infill_filament.value;
+                        if (m_mixed_mgr != nullptr)
+                            cfg = m_mixed_mgr->resolve_infill_filament(cfg, m_num_physical);
+                        layer_tools.extruders.emplace_back(cfg);
+                        if (m_mixed_mgr != nullptr &&
+                            cfg > m_num_physical &&
+                            m_mixed_mgr->is_mixed(cfg, m_num_physical))
+                            layer_tools.raw_mixed_filament_ids_0based.push_back(
+                                cfg - 1);
+                    }
+                    if (has_infill) {
+                        unsigned int cfg =
+                            region.config().sparse_infill_filament.value;
+                        if (m_mixed_mgr != nullptr)
+                            cfg = m_mixed_mgr->resolve_infill_filament(cfg, m_num_physical);
+                        layer_tools.extruders.emplace_back(cfg);
+                        if (m_mixed_mgr != nullptr &&
+                            cfg > m_num_physical &&
+                            m_mixed_mgr->is_mixed(cfg, m_num_physical))
+                            layer_tools.raw_mixed_filament_ids_0based.push_back(
+                                cfg - 1);
+                    }
+                } else if (has_solid_infill || has_infill) {
+                    if (extruder_override > m_num_physical) {
+                        if (m_mixed_mgr != nullptr &&
+                            m_mixed_mgr->is_mixed(
+                                extruder_override, m_num_physical))
+                            layer_tools.raw_mixed_filament_ids_0based.push_back(
+                                extruder_override - 1);
+                        else
+                            throw SlicingError(
+                                "A Texture Mapping or invalid tool-change ID reached an unexpanded infill path.");
+                    }
+                    layer_tools.extruders.emplace_back(extruder_override);
+                }
             }
             if (has_solid_infill || has_infill)
                 layer_tools.has_object = true;
@@ -1851,6 +2263,59 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
     }
 }
 
+void WipeTowerPreviewInput::set_mixed_sublayer_groups(const DynamicPrintConfig& profile,
+    const MixedFilamentManager& mixed, const std::vector<unsigned>& logical_ids)
+{
+    mixed_sublayer_groups.clear();
+    const auto* enabled = profile.option<ConfigOptionBool>("enable_mixed_color_sublayer");
+    if (!enabled || !enabled->value || logical_ids.empty() || physical_filament_ids.size() < 2 ||
+        route != WipeTowerPolicy::Route::Native || is_multi_diameter_execution_candidate(config))
+        return;
+
+    const size_t count = config.filament_diameter.size();
+    auto add_recipe = [&](unsigned id, const MixedFilament& recipe) {
+        if (mixed_sublayer_groups.count(id - 1))
+            return;
+        auto tools = mixed_slot_components(recipe, count).components_0based;
+        if (tools.size() < 2)
+            return;
+        for (unsigned tool : tools)
+            if (std::find(physical_filament_ids.begin(), physical_filament_ids.end(), tool + 1) == physical_filament_ids.end())
+                return;
+        mixed_sublayer_groups.emplace(id - 1, std::move(tools));
+    };
+    for (unsigned id : logical_ids) {
+        if (id <= count || !mixed.is_available(id, count))
+            continue;
+        const auto* recipe = mixed.mixed_filament_from_id(id, count);
+        add_recipe(id, *recipe);
+        // A single-colour outer wall can reference a multi-component inner wall.
+        for (unsigned inner : recipe->inner_wall_filaments)
+            if (inner > count)
+                add_recipe(inner, *mixed.mixed_filament_from_id(inner, count));
+    }
+}
+
+void ToolOrdering::apply_preview_mixed_groups(std::vector<std::vector<unsigned>>& orders, const PreviewMixedGroups& groups)
+{
+    std::vector<LayerTools::MixedSubLayerGroup> blocks;
+    for (const auto& [slot, components] : groups) {
+        auto& block = blocks.emplace_back();
+        block.mixed_slot_0based = slot;
+        block.components_0based = components;
+    }
+
+    // Leave the cached physical order and the first layer untouched. Reuse the
+    // slicer's block order once per distinct sequence, not once per layer.
+    std::map<std::vector<unsigned>, std::vector<unsigned>> projected;
+    for (size_t i = 1; i < orders.size(); ++i) {
+        auto [it, inserted] = projected.try_emplace(orders[i]);
+        if (inserted)
+            it->second = expand_mixed_component_blocks(orders[i], {}, blocks);
+        orders[i] = it->second;
+    }
+}
+
 // Reorder extruders to minimize layer changes.
 std::vector<std::vector<unsigned int>> ToolOrdering::preview_extruder_order(
     const PrintConfig& config, const std::vector<unsigned int>& tools, size_t layer_count)
@@ -1880,6 +2345,7 @@ std::vector<std::vector<unsigned int>> ToolOrdering::preview_extruder_order(
 
     ToolOrdering ordering;
     ordering.m_print_config_ptr = &config;
+    ordering.m_num_physical = config.filament_diameter.size();
     ordering.m_layer_tools.reserve(layer_count);
     for (size_t i = 0; i < layer_count; ++i) {
         ordering.m_layer_tools.emplace_back(double(i + 1));
@@ -1966,9 +2432,9 @@ void ToolOrdering::reorder_extruders(unsigned int last_extruder_id)
 
             // On first layer with wipe tower, prefer a soluble extruder
             // at the beginning, so it is not wiped on the first layer.
-            if (lt == m_layer_tools[0] && m_print_config_ptr && m_print_config_ptr->enable_prime_tower) {
-                for (size_t i = 0; i<lt.extruders.size(); ++i)
-                    if (m_print_config_ptr->filament_soluble.get_at(lt.extruders[i]-1)) { // 1-based...
+            if (lt == m_layer_tools[0] && m_print_ptr && m_print_ptr->config().enable_prime_tower) {
+                for (size_t i = 0; i < lt.extruders.size(); ++i)
+                    if (m_print_ptr->filament_is_soluble_for_runtime(lt.extruders[i])) {
                         std::swap(lt.extruders[i], lt.extruders.front());
                         break;
                     }
@@ -2101,7 +2567,7 @@ void ToolOrdering::count_wipe_tower_partitions()
 
 }
 
-void ToolOrdering::fill_wipe_tower_partitions(const PrintConfig &config, coordf_t object_bottom_z, coordf_t max_layer_height)
+void ToolOrdering::fill_wipe_tower_partitions(const PrintConfig &config, coordf_t object_bottom_z, coordf_t max_layer_height, bool full_height_tower)
 {
     if (m_layer_tools.empty())
         return;
@@ -2110,7 +2576,7 @@ void ToolOrdering::fill_wipe_tower_partitions(const PrintConfig &config, coordf_
 
     //FIXME this is a hack to get the ball rolling.
     for (LayerTools &lt : m_layer_tools)
-        lt.has_wipe_tower = (lt.has_object && (config.timelapse_type == TimelapseType::tlSmooth || lt.wipe_tower_partitions > 0))
+        lt.has_wipe_tower = (lt.has_object && (full_height_tower || config.timelapse_type == TimelapseType::tlSmooth || lt.wipe_tower_partitions > 0))
             || lt.print_z < object_bottom_z + EPSILON;
 
     // Test for a raft, insert additional wipe tower layer to fill in the raft separation gap.
@@ -2173,51 +2639,53 @@ void ToolOrdering::fill_wipe_tower_partitions(const PrintConfig &config, coordf_
             }
     }
 
-    const int extra_wipe_layers = config.wipe_tower_extra_interlayer_wipe_layers.value;
-    if (config.enable_prime_tower.value && extra_wipe_layers > 0 &&
-        !config.wipe_tower_no_sparse_layers.value &&
-        config.timelapse_type.value != TimelapseType::tlSmooth) {
-        std::unordered_set<unsigned int> printing_extruders;
-        for (const LayerTools& lt : m_layer_tools)
-            printing_extruders.insert(lt.extruders.begin(), lt.extruders.end());
-
-        if (printing_extruders.size() > 1) {
-            size_t last_extruder = size_t(-1);
-            bool   previous_was_multicolor = false;
-            int    remaining_extra_layers = 0;
-
-            for (LayerTools& lt : m_layer_tools) {
-                if (lt.extruders.empty())
-                    continue;
-
-                const bool is_multicolor = lt.extruders.size() > 1;
-                if (is_multicolor) {
-                    remaining_extra_layers = 0;
-                } else {
-                    const bool starts_single_color_run = previous_was_multicolor ||
-                        (last_extruder != size_t(-1) && lt.extruders.front() != last_extruder);
-                    if (starts_single_color_run)
-                        remaining_extra_layers = extra_wipe_layers;
-
-                    if (remaining_extra_layers > 0) {
-                        lt.extra_interlayer_wipe = true;
-                        lt.has_wipe_tower = true;
-                        --remaining_extra_layers;
-                    }
+    if (has_nozzle_type_parameters(config) &&
+        multi_nozzle_diameter_mode_enabled(config) && config.enable_prime_tower.value &&
+        !config.wipe_tower_no_sparse_layers.value) {
+        // Whole-region bands leave intentional empty model layers. The tower
+        // still needs its fine-grid foundations through the last tower layer.
+        size_t last_tower_layer = m_layer_tools.size();
+        for (size_t index = m_layer_tools.size(); index > 0; --index)
+            if (m_layer_tools[index - 1].has_wipe_tower) {
+                last_tower_layer = index - 1;
+                break;
+            }
+        if (last_tower_layer != m_layer_tools.size()) {
+            const auto first_used = std::find_if(m_layer_tools.begin(), m_layer_tools.end(),
+                [](const LayerTools &layer) { return !layer.extruders.empty(); });
+            if (first_used != m_layer_tools.end()) {
+                unsigned int current_tool = first_used->extruders.front();
+                for (size_t index = 0; index <= last_tower_layer; ++index) {
+                    LayerTools &layer = m_layer_tools[index];
+                    if (layer.extruders.empty())
+                        layer.extruders.push_back(current_tool);
+                    else
+                        current_tool = layer.extruders.back();
+                    layer.has_wipe_tower = true;
                 }
-
-                last_extruder = lt.extruders.back();
-                previous_was_multicolor = is_multicolor;
+                // Inherited tools add no material changes; retain consistent
+                // partition metadata for fixed-tower material insertion too.
+                this->count_wipe_tower_partitions();
             }
         }
     }
     // Calculate the wipe_tower_layer_height values.
     coordf_t wipe_tower_print_z_last = 0.;
-    for (LayerTools &lt : m_layer_tools)
+    std::optional<unsigned int> last_extruder;
+    for (LayerTools &lt : m_layer_tools) {
+        if (!lt.extruders.empty())
+            last_extruder = lt.extruders.back();
+
         if (lt.has_wipe_tower) {
+            // G-code export skips layers without an extruder, even when the tower needs support.
+            if (lt.extruders.empty() && last_extruder && config.enable_prime_tower.value &&
+                !config.wipe_tower_no_sparse_layers.value && lt.wipe_tower_partitions > 0)
+                lt.extruders.push_back(*last_extruder);
+
             lt.wipe_tower_layer_height = lt.print_z - wipe_tower_print_z_last;
             wipe_tower_print_z_last = lt.print_z;
         }
+    }
 }
 
 void ToolOrdering::collect_extruder_statistics(bool prime_multi_material)
@@ -2286,22 +2754,72 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume()
     if (valid_layers.empty())
         return;
 
-    int minFlush               = 2;
+    int minFlush = 2;
     const ConfigOptionInts* first_layer_seq_op = print_config->option<ConfigOptionInts>("first_layer_print_sequence");
-    if (first_layer_sequence_mode == flsCutomize && first_layer_seq_op && !first_layer_seq_op->values.empty() &&
-        first_layer_seq_op->values.size() >= m_layer_tools[valid_layers[0]].extruders.size())
-            minFlush -= 1;
-
     std::vector<LayerPrintSequence> other_layers_seqs;
     const ConfigOptionInts*         other_layers_print_sequence_op = print_config->option<ConfigOptionInts>("other_layers_print_sequence");
     const ConfigOptionInt* other_layers_print_sequence_nums_op = print_config->option<ConfigOptionInt>("other_layers_print_sequence_nums");
-    if (other_layers_print_sequence_op && other_layers_print_sequence_nums_op) {
+    if (other_layers_sequence_mode == flsCutomize &&
+        other_layers_print_sequence_op && other_layers_print_sequence_nums_op) {
         const std::vector<int>& print_sequence = other_layers_print_sequence_op->values;
         int                     sequence_nums  = other_layers_print_sequence_nums_op->value;
-        other_layers_seqs                      = get_other_layers_print_sequence(sequence_nums, print_sequence);
-        if (other_layers_sequence_mode == flsCutomize && sequence_nums > 0)
-            minFlush -= 1;
+        if (sequence_nums < 0)
+            throw SlicingError(
+                "The number of other-layer print sequences cannot be negative.");
+        if (sequence_nums > 0) {
+            const size_t sequence_count = size_t(sequence_nums);
+            if (print_sequence.empty() ||
+                print_sequence.size() % sequence_count != 0 ||
+                print_sequence.size() / sequence_count <= 2)
+                throw SlicingError(
+                    "Other-layer print sequence data is malformed.");
+            other_layers_seqs = get_other_layers_print_sequence(
+                sequence_nums, print_sequence);
+        }
     }
+    // Later other-layer ranges have priority. A winning [0] range explicitly
+    // selects automatic ordering instead of exposing an older overlapping
+    // range. Only legacy array-only projects allow these ranges on layer one;
+    // persisted first-layer and other-layer choices are independent.
+    const bool independent_layer_sequence_modes = m_print_full_config != nullptr &&
+        (m_print_full_config->has("first_layer_sequence_choice") ||
+         m_print_full_config->has("other_layers_sequence_choice"));
+    const auto winning_other_layer_sequence =
+        [&other_layers_seqs, independent_layer_sequence_modes,
+         first_valid_layer = valid_layers.front()](int layer_idx) -> const std::vector<int> * {
+            if (independent_layer_sequence_modes && layer_idx == first_valid_layer)
+                return nullptr;
+            for (auto it = other_layers_seqs.rbegin();
+                 it != other_layers_seqs.rend(); ++it) {
+                if (layer_idx + 1 >= it->first.first &&
+                    layer_idx + 1 <= it->first.second)
+                    return &it->second;
+            }
+            return nullptr;
+        };
+
+    const bool first_layer_sequence_configured =
+        first_layer_sequence_mode == flsCutomize &&
+        first_layer_seq_op != nullptr && !first_layer_seq_op->values.empty() &&
+        first_layer_seq_op->values.front() != 0 &&
+        first_layer_seq_op->values.size() >=
+            m_layer_tools[valid_layers.front()].extruders.size();
+    const bool has_first_layer_custom_sequence =
+        first_layer_sequence_configured &&
+        winning_other_layer_sequence(valid_layers.front()) == nullptr;
+    if (has_first_layer_custom_sequence)
+        minFlush -= 1;
+
+    const bool has_other_layer_custom_sequence = std::any_of(
+        valid_layers.begin(), valid_layers.end(),
+        [&winning_other_layer_sequence](int layer_idx) {
+            const std::vector<int> *sequence =
+                winning_other_layer_sequence(layer_idx);
+            return sequence != nullptr && !sequence->empty() &&
+                   sequence->front() != 0;
+        });
+    if (has_other_layer_custom_sequence)
+        minFlush -= 1;
 
     // Get wiping matrix to get number of extruders.
     const unsigned int number_of_extruders = (unsigned int)print_config->filament_diameter.size();
@@ -2311,44 +2829,94 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume()
     // Gray safe can still order tools when the user has no flush matrix;
     // fall back to the prime volume in that case.
     const bool valid_flush_matrix = flush_matrix.size() == size_t(number_of_extruders) * number_of_extruders;
-    if (number_of_extruders == 0 || (!valid_flush_matrix && !gray_safe_enabled))
+    if (number_of_extruders == 0)
         return;
 
-    bool has_multi_tool_layer = false;
-    for (LayerTools &lt : m_layer_tools) {
-        if (m_has_mixed_filaments) {
-            for (unsigned int &extruder_id : lt.extruders) {
-                // For virtual mixed slots, use the virtual slot INDEX (0, 1, 2...)
-                // as offset so different mixed filaments have stable opposite
-                // alternation phases.  Using the raw slot ID (e.g. 2, 3) would
-                // give unstable parity because the ID magnitude varies.
-                // slot_index = filament_id_1based - num_physical - 1
-                //            = (extruder_id + 1) - num_physical - 1
-                //            = extruder_id - num_physical
-                unsigned int slot_off = (extruder_id >= m_num_physical)
-                    ? (extruder_id - m_num_physical) : 0u;
-                const unsigned int resolved = resolve_matrix_extruder_1based(m_mixed_mgr,
-                                                                             m_num_physical,
-                                                                             extruder_id + 1,
-                                                                             lt.layer_index,
-                                                                             float(lt.print_z),
-                                                                             float(lt.layer_height),
-                                                                             m_mixed_layer_height_a,
-                                                                             m_mixed_layer_height_b,
-                                                                             m_mixed_base_layer_height,
-                                                                             number_of_extruders,
-                                                                             m_enable_mixed_color_sublayer,
-                                                                             m_layer_tools.size(),
-                                                                             slot_off);
-                extruder_id = resolved > 0 ? resolved - 1 : 0;
+    // Runtime FullSpectrum IDs must be resolved with the same layer context
+    // wherever they are consumed, including user-defined print sequences.
+    const auto resolve_layer_extruder_1based =
+        [&](unsigned int filament_id_1based,
+            const LayerTools &layer_tools) -> unsigned int {
+            const size_t physical_limit =
+                std::min(m_num_physical, size_t(number_of_extruders));
+            if (filament_id_1based == 0 || physical_limit == 0)
+                throw SlicingError(
+                    "Print sequence contains an invalid filament ID.");
+            if (filament_id_1based <= m_num_physical) {
+                if (filament_id_1based > physical_limit)
+                    throw SlicingError(
+                        "Print sequence references a physical filament that is unavailable in the flush-volume matrix.");
+                return filament_id_1based;
             }
-        } else {
-            // An unresolved zero placeholder may underflow to UINT_MAX during
-            // conversion to zero-based IDs, while stale IDs may exceed the current
-            // filament count. Keep every matrix index inside the valid range.
-            for (unsigned int &extruder_id : lt.extruders)
-                if (extruder_id >= number_of_extruders)
-                    extruder_id = 0;
+            if (m_mixed_mgr == nullptr ||
+                !m_mixed_mgr->is_mixed(filament_id_1based, m_num_physical))
+                throw SlicingError(
+                    "Print sequence contains a non-physical, non-FullSpectrum filament ID.");
+
+            const MixedFilament *mixed = m_mixed_mgr->mixed_filament_from_id(
+                filament_id_1based, m_num_physical);
+            if (mixed == nullptr || !mixed->is_available(m_num_physical))
+                throw SlicingError(
+                    "Print sequence references an unavailable FullSpectrum filament.");
+
+            const unsigned int slot_offset =
+                filament_id_1based - unsigned(m_num_physical) - 1u;
+            const unsigned int resolved = resolve_mixed_with_layer_heights(
+                m_mixed_mgr, m_num_physical, filament_id_1based,
+                layer_tools.layer_index, float(layer_tools.print_z),
+                float(layer_tools.layer_height), m_mixed_layer_height_a,
+                m_mixed_layer_height_b, m_mixed_base_layer_height,
+                m_enable_mixed_color_sublayer, m_layer_tools.size(),
+                slot_offset);
+            if (resolved == 0 || size_t(resolved) > physical_limit)
+                throw SlicingError(
+                    "FullSpectrum print-sequence entry did not resolve to an available physical filament.");
+            return resolved;
+        };
+
+    std::vector<std::unordered_set<unsigned int>> active_runtime_ids(
+        m_layer_tools.size());
+    bool has_multi_tool_layer = false;
+    bool has_active_mixed_slot = false;
+    for (size_t layer_index = 0; layer_index < m_layer_tools.size();
+         ++layer_index) {
+        LayerTools &lt = m_layer_tools[layer_index];
+        lt.logical_filament_order_0based.clear();
+        lt.mixed_slot_order_anchor_0based.clear();
+        active_runtime_ids[layer_index].insert(
+            lt.active_runtime_filament_ids_1based.begin(),
+            lt.active_runtime_filament_ids_1based.end());
+        for (unsigned int &extruder_id : lt.extruders) {
+            const unsigned int runtime_id_0based = extruder_id;
+            active_runtime_ids[layer_index].insert(extruder_id + 1);
+            // For virtual mixed slots, use the virtual slot INDEX (0, 1, 2...)
+            // as offset so different mixed filaments have stable opposite
+            // alternation phases. Using the raw slot ID would make the phase
+            // depend on the physical-filament prefix width.
+            const unsigned int resolved =
+                resolve_layer_extruder_1based(extruder_id + 1, lt);
+            extruder_id = resolved - 1;
+            if (std::find(lt.raw_mixed_filament_ids_0based.begin(),
+                          lt.raw_mixed_filament_ids_0based.end(),
+                          runtime_id_0based) !=
+                lt.raw_mixed_filament_ids_0based.end()) {
+                lt.mixed_slot_order_anchor_0based[runtime_id_0based] =
+                    extruder_id;
+                has_active_mixed_slot = true;
+            }
+        }
+
+        // raw_mixed_filament_ids_0based is the authoritative object-geometry
+        // family. Populate an anchor even if an earlier collection step folded
+        // the runtime slot into another occurrence of the same physical tool.
+        for (unsigned int mixed_slot : lt.raw_mixed_filament_ids_0based) {
+            active_runtime_ids[layer_index].insert(mixed_slot + 1u);
+            if (lt.mixed_slot_order_anchor_0based.count(mixed_slot) == 0) {
+                const unsigned int resolved =
+                    resolve_layer_extruder_1based(mixed_slot + 1u, lt);
+                lt.mixed_slot_order_anchor_0based[mixed_slot] = resolved - 1u;
+            }
+            has_active_mixed_slot = true;
         }
         // Remove duplicates while preserving the existing order. We must NOT sort here,
         // because the first layer's extruders have already been arranged according to
@@ -2364,7 +2932,57 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume()
         }
         has_multi_tool_layer = has_multi_tool_layer || lt.extruders.size() > 1;
     }
-    if (!has_multi_tool_layer)
+
+    // Resolving runtime IDs is required even when the optional flush-volume
+    // optimization has no matrix. G-code and sublayers consume physical tools.
+    if (!valid_flush_matrix && !gray_safe_enabled)
+        return;
+
+    // resolve_mixed_sublayers() runs after this optimization pass. Build the
+    // immutable ordering subset of those groups now so every candidate path
+    // can be projected to the same physical execution order that enforcement
+    // will later produce. Layer zero intentionally remains a regular layer.
+    std::vector<std::vector<LayerTools::MixedSubLayerGroup>> ordering_mixed_groups(
+        m_layer_tools.size());
+    if (m_enable_mixed_color_sublayer && m_mixed_mgr != nullptr) {
+        for (size_t layer_index = 1; layer_index < m_layer_tools.size();
+             ++layer_index) {
+            std::vector<unsigned int> mixed_slots =
+                m_layer_tools[layer_index].raw_mixed_filament_ids_0based;
+            std::sort(mixed_slots.begin(), mixed_slots.end());
+            mixed_slots.erase(std::unique(mixed_slots.begin(), mixed_slots.end()),
+                              mixed_slots.end());
+
+            for (unsigned int mixed_slot : mixed_slots) {
+                const MixedFilament *mixed = m_mixed_mgr->mixed_filament_from_id(
+                    mixed_slot + 1u, m_num_physical);
+                if (mixed == nullptr || !mixed->enabled)
+                    continue;
+
+                MixedSlotComponents components =
+                    mixed_slot_components(*mixed, m_num_physical);
+                if (components.components_0based.size() < 2)
+                    continue;
+                if (std::any_of(components.components_0based.begin(),
+                                components.components_0based.end(),
+                                [number_of_extruders](unsigned int component) {
+                                    return component >= number_of_extruders;
+                                }))
+                    throw SlicingError(
+                        "FullSpectrum component is unavailable in the flush-volume matrix.");
+
+                LayerTools::MixedSubLayerGroup group;
+                group.mixed_slot_0based = mixed_slot;
+                group.components_0based =
+                    std::move(components.components_0based);
+                std::sort(group.components_0based.begin(),
+                          group.components_0based.end());
+                ordering_mixed_groups[layer_index].emplace_back(
+                    std::move(group));
+            }
+        }
+    }
+    if (!has_multi_tool_layer && !has_active_mixed_slot)
         return;
 
     if (first_layer_gray_safe)
@@ -2395,47 +3013,113 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume()
         return layer_idx == first_valid_layer ? first_layer_gray_safe : other_layers_gray_safe;
     };
 
-    // other_layers_seq: the layer_idx and extruder_idx are base on 1
-    auto get_custom_seq = [&other_layers_seqs, other_layers_sequence_mode, first_valid_layer](int layer_idx, std::vector<int>& out_seq) -> bool {
-        if (layer_idx == first_valid_layer || other_layers_sequence_mode != flsCutomize)
-            return false;
-        for (size_t idx = other_layers_seqs.size() - 1; idx != size_t(-1); --idx) {
-            const auto& other_layers_seq = other_layers_seqs[idx];
-            if (layer_idx + 1 >= other_layers_seq.first.first && layer_idx + 1 <= other_layers_seq.first.second) {
-                out_seq = other_layers_seq.second;
-                return true;
+    // Resolve authored runtime IDs before either optimization path consumes
+    // them. Custom physical orders are fixed states in the global DP; mixed
+    // slots also keep their logical position for component-block expansion.
+    const auto get_custom_path =
+        [&](int layer_idx, const LayerTools &lt,
+            std::vector<unsigned int> &out_path,
+            std::vector<unsigned int> &out_logical_order) -> bool {
+            std::vector<int> custom_extruder_seq;
+            bool has_layer_custom_sequence = false;
+            if (layer_idx == valid_layers.front() &&
+                has_first_layer_custom_sequence) {
+                custom_extruder_seq = first_layer_seq_op->values;
+                has_layer_custom_sequence = true;
             }
-        }
-        return false;
-    };
+            if (const std::vector<int> *other_layer_sequence =
+                    winning_other_layer_sequence(layer_idx);
+                other_layer_sequence != nullptr) {
+                // The last overlapping range wins, including an explicit
+                // automatic-order [0] range covering a legacy first layer.
+                if (!other_layer_sequence->empty() &&
+                    other_layer_sequence->front() != 0) {
+                    custom_extruder_seq = *other_layer_sequence;
+                    has_layer_custom_sequence = true;
+                } else {
+                    custom_extruder_seq.clear();
+                    has_layer_custom_sequence = false;
+                }
+            }
+            if (!has_layer_custom_sequence)
+                return false;
 
-    auto get_custom_path = [&get_custom_seq](int layer_idx, const std::vector<unsigned int>& layer_extruders,
-                                              std::vector<unsigned int>& out_path) -> bool {
-        std::vector<int> custom_sequence;
-        if (!get_custom_seq(layer_idx, custom_sequence) || custom_sequence.empty())
-            return false;
+            std::vector<unsigned int> resolved_custom_extruder_seq;
+            resolved_custom_extruder_seq.reserve(lt.extruders.size());
+            std::vector<unsigned int> logical_custom_extruder_seq;
+            logical_custom_extruder_seq.reserve(
+                custom_extruder_seq.size() + lt.extruders.size());
+            std::unordered_set<unsigned int> seen_physical;
+            std::unordered_set<unsigned int> seen_logical;
+            seen_physical.reserve(lt.extruders.size());
+            seen_logical.reserve(custom_extruder_seq.size() +
+                                 lt.extruders.size());
+            for (int extruder : custom_extruder_seq) {
+                if (extruder <= 0)
+                    throw SlicingError(
+                        "Custom print sequence contains an invalid filament ID.");
+                const unsigned int runtime_id_1based = unsigned(extruder);
+                const bool known_runtime_family =
+                    runtime_id_1based <= m_num_physical ||
+                    (m_mixed_mgr != nullptr &&
+                     m_mixed_mgr->is_mixed(runtime_id_1based,
+                                           m_num_physical));
+                if (!known_runtime_family)
+                    throw SlicingError(
+                        "Custom print sequence contains a Texture Mapping or out-of-range filament ID.");
+                if (active_runtime_ids[size_t(layer_idx)].count(
+                        runtime_id_1based) == 0)
+                    continue;
+                const unsigned int resolved_1based =
+                    resolve_layer_extruder_1based(runtime_id_1based, lt);
+                const unsigned int resolved_0based = resolved_1based - 1;
+                const unsigned int runtime_id_0based = runtime_id_1based - 1u;
+                const bool is_object_mixed_slot =
+                    lt.mixed_slot_order_anchor_0based.count(
+                        runtime_id_0based) != 0;
+                const unsigned int logical_id_0based =
+                    is_object_mixed_slot ? runtime_id_0based : resolved_0based;
+                if (seen_logical.insert(logical_id_0based).second)
+                    logical_custom_extruder_seq.emplace_back(logical_id_0based);
+                if (std::find(lt.extruders.begin(), lt.extruders.end(),
+                              resolved_0based) != lt.extruders.end() &&
+                    seen_physical.insert(resolved_0based).second)
+                    resolved_custom_extruder_seq.emplace_back(resolved_0based);
+            }
 
-        out_path.clear();
-        out_path.reserve(layer_extruders.size());
-        for (int extruder : custom_sequence) {
-            if (extruder <= 0)
-                continue;
-            const unsigned int extruder_id = static_cast<unsigned int>(extruder - 1);
-            if (std::find(layer_extruders.begin(), layer_extruders.end(), extruder_id) != layer_extruders.end() &&
-                std::find(out_path.begin(), out_path.end(), extruder_id) == out_path.end())
-                out_path.emplace_back(extruder_id);
-        }
+            // Partial or legacy metadata must never discard an active tool.
+            for (unsigned int extruder : lt.extruders)
+                if (seen_physical.insert(extruder).second)
+                    resolved_custom_extruder_seq.emplace_back(extruder);
 
-        // A partial or malformed sequence must not discard tools used by this layer.
-        if (out_path.size() != layer_extruders.size()) {
-            out_path.clear();
-            return false;
-        }
-        return true;
-    };
+            // Only object FullSpectrum geometry expands into component blocks;
+            // support/interface slots keep their physical representative.
+            for (unsigned int extruder : resolved_custom_extruder_seq)
+                if (seen_logical.insert(extruder).second)
+                    logical_custom_extruder_seq.emplace_back(extruder);
+            for (unsigned int mixed_slot : lt.raw_mixed_filament_ids_0based) {
+                if (lt.mixed_slot_order_anchor_0based.count(mixed_slot) != 0 &&
+                    seen_logical.insert(mixed_slot).second)
+                    logical_custom_extruder_seq.emplace_back(mixed_slot);
+            }
 
+            assert(lt.extruders.size() == resolved_custom_extruder_seq.size());
+            out_path = std::move(resolved_custom_extruder_seq);
+            out_logical_order = std::move(logical_custom_extruder_seq);
+            return true;
+        };
 
-    if (gray_safe_enabled || purge_in_tower || m_is_BBL_printer || minFlush > 1)
+    const bool has_active_mixed_component_block = std::any_of(
+        ordering_mixed_groups.begin(), ordering_mixed_groups.end(),
+        [](const std::vector<LayerTools::MixedSubLayerGroup> &groups) {
+            return !groups.empty();
+        });
+
+    // Custom orders are fixed paths in the global DP. A mixed-component block
+    // can change both physical endpoints, so retain the projected per-layer
+    // optimizer for those layers instead of indexing by a representative tool.
+    if (!has_active_mixed_component_block &&
+        (gray_safe_enabled || purge_in_tower || m_is_BBL_printer || minFlush > 1))
     {
         if (valid_layers.empty())
             return;
@@ -2772,13 +3456,9 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume()
         const size_t L = valid_layers.size();
         std::vector<std::vector<unsigned int>> custom_paths(L);
         for (size_t v = 0; v < L; ++v) {
-            const LayerTools& lt = m_layer_tools[valid_layers[v]];
-            // First-layer and other-layer modes are independent. A custom
-            // first layer is a fixed path in every global-planning branch.
-            if (v == 0 && first_layer_sequence_mode == flsCutomize)
-                custom_paths[v] = lt.extruders; // keep the customized first layer fixed
-            else
-                get_custom_path(valid_layers[v], lt.extruders, custom_paths[v]);
+            LayerTools& lt = m_layer_tools[valid_layers[v]];
+            get_custom_path(valid_layers[v], lt, custom_paths[v],
+                            lt.logical_filament_order_0based);
         }
 
         auto path_cost = [&wipe_volumes](const std::vector<unsigned int>& path) {
@@ -2963,14 +3643,20 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume()
                 continue;
 
             std::vector<unsigned int> custom_path;
-            if (get_custom_path(i, lt.extruders, custom_path)) {
-                lt.extruders        = std::move(custom_path);
-                current_extruder_id = lt.extruders.back();
+            if (get_custom_path(i, lt, custom_path,
+                                lt.logical_filament_order_0based)) {
+                lt.extruders = std::move(custom_path);
+                const std::vector<unsigned int> execution_order =
+                    expand_mixed_component_blocks(
+                        lt.extruders, lt.logical_filament_order_0based,
+                        ordering_mixed_groups[size_t(i)]);
+                current_extruder_id = execution_order.empty() ?
+                    lt.extruders.back() : execution_order.back();
                 continue;
             }
 
             // The algorithm complexity is O(n2*2^n)
-            if (i != 0) {
+            if (i != valid_layers.front()) {
                 auto hash_key = extruders_to_hash_key(lt.extruders, current_extruder_id);
                 auto iter     = m_tool_order_cache.find(hash_key);
                 if (iter == m_tool_order_cache.end()) {
@@ -2988,8 +3674,26 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume()
                     lt.extruders = std::move(extruder_order);
                 }
             }
-            current_extruder_id = lt.extruders.back();
+            lt.logical_filament_order_0based = logical_mixed_block_order(
+                lt.extruders, lt.raw_mixed_filament_ids_0based,
+                lt.mixed_slot_order_anchor_0based);
+            const std::vector<unsigned int> execution_order =
+                expand_mixed_component_blocks(
+                    lt.extruders, lt.logical_filament_order_0based,
+                    ordering_mixed_groups[size_t(i)]);
+            current_extruder_id = execution_order.empty() ?
+                lt.extruders.back() : execution_order.back();
         }
+    }
+
+    // Automatic ordering works on physical representatives. Reconstruct its
+    // logical view with the same helper used by candidate projection.
+    for (LayerTools &lt : m_layer_tools) {
+        if (!lt.logical_filament_order_0based.empty() || lt.extruders.empty())
+            continue;
+        lt.logical_filament_order_0based = logical_mixed_block_order(
+            lt.extruders, lt.raw_mixed_filament_ids_0based,
+            lt.mixed_slot_order_anchor_0based);
     }
 }
 
@@ -3054,7 +3758,7 @@ void ToolOrdering::assign_custom_gcodes(const Print &print)
 	auto 						num_filaments = unsigned(print.config().filament_diameter.size());
 	CustomGCode::Mode 			mode          =
 		(num_filaments == 1) ? CustomGCode::SingleExtruder :
-		print.object_extruders().size() == 1 ? CustomGCode::MultiAsSingle : CustomGCode::MultiExtruder;
+		print.object_runtime_extruders().size() == 1 ? CustomGCode::MultiAsSingle : CustomGCode::MultiExtruder;
     CustomGCode::Mode           model_mode    = print.model().get_curr_plate_custom_gcodes().mode;
 	std::vector<unsigned char> 	extruder_printing_above(num_filaments, false);
 	auto 						custom_gcode_it = custom_gcode_per_print_z.gcodes.rbegin();
@@ -3067,9 +3771,14 @@ void ToolOrdering::assign_custom_gcodes(const Print &print)
 	// From the last layer to the first one:
 	for (auto it_lt = m_layer_tools.rbegin(); it_lt != m_layer_tools.rend(); ++ it_lt) {
 		LayerTools &lt = *it_lt;
-		// Add the extruders of the current layer to the set of extruders printing at and above this print_z.
-		for (unsigned int i : lt.extruders)
-			extruder_printing_above[i] = true;
+        // LayerTools must be fully executable here: both FullSpectrum and
+        // Texture runtime IDs were resolved before custom G-code assignment.
+        for (const unsigned int physical_extruder : lt.extruders) {
+            assert(physical_extruder < num_filaments);
+            if (physical_extruder >= num_filaments)
+                throw SlicingError("A virtual filament ID leaked into custom G-code tool tracking.");
+            extruder_printing_above[physical_extruder] = true;
+        }
 		// Skip all custom G-codes above this layer and skip all extruder switches.
 		for (; custom_gcode_it != custom_gcode_per_print_z.gcodes.rend() && (custom_gcode_it->print_z > lt.print_z + EPSILON || custom_gcode_it->type == CustomGCode::ToolChange); ++ custom_gcode_it);
 		if (custom_gcode_it == custom_gcode_per_print_z.gcodes.rend())
@@ -3091,7 +3800,8 @@ void ToolOrdering::assign_custom_gcodes(const Print &print)
                 // BBS
 				(color_change ? 
 					mode == CustomGCode::SingleExtruder || 
-						(custom_gcode.extruder <= int(num_filaments) && extruder_printing_above[unsigned(custom_gcode.extruder - 1)]) :
+						(custom_gcode.extruder > 0 && custom_gcode.extruder <= int(num_filaments) &&
+                         extruder_printing_above[unsigned(custom_gcode.extruder - 1)]) :
 				 	tool_change && tool_changes_as_color_changes);
 			if (pause_or_custom_gcode || apply_color_change)
         		lt.custom_gcode = &custom_gcode;
@@ -3185,17 +3895,18 @@ int WipingExtrusions::last_nonsoluble_extruder_on_layer(const PrintConfig& print
 // Decides whether this entity could be overridden
 bool WipingExtrusions::is_overriddable(const ExtrusionEntityCollection& eec, const PrintConfig& print_config, const PrintObject& object, const PrintRegion& region) const
 {
-    // Virtual mixed-slot extruders (e.g. 3 with 2 physical filaments) cannot
-    // be wiped into objects / infill / skeleton because the material they
-    // represent is resolved at sub-layer emission time.  Reporting them as
-    // overridable here causes collect_extruders() to skip pushing the virtual
-    // slot into lt.extruders, which then propagates: the GCode main loop
-    // never visits the virtual slot, never enters process_layer_sublayer_emission,
-    // and every entity of the mixed layer is force-rewritten to a physical
-    // extruder via the `has_extruder` fallback -- which is exactly the
-    // "physically-painted regions are corrupted by the mixed slot" symptom.
+    if (!legacy_wiping_extrusions_enabled(*object.print()))
+        return false;
+    // Only explicitly enabled sparse infill may replace its mapped component
+    // through the ordinary wiping overrides. Keep mapped surfaces protected.
+    if (eec.texture_mapping_extruder_override >= 0 &&
+        (!object.config().flush_into_infill.value || eec.role() != erInternalInfill))
+        return false;
+
+    // FullSpectrum paths must retain their virtual slot until sublayer/DRR
+    // emission. If marked overridable here, collect_extruders() can omit that
+    // slot and the geometry will never enter mixed replay.
     const unsigned int eec_extruder = m_layer_tools->extruder(eec, region);
-    // eec_extruder is 0-based.  is_mixed_slot() also expects 0-based.
     if (m_layer_tools->is_mixed_slot(eec_extruder))
         return false;
 
@@ -3208,23 +3919,34 @@ bool WipingExtrusions::is_overriddable(const ExtrusionEntityCollection& eec, con
     if (can_flush_into_skeleton(eec, print_config, object))
         return true;
 
-    if (!object.config().flush_into_infill || eec.role() != erInternalInfill)
+    if (!print_config.enable_prime_tower.value || !object.config().flush_into_infill || eec.role() != erInternalInfill)
         return false;
 
     return true;
 }
-bool WipingExtrusions::is_obj_overriddable(const ExtrusionEntityCollection &eec, const PrintObject &object) const
+bool WipingExtrusions::is_obj_overriddable(const ExtrusionEntityCollection &eec,
+                                            const PrintObject               &object,
+                                            const PrintRegion               &region) const
 {
-    // See is_overriddable() for the rationale; the ByObject path doesn't get
-    // the extruder via the layer tool helpers so the slot-id check happens
-    // on the entity's own filament assignment, if any.
+    if (!legacy_wiping_extrusions_enabled(*object.print()))
+        return false;
+    if (eec.texture_mapping_extruder_override >= 0 &&
+        (!object.config().flush_into_infill.value || eec.role() != erInternalInfill))
+        return false;
+
+    // ByObject collection has no PrintConfig pointer, but it still has enough
+    // region context to protect a FullSpectrum virtual slot from flush rewriting.
+    const unsigned int eec_extruder = m_layer_tools->extruder(eec, region);
+    if (m_layer_tools->is_mixed_slot(eec_extruder))
+        return false;
+
     if (object.config().flush_into_objects)
         return true;
 
     if (can_flush_into_skeleton(eec, object.print()->config(), object))
         return true;
 
-    if (object.config().flush_into_infill && eec.role() == erInternalInfill)
+    if (object.print()->config().enable_prime_tower.value && object.config().flush_into_infill && eec.role() == erInternalInfill)
         return true;
 
     return false;
@@ -3233,6 +3955,8 @@ bool WipingExtrusions::is_obj_overriddable(const ExtrusionEntityCollection &eec,
 // BBS
 bool WipingExtrusions::is_support_overriddable(const ExtrusionRole role, const PrintObject& object) const
 {
+    if (!legacy_wiping_extrusions_enabled(*object.print()))
+        return false;
     // Support purging is independent of native no-tower planning. Its toggle
     // must not introduce support overrides or change the no-tower tool order.
     if (!object.config().flush_into_support || no_wipe_tower_no_purge_mode_enabled(*object.print()))
@@ -3258,6 +3982,8 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
                                                bool solid_skeleton_entry_prime, bool require_full_skeleton_wipe,
                                                bool allow_global_skeleton_wipe)
 {
+    if (!legacy_wiping_extrusions_enabled(print))
+        return volume_to_wipe;
     const LayerTools& lt = *m_layer_tools;
     float skeleton_volume_left = skeleton_volume_to_wipe < 0.f ? volume_to_wipe : std::min(volume_to_wipe, std::max(0.f, skeleton_volume_to_wipe));
     const float initial_skeleton_volume = skeleton_volume_left;
@@ -3266,7 +3992,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
     // Split trajectories and float region budgets may differ by a few thousandths
     // of a cubic millimeter. Treat that numerical residue as fully covered.
     const float min_infill_volume = global_skeleton_wipe ? 0.01f : 0.f;
-    const bool use_skeleton_wipe_line_width = !print.has_wipe_tower() && skeleton_only && !global_skeleton_wipe;
+    const bool use_skeleton_wipe_line_width = ScopedToolQueries::use_skeleton_width(print, skeleton_only, global_skeleton_wipe);
     const unsigned int skeleton_wipe_extruder = solid_skeleton_entry_prime ? new_extruder : old_extruder;
     FillTower::LayerFilamentWipePackingTransitionRegionVolumes global_skeleton_wipe_region_left;
     if (global_skeleton_wipe) {
@@ -3286,6 +4012,11 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         return use_skeleton_wipe_line_width ? skeleton_wipe_line_width(print, region, skeleton_wipe_extruder) : 0.f;
     };
 
+    const size_t num_physical = print.config().filament_diameter.values.size();
+    assert(size_t(old_extruder) < num_physical && size_t(new_extruder) < num_physical);
+    if (size_t(old_extruder) >= num_physical || size_t(new_extruder) >= num_physical)
+        throw SlicingError("A virtual filament ID leaked into wiping extrusion selection.");
+
     if ((!this->something_overridable && !force_solid_skeleton && !global_skeleton_wipe) || volume_to_wipe <= 0. || print.config().filament_soluble.get_at(old_extruder) || print.config().filament_soluble.get_at(new_extruder))
         return std::max(0.f, volume_to_wipe); // Soluble filament cannot be wiped in a random infill, neither the filament after it
 
@@ -3295,7 +4026,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
     // we will sort objects so that dedicated for wiping are at the beginning:
     ConstPrintObjectPtrs object_list = print.objects().vector();
     // BBS: fix the exception caused by not fixed order between different objects
-    std::sort(object_list.begin(), object_list.end(), [object_list](const PrintObject* a, const PrintObject* b) {
+    std::sort(object_list.begin(), object_list.end(), [](const PrintObject* a, const PrintObject* b) {
         if (a->config().flush_into_objects != b->config().flush_into_objects) {
             return a->config().flush_into_objects.getBool();
         }
@@ -3307,7 +4038,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
     auto skeleton_instances_in_print_order = [&]() {
         std::vector<const PrintInstance*> instances;
         if (print.config().print_sequence == PrintSequence::ByLayer && print.config().print_order == PrintOrder::Default) {
-            if (print.config().enable_prime_tower.value && print.extruders().size() > 1) {
+            if (print.config().enable_prime_tower.value && ScopedToolQueries::multiple_tools(print)) {
                 ConstPrintObjectPtrs skeleton_objects = print.objects().vector();
                 const int plate_idx = print.get_plate_index();
                 Point wt_pos(print.config().wipe_tower_x.get_at(plate_idx), print.config().wipe_tower_y.get_at(plate_idx));
@@ -3323,8 +4054,27 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         }
         return instances;
     };
-
-    const std::vector<const PrintInstance*> skeleton_instance_order = skeleton_instances_in_print_order();
+    std::optional<std::vector<const PrintInstance*>> skeleton_instance_order;
+    auto get_skeleton_instance_order = [&]() -> const std::vector<const PrintInstance*>& {
+        if (!skeleton_instance_order) {
+            // Ordinary support/infill flushing must not inventory every path just
+            // to build an unused skeleton order. Mirror the consumers' object
+            // eligibility checks before invoking the existing ordering algorithm.
+            const bool has_skeleton_object_on_layer = std::any_of(
+                object_list.begin(), object_list.end(), [&](const PrintObject* object) {
+                    return (object->config().flush_into_skeleton.value || force_solid_skeleton || global_skeleton_wipe) &&
+                           !object->instances().empty() &&
+                           object->get_layer_at_printz(lt.print_z, EPSILON) != nullptr;
+                });
+            if (has_skeleton_object_on_layer)
+                skeleton_instance_order.emplace(skeleton_instances_in_print_order());
+            else
+                skeleton_instance_order.emplace();
+        }
+        // Keep the full original order: objects skipped by the consumers may
+        // still affect nearest-neighbour ordering. Reuse only within this call.
+        return *skeleton_instance_order;
+    };
 
     auto markable_skeleton_flush_volume = [&]() {
         float candidate_volume = 0.f;
@@ -3333,7 +4083,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         if (simulated_volume_left <= min_infill_volume)
             return candidate_volume;
 
-        for (const PrintInstance* instance : skeleton_instance_order) {
+        for (const PrintInstance* instance : get_skeleton_instance_order()) {
             const PrintObject* object = instance->print_object;
             if (!object->config().flush_into_skeleton.value && !force_solid_skeleton && !global_skeleton_wipe)
                 continue;
@@ -3496,7 +4246,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         if (skeleton_volume_left <= min_infill_volume)
             return;
 
-        for (const PrintInstance* instance : skeleton_instance_order) {
+        for (const PrintInstance* instance : get_skeleton_instance_order()) {
             const PrintObject* object = instance->print_object;
             if (!object->config().flush_into_skeleton.value && !force_solid_skeleton && !global_skeleton_wipe)
                 continue;
@@ -3558,7 +4308,8 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
                 if (!object->config().flush_into_infill && !object->config().flush_into_objects && !object->config().flush_into_support
                     && !object->config().flush_into_skeleton && !print.config().multicolor_method.value)
                     continue;
-                bool wipe_into_infill_only = !object->config().flush_into_objects && object->config().flush_into_infill;
+                bool wipe_into_infill_only = print.config().enable_prime_tower.value &&
+                    !object->config().flush_into_objects && object->config().flush_into_infill;
                 bool is_infill_first = region.config().is_infill_first;
                 if (is_infill_first != perimeters_done || wipe_into_infill_only) {
                     ExtrusionEntityCollection& fills = const_cast<ExtrusionEntityCollection&>(layerm->fills);
@@ -3574,9 +4325,16 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
 
                         if (wipe_into_infill_only && ! is_infill_first)
                             // In this case we must check that the original extruder is used on this layer before the one we are overridding
-                            // (and the perimeters will be finished before the infill is printed):
-                            if (!lt.is_extruder_order(lt.wall_filament(region), new_extruder))
+                            // (and all perimeters will be finished before the infill is printed):
+                        {
+                            const std::vector<unsigned int> inner_walls = layerm->perimeters.texture_mapping_extruder_override >= 0 ?
+                                std::vector<unsigned int>{scheduled_wall_extruder_0based(lt, *layerm)} :
+                                lt.inner_wall_filaments(region);
+                            const bool all_inner_before = std::all_of(inner_walls.begin(), inner_walls.end(),
+                                [&lt, new_extruder](unsigned int wall) { return lt.is_extruder_order(wall, new_extruder); });
+                            if (!lt.is_extruder_order(scheduled_wall_extruder_0based(lt, *layerm), new_extruder) || !all_inner_before)
                                 continue;
+                        }
 
                         if ((!is_entity_overridden(fill, object, copy) && fill->total_volume() > min_infill_volume))
                         {     // this infill will be used to wipe this extruder
@@ -3624,13 +4382,26 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
                     if (this_support_layer == nullptr)
                         break;
 
-                    bool support_overriddable = object_config.support_filament == 0;
-                    bool support_intf_overriddable = object_config.support_interface_filament == 0;
+                    const bool support_overriddable = object_config.support_filament == 0;
+                    const bool support_intf_overriddable = object_config.support_interface_filament == 0;
                     if (!support_overriddable && !support_intf_overriddable)
                         break;
 
+                    bool transition_uses_fixed_interface = false;
+                    if (object_config.support_interface_not_for_body.value &&
+                        !support_intf_overriddable) {
+                        const std::vector<unsigned int> interface_tools =
+                            object->print()->physical_support_extruders_for_runtime(
+                                static_cast<unsigned int>(object_config.support_interface_filament.value),
+                                object->object_extruders());
+                        transition_uses_fixed_interface =
+                            std::find(interface_tools.begin(), interface_tools.end(), new_extruder) != interface_tools.end() ||
+                            std::find(interface_tools.begin(), interface_tools.end(), old_extruder) != interface_tools.end();
+                    }
+
                     auto &entities = this_support_layer->support_fills.entities;
-                    if (support_overriddable && !is_support_overridden(object) && !(object_config.support_interface_not_for_body.value && !support_intf_overriddable &&(new_extruder==object_config.support_interface_filament-1||old_extruder==object_config.support_interface_filament-1))) {
+                    if (support_overriddable && !is_support_overridden(object) &&
+                        !transition_uses_fixed_interface) {
                         set_support_extruder_override(object, copy, new_extruder, num_of_copies);
                         for (const ExtrusionEntity* ee : entities) {
                             if (ee->role() == erSupportMaterial || ee->role() == erSupportTransition)
@@ -3670,6 +4441,8 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
 // them again and make sure we override it.
 void WipingExtrusions::ensure_perimeters_infills_order(const Print& print)
 {
+    if (!legacy_wiping_extrusions_enabled(print))
+        return;
 	if (! this->something_overridable)
 		return;
 
@@ -3703,16 +4476,28 @@ void WipingExtrusions::ensure_perimeters_infills_order(const Print& print)
                      || is_entity_overridden(fill, object, copy) )
                         continue;
 
+                    // Mapped infill keeps its default tool in the layer order,
+                    // alongside its walls. Unused wipe candidates need no fallback.
+                    if (fill->texture_mapping_extruder_override >= 0)
+                        continue;
+
                     // This infill could have been overridden but was not - unless we do something, it could be
                     // printed before its perimeter, or not be printed at all (in case its original extruder has
                     // not been added to LayerTools
                     // Either way, we will now force-override it with something suitable:
                     //BBS
+                    const std::vector<unsigned int> inner_walls = layerm->perimeters.texture_mapping_extruder_override >= 0 ?
+                        std::vector<unsigned int>{scheduled_wall_extruder_0based(lt, *layerm)} :
+                        lt.inner_wall_filaments(region);
+                    const bool all_inner_before = std::all_of(inner_walls.begin(), inner_walls.end(),
+                        [&lt, last_nonsoluble_extruder](unsigned int wall) {
+                            return lt.is_extruder_order(wall, last_nonsoluble_extruder);
+                        });
                     if (is_infill_first
                     //BBS
                     //|| object->config().flush_into_objects  // in this case the perimeter is overridden, so we can override by the last one safely
-                    || lt.is_extruder_order(lt.wall_filament(region), last_nonsoluble_extruder    // !infill_first, but perimeter is already printed when last extruder prints
-                    || ! lt.has_extruder(lt.sparse_infill_filament(region)))) // we have to force override - this could violate infill_first (FIXME)
+                    || (lt.is_extruder_order(scheduled_wall_extruder_0based(lt, *layerm), last_nonsoluble_extruder) && all_inner_before) // all perimeters are already printed
+                    || ! lt.has_extruder(lt.sparse_infill_filament(region))) // we have to force override - this could violate infill_first (FIXME)
                         set_extruder_override(fill, object, copy, (is_infill_first ? first_nonsoluble_extruder : last_nonsoluble_extruder), num_of_copies);
                     else {
                         // In this case we can (and should) leave it to be printed normally.
@@ -3800,19 +4585,39 @@ float WipingExtrusions::skeleton_flush_volume(unsigned int old_extruder, unsigne
 // Resolve a 1-based filament ID through the mixed-filament manager for this layer.
 unsigned int LayerTools::resolve_mixed_1based(unsigned int filament_id) const
 {
-    if (!has_mixed_filaments || filament_id <= num_physical)
+    if (filament_id == 0)
+        return 0;
+    if (filament_id <= num_physical)
         return filament_id;
-    return resolve_mixed_with_layer_heights(mixed_mgr,
-                                            num_physical,
-                                            filament_id,
-                                            this->layer_index,
-                                            float(this->print_z),
-                                            float(this->layer_height),
-                                            mixed_layer_height_a,
-                                            mixed_layer_height_b,
-                                            mixed_base_layer_height,
-                                            enable_mixed_color_sublayer,
-                                            this->total_layer_count);
+    // Legacy/detached LayerTools instances may not carry the Print-owned N/M
+    // context. Preserve their historical physical-ID behavior only for a tool
+    // that is already present in this layer's executable 0-based list; unknown
+    // IDs remain fail-closed below.
+    if (num_physical == 0 && mixed_mgr == nullptr &&
+        has_extruder(filament_id - 1u))
+        return filament_id;
+    if (has_mixed_filaments && mixed_mgr != nullptr &&
+        mixed_mgr->is_mixed(filament_id, num_physical)) {
+        const unsigned int slot_offset =
+            filament_id - unsigned(num_physical) - 1u;
+        return resolve_mixed_with_layer_heights(mixed_mgr,
+                                                num_physical,
+                                                filament_id,
+                                                this->layer_index,
+                                                float(this->print_z),
+                                                float(this->layer_height),
+                                                mixed_layer_height_a,
+                                                mixed_layer_height_b,
+                                                mixed_base_layer_height,
+                                                enable_mixed_color_sublayer,
+                                                this->total_layer_count,
+                                                slot_offset);
+    }
+
+    // Texture Mapping IDs must have been expanded to physical path overrides;
+    // no other virtual-ID family may leak into generic tool selection.
+    assert(false && "unexpanded virtual filament reached ToolOrdering");
+    throw SlicingError("An unexpanded Texture Mapping or invalid filament ID reached ToolOrdering.");
 }
 
 unsigned int LayerTools::support_filament(unsigned int filament_id_1based) const
@@ -3862,10 +4667,37 @@ unsigned int LayerTools::wall_filament(const PrintRegion &region) const
     return r;
 }
 
+std::vector<unsigned int> LayerTools::inner_wall_filaments(const PrintRegion &region) const
+{
+    assert(region.config().wall_filament.value > 0);
+    const size_t wall_count = this->extruder_override == 0 ?
+        size_t(std::max(1, region.config().wall_loops.value - 1)) : 1;
+    std::vector<unsigned int> resolved;
+    resolved.reserve(wall_count);
+    for (size_t wall_idx = 0; wall_idx < wall_count; ++wall_idx) {
+        unsigned int id = (this->extruder_override == 0) ? region.config().wall_filament.value : this->extruder_override;
+        if (this->extruder_override == 0 && mixed_mgr != nullptr)
+            id = mixed_mgr->resolve_inner_wall_filament(id, num_physical, wall_idx);
+        if (id > 0 && is_mixed_slot(id - 1u))
+            resolved.emplace_back(resolve_mixed_slot(id - 1u));
+        else
+            resolved.emplace_back(resolve_mixed_1based(id) - 1u);
+    }
+    sort_remove_duplicates(resolved);
+    return resolved;
+}
+
+unsigned int LayerTools::inner_wall_filament(const PrintRegion &region) const
+{
+    return inner_wall_filaments(region).front();
+}
+
 unsigned int LayerTools::sparse_infill_filament(const PrintRegion &region) const
 {
     assert(region.config().sparse_infill_filament.value > 0);
     unsigned int id = (this->extruder_override == 0) ? region.config().sparse_infill_filament.value : this->extruder_override;
+    if (this->extruder_override == 0 && mixed_mgr != nullptr)
+        id = mixed_mgr->resolve_infill_filament(id, num_physical);
     if (id > 0 && is_mixed_slot(id - 1u)) {
         return resolve_mixed_slot(id - 1u);
     }
@@ -3873,10 +4705,18 @@ unsigned int LayerTools::sparse_infill_filament(const PrintRegion &region) const
     return r;
 }
 
+unsigned int LayerTools::sparse_infill_filament(const LayerRegion &region) const
+{
+    return region.fills.texture_mapping_extruder_override < 0 ?
+        sparse_infill_filament(region.region()) : extruder(region.fills, region.region());
+}
+
 unsigned int LayerTools::solid_infill_filament(const PrintRegion &region) const
 {
     assert(region.config().solid_infill_filament.value > 0);
     unsigned int id = (this->extruder_override == 0) ? region.config().solid_infill_filament.value : this->extruder_override;
+    if (this->extruder_override == 0 && mixed_mgr != nullptr)
+        id = mixed_mgr->resolve_infill_filament(id, num_physical);
     if (id > 0 && is_mixed_slot(id - 1u)) {
         return resolve_mixed_slot(id - 1u);
     }
@@ -3890,19 +4730,30 @@ unsigned int ToolOrdering::resolve_mixed(unsigned int filament_id_1based,
                                          float        layer_print_z,
                                          float        layer_height) const
 {
-    if (!m_has_mixed_filaments || filament_id_1based <= m_num_physical)
+    if (filament_id_1based == 0)
+        return 0;
+    if (filament_id_1based <= m_num_physical)
         return filament_id_1based;
-    return resolve_mixed_with_layer_heights(m_mixed_mgr,
-                                            m_num_physical,
-                                            filament_id_1based,
-                                            layer_index,
-                                            layer_print_z,
-                                            layer_height,
-                                            m_mixed_layer_height_a,
-                                            m_mixed_layer_height_b,
-                                            m_mixed_base_layer_height,
-                                            m_enable_mixed_color_sublayer,
-                                            m_layer_tools.size());
+    if (m_has_mixed_filaments && m_mixed_mgr != nullptr &&
+        m_mixed_mgr->is_mixed(filament_id_1based, m_num_physical)) {
+        const unsigned int slot_offset =
+            filament_id_1based - unsigned(m_num_physical) - 1u;
+        return resolve_mixed_with_layer_heights(m_mixed_mgr,
+                                                m_num_physical,
+                                                filament_id_1based,
+                                                layer_index,
+                                                layer_print_z,
+                                                layer_height,
+                                                m_mixed_layer_height_a,
+                                                m_mixed_layer_height_b,
+                                                m_mixed_base_layer_height,
+                                                m_enable_mixed_color_sublayer,
+                                                m_layer_tools.size(),
+                                                slot_offset);
+    }
+
+    assert(false && "unexpanded virtual filament reached ToolOrdering");
+    throw SlicingError("An unexpanded Texture Mapping or invalid filament ID reached ToolOrdering.");
 }
 
 void ToolOrdering::update_mixed_layer_height_settings()
@@ -3981,18 +4832,21 @@ void ToolOrdering::resolve_mixed_sublayers(const PrintConfig &config)
     // Collect all enabled mixed filament IDs (1-based) from the manager.
     std::vector<unsigned int> enabled_mixed_1based;
     std::map<unsigned int, MixedSlotComponents> slots;
+    size_t collected_enabled = 0;
     for (unsigned int id_1based = static_cast<unsigned int>(m_num_physical) + 1;
-         enabled_mixed_1based.size() < m_mixed_mgr->enabled_count(); ++id_1based) {
+         collected_enabled < m_mixed_mgr->enabled_count(); ++id_1based) {
         const MixedFilament *mf = m_mixed_mgr->mixed_filament_from_id(id_1based, m_num_physical);
         if (mf == nullptr)
             break;
         MixedSlotComponents slot = mixed_slot_components(*mf, m_num_physical);
-        if (mf->enabled && slot.components_0based.size() >= 2) {
-            enabled_mixed_1based.push_back(id_1based);
+        if (mf->is_available(m_num_physical) && !slot.components_0based.empty()) {
+            ++collected_enabled;
+            if (slot.components_0based.size() >= 2)
+                enabled_mixed_1based.push_back(id_1based);
             slots.emplace(id_1based - 1u, std::move(slot));
         }
     }
-    if (enabled_mixed_1based.empty())
+    if (slots.empty())
         return;
 
     // The minimum-flush reorder phase has already replaced virtual IDs in
@@ -4030,6 +4884,20 @@ void ToolOrdering::resolve_mixed_sublayers(const PrintConfig &config)
             resolve_single_layer_slots(lt);
         return;
     }
+
+    // A one-component virtual row has no sublayers to construct, but it still
+    // needs a per-layer virtual-to-physical mapping so GCode never sees the
+    // virtual tool ID. Multi-component rows continue through the sublayer path.
+    for (LayerTools &lt : m_layer_tools) {
+        for (const unsigned int mixed_slot : lt.raw_mixed_filament_ids_0based) {
+            auto slot_it = slots.find(mixed_slot);
+            if (slot_it != slots.end() && slot_it->second.components_0based.size() == 1)
+                lt.mixed_filament_resolution[mixed_slot] = slot_it->second.components_0based.front();
+        }
+    }
+    if (enabled_mixed_1based.empty())
+        return;
+
     // =====================================================================
     // Sublayer-enabled path: build MixedSubLayerGroups (existing logic)
     // =====================================================================
@@ -4305,60 +5173,9 @@ void ToolOrdering::enforce_mixed_component_order()
     for (LayerTools &lt : m_layer_tools) {
         if (lt.mixed_sub_layer_groups.empty())
             continue;
-
-        std::set<unsigned int> ext_set(lt.extruders.begin(), lt.extruders.end());
-
-        // Build DAG.
-        std::map<unsigned int, std::vector<unsigned int>> adj;
-        std::map<unsigned int, int>                       in_degree;
-        std::set<std::pair<unsigned int, unsigned int>>   edge_set;
-
-        for (unsigned int e : lt.extruders)
-            in_degree[e] = 0;
-
-        for (const auto &grp : lt.mixed_sub_layer_groups) {
-            for (size_t i = 0; i + 1 < grp.components_0based.size(); ++i) {
-                unsigned int a = grp.components_0based[i];
-                unsigned int b = grp.components_0based[i + 1];
-                if (!ext_set.count(a) || !ext_set.count(b))
-                    continue;
-                if (edge_set.insert({a, b}).second) {
-                    adj[a].push_back(b);
-                    in_degree[b] += 1;
-                }
-            }
-        }
-
-        // Record original positions as priority.
-        std::map<unsigned int, size_t> orig_pos;
-        for (size_t i = 0; i < lt.extruders.size(); ++i)
-            orig_pos[lt.extruders[i]] = i;
-
-        // Kahn's topological sort, prefer smaller orig_pos.
-        auto cmp = [&orig_pos](unsigned int lhs, unsigned int rhs) {
-            return orig_pos[lhs] > orig_pos[rhs]; // min-heap
-        };
-        std::priority_queue<unsigned int, std::vector<unsigned int>, decltype(cmp)> pq(cmp);
-
-        for (unsigned int e : lt.extruders)
-            if (in_degree[e] == 0)
-                pq.push(e);
-
-        std::vector<unsigned int> ordered;
-        ordered.reserve(lt.extruders.size());
-        while (!pq.empty()) {
-            unsigned int e = pq.top();
-            pq.pop();
-            ordered.push_back(e);
-            if (auto it = adj.find(e); it != adj.end())
-                for (unsigned int next : it->second)
-                    if (--in_degree[next] == 0)
-                        pq.push(next);
-        }
-
-        // Safety: if cycle detected keep original order.
-        if (ordered.size() == lt.extruders.size())
-            lt.extruders = ordered;
+        lt.extruders = expand_mixed_component_blocks(
+            lt.extruders, lt.logical_filament_order_0based,
+            lt.mixed_sub_layer_groups);
     }
 }
 

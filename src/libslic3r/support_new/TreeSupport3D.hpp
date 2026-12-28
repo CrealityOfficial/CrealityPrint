@@ -331,7 +331,7 @@ using SupportElements = std::deque<SupportElement>;
     return support_element_collision_radius(settings, elem.state);
 }
 
-void create_layer_pathing(Print&                        print,
+void create_layer_pathing(PrintObject&                  print_object,
                           const TreeModelVolumes&       volumes,
                           const TreeSupportSettings&    config,
                           std::vector<SupportElements>& move_bounds,

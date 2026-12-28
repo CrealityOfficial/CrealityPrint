@@ -1,11 +1,12 @@
 #include "UploadDialog.hpp"
+#include "slic3r/GUI/Widgets/DialogWindow.hpp"
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
 
 namespace Slic3r { namespace GUI {
 
 UploadDialog::UploadDialog(Plater* plater)
-    : wxDialog(static_cast<wxWindow*>(wxGetApp().mainframe),
+    : DialogWindow(static_cast<wxWindow*>(wxGetApp().mainframe),
                wxID_ANY,
                "Uploading",
                wxDefaultPosition,
@@ -48,7 +49,7 @@ void UploadDialog::init_ui(wxWindow* parent)
 
 void UploadDialog::OnTimeout(wxTimerEvent& event)
 {
-        wxMessageBox("Upload timeout", "WARNING", wxOK | wxICON_WARNING, this);
+        show_dialog_message("Upload timeout", "WARNING", wxOK | wxICON_WARNING, this);
         Destroy();
 }
 

@@ -186,14 +186,18 @@ struct PathologicalLineProbe::Impl {
             worker.join();
     }
 
-    void consume_line(std::string line)
+    void consume_line(const std::string& line)
     {
+        // This flag only rejects input; result publication remains mutex-protected.
+        if (input_closed.load(std::memory_order_relaxed))
+            return;
+        std::string owned_line(line);
         const auto handoff_started_at = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(mutex);
         if (input_finished || result_ready
             || canceled.load(std::memory_order_relaxed))
             return;
-        pending.emplace_back(std::move(line));
+        pending.emplace_back(std::move(owned_line));
         line_handoff_ns.fetch_add(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - handoff_started_at).count(),
@@ -204,6 +208,7 @@ struct PathologicalLineProbe::Impl {
     void finish_input()
     {
         std::lock_guard<std::mutex> lock(mutex);
+        input_closed.store(true, std::memory_order_relaxed);
         if (!input_finished)
             pipeline_input_time_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - created_at).count();
@@ -213,6 +218,7 @@ struct PathologicalLineProbe::Impl {
 
     void cancel()
     {
+        input_closed.store(true, std::memory_order_relaxed);
         canceled.store(true, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(mutex);
         input_finished = true;
@@ -377,6 +383,7 @@ struct PathologicalLineProbe::Impl {
             if (pipeline_input_time_ms <= 0.0)
                 pipeline_input_time_ms = result.wall_time_ms;
             result.pipeline_input_time_ms = pipeline_input_time_ms;
+            input_closed.store(true, std::memory_order_relaxed);
             // Invalid motion can terminate the worker while export continues.
             // Release queued input on every terminal path.
             pending.clear();
@@ -401,6 +408,7 @@ struct PathologicalLineProbe::Impl {
     bool input_finished = false;
     bool result_ready = false;
     std::atomic<bool> canceled{false};
+    std::atomic<bool> input_closed{false};
     std::atomic<int64_t> line_handoff_ns{0};
     PathologicalProbeResult result;
     const std::chrono::steady_clock::time_point created_at =
@@ -419,9 +427,9 @@ PathologicalLineProbe::PathologicalLineProbe(
 
 PathologicalLineProbe::~PathologicalLineProbe() = default;
 
-void PathologicalLineProbe::consume_line(std::string line)
+void PathologicalLineProbe::consume_line(const std::string& line)
 {
-    m_impl->consume_line(std::move(line));
+    m_impl->consume_line(line);
 }
 
 void PathologicalLineProbe::finish_input()

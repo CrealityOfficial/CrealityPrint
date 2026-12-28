@@ -1,4 +1,5 @@
 #include "libslic3r/libslic3r.h"
+#include "NozzlePreset.hpp"
 #include "libslic3r/Utils.hpp"
 #include "AppConfig.hpp"
 #include "PrinterCover.hpp"
@@ -20,6 +21,7 @@
 #include <boost/nowide/fstream.hpp>
 #include <boost/property_tree/ini_parser.hpp>
 #include <boost/property_tree/ptree_fwd.hpp>
+#include <boost/algorithm/hex.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/format/format_fwd.hpp>
 #include <boost/log/trivial.hpp>
@@ -32,7 +34,6 @@
 #ifdef WIN32
 //FIXME replace the two following includes with <boost/md5.hpp> after it becomes mainstream.
 #include <boost/uuid/detail/md5.hpp>
-#include <boost/algorithm/hex.hpp>
 #endif
 
 #define USE_JSON_CONFIG
@@ -510,14 +511,15 @@ void AppConfig::set_defaults()
         set("dark_color_mode", "1");//default to dark mode.
 #endif
 
-    if(get("easy_print_mode").empty())
-        set("easy_print_mode", "0");
-
 //#ifdef SUPPORT_SYS_MENU
     if (get("sys_menu_enabled").empty())
         set("sys_menu_enabled", "1");
 //#endif
 #endif // _WIN32
+
+    // The AI edition was retired. Migrate existing installations to Professional
+    // before any UI is created, while retaining the key for older web clients.
+    set("easy_print_mode", "0");
 
     // BBS
     /*if (get("3mf_include_gcode").empty())
@@ -730,12 +732,22 @@ void AppConfig::set_defaults()
     }
 
     // Remove legacy window positions/sizes
+    if (get("enable_gpu_paint").empty())
+        set_bool("enable_gpu_paint", false);
+
 	if (get("enable_lod").empty())
         set_bool("enable_lod", true);
+
+    const std::string assemble_view_preview = get("enable_assemble_view_preview");
+    if (assemble_view_preview != "Auto" && assemble_view_preview != "Open" && assemble_view_preview != "Close")
+        set("enable_assemble_view_preview", "Close");
 
 	// Preview page LOD was enabled by default during beta; default may change in 7.0
 	if (get("enable_preview_lod").empty())
         set_bool("enable_preview_lod", false);
+
+    if (get("remove_moire").empty())
+        set_bool("remove_moire", false);
 
 	if (get("enable_preview_mem_opt").empty())
         set_bool("enable_preview_mem_opt", false);	
@@ -1907,12 +1919,53 @@ std::string get_preset_bound_device_mac(const Preset& preset)
     if (model_it == bindings_it->end() || !model_it->is_object())
         return {};
 
+    // System variants share a physical machine. An explicit empty binding also
+    // wins over a previous diameter-specific cache entry.
+    if (nozzle_preset_capabilities(config).supports_multi_diameter()) {
+        const auto stable = model_it->find("nozzle_modes");
+        if (stable != model_it->end() && stable->is_string())
+            return stable->get<std::string>();
+    }
+
     std::string json_key = config.opt_serialize("nozzle_diameter");
     if (json_key.empty())
         json_key = "unique";
 
     const auto mac_it = model_it->find(json_key);
     return mac_it != model_it->end() && mac_it->is_string() ? mac_it->get<std::string>() : std::string();
+}
+
+static constexpr char k3_offline_cfs_section[] = "k3_offline_cfs";
+
+static std::string k3_offline_cfs_key(const Preset &preset, const std::string &device_mac)
+{
+    if (!device_mac.empty())
+        return "device:" + device_mac;
+    // System diameter presets represent one local printer setup.
+    if (preset.is_system)
+        return "model:" + preset.config.opt_string("printer_model");
+    return "preset:" + boost::algorithm::hex(preset.name);
+}
+
+std::optional<bool> AppConfig::get_k3_offline_cfs_connection(const Preset &preset, const std::string &device_mac) const
+{
+    const std::string value = get(k3_offline_cfs_section, k3_offline_cfs_key(preset, device_mac));
+    if (value == "true")
+        return true;
+    if (value == "false")
+        return false;
+    return std::nullopt;
+}
+
+void AppConfig::set_k3_offline_cfs_connection(const Preset &preset, const std::string &device_mac, std::optional<bool> connected)
+{
+    const std::string key = k3_offline_cfs_key(preset, device_mac);
+    if (connected.has_value()) {
+        set(k3_offline_cfs_section, key, *connected);
+    } else if (has(k3_offline_cfs_section, key)) {
+        erase(k3_offline_cfs_section, key);
+        set_dirty();
+    }
 }
 
 EasyCache::~EasyCache() { flush(); }

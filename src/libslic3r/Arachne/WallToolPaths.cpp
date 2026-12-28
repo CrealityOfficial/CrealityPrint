@@ -475,7 +475,7 @@ void removeColinearEdges(Polygons &thiss, const double max_deviation_angle = 0.0
     }
 }
 
-const std::vector<VariableWidthLines> &WallToolPaths::generate()
+const std::vector<VariableWidthLines> &WallToolPaths::generate(PreparedOutline* preparation)
 {
     if (this->inset_count < 1)
         return toolpaths;
@@ -486,23 +486,31 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
     const double  transitioning_angle = Geometry::deg2rad(m_params.wall_transition_angle);
     const coord_t discretization_step_size = scaled<coord_t>(0.8); // 10000 ;
 
-    // Simplify outline for boost::voronoi consumption. Absolutely no self intersections or near-self intersections allowed:
-    // TODO: Open question: Does this indeed fix all (or all-but-one-in-a-million) cases for manifold but otherwise possibly complex polygons?
-    Polygons prepared_outline = offset(offset(offset(outline, -epsilon_offset), epsilon_offset * 2), -epsilon_offset);
-    simplify(prepared_outline, smallest_segment, allowed_distance);
-    fixSelfIntersections(epsilon_offset, prepared_outline);
-    removeDegenerateVerts(prepared_outline);
-    removeColinearEdges(prepared_outline, 0.005);
-    // Removing collinear edges may introduce self intersections, so we need to fix them again
-    fixSelfIntersections(epsilon_offset, prepared_outline);
-    removeDegenerateVerts(prepared_outline);
-    removeSmallAreas(prepared_outline, small_area_length * small_area_length, false);
-
-    // The functions above could produce intersecting polygons that could cause a crash inside Arachne.
-    // Applying Clipper union should be enough to get rid of this issue.
-    // Clipper union also fixed an issue in Arachne that in post-processing Voronoi diagram, some edges
-    // didn't have twin edges. (a non-planar Voronoi diagram probably caused this).
-    prepared_outline = union_(prepared_outline);
+    PreparedOutline local_preparation;
+    PreparedOutline& work = preparation ? *preparation : local_preparation;
+    if (work.source != &outline || work.outer_bead_width != bead_width_0) {
+        // Simplify outline for boost::voronoi consumption. Absolutely no self intersections or near-self intersections allowed:
+        // TODO: Open question: Does this indeed fix all (or all-but-one-in-a-million) cases for manifold but otherwise possibly complex polygons?
+        Polygons& prepared_outline = work.geometry;
+        prepared_outline = offset(offset(offset(outline, -epsilon_offset), epsilon_offset * 2), -epsilon_offset);
+        simplify(prepared_outline, smallest_segment, allowed_distance);
+        fixSelfIntersections(epsilon_offset, prepared_outline);
+        removeDegenerateVerts(prepared_outline);
+        removeColinearEdges(prepared_outline, 0.005);
+        // Removing collinear edges may introduce self intersections, so we need to fix them again
+        fixSelfIntersections(epsilon_offset, prepared_outline);
+        removeDegenerateVerts(prepared_outline);
+        removeSmallAreas(prepared_outline, small_area_length * small_area_length, false);
+    
+        // The functions above could produce intersecting polygons that could cause a crash inside Arachne.
+        // Applying Clipper union should be enough to get rid of this issue.
+        // Clipper union also fixed an issue in Arachne that in post-processing Voronoi diagram, some edges
+        // didn't have twin edges. (a non-planar Voronoi diagram probably caused this).
+        prepared_outline = union_(prepared_outline);
+        work.source = &outline;
+        work.outer_bead_width = bead_width_0;
+    }
+    const Polygons& prepared_outline = work.geometry;
 
     if (area(prepared_outline) <= 0) {
         assert(toolpaths.empty());
@@ -714,10 +722,10 @@ void WallToolPaths::simplifyToolPaths(std::vector<VariableWidthLines> &toolpaths
     }
 }
 
-const std::vector<VariableWidthLines> &WallToolPaths::getToolPaths()
+const std::vector<VariableWidthLines> &WallToolPaths::getToolPaths(PreparedOutline* preparation)
 {
     if (!toolpaths_generated)
-        return generate();
+        return generate(preparation);
     return toolpaths;
 }
 

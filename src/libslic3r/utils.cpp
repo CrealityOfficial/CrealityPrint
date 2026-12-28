@@ -753,7 +753,7 @@ int copy_file_linux_read_write(int infile, int outfile, uintmax_t file_size)
 // for example ChromeOS Linux integration or FlashAIR WebDAV.
 // Copied and simplified from boost::filesystem::detail::copy_file() with option = overwrite_if_exists and with just the Linux path kept,
 // and only features supported by Linux 3.10 (on our build server with CentOS 7) are kept, namely sendfile with ranges and statx() are not supported.
-bool copy_file_linux(const boost::filesystem::path &from, const boost::filesystem::path &to, boost::system::error_code &ec)
+bool copy_file_linux(const boost::filesystem::path &from, const boost::filesystem::path &to, boost::system::error_code &ec, FileCopySync sync)
 {
 	using namespace boost::filesystem;
 
@@ -881,6 +881,13 @@ bool copy_file_linux(const boost::filesystem::path &from, const boost::filesyste
 		}
 	}
 
+	if (sync == FileCopySync::Buffered) {
+		// Report delayed write errors on close, without waiting for each file to reach disk.
+		if (::close(std::exchange(outfile.fd, -1)) != 0)
+			goto fail_errno;
+		return true;
+	}
+
 	// Note: Use fsync/fdatasync followed by close to avoid dealing with the possibility of close failing with EINTR.
 	// Even if close fails, including with EINTR, most operating systems (presumably, except HP-UX) will close the
 	// file descriptor upon its return. This means that if an error happens later, when the OS flushes data to the
@@ -895,7 +902,7 @@ bool copy_file_linux(const boost::filesystem::path &from, const boost::filesyste
 }
 #endif // __linux__
 
-CopyFileResult copy_file_inner(const std::string& from, const std::string& to, std::string& error_message)
+CopyFileResult copy_file_inner(const std::string& from, const std::string& to, std::string& error_message, FileCopySync sync)
 {
 	const boost::filesystem::path source(from);
 	const boost::filesystem::path target(to);
@@ -915,7 +922,7 @@ CopyFileResult copy_file_inner(const std::string& from, const std::string& to, s
 #ifdef __linux__
 	// We want to allow copying files on Linux to succeed even if changing the file attributes fails.
 	// That may happen when copying on some exotic file system, for example Linux on Chrome.
-	copy_file_linux(source, target, ec);
+	copy_file_linux(source, target, ec, sync);
 #else // __linux__
 	boost::filesystem::copy_file(source, target, boost::filesystem::copy_option::overwrite_if_exists, ec);
 #endif // __linux__
@@ -932,7 +939,7 @@ CopyFileResult copy_file_inner(const std::string& from, const std::string& to, s
 	return SUCCESS;
 }
 
-CopyFileResult copy_file(const std::string &from, const std::string &to, std::string& error_message, const bool with_check)
+CopyFileResult copy_file(const std::string &from, const std::string &to, std::string& error_message, const bool with_check, FileCopySync sync)
 {
 #ifdef WIN32
     //wxString src = from_u8(from);
@@ -967,7 +974,7 @@ __finished:
     return ret;
 #else
     std::string to_temp = to + ".tmp";
-    CopyFileResult ret_val = copy_file_inner(from, to_temp, error_message);
+    CopyFileResult ret_val = copy_file_inner(from, to_temp, error_message, sync);
     if(ret_val == SUCCESS)
     {
         if (with_check)
@@ -1231,20 +1238,20 @@ std::string string_printf(const char *format, ...)
 }
 std::string header_slic3r_generated2()
 {
-	return std::string("Creality_Print V" CREALITYPRINT_VERSION);
+	return std::string("Creality_Print V") + CREALITYPRINT_VERSION;
 }
 
-std::string header_slic3r_generated_cloud() { return std::string("Creality_Cloud_Slicer V" CREALITYPRINT_VERSION); }
+std::string header_slic3r_generated_cloud() { return std::string("Creality_Cloud_Slicer V") + CREALITYPRINT_VERSION; }
 
 
 std::string header_slic3r_generated()
 {
-	return std::string(SLIC3R_APP_NAME " " CREALITYPRINT_VERSION);
+	return std::string(SLIC3R_APP_NAME " ") + CREALITYPRINT_VERSION;
 }
 
 std::string header_gcodeviewer_generated()
 {
-	return std::string(GCODEVIEWER_APP_NAME " " CREALITYPRINT_VERSION);
+	return std::string(GCODEVIEWER_APP_NAME " ") + CREALITYPRINT_VERSION;
 }
 
 unsigned get_current_pid()
@@ -1662,7 +1669,8 @@ bool bbl_calc_md5(std::string &filename, std::string &md5_out)
 }
 
 // SoftFever: copy directory recursively
-void copy_directory_recursively(const boost::filesystem::path &source, const boost::filesystem::path &target, std::function<bool(const std::string)> filter)
+void copy_directory_recursively(const boost::filesystem::path &source, const boost::filesystem::path &target, std::function<bool(const std::string)> filter,
+                                FileCopySync sync)
 {
     BOOST_LOG_TRIVIAL(info) << Slic3r::format("copy_directory_recursively %1% -> %2%", source, target);
     std::string error_message;
@@ -1683,12 +1691,12 @@ void copy_directory_recursively(const boost::filesystem::path &source, const boo
 
         if (boost::filesystem::is_directory(dir_entry)) {
             const auto target_path = target / name;
-            copy_directory_recursively(dir_entry, target_path);
+            copy_directory_recursively(dir_entry, target_path, nullptr, sync);
         }
         else {
 			if(filter && filter(name))
 				continue;
-            CopyFileResult cfr = copy_file(source_file, target_file, error_message, false);
+            CopyFileResult cfr = copy_file(source_file, target_file, error_message, false, sync);
             if (cfr != CopyFileResult::SUCCESS) {
                 BOOST_LOG_TRIVIAL(error) << "Copying failed(" << cfr << "): " << error_message;
                 throw Slic3r::CriticalException(Slic3r::format(

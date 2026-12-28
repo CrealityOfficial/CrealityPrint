@@ -791,6 +791,7 @@ enum ImGuiButtonFlagsPrivate_
     ImGuiButtonFlags_NoHoldingActiveId      = 1 << 17,  // don't set ActiveId while holding the mouse (ImGuiButtonFlags_PressedOnClick only)
     ImGuiButtonFlags_NoNavFocus             = 1 << 18,  // don't override navigation focus when activated
     ImGuiButtonFlags_NoHoveredOnFocus       = 1 << 19,  // don't report as hovered when nav focus is on this item
+    ImGuiButtonFlags_ToolPopupInputFrame    = 1 << 20,  // Use the tool popup input background and interaction states.
     ImGuiButtonFlags_PressedOnMask_         = ImGuiButtonFlags_PressedOnClick | ImGuiButtonFlags_PressedOnClickRelease | ImGuiButtonFlags_PressedOnClickReleaseAnywhere | ImGuiButtonFlags_PressedOnRelease | ImGuiButtonFlags_PressedOnDoubleClick | ImGuiButtonFlags_PressedOnDragDropHold,
     ImGuiButtonFlags_PressedOnDefault_      = ImGuiButtonFlags_PressedOnClickRelease
 };
@@ -826,7 +827,8 @@ enum ImGuiSeparatorFlags_
     ImGuiSeparatorFlags_None                = 0,
     ImGuiSeparatorFlags_Horizontal          = 1 << 0,   // Axis default to current layout type, so generally Horizontal unless e.g. in a menu bar
     ImGuiSeparatorFlags_Vertical            = 1 << 1,
-    ImGuiSeparatorFlags_SpanAllColumns      = 1 << 2
+    ImGuiSeparatorFlags_SpanAllColumns      = 1 << 2,
+    ImGuiSeparatorFlags_ToolPopupFooter = 1 << 3,
 };
 
 enum ImGuiTextFlags_
@@ -1356,6 +1358,9 @@ struct ImGuiContext
     ImFont*                 Font;                               // (Shortcut) == FontStack.empty() ? IO.Font : FontStack.back()
     float                   FontSize;                           // (Shortcut) == FontBaseSize * g.CurrentWindow->FontWindowScale == window->FontSize(). Text height for current window.
     float                   FontBaseSize;                       // (Shortcut) == IO.FontGlobalScale * Font->Scale * Font->FontSize. Base text height.
+    ImFont*                 ToolPopupTitleFont;                // Bold font for the current tool window.
+    ImFont*                 ToolPopupBodyFont;                 // Regular font for the current tool window.
+    int                     ToolPopupShadowRefreshDelay;       // Milliseconds to the next shadow pulse, or zero.
     ImDrawListSharedData    DrawListSharedData;
     double                  Time;
     int                     FrameCount;
@@ -1599,10 +1604,13 @@ struct ImGuiContext
         FontAtlasOwnedByContext = shared_font_atlas ? false : true;
         Font = NULL;
         FontSize = FontBaseSize = 0.0f;
+        ToolPopupTitleFont = NULL;
+        ToolPopupBodyFont = NULL;
         IO.Fonts = shared_font_atlas ? shared_font_atlas : IM_NEW(ImFontAtlas)();
         Time = 0.0f;
         FrameCount = 0;
         FrameCountEnded = FrameCountRendered = -1;
+        ToolPopupShadowRefreshDelay = 0;
         WithinFrameScope = WithinFrameScopeWithImplicitWindow = WithinEndChild = false;
         GcCompactAll = false;
         TestEngineHookItems = false;
@@ -1878,6 +1886,8 @@ struct IMGUI_API ImGuiWindow
     ImGuiStorage            StateStorage;
     ImVector<ImGuiOldColumns> ColumnsStorage;
     float                   FontWindowScale;                    // User scale multiplier per-window, via SetWindowFontScale()
+    float                   ToolPopupFontSize;                  // Logical screen pixels. Zero uses the window font scale.
+    ImS64                   ToolPopupShadowStart;              // Monotonic milliseconds, or zero when idle.
     int                     SettingsOffset;                     // Offset into SettingsWindows[] (offsets are always valid as we only grow the array from the back)
 
     ImDrawList*             DrawList;                           // == &DrawListInst (for backward compatibility reason with code using imgui_internal.h we keep this a pointer)
@@ -1909,8 +1919,22 @@ public:
 
     // We don't use g.FontSize because the window may be != g.CurrentWidow.
     ImRect      Rect() const            { return ImRect(Pos.x, Pos.y, Pos.x + Size.x, Pos.y + Size.y); }
-    float       CalcFontSize() const    { ImGuiContext& g = *GImGui; float scale = g.FontBaseSize * FontWindowScale; if (ParentWindow) scale *= ParentWindow->FontWindowScale; return scale; }
-    float       TitleBarHeight() const  { ImGuiContext& g = *GImGui; return (Flags & ImGuiWindowFlags_NoTitleBar) ? 0.0f : CalcFontSize() + g.Style.FramePadding.y * 2.0f; }
+    float       CalcDefaultFontSize() const { float size = GImGui->FontBaseSize * FontWindowScale; if (ParentWindow) size *= ParentWindow->FontWindowScale; return size; }
+    float       CalcFontSize() const
+    {
+        const bool use_popup_size = ToolPopupFontSize > 0.0f &&
+            ((Flags & ImGuiWindowFlags_ToolComboList) ||
+             (FontWindowScale == 1.0f && (!ParentWindow || ParentWindow->FontWindowScale == 1.0f)));
+        return use_popup_size ? ToolPopupFontSize : CalcDefaultFontSize();
+    }
+    float       TitleBarHeight() const
+    {
+        if (Flags & ImGuiWindowFlags_NoTitleBar)
+            return 0.0f;
+        const ImGuiStyle& style = GImGui->Style;
+        const float height = CalcDefaultFontSize() + style.FramePadding.y * 2.0f;
+        return ToolPopupFontSize > 0.0f ? ImMax(height, CalcFontSize() + 4.0f * style.ToolPopupScale) : height;
+    }
     ImRect      TitleBarRect() const    { return ImRect(Pos, ImVec2(Pos.x + SizeFull.x, Pos.y + TitleBarHeight())); }
     float       MenuBarHeight() const   { ImGuiContext& g = *GImGui; return (Flags & ImGuiWindowFlags_MenuBar) ? DC.MenuBarOffset.y + CalcFontSize() + g.Style.FramePadding.y * 2.0f : 0.0f; }
     ImRect      MenuBarRect() const     { float y1 = Pos.y + TitleBarHeight(); return ImRect(Pos.x, y1, Pos.x + SizeFull.x, y1 + MenuBarHeight()); }
@@ -2395,6 +2419,7 @@ namespace ImGui
     IMGUI_API void          BeginTooltipEx(ImGuiWindowFlags extra_flags, ImGuiTooltipFlags tooltip_flags);
     IMGUI_API void          BeginTooltipEx2(ImGuiWindowFlags extra_flags, ImGuiTooltipFlags tooltip_flags,ImVec2 pos);
     IMGUI_API ImGuiWindow*  GetTopMostPopupModal();
+    IMGUI_API void          RequestToolPopupAttention();
     IMGUI_API ImVec2        FindBestWindowPosForPopup(ImGuiWindow* window);
     IMGUI_API ImVec2        FindBestWindowPosForPopupEx(const ImVec2& ref_pos, const ImVec2& size, ImGuiDir* last_dir, const ImRect& r_outer, const ImRect& r_avoid, ImGuiPopupPositionPolicy policy);
     IMGUI_API bool          BeginViewportSideBar(const char* name, ImGuiViewport* viewport, ImGuiDir dir, float size, ImGuiWindowFlags window_flags);
@@ -2521,6 +2546,34 @@ namespace ImGui
     IMGUI_API void          RenderTextClippedEx(ImDrawList* draw_list, const ImVec2& pos_min, const ImVec2& pos_max, const char* text, const char* text_end, const ImVec2* text_size_if_known, const ImVec2& align = ImVec2(0, 0), const ImRect* clip_rect = NULL);
     IMGUI_API void          RenderTextEllipsis(ImDrawList* draw_list, const ImVec2& pos_min, const ImVec2& pos_max, float clip_max_x, float ellipsis_max_x, const char* text, const char* text_end, const ImVec2* text_size_if_known);
     IMGUI_API void          RenderFrame(ImVec2 p_min, ImVec2 p_max, ImU32 fill_col, bool border = true, float rounding = 0.0f);
+    IMGUI_API void          RenderToolPopupGradient(ImDrawList* draw, const ImRect& rect, ImU32 top, ImU32 bottom, float rounding, ImDrawFlags corners = 0, float stroke = 0.0f);
+    IMGUI_API void          RenderToolPopupTitle(ImDrawList* draw, const ImRect& rect, float scale);
+    IMGUI_API void          PushToolComboListStyle();
+    IMGUI_API void          PopToolComboListStyle();
+    IMGUI_API bool          IsToolComboList(const ImGuiWindow* window);
+    inline float            GetComboListScale(const ImGuiStyle& style) { return style.ComboListScale > 0.0f ? style.ComboListScale : style.ToolPopupScale; }
+    IMGUI_API float         CalcComboListMaxHeight(int item_count);
+    inline constexpr ImU32  TOOL_POPUP_TEXT_COLOR = IM_COL32(32, 35, 45, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_TEXT = IM_COL32(219, 219, 219, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_DISABLED_TEXT = IM_COL32(178, 186, 198, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_BORDER_TOP = IM_COL32(79, 89, 102, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_BORDER_BOTTOM = IM_COL32(52, 61, 73, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_INPUT_TOP = IM_COL32(28, 33, 40, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_INPUT_BOTTOM = IM_COL32(35, 42, 50, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_INPUT_BORDER_TOP = IM_COL32(21, 27, 34, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_INPUT_BORDER_BOTTOM = IM_COL32(75, 85, 99, 255);
+    inline constexpr ImU32  TOOL_POPUP_DARK_DIVIDER = IM_COL32(48, 54, 64, 255);
+    inline constexpr ImU32  TOOL_POPUP_LEGACY_DARK_BUTTON = IM_COL32(62, 62, 69, 255);
+    inline float            ToolPopupFontPixelSize(float scale) { return IM_ROUND(16.0f * scale); } // 12 pt at 96 DPI.
+    IMGUI_API float         CalcToolPopupTextCenterOffset(const char* text, const char* end);
+    IMGUI_API ImVec2        CalcToolPopupButtonSize(const char* label);
+    IMGUI_API void          PushToolPopupTitleText();
+    IMGUI_API void          PopToolPopupTitleText();
+    IMGUI_API ImU32         GetToolPopupDisabledInputTextColor();
+    IMGUI_API void          RenderToolPopupInputFrame(const ImRect& rect, bool hovered, bool pressed, bool focused);
+    IMGUI_API ImVec4        GetToolPopupZLabelColor();
+    IMGUI_API void          ToolPopupFooterSeparator();
+    IMGUI_API bool          ToolPopupRadioButton(const char* label, bool active, bool full_row = true);
     IMGUI_API void          RenderFrameBorder(ImVec2 p_min, ImVec2 p_max, float rounding = 0.0f);
     IMGUI_API void          RenderColorRectWithAlphaCheckerboard(ImDrawList* draw_list, ImVec2 p_min, ImVec2 p_max, ImU32 fill_col, float grid_step, ImVec2 grid_off, float rounding = 0.0f, ImDrawFlags flags = 0);
     IMGUI_API void          RenderNavHighlight(const ImRect& bb, ImGuiID id, ImGuiNavHighlightFlags flags = ImGuiNavHighlightFlags_TypeDefault); // Navigation highlight
@@ -2608,7 +2661,11 @@ namespace ImGui
     // Plot
     IMGUI_API int           PlotEx(ImGuiPlotType plot_type, const char* label, float (*values_getter)(void* data, int idx), void* data, int values_count, int values_offset, const char* overlay_text, float scale_min, float scale_max, ImVec2 frame_size);
 
+    IMGUI_API bool          BBLSliderScalar(const char* label, ImGuiDataType data_type, void* p_data, const void* p_min, const void* p_max,
+                                            const char* format, ImGuiSliderFlags flags, bool progress_gradient);
+
     // Shade functions (write over already created vertices)
+    IMGUI_API void          ShadeProgressGradient(ImDrawList* draw_list, int first_vertex, const ImVec2& top_left, float bottom_y, ImU32 color);
     IMGUI_API void          ShadeVertsLinearColorGradientKeepAlpha(ImDrawList* draw_list, int vert_start_idx, int vert_end_idx, ImVec2 gradient_p0, ImVec2 gradient_p1, ImU32 col0, ImU32 col1);
     IMGUI_API void          ShadeVertsLinearUV(ImDrawList* draw_list, int vert_start_idx, int vert_end_idx, const ImVec2& a, const ImVec2& b, const ImVec2& uv_a, const ImVec2& uv_b, bool clamp);
 

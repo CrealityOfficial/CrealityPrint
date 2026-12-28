@@ -1517,6 +1517,9 @@ msgstr "แบบจำลองของคุณต้องการการ
 msgid "Gcode path overlap"
 msgstr "เส้นทาง Gcode ทับซ้อนกัน"
 
+msgid "Log in"
+msgstr "เข้าสู่ระบบ"
+
 msgid "Sign in"
 msgstr "ลงชื่อเข้าใช้"
 
@@ -2385,14 +2388,14 @@ msgstr "ยังไม่มีการเลือกระดับ"
 
 #, boost-format
 msgid "Set \"%1%\" to 0 (disabled)"
-msgstr ""
+msgstr "ตั้งค่า \"%1%\" ถึง 0 (dieved)"
 
 msgid "Extrusion rate smoothing"
 msgstr "การปรับให้เรียบอัตราการอัดรีด"
 
 #, boost-format
 msgid "Uncheck \"%1%\""
-msgstr ""
+msgstr "Unknown \"%1%\"."
 
 msgid "Smooth speed discontinuity area (Beta)"
 msgstr "ความไวแสงแบบนุ่มนวล (Beta)"
@@ -2418,7 +2421,7 @@ msgid ""
 "\n"
 "Choose Yes to keep arc fitting and turn off the settings listed below. "
 "Choose No to keep those settings and turn off arc fitting."
-msgstr ""
+msgstr "การปรับแต่งที่โหลดมา จะช่วยปรับเส้นโค้งให้พอดีกับการตั้งค่าที่เรียบไม่เข้ากัน\n\n เลือกใช่เพื่อให้ส่วนโค้งพอดีและปิดการตั้งค่าด้านล่างนี้ เลือกหมายเลข No เพื่อคงค่าเหล่านั้นไว้และปิดการจับคู่ส่วนโค้ง"
 
 msgid ""
 "Arc fitting and extrusion rate smoothing cannot be enabled at the same time. "
@@ -5454,7 +5457,7 @@ msgstr "นำเข้าไปยัง Creality Print ล้มเหลว �
 msgid ""
 "The V-shape calibration pattern does not fit in the printable area. Please "
 "reduce the PA range or increase the PA step."
-msgstr ""
+msgstr "รูปแบบการปรับตั้ง V ไม่พอดีกับพื้นที่พิมพ์ กรุณาลดช่วง PA หรือเพิ่ม PA ขั้น"
 
 msgid "Import SLA archive"
 msgstr "นําเข้าแฟ้มจัดเก็บ SLA"
@@ -5643,11 +5646,21 @@ msgstr "ชั้นย่อยคละสี"
 
 #, boost-format
 msgid "Disable \"%1%\""
-msgstr ""
+msgstr "ปิดการใช้งาน \"%1%\""
 
 #, boost-format
 msgid "Disable \"%1%\" (%2%)"
 msgstr "ปิดใช้งาน \"%1%\" (%2%)"
+
+msgid "Minimum mixed sublayer thickness"
+msgstr "ความหนาต่ำสุดของชั้นย่อยสีผสม"
+
+msgid "Minimum thickness of each mixed or gradient filament sublayer. Color ratios are adjusted when necessary while preserving the total layer height. Slicing stops with an error if the layer is too thin to fit all colors. Set to 0 to disable this limit."
+msgstr "ความหนาต่ำสุดของแต่ละชั้นย่อยของเส้นพลาสติกสีผสมหรือสีไล่ระดับ ระบบจะปรับสัดส่วนสีตามความจำเป็นโดยคงความสูงรวมของชั้นไว้ หากชั้นบางเกินกว่าจะใส่ได้ครบทุกสี ระบบจะหยุดการสไลซ์และแสดงข้อผิดพลาด ตั้งค่าเป็น 0 เพื่อปิดข้อจำกัดนี้"
+
+#, boost-format
+msgid "Mixed filament %1% at Z=%2% mm cannot fit %3% sublayers with a minimum thickness of %4% mm. Increase the layer height or reduce Minimum mixed sublayer thickness."
+msgstr "ที่ Z=%2% มม. ชั้นของเส้นพลาสติกสีผสม %1% บางเกินกว่าจะแบ่งเป็น %3% ชั้นย่อยที่หนาอย่างน้อยชั้นละ %4% มม. โปรดเพิ่มความสูงของชั้นหรือลดค่า “ความหนาต่ำสุดของชั้นย่อยสีผสม”"
 
 msgid "affected Plate setting(s)"
 msgstr "การตั้งค่าแผ่นพิมพ์ที่ได้รับผลกระทบ"
@@ -7889,7 +7902,7 @@ msgstr ""
 msgid ""
 "The V-shape mode supports up to %d patterns. Please reduce the PA range or "
 "increase the PA step."
-msgstr ""
+msgstr "โหมด V-shope สนับสนุนรูปแบบ %d กรุณาลดช่วง PA หรือเพิ่ม PA ขั้น"
 
 msgid "Temperature calibration"
 msgstr "การปรับเทียบอุณหภูมิ"
@@ -10336,7 +10349,7 @@ msgid "Bottom Shell"
 msgstr "กรณีล่าง"
 
 msgid "layers"
-msgstr "layers"
+msgstr "ชั้น"
 
 msgid "Infill Density"
 msgstr "ความหนาแน่นการเติมภายใน"
@@ -10608,8 +10621,8 @@ msgstr "เล่น..."
 msgid "Loading..."
 msgstr "กําลังโหลด..."
 
-msgid "Obj file Import color"
-msgstr "นำเข้าสีจากไฟล์ Obj"
+msgid "Import Model: Simplify Colors"
+msgstr "นำเข้าโมเดล: ลดจำนวนสี"
 
 msgid ""
 "Note:The color has been selected, you can choose OK to continue or manually "
@@ -14092,7 +14105,7 @@ msgstr "ใกล้กับพื้นที่ที่ไม่สามา
 msgid ""
 "Arc fitting and smooth speed discontinuity area cannot be enabled at the "
 "same time. Disable one of them before slicing."
-msgstr ""
+msgstr "ไม่สามารถเปิดใช้งานพื้นที่ความไม่ต่อเนื่องแบบอาร์กและความเร็วที่เรียบได้ในเวลาเดียวกัน ปิดการใช้งานหนึ่งของพวกเขาก่อนที่จะตัด"
 
 msgid ""
 "The following process modes cannot be enabled together for the same object: "
@@ -14630,7 +14643,7 @@ msgstr ""
 "50%) ของระยะทางขับขี่เปล่าที่เป็นเส้นตรง 0 หมายถึงปิดการใช้งาน"
 
 msgid "mm or %"
-msgstr "mm or %"
+msgstr "มม. หรือ %"
 
 msgid "Other layers"
 msgstr "ชั้นอื่นๆ"
@@ -15073,7 +15086,7 @@ msgid ""
 "\n"
 "Note: this feature and arc fitting are mutually exclusive. Enabling either "
 "feature will ask for confirmation before turning off the other."
-msgstr ""
+msgstr "เพิ่มการเปลี่ยนแปลงความเร็วระหว่างพื้นที่ความไม่ต่อเนื่อง\n\n ข้อ สังเกต: ลักษณะ และ ส่วนโค้ง นี้ มี ความ เกี่ยว พัน กัน อย่าง ใกล้ ชิด. การเปิดใช้งานคุณสมบัติใด ๆ จะเรียกร้องให้ยืนยัน ก่อนที่จะปิดอื่น ๆ"
 
 msgid "Smooth coefficient"
 msgstr "สัมประสิทธิ์ความนุ่มนวล"
@@ -16166,7 +16179,7 @@ msgid "Filament price. For statistics only"
 msgstr "ราคาเส้นใยบริโภค สำหรับข้อมูลเชิงสถิติเท่านั้น"
 
 msgid "money/kg"
-msgstr "money/kg"
+msgstr "เงิน/ kg"
 
 msgid "Vendor of filament. For show only"
 msgstr "ผู้จำหน่ายเส้นใย สำหรับแสดงเท่านั้น"
@@ -16636,7 +16649,7 @@ msgstr ""
 "\"ปิดการใช้งานพัดลมชั้นแรก\" + 1 ชั้น"
 
 msgid "layer"
-msgstr "layer"
+msgstr "ชั้น"
 
 msgid "Support interface fan speed"
 msgstr "ความเร็วของส่วนติดต่อผู้ใช้"
@@ -16972,7 +16985,7 @@ msgid "The printer cost per hour"
 msgstr "ต้นทุนเครื่องพิมพ์ต่อชั่วโมง"
 
 msgid "money/h"
-msgstr "money/h"
+msgstr "เงิน/ h"
 
 msgid "Bed Temperature Mode"
 msgstr "โหมดอุณหภูมิเตียงอุ่น"
@@ -17117,14 +17130,14 @@ msgstr ""
 "ค่าเริ่มต้นจะเหมือนกับความหนาแน่นของการเติม"
 
 msgid "Minimum skeleton infill density"
-msgstr ""
+msgstr "ความหนาแน่นขั้นต่ำของไส้แบบโครง"
 
 msgid ""
 "Minimum skeleton infill density when the prime tower is disabled. The slicer "
 "may increase the actual skeleton infill density to accommodate flushing "
 "volume. When automatic density planning is inactive, this value is used as "
 "the skeleton infill density."
-msgstr ""
+msgstr "ความหนาแน่นขั้นต่ำของไส้แบบโครงเมื่อปิดหอ โปรแกรมตัดชั้นอาจเพิ่มความหนาแน่นเพื่อรองรับวัสดุล้าง หากไม่ใช้การวางแผนอัตโนมัติจะใช้ค่านี้โดยตรง"
 
 msgid "Skin infill density"
 msgstr "ความหนาแน่นการเติมผิว"
@@ -17746,7 +17759,7 @@ msgid ""
 "\n"
 "Adjacent segments with the same output speed may be merged. Merged segments "
 "can exceed this length."
-msgstr ""
+msgstr "ค่าที่ต่ํากว่าส่งผลให้มีการแปรรูปอัตราการแปรรูปได้ง่ายขึ้น อย่างไรก็ตาม นี่มีผลเป็นแฟ้ม gcode ที่มีขนาดใหญ่กว่ามาก และคําสั่งเพิ่มเติมสําหรับเครื่องพิมพ์ที่จะประมวลผล\n\nค่าปริยายของ 3 ใช้งานได้ดีกับกรณีส่วนใหญ่ หากเครื่องพิมพ์ของคุณมีการติดอ่าง ให้เพิ่มค่านี้เพื่อลดจํานวนของการปรับปรุงที่ทํา\n\n ค่าที่อนุญาต: 0.5-5\n\n ส่วน ประกอบ ที่ มี ความ เร็ว ผล ออก มา อย่าง เดียว กัน อาจ รวม เข้า ด้วย กัน ได้. ส่วน ประกอบ อาจ มี ความ ยาว กว่า นี้."
 
 msgid "Apply only on external features"
 msgstr "ใช้กับส่วนภายนอกเท่านั้น"
@@ -18018,14 +18031,14 @@ msgstr ""
 "การตั้งค่านี้สามารถลดจำนวนการดึงกลับและเวลาในการพิมพ์ได้ แต่จะทำให้การสร้าง G-code ช้าลง"
 
 msgid "Wait for nozzle temperature after filament change"
-msgstr ""
+msgstr "รออุณหภูมิหัวฉีดหลังเปลี่ยนเส้นพลาสติก"
 
 msgid ""
 "Enable automatic nozzle temperature waiting after filament changes during "
 "multi-nozzle printing. Requires ooze prevention to be enabled. Disabled by "
 "default. Disabling ooze prevention or this option omits this automatic wait. "
 "Temperature commands in start and custom G-code are unaffected."
-msgstr ""
+msgstr "เปิดใช้การคอยอุณหภูมิหัวฉีดอัตโนมัติ หลังจากมีการเปลี่ยนแปลงของแท่งควบคุมระหว่างการพิมพ์หัวฉีดหลายหัว ต้องเปิดใช้งานการป้องกันการไหลของเลือด ปิดการใช้งานโดยปริยาย ยกเลิกการป้องกันการปล่อยน้ํา หรือตัวเลือกนี้ จะเป็นการลดการรอโดยอัตโนมัติ คําสั่งอุณหภูมิในการเริ่มต้นและกําหนดเอง G-code เป็นความไม่ต่อเนื่อง"
 
 msgid ""
 "This option will drop the temperature of the inactive extruders to prevent "
@@ -21309,3 +21322,2629 @@ msgstr "ไม่สามารถตรวจสอบการอัปเด
 #: src/slic3r/GUI/UpdateParams.cpp:217 src/slic3r/GUI/UpdateParams.cpp:285
 msgid "The printer list or account has changed. Please check again."
 msgstr "รายการเครื่องพิมพ์หรือบัญชีมีการเปลี่ยนแปลง โปรดตรวจสอบอีกครั้ง"
+
+msgid "Texture Mapping Regions"
+msgstr "พื้นที่แมปพื้นผิว"
+
+msgid "Add Region"
+msgstr "เพิ่มพื้นที่"
+
+msgid "Texture Region"
+msgstr "พื้นที่พื้นผิว"
+
+msgid "Target Object"
+msgstr "วัตถุเป้าหมาย"
+
+msgid "Edit Texture"
+msgstr "แก้ไขพื้นผิว"
+
+msgid "Print Mode"
+msgstr "โหมดพิมพ์"
+
+msgid "Line width modulation"
+msgstr "ปรับความกว้างเส้น"
+
+msgid "Preview Result Colors"
+msgstr "ดูตัวอย่างสีผลลัพธ์"
+
+msgid "Assembly Structure"
+msgstr "โครงสร้างชุดประกอบ"
+
+msgid "Overall preview"
+msgstr "ภาพรวม"
+
+msgid "Contain"
+msgstr "ประกอบด้วย"
+
+msgid "Install parts"
+msgstr "ติดตั้งชิ้นส่วน"
+
+msgid "Add Step"
+msgstr "เพิ่มขั้นตอน"
+
+msgid "Connection Type"
+msgstr "วิธียึด"
+
+msgid "Clip"
+msgstr "คลิป"
+
+msgid "Glue"
+msgstr "กาว"
+
+msgid "Screw"
+msgstr "สกรู"
+
+msgid "Add Notes"
+msgstr "เพิ่มบันทึก"
+
+msgid "Label"
+msgstr "ป้ายกำกับ"
+
+msgid "Show Object/Part labels"
+msgstr "แสดงป้ายวัตถุและชิ้นส่วน"
+
+msgid "Current view labels"
+msgstr "ป้ายในมุมมองปัจจุบัน"
+
+msgid "Auto layout"
+msgstr "จัดอัตโนมัติ"
+
+msgid "Save update"
+msgstr "บันทึก"
+
+msgid "AI Agent"
+msgstr "ผู้ช่วย AI"
+
+msgid "Filament Library"
+msgstr "คลังฟิลาเมนต์"
+
+msgid "Add Inner/Outer Wall Mixed Filament"
+msgstr "เพิ่มฟิลาเมนต์ผสมสำหรับผนังในและนอก"
+
+msgid "Outer Wall"
+msgstr "ผนังนอก"
+
+msgid "Inner Wall"
+msgstr "ผนังใน"
+
+msgid "Outer Wall Filament"
+msgstr "ฟิลาเมนต์ผนังนอก"
+
+msgid "Inner Wall Filaments"
+msgstr "ฟิลาเมนต์ผนังใน"
+
+msgid "Select a color to apply its outer-wall filament and inner-wall mixture."
+msgstr "เลือกสีเพื่อใช้ฟิลาเมนต์ผนังนอกและส่วนผสมผนังในที่ตรงกัน"
+
+msgid "Select the outer and inner wall filaments, or choose a recommendation."
+msgstr "เลือกฟิลาเมนต์ของทั้งสองผนังหรือเลือกสีที่แนะนำ"
+
+msgid "One-click Mix"
+msgstr "ผสมสีคลิกเดียว"
+
+msgid "Original"
+msgstr "ต้นฉบับ"
+
+msgid "Translucent"
+msgstr "โปร่งแสง"
+
+msgid "Matching Mode"
+msgstr "โหมดจับคู่"
+
+msgid "Smart (Recommended)"
+msgstr "อัจฉริยะ (แนะนำ)"
+
+msgid "Model Preview"
+msgstr "ตัวอย่างโมเดล"
+
+msgid "Original Model"
+msgstr "โมเดลต้นฉบับ"
+
+msgid "Preview - Mixed Color"
+msgstr "ตัวอย่างสีผสม"
+
+msgid "Filament Configuration"
+msgstr "ตั้งค่าฟิลาเมนต์"
+
+msgid "Target Colors"
+msgstr "สีเป้าหมาย"
+
+msgid "Original to preview color"
+msgstr "สีเดิม → สีตัวอย่าง"
+
+msgid "Standard Double-wall Mode"
+msgstr "โหมดผนังคู่มาตรฐาน"
+
+msgid "Two-wall CMYW"
+msgstr "ผนังคู่ CMYW"
+
+msgid "Transform"
+msgstr "แปลง"
+
+msgid "Additional wall overlap"
+msgstr "ระยะซ้อนผนังเพิ่มเติม"
+
+msgid "Top paint penetration layers"
+msgstr "จำนวนชั้นที่สีด้านบนซึมลง"
+
+msgid "Bottom paint penetration layers"
+msgstr "จำนวนชั้นที่สีด้านล่างซึมขึ้น"
+
+msgid "Detect floating vertical shells"
+msgstr "ตรวจจับเปลือกแนวตั้งที่ลอยอยู่"
+
+msgid "Vertical shell speed"
+msgstr "ความเร็วเปลือกแนวตั้ง"
+
+msgid "Support enhancement"
+msgstr "เสริมฐานรองรับ"
+
+msgid "Island detection"
+msgstr "ตรวจจับเกาะ"
+
+msgid "Acceleration reduction factor"
+msgstr "ตัวคูณลดความเร่ง"
+
+msgid "Fillet wall"
+msgstr "ลบมุมผนังให้มน"
+
+msgid "Time flush"
+msgstr "ล้างตามเวลา"
+
+msgid "Time flush interval"
+msgstr "ช่วงเวลาล้าง"
+
+msgid "Time flush G-code"
+msgstr "G-code ล้างตามเวลา"
+
+msgid "Filament pre-flush volume"
+msgstr "ปริมาตรล้างฟิลาเมนต์ล่วงหน้า"
+
+msgid "Pre-flush length slowdown"
+msgstr "ลดความเร็วช่วงล้างล่วงหน้า"
+
+msgid "Timed pre-flush into prime tower time"
+msgstr "เวลาล้างล่วงหน้าในหอตามเวลา"
+
+msgid "Timed pre-flush into prime tower volume"
+msgstr "ปริมาตรล้างล่วงหน้าในหอตามเวลา"
+
+msgid "Double-wall CMYW"
+msgstr "ผนังคู่ CMYW"
+
+msgid "Two-wall RYBW"
+msgstr "ผนังคู่ RYBW"
+
+#, c-format
+msgid "Plate %u - %s"
+msgstr "แผ่นพิมพ์ %u - %s"
+
+msgid "Unnamed Plate"
+msgstr "แผ่นพิมพ์ไม่มีชื่อ"
+
+msgid "Plate 1"
+msgstr "แผ่นพิมพ์ 1"
+
+#, c-format
+msgid "Filament %u"
+msgstr "ฟิลาเมนต์ %u"
+
+msgid "Reset view"
+msgstr "รีเซ็ตมุมมอง"
+
+msgid "Edit Inner/Outer Wall Mixed Filament"
+msgstr "แก้ไขฟิลาเมนต์ผสมสำหรับผนังในและนอก"
+
+msgid "Translucent filament data is unavailable."
+msgstr "ไม่มีข้อมูลฟิลาเมนต์โปร่งแสง"
+
+msgid "Overwrite existing filaments?"
+msgstr "เขียนทับฟิลาเมนต์เดิมหรือไม่"
+
+msgid "The official full-spectrum filament set is not configured. The existing filaments in the filament bar will be overwritten."
+msgstr "ยังไม่ได้ตั้งค่าชุดฟิลาเมนต์ครบสเปกตรัมอย่างเป็นทางการ ฟิลาเมนต์ในแถบจะถูกเขียนทับ"
+
+msgid "No compatible Hyper PLA-Translucent preset is available for the current printer."
+msgstr "ไม่มีพรีเซ็ต Hyper PLA-Translucent ที่ใช้ได้กับเครื่องพิมพ์ปัจจุบัน"
+
+msgid "Reduce the spacing between adjacent walls by this amount without reducing their extrusion width. Applies to outer/inner and inner/inner wall pairs. Zero keeps the original spacing. The overlap is limited to half the smaller nominal wall spacing. Increased overlap may change printed dimensions and transmitted colors. Does not apply to spiral mode."
+msgstr "ลดช่องว่างระหว่างผนังนอกกับผนังในหรือระหว่างผนังในโดยไม่เปลี่ยนความกว้างเส้นอัดรีด ค่า 0 คงระยะเดิม สูงสุดไม่เกินครึ่งหนึ่งของระยะมาตรฐานที่น้อยกว่า อาจเปลี่ยนขนาดและสีที่มองทะลุได้ ไม่ใช้ในโหมดเกลียว"
+
+msgid "Controls how many layers the top-surface color penetrates downward, keeping other filament colors inside from showing through.\n\nFewer layers make color bleed-through more likely.\nMore layers reduce bleed-through but increase the number of filament changes.\nTo keep the downward penetration from affecting the model's side colors, the penetrated area shrinks layer by layer."
+msgstr "จำนวนชั้นที่สีด้านบนซึมลงเพื่อบังสีภายใน\n\nชั้นน้อยทำให้สีด้านในเห็นชัดขึ้น\nชั้นมากช่วยบังสีแต่ต้องเปลี่ยนฟิลาเมนต์บ่อยขึ้น\nพื้นที่จะลดลงทีละชั้นเพื่อรักษาสีด้านข้าง"
+
+msgid "Controls how many layers the bottom-surface color penetrates upward, keeping other filament colors inside from showing through.\n\nFewer layers make color bleed-through more likely.\nMore layers reduce bleed-through but increase the number of filament changes.\nTo keep the upward penetration from affecting the model's side colors, the penetrated area shrinks layer by layer."
+msgstr "จำนวนชั้นที่สีด้านล่างซึมขึ้นเพื่อบังสีภายใน\n\nชั้นน้อยทำให้สีด้านในเห็นชัดขึ้น\nชั้นมากช่วยบังสีแต่ต้องเปลี่ยนฟิลาเมนต์บ่อยขึ้น\nพื้นที่จะลดลงทีละชั้นเพื่อรักษาสีด้านข้าง"
+
+msgid "Identify floating paths in narrow internal solid infill regions above sparse infill or internal voids, and print those paths at the internal bridge speed. Unmarked paths, or all paths when this option is disabled, use the vertical shell speed. Requires \"Detect narrow internal solid infill\" to be enabled."
+msgstr "ตรวจจับแนวพิมพ์ที่ลอยในไส้ตันแคบเหนือไส้โปร่งหรือโพรงแล้วใช้ความเร็วสะพานภายใน แนวอื่นหรือทุกแนวเมื่อปิดใช้ความเร็วเปลือกแนวตั้ง ต้องเปิด “ตรวจจับการเติมตันภายในที่แคบ”"
+
+msgid "Speed for narrow internal solid infill regions that overlap sparse infill or internal voids in the layer below. Requires \"Detect narrow internal solid infill\" to be enabled. Percentages are relative to the internal solid infill speed. When \"Detect floating vertical shells\" is enabled, paths identified as floating use the internal bridge speed instead."
+msgstr "ความเร็วไส้ตันแคบเหนือไส้โปร่งหรือโพรงของชั้นล่าง ต้องเปิด “ตรวจจับการเติมตันภายในที่แคบ” เปอร์เซ็นต์อ้างอิงความเร็วไส้ตันภายใน เมื่อเปิด “ตรวจจับเปลือกแนวตั้งที่ลอยอยู่” แนวที่ลอยจะใช้ความเร็วสะพานภายใน"
+
+msgid "Detect islands that print separately before joining the main body. Reduce printing and travel acceleration in high-risk regions. When disabled, detection and protection are off."
+msgstr "ตรวจหาเกาะที่พิมพ์แยกก่อนเชื่อมกับตัวหลักและลดความเร่งการพิมพ์และการเคลื่อนที่ในจุดเสี่ยง เมื่อปิดจะหยุดทั้งการตรวจจับและการป้องกัน"
+
+msgid "Acceleration multiplier in high-risk regions, decreasing linearly with island height. For example, 0.25 changes 8000 mm/s² to 2000 mm/s²; 1 leaves acceleration unchanged."
+msgstr "ตัวคูณความเร่งในจุดเสี่ยงลดลงเชิงเส้นตามความสูงเกาะ ค่า 0.25 ลดจาก 8000 เหลือ 2000 mm/s² ส่วน 1 คงค่าเดิม"
+
+msgid "The wall of prime tower will fillet"
+msgstr "ทำให้มุมผนังหอล้างมน"
+
+msgid "Minimum estimated printing time in minutes between time flushes. With a wipe tower, flushing runs before a filament change or before a normal tower visit on a sparse tower layer. The nozzle flushes outside the plate, then continues directly to the tower entry. Towers without sparse layers still flush only before filament changes. Without a tower, including single-color printing, standalone flushing waits for a sparse infill path endpoint in a model island with a 2 mm inset. The actual interval may be longer. Set to 0 to disable time flushing."
+msgstr "เวลาพิมพ์ขั้นต่ำโดยประมาณระหว่างการล้างเป็นนาที ล้างนอกแผ่นก่อนเปลี่ยนวัสดุหรือไปยังชั้นโปร่งของหอตามปกติแล้วตรงไปทางเข้าหอ หากไม่มีชั้นโปร่งจะล้างก่อนเปลี่ยนเท่านั้น เมื่อไม่มีหอแม้พิมพ์สีเดียวก็รอปลายแนวไส้โปร่งบนเกาะที่ยังมีพื้นที่เมื่อร่นขอบเข้า 2 มม. ช่วงเวลาจริงอาจนานขึ้น ตั้ง 0 เพื่อปิด"
+
+msgid "Runs when overdue before a tower filament change, before a normal tower visit on a sparse tower layer, or at an internal infill path boundary without a tower. Towers without sparse layers still flush only before filament changes. Time keeps accumulating outside these nodes. A standalone no-tower flush checks the model island at the sparse infill path endpoint. That island must retain an area after a 2 mm inset. Tower flushes and combined filament changes require every model island on the layer to pass the inset check. Tower flushes continue directly to the tower entry; other flushes return to the model. The interval may be exceeded while waiting for a safe node. Like Time lapse G-code, supports [layer_num], [layer_z] and [max_layer_z] with the same layer values and expression syntax. Use [return_x], [return_y] and [return_z] for the final tower entry position on a normal tower visit, or the nozzle position at other triggers, [current_tool] for the zero-based tool index, and [time_flush_elapsed] for estimated seconds since the previous flush. Expressions such as {layer_z + 0.4} and {if time_flush_elapsed > 0}...{endif} are evaluated before G-code comments, even when preceded by a semicolon. The script must preserve coordinate origin, positioning modes and units; independent flushes must also preserve the active tool. The slicer restores position and absolute E for moves it can parse. Commands wrapped in M950 are passed through without tracking their motion, E resets or duration; firmware or the script must handle recovery. With or without a tower, use time_flush_has_toolchange in both Filament change G-code and Time flush G-code to combine an overdue flush with a filament change. It is true only for that combined event: skip the ordinary change and let Time flush G-code select [next_extruder] at the flush station using [new_filament_temp]. No-tower combined changes resume at the first new-filament print path. The active no-tower change branch must use this state; phased skeleton flushes keep their original flow."
+msgstr "เมื่อครบเวลาให้ทำงานก่อนเปลี่ยนที่หอ ก่อนไปชั้นโปร่งของหอตามปกติ หรือที่ขอบทางเดินไส้ภายในเมื่อไม่มีหอ หอที่ไม่มีชั้นโปร่งจะล้างก่อนเปลี่ยนเท่านั้น เวลายังนับต่อจนถึงจุดปลอดภัย เมื่อร่นขอบเข้า 2 มม. ต้องเหลือพื้นที่บนเกาะปลายแนวไส้โปร่งสำหรับล้างแยกโดยไม่มีหอ หรือทุกเกาะในชั้นเมื่อใช้หอหรือล้างพร้อมเปลี่ยน จากนั้นตรงไปทางเข้าหอหรือกลับโมเดล [layer_num], [layer_z], [max_layer_z] ใช้ค่าและไวยากรณ์เหมือน G-code ไทม์แลปส์ [return_x], [return_y], [return_z] คือตำแหน่งทางเข้าหอสุดท้ายเมื่อไปตามปกติ กรณีอื่นคือตำแหน่งหัวฉีด [current_tool] คือดัชนีเครื่องมือเริ่มที่ 0 และ [time_flush_elapsed] คือวินาทีโดยประมาณจากการล้างครั้งก่อน ระบบคำนวณ {layer_z + 0.4}, {if time_flush_elapsed > 0}...{endif} ก่อนอ่านความคิดเห็นแม้อยู่หลังอัฒภาค ให้คงจุดกำเนิด โหมดตำแหน่ง หน่วย และเครื่องมือเดิมเมื่อล้างแยก ระบบคืนตำแหน่งและ E แบบสัมบูรณ์สำหรับการเคลื่อนที่ที่อ่านได้ M950 ไม่ติดตามการเคลื่อนที่ การรีเซ็ต E หรือเวลา เฟิร์มแวร์หรือสคริปต์ต้องกู้คืนเอง ทั้งกรณีมีและไม่มีหอให้ใช้ time_flush_has_toolchange ใน G-code ทั้งสองชุด ค่านี้จริงเมื่อรวมการเปลี่ยนกับการล้างที่ครบเวลาเท่านั้น ให้ข้ามการเปลี่ยนปกติและใช้โค้ดล้างตามเวลาเลือก [next_extruder] ด้วย [new_filament_temp] ที่สถานี เมื่อไม่มีหอส่วนเปลี่ยนวัสดุต้องใช้สถานะนี้แล้วพิมพ์ต่อที่แนวแรกของวัสดุใหม่ การล้างแบบโครงเป็นช่วงยังคงเดิม"
+
+msgid "After a filament change, the pre-flush volume of the new filament. With a prime tower, used for coarse pre-flushing on the tower. If Flush into objects' infill is enabled, the initial model infill is also printed at a reduced speed for this volume. Without a tower, participating support flush receivers and internal infill share this initial reduced-speed volume in print order. The speed limit is controlled by Pre-flush length slowdown. Set to 0 to disable these features."
+msgstr "ปริมาตรวัสดุใหม่สำหรับล้างเบื้องต้นบนหอและลดความเร็วไส้ช่วงแรกเมื่อเปิดล้างลงไส้ชิ้นงาน เมื่อไม่มีหอฐานรองรับที่รับวัสดุและไส้ภายในใช้ปริมาตรร่วมกันตามลำดับพิมพ์ จำกัดด้วยการลดความเร็วช่วงล้างล่วงหน้า ตั้ง 0 เพื่อปิด"
+
+msgid "After a filament change, apply this speed limit to the extrusion volume specified by Filament pre-flush volume. For example, a pre-flush volume of 10 limits the first 10 mm³ of eligible deposition, then restores normal speed. The volumetric flow limit is this percentage of the filament's maximum volumetric speed. With a prime tower, model infill speed limiting requires Flush into objects' infill to be enabled. Without a tower, participating support flush receivers and internal infill share one volume budget per filament change. Normal support and support interfaces do not consume it. Travel, retraction and retraction recovery do not count toward the volume. This percentage also applies to coarse pre-flushing on the prime tower; tower purging does not reduce the model infill volume budget. Lower model printing speeds are preserved. Set to 0 to disable this additional speed limit."
+msgstr "หลังเปลี่ยนให้จำกัดอัตราไหลตามเปอร์เซ็นต์ของค่าสูงสุดของฟิลาเมนต์ในปริมาตรล้างล่วงหน้า (10 สำหรับ 10 mm³ แรก) แล้วคืนความเร็วเดิม เมื่อมีหอต้องเปิดล้างลงไส้เพื่อลดความเร็วไส้ เมื่อไม่มีหอฐานรองรับที่รับวัสดุและไส้ใช้ปริมาตรร่วมกันต่อการเปลี่ยน ไม่นับฐานปกติ ชั้นสัมผัส การเคลื่อนที่ การดึงกลับและคืนเส้น การล้างบนหอใช้เปอร์เซ็นต์เดียวกันโดยไม่หักปริมาตรโมเดล คงความเร็วที่ต่ำกว่า ตั้ง 0 เพื่อปิดข้อจำกัดนี้"
+
+msgid "Estimated idle time in minutes at which the time-based prime tower purge reaches its maximum. The amount grows linearly from the target filament's Minimal purge on wipe tower. Periodic off-plate flushing does not reset the filament's idle time. Set to 0 to disable."
+msgstr "เวลาว่างโดยประมาณเป็นนาทีจนปริมาณล้างบนหอถึงค่าสูงสุด ปริมาณเพิ่มเชิงเส้นจากค่าต่ำสุดของฟิลาเมนต์เป้าหมาย การล้างนอกแผ่นตามเวลาไม่รีเซ็ตเวลาว่าง ตั้ง 0 เพื่อปิด"
+
+msgid "Maximum time-based purge volume on the prime tower. The tower uses the greater of the time-based amount and the color-change volume routed to the tower. A positive value below the target filament's Minimal purge on wipe tower uses that minimum. Set to 0 to disable."
+msgstr "ปริมาตรล้างตามเวลาสูงสุดบนหอ ใช้ค่าที่มากกว่าระหว่างปริมาณตามเวลาและปริมาณเปลี่ยนสีที่จัดให้หอ ค่าบวกที่ต่ำกว่าค่าต่ำสุดของฟิลาเมนต์จะใช้ค่าต่ำสุด ตั้ง 0 เพื่อปิด"
+
+msgid "Add Clip"
+msgstr "เพิ่มคลิป"
+
+msgid "Add Glue"
+msgstr "เพิ่มกาว"
+
+msgid "Add Screw"
+msgstr "เพิ่มสกรู"
+
+msgid "Save current frame"
+msgstr "บันทึกเฟรมปัจจุบัน"
+
+msgid "Only add empty steps. This has nothing to do with the selected objects on the canvas."
+msgstr "เพิ่มเฉพาะขั้นตอนว่างโดยไม่ขึ้นกับวัตถุที่เลือกบนพื้นที่ทำงาน"
+
+msgid "No more than %1% steps are allowed."
+msgstr "เพิ่มได้ไม่เกิน %1% ขั้นตอน"
+
+msgid "Auto-arrange labels in current view"
+msgstr "จัดป้ายกำกับในมุมมองปัจจุบันโดยอัตโนมัติ"
+
+msgid "Floating vertical shell"
+msgstr "การไล่ระดับสีของเชลล์ทางแนวตั้ง"
+
+msgid "The rounded wipe tower wall does not fit on layer "
+msgstr "ผนัง หอ ดู ดาว ที่ ลาด ตระเวน โดย รอบ ไม่ ตรง กับ ชั้น "
+
+msgid "Unable to find a wipe tower opening on the rounded outer wall."
+msgstr "ไม่สามารถค้นหาช่องเปิดของหอกวาดล้าง บนกําแพงชั้นนอกรอบ"
+
+msgid "Planning flushing into infill and support"
+msgstr "การ วาง แผน จะ ถูก เติมเต็ม และ ให้ การ สนับสนุน"
+
+msgid "No model filament is available for the support base. Please select a support filament."
+msgstr "ไม่พบอุปกรณ์ต้นแบบสําหรับรองรับฐาน โปรดเลือกคอมโพเนนท์รองรับ"
+
+msgid "Object \"%1%\" has %2% small gaps in solid infill. Printing can continue."
+msgstr "วัตถุ \"%1%\" มีช่องว่างเล็ก ๆ %2% ในเครื่องแข็ง การพิมพ์ต่อได้"
+
+msgid "Simplified layer bands were used for object \"%1%\". Check color boundaries and infill in the preview."
+msgstr "วงดนตรี Siubly ชั้นที่ใช้สําหรับวัตถุ \"%1%\". กาเลือกขอบเขตสีและเติมลงในส่วนแสดงตัวอย่าง"
+
+msgid "Multi-diameter execution does not support smooth timelapse_type."
+msgstr "การประมวลผลแบบหลายมิติ ไม่สนับสนุนความราบรื่น timelapse_type."
+
+msgid "Object replanning failed."
+msgstr "การจัดวางวัตถุล้มเหลว"
+
+msgid "Checking model, support and adhesion paths"
+msgstr "กําลังตรวจสอบรุ่น, รองรับ และพาธการย่อส่วน"
+
+msgid "Planning wipe tower"
+msgstr "การ วาง แผน สร้าง หอ สูง"
+
+msgid "Checking final print order"
+msgstr "กําลังตรวจสอบลําดับการพิมพ์สุดท้าย"
+
+msgid "No sparse layers: the print head has insufficient clearance above the lowered prime tower. Move the tower farther from the model, or turn off the 'No sparse layers' option."
+msgstr "ไม่ มี ชั้น เล็ก ๆ: หัว พิมพ์ มี การ อุด ตัน ไม่ เพียง พอ เหนือ หอ ล้าง บาป ที่ ถูก ลด ลง. ย้ายหอไปไกลกว่ารุ่นหรือปิดตัวเลือก'ไม่มีเลเยอร์'"
+
+msgid "Building tower paths, round %1%"
+msgstr "ถนนหอบังคับการ รอบ %1%"
+
+msgid "Preparing tower obstacles"
+msgstr "การ ตระ เตรียม สิ่ง กีด ขวาง หอ สูง"
+
+msgid "Merging obstacles %1%/%2%"
+msgstr "อุปสรรค ที่ กําลัง เพิ่ม ขึ้น %1% / %2%"
+
+msgid "Checking purge volumes, round %1%"
+msgstr "Check deck load, รอบ %1%"
+
+msgid "Checking sparse tower structure"
+msgstr "กําลังตรวจสอบโครงสร้างหอควบคุมการหดตัว"
+
+msgid "Scheduling tower paths, round %1%"
+msgstr "เส้นทางหอสมุด, รอบ %1%"
+
+msgid "Retrying tower layout %1%"
+msgstr "การ ปรับ ตั้ง หอ ดู ดาว %1%"
+
+msgid "Validating tower paths"
+msgstr "ตรวจสอบพาธของหอสูง"
+
+msgid "Checking redundant purges"
+msgstr "กําลังตรวจสอบการล้างส่วนที่ซ้ํากัน"
+
+msgid "Choosing tower wall material"
+msgstr "การ เลือก วัสดุ ที่ เป็น กําแพง หอ สูง"
+
+msgid "Planning filament order"
+msgstr "วางแผนการฟอร์แมต"
+
+msgid "Partitioning infill bands: %1% / %2%"
+msgstr "การ แบ่ง แยก วง ดนตรี: %1% / %2%"
+
+msgid "Checking bridge flow: %1% / %2%"
+msgstr "การ ตรวจ สอบ การ ไหล ของ สะพาน: %1% / %2%"
+
+msgid "Planning wall patches (round %3%): %1% / %2%"
+msgstr "การ วาง แผน สร้าง กําแพง (รอบ ๆ) %3%): %1% / %2%"
+
+msgid "Reading wall contours"
+msgstr "การ อ่าน ส่วน ต่าง ๆ ของ ผนัง"
+
+msgid "Planning wall bands"
+msgstr "การ วาง แผน สร้าง กําแพง"
+
+msgid "Assigning wall materials"
+msgstr "การ กําหนด วัสดุ บน ผนัง"
+
+msgid "Planning wall patches"
+msgstr "วางแผนโครงผนัง"
+
+msgid "Recovering wall patches"
+msgstr "การ กู้ แผ่น ผนัง ขึ้น มา"
+
+msgid "Checking wall geometry"
+msgstr "กําลังตรวจสอบเรขาคณิตของผนัง"
+
+msgid "Finalizing wall geometry"
+msgstr "เรขาคณิตของกําแพงสุดท้าย"
+
+msgid "Generating wall paths"
+msgstr "กําลังสร้างพาธของกําแพง"
+
+msgid "Classifying infill surfaces"
+msgstr "การ จัด ระเบียบ พื้น ผิว"
+
+msgid "Planning infill bands"
+msgstr "การ วาง แผน ล่วง หน้า"
+
+msgid "Checking infill geometry"
+msgstr "กําลังตรวจสอบเรขาคณิตที่เติมเข้าไป"
+
+#, c-format
+msgid "Nozzle %d cannot print part of the model on consecutive layers between Z = %.3f mm and Z = %.3f mm. Change the layer height or nozzle and slice again."
+msgstr "Official %d ไม่สามารถพิมพ์ส่วนของโมเดลบนชั้นติดต่อกันระหว่าง Z = %.3f mm และ Z = %.3f mm. เปลี่ยนความสูงชั้นหรือหัวฉีดและชิ้นอีกครั้ง"
+
+msgid "Checking infill bands: %1% / %2%"
+msgstr "การ ตรวจ สอบ วง ดนตรี ที่ เต็ม: %1% / %2%"
+
+msgid "Checking infill surfaces: %1% / %2%"
+msgstr "การ ตรวจ สอบ พื้น ผิว ที่ เต็ม: %1% / %2%"
+
+msgid "Checking infill coverage: %1% / %2%"
+msgstr "การ ตรวจ สอบ ข้อมูล ใน ครอบคลุม: %1% / %2%"
+
+msgid "Filament preset not found:"
+msgstr "ไม่พบชุดสําเร็จของคลังสื่อ:"
+
+msgid "Cannot apply the nozzle settings with printer preset %1% and process preset %2%. Choose compatible presets or update the system profiles.\n\n%3%"
+msgstr "ไม่สามารถปรับใช้การตั้งค่าหัวฉีดกับชุดสําเร็จรูปเครื่องพิมพ์ %1% และประมวลผลชุดสําเร็จรูป %2% ได้ เลือกชุดสําเร็จที่เข้ากันได้ หรือการปรับปรุงโพรไฟล์ระบบ\n\n%3%"
+
+msgid "Invalid filament compatibility configuration."
+msgstr "การปรับแต่งความเข้ากันได้ของคอมไพล์ไม่ถูกต้อง"
+
+msgid "Object \"%1%\" has an invalid layer height at Z = %2% mm. Set a positive layer height no greater than %3% mm in the height range modifier."
+msgstr "วัตถุ \"%1%\" มีความสูงชั้นที่เป็นโมฆะที่ Z = %2% มม. ตั้งค่าความสูงชั้นบวก ไม่เกินกว่า %3% มม. ในช่วงความสูงที่คงที่"
+
+msgid "Mixed filaments and texture mapping are not supported in multi-diameter mode. Use physical filaments or switch to single-diameter mode."
+msgstr "ไม่รองรับการผสมและการจับคู่ของพื้นผิว ในโหมดหลายมิติ ใช้แถบเลื่อนหรือเปลี่ยนเป็นโหมดขนาดเดียว"
+
+msgid "Filament nozzle parameter identities do not match the filament count."
+msgstr "การแสดงตัวของหัวเรื่องรอยหยัก ไม่ตรงกับจํานวนรอยหยัก"
+
+msgid "Filament nozzle parameters do not match the final assignment. Confirm the filament grouping again."
+msgstr "พารามิเตอร์หัวฉีดของสิ่งอํานวยความสะดวก ไม่ตรงกับภารกิจสุดท้าย ยืนยันการรวมกลุ่มของแท่งควบคุมอีกครั้ง"
+
+msgid "The prime tower extends outside the printable area. Move it inside the plate or reduce its size."
+msgstr "หอ กวาดล้าง ขยาย ออก ไป นอก บริเวณ ที่ พิมพ์ ได้. ย้ายมันเข้าไปในจาน หรือลดขนาดมัน"
+
+msgid "Prime tower placement is awaiting confirmation."
+msgstr "การวางหอสูงเป็น การรอคอยการยืนยัน"
+
+msgid "an excluded area"
+msgstr "พื้นที่ที่ตัดไว้"
+
+msgid "a cutout in the plate"
+msgstr "ตัดออกในจาน"
+
+msgid "The actual prime tower paths overlap %1% (X %2% mm, Y %3% mm). Move the tower."
+msgstr "2561. เส้นทางการล้างหอ %1% (X %2% mm, Y%3% mm). ย้ายหอไป"
+
+msgid "The estimated prime tower may overlap %1% (X %2% mm, Y %3% mm). Slicing can continue."
+msgstr "ประมาณ กัน ว่า หอ กวาดล้าง อาจ มี ความ เกี่ยว พัน %1% (X%2% mm, Y%3% mm). กรีดต่อไปได้"
+
+msgid "right edge (+X)"
+msgstr "ขอบขวา (+X)"
+
+msgid "left edge (-X)"
+msgstr "ขอบซ้าย (- x)"
+
+msgid "back edge (+Y)"
+msgstr "ขอบด้านหลัง (+Y)"
+
+msgid "front edge (-Y)"
+msgstr "ขอบหน้า (- Y)"
+
+msgid "The minimum required prime tower extends past the %1% by at least %2% mm. Move the tower."
+msgstr "หอ กวาดล้าง ขนาด เล็ก ที่ สุด ที่ จําเป็น ต้อง ใช้ ได้ แผ่ ขยาย ผ่าน %1% โดย อย่าง น้อย %2% มิลลิเมตร. ย้ายหอไป"
+
+msgid "The actual prime tower paths extend past the %1% by %2% mm. Move the tower."
+msgstr "เส้นทางการกวาดล้างของหอขุดเจาะจริง ขยายผ่าน %1% โดย %2% mm. ย้ายหอไป"
+
+msgid "After a tool change the prime tower may grow past the %1% by %2% mm. Slicing can continue."
+msgstr "หลัง จาก เครื่อง มือ ที่ เปลี่ยน หอ ล้าง บาป อาจ เจริญ เติบโต ผ่าน %1% ถึง %2% mm. กรีดต่อไปได้"
+
+msgid "The estimated prime tower may extend past the %1% by %2% mm. Slicing can continue."
+msgstr "หอ ดู แล ความ ปลอด ภัย ที่ ประมาณ กัน ว่า อาจ ยาว นาน กว่า หอ ประชุม %1% โดย %2% อืม กรีดต่อไปได้"
+
+msgid "K3 multi-diameter: "
+msgstr "K3 ไมโครเมตร: "
+
+#, c-format
+msgid "In multi-diameter mode, layer height and first layer height must both be greater than 0 and no more than %.2f mm."
+msgstr "ในโหมดหลายมิติ ความสูงชั้น และความสูงชั้นแรกต้องมากกว่า 0 และไม่เกิน %.2f มม."
+
+msgid "Flush into infill and flush into skeleton cannot be enabled at the same time. Disable one of them before slicing."
+msgstr "ลื่นไหลเข้าไปและถูกยัดเข้าไปในโครงกระดูก ไม่สามารถเปิดใช้ได้ในเวลาเดียวกัน ปิดการใช้งานหนึ่งของพวกเขาก่อนที่จะตัด"
+
+msgid "Analyzing support collapse risk"
+msgstr "ความ เสี่ยง ต่อ การ ล้ม ละลาย ของ ระบบ การ สนับสนุน ที่ น่า สะ พรึง กลัว"
+
+msgid "Some double-wall mixed regions lack inner walls, which may affect the expected colors."
+msgstr "บางภูมิภาคผสมผนังคู่ขาดผนังภายในซึ่งอาจส่งผลกระทบกับสีที่คาดหวัง"
+
+msgid "Object: %1%\nAffected height: Z %2% to %3% mm"
+msgstr "วัตถุ: %1%\n ความ สูง ที่ ได้ รับ ผล กระทบ: Z%2% ถึง %3% มม."
+
+msgid "No suitable position was found. Move the tower manually or free up space on the plate."
+msgstr "ไม่พบตําแหน่งที่เหมาะสม ย้ายหอด้วยตัวเองหรือฟรีพื้นที่บนจาน"
+
+msgid "The prime tower has insufficient capacity with the selected wall filament. Try automatic wall filament selection."
+msgstr "หอ กวาดล้าง มี ความ สามารถ ไม่ พอ สําหรับ ผนัง ที่ เลือก ไว้. ลองเลือกแบบแท่งควบคุมผนังอัตโนมัติ"
+
+msgid "The prime tower overlaps the model, support, brim or skirt. Move the prime tower and slice again."
+msgstr "หอ เก็บ ของ การ กวาด ล้าง นี้ ซ้อน ทับ กัน ทั้ง แบบ จําลอง, การ สนับสนุน, ขอบ, หรือ ชาย เสื้อ. ย้ายหอล้างพิษและสับอีกครั้ง"
+
+msgid "Estimating idle purge timing (%1%/%2%)"
+msgstr "กําหนดเวลาล้างที่ไม่ได้ใช้ (%1% / %2%)"
+
+msgid "Unable to verify idle purge timing without a prime tower."
+msgstr "ไม่สามารถตรวจสอบการล้างเวลาว่างโดยไม่มีการล้างหอ"
+
+msgid "Unable to verify idle purge timing for the prime tower."
+msgstr "ไม่สามารถตรวจสอบการล้างเวลาว่างสําหรับหอล้างข้อมูลได้"
+
+msgid "Filament nozzle mapping has invalid filament compatibility data."
+msgstr "การจับคู่หัวฉีดของฟิลม์มีข้อมูลความเข้ากันได้ของมัลติมีเดียไม่ถูกต้อง"
+
+msgid "Filament %1% cannot use nozzle %2% according to its compatibility rules."
+msgstr "Filatment %1% ไม่สามารถใช้หัวฉีด %2% ตามกฎความเข้ากันได้ของมัน"
+
+msgid "AutoForMatch requires device filament data and is unavailable for this mapping."
+msgstr "AutoForMatch ต้องการข้อมูลเมกะไบต์ของอุปกรณ์ และไม่สามารถใช้งานได้สําหรับการโยงนี้"
+
+msgid "Filament %1% has no compatible nozzle. Change the nozzle specification or filament."
+msgstr "Filmament %1% ไม่มีหัวฉีดที่เข้ากันได้ เปลี่ยนค่ากําหนดหัวฉีดหรือเส้นประ"
+
+msgid "Verified tower bridge span with 0.2 mm nozzle"
+msgstr "ช่วงสะพานบนหอเช็ดที่ทดสอบด้วยหัวฉีด 0.2 มม."
+
+msgid "Verified tower bridge span with 0.4 mm nozzle"
+msgstr "ช่วงสะพานบนหอเช็ดที่ทดสอบด้วยหัวฉีด 0.4 มม."
+
+msgid "Verified tower bridge span with 0.6 mm nozzle"
+msgstr "ช่วงสะพานบนหอเช็ดที่ทดสอบด้วยหัวฉีด 0.6 มม."
+
+msgid "Verified tower bridge span with 0.8 mm nozzle"
+msgstr "ช่วงสะพานบนหอเช็ดที่ทดสอบด้วยหัวฉีด 0.8 มม."
+
+msgid "Maximum clear span verified by printing a two-ended bridge with this filament and nozzle. Zero means the span has not been measured. A positive value and the process bridging distance both limit the unsupported span."
+msgstr "การระบุช่วงที่ชัดเจนที่สุด โดยการพิมพ์สะพานสองขอบ ด้วยแถบกระดาษและหัวฉีดนี้ ศูนย์ หมายถึง สแปนไม่ได้ถูกวัด ค่าบวกและระยะการกระดอนของโพรเซส ทั้งสองจํากัดช่วงที่ไม่รองรับ"
+
+msgid "Filament nozzle compatibility"
+msgstr "ความเข้ากันได้ของหัวกระดาษ"
+
+msgid "Compatibility levels for each physical nozzle, encoded in three bits per nozzle. Zero allows all nozzle positions."
+msgstr "ระดับความเข้ากันได้ของหัวฉีดทางกายภาพแต่ละอัน มีการเข้ารหัสในสามบิตต่อหัว ศูนย์ช่วยให้ตําแหน่งหัวฉีดทั้งหมด"
+
+msgid "Allowed nozzle variants"
+msgstr "ปมรอยหยักของหัวฉีดที่อนุญาต"
+
+msgid "Allowed nozzle diameter and flow type combinations, separated by semicolons. An empty value adds no nozzle specification restriction."
+msgstr "เส้นผ่านศูนย์กลางหัวฉีดได้ และการจัดหมู่แบบ flow แยกกันด้วยครึ่งคอรัส ค่าที่ว่างอยู่นี้ ไม่เพิ่มค่ากําหนดหัวฉีด"
+
+msgid "Inner walls"
+msgstr "ผนังภายใน"
+
+msgid "Filament to print inner walls. Select Default to use the wall filament."
+msgstr "ผลกระทบที่พิมพ์จากผนังด้านใน เลือกค่าปริยายที่จะใช้แท่งกระดาษผนัง"
+
+msgid "Single-color time flush wipe tower"
+msgstr "หอระบายตามเวลาสำหรับพิมพ์สีเดียว"
+
+msgid "When a single-color print needs a timed flush, print a wipe tower from the first layer. After flushing, print on the tower before returning to the model. Works without sparse infill."
+msgstr "เมื่อ พิมพ์ สี เดียว ต้อง ใช้ ชักโครก เวลา ให้ พิมพ์ หอ ล้าง จาน จาก ชั้น ล่าง. หลัง จาก กด ชักโครก แล้ว พิมพ์ บน หอ ก่อน จะ กลับ ไป พิมพ์ แบบ เดิม. ทํางานโดยไม่เติมน้ําเข้าไป"
+
+msgid "Purging after filament change will be done inside objects' infills. This may lower the amount of waste and decrease the print time. If the walls are printed with transparent filament, the mixed color infill will be seen outside. This option is disabled when the prime tower is off. With a prime tower, it cannot be enabled together with flushing into objects' skeleton."
+msgstr "การไล่หลังจากการเปลี่ยนแปลงแกนกลางจะทําภายในของวัตถุ นี่ อาจ ทํา ให้ ปริมาณ ของ เสีย ลด ลง และ ลด เวลา พิมพ์. ถ้า พิมพ์ ผนัง ด้วย เส้นใย ที่ โปร่งใส จะ เห็น สี ผสม กัน ภาย นอก. ตัวเลือกนี้จะถูกปิดการใช้งานเมื่อมีการปิดหอล้างข้อมูล ด้วยป้อมที่ล้างออก มันไม่สามารถเปิดใช้งานได้พร้อมกับการกดลง ในโครงกระดูกของวัตถุ"
+
+msgid "Purging after filament change will be done inside objects' support. This may lower the amount of waste and decrease the print time. Without a prime tower, in-plate filament changes must be enabled. Only selected, eligible native support paths may receive flushing; unfilled demand does not use the model unless flushing into skeleton is also selected."
+msgstr "การล้างข้อมูลหลังจากการเปลี่ยนแปลงของแท่งควบคุมจะเกิดขึ้นภายในการรองรับของวัตถุ นี่ อาจ ทํา ให้ ปริมาณ ของ เสีย ลด ลง และ ลด เวลา พิมพ์. หากไม่มีการล้างหอเก็บเสียง การเปลี่ยนแผ่นเสียงแบบปกจะต้องเปิดใช้งาน เลือกพาธการรองรับแบบท้องถิ่นเท่านั้น ที่จะสามารถรับการล้างข้อมูลได้ แต่ไม่ต้องการใช้รุ่น เว้นแต่การล้างเข้าไปในโครงกระดูกด้วย"
+
+msgid "Purging after filament change will be done inside objects' skeleton area. This may lower the amount of waste and decrease the print time. Enabling this option links the infill pattern to Locked Zag and sets infill interlock depth to zero. Without a prime tower, in-plate filament changes must be enabled. This option applies the automatic no-tower model settings; disabling it restores the linked system process settings. Flushing into infill and skeleton are mutually exclusive only when the prime tower is enabled."
+msgstr "การไล่หลังจากการเปลี่ยนแปลงของแท่งโลหะ จะทําภายในพื้นที่โครงกระดูกของวัตถุ นี่ อาจ ทํา ให้ ปริมาณ ของ เสีย ลด ลง และ ลด เวลา พิมพ์. การเปิดใช้งานตัวเลือกนี้ จะเป็นการทําการเชื่อมโยงรูปแบบการล็อค Sag และตั้งค่าความลึกระหว่างล็อคให้เป็นศูนย์ หากไม่มีการล้างหอเก็บเสียง การเปลี่ยนแผ่นเสียงแบบปกจะต้องเปิดใช้งาน ตัวเลือกนี้ ใช้การตั้งค่ารุ่นที่ไม่ได้ใช้อัตโนมัติ; ปิดการใช้งานให้เรียกคืนการตั้งค่าโพรเซสของระบบที่เชื่อมต่ออยู่ การ เจาะ เข้า ไป ใน โพรง และ โครง กระดูก จะ มี ลักษณะ เฉพาะ ร่วม กัน ก็ ต่อ เมื่อ สามารถ ทํา ให้ หอ ล้าง ตัว ได้ เท่า นั้น."
+
+msgid "Wipe nozzle on tower before switching"
+msgstr "เช็ดหัวฉีดบนหอเช็ดก่อนเปลี่ยน"
+
+msgid "Before a filament change that uses the prime tower, wipe the nozzle on an already printed part of the tower."
+msgstr "ก่อน ที่ จะ มี การ เปลี่ยน แปลง แบบ สาย ยาง ซึ่ง ใช้ หอ กวาดล้าง ให้ เช็ด หัว ฉีด บน ส่วน ที่ พิมพ์ อยู่ แล้ว ของ หอ สูง."
+
+msgid "Texture mapping object binding"
+msgstr "การจับคู่วัตถุพื้นผิว"
+
+msgid "Stable Texture Mapping zone bound to this object."
+msgstr "พื้นผิวที่จับต้องได้ เชื่อมต่อกับวัตถุนี้"
+
+msgid "Texture mapping zone definitions"
+msgstr "นิยามขอบเขตพื้นผิว"
+
+msgid "Serialized sidewall texture mapping zones."
+msgstr "ต่อเนื่องพื้นที่การจับคู่ของเนื้อสัมผัส"
+
+msgid "Texture mapping preview settings"
+msgstr "ตั้งค่าการแสดงตัวอย่างพื้นผิว"
+
+msgid "Serialized preview-only texture mapping settings."
+msgstr "ตั้งค่าการจับคู่พื้นผิวแบบอนุกรมเท่านั้น"
+
+msgid "Texture mapping global strength"
+msgstr "พื้นผิวการจับคู่ความแรงของโลก"
+
+msgid "Scales sidewall texture modulation without changing the solved color ratio."
+msgstr "การปรับขนาดพื้นผิวด้านข้าง โดยไม่เปลี่ยนสัดส่วนสีที่แก้แล้ว"
+
+msgid "Texture mapping maximum outer wall line width"
+msgstr "ความกว้างเส้นแสดงพื้นผิวสูงสุด"
+
+msgid "Maximum deposited width used by Texture Mapping sidewall modulation."
+msgstr "ความกว้างสูงสุดที่ฝังไว้ โดยใช้พื้นผิวแบบพื้นผิวแบบ Mapple ด้านข้าง"
+
+msgid "Texture mapping minimum outer wall line width"
+msgstr "ความกว้างเส้นผนังด้านนอกต่ำสุดสำหรับการแมปพื้นผิว"
+
+msgid "Minimum deposited width used by Texture Mapping sidewall modulation."
+msgstr "ความกว้างของส่วนแปะที่น้อยที่สุดที่ถูกใช้โดย พื้นผิวแบบ maping ด้านข้างของกําแพง"
+
+msgid "Filament compatibility requires between 1 and %1% physical nozzles."
+msgstr "การเข้ากันได้อย่างแนบเนียน ต้องอยู่ระหว่าง 1 ถึง %1% หัวฉีดทางกาย"
+
+msgid "Texture Mapping wall widths must satisfy 0.05 <= minimum <= maximum <= 2.00 mm."
+msgstr "พื้นผิว: mapple ความกว้างของผนังต้องเป็นไปตาม 05 <=ค่าต่ําสุด <= สูงสุด <= 2.00 มม."
+
+msgid " not in range "
+msgstr " ไม่อยู่ในช่วงที่ "
+
+msgid "This filament is forbidden at this nozzle position."
+msgstr "เส้นใยนี้ห้ามยิงที่ตําแหน่งหัวฉีดนี้"
+
+msgid "This filament has a compatibility risk at this nozzle position. Printing may continue."
+msgstr "เส้นใยนี้มีความเสี่ยงที่เข้ากันได้ กับตําแหน่งหัวฉีดนี้ การพิมพ์อาจจะดําเนินการต่อไป"
+
+msgid "This filament has a severe compatibility risk at this nozzle position. Printing may continue."
+msgstr "เส้นใยนี้มีความเสี่ยงสูง ต่อความเข้ากันได้ กับตําแหน่งหัวฉีดนี้ การพิมพ์อาจจะดําเนินการต่อไป"
+
+msgid "This nozzle specification is not supported."
+msgstr "ยังไม่รองรับการใช้หัวฉีดนี้"
+
+msgid "The assigned nozzle does not match the selected diameter and flow type."
+msgstr "หัวฉีดที่กําหนดให้ไม่ตรงกับเส้นผ่าศูนย์กลางที่เลือกไว้และแบบ flow"
+
+msgid "The filament preset has no parameters for this nozzle type."
+msgstr "พรีเซ็ตเส้นพลาสติกไม่มีพารามิเตอร์สำหรับหัวฉีดชนิดนี้"
+
+msgid "Invalid filament_extruder_compatibility. Use levels 0 to 3 only for existing nozzle positions."
+msgstr "filament_extruder_compatibility ไม่ถูกต้อง ใช้ระดับ 0 ถึง 3 เฉพาะกับตําแหน่งหัวฉีดที่มีอยู่เท่านั้น"
+
+msgid "Invalid filament_allowed_nozzle_variants: expected positive diameter:flow entries, such as 0.4:Standard."
+msgstr "filament_allowed_nozzle_variants ไม่ถูกต้อง: คาดว่าจะมีเส้นผ่านศูนย์กลางเป็นบวก: ค่าไหลเช่น 0.4: Standard"
+
+msgid "The mapped nozzle position is outside the configured nozzle range."
+msgstr "ตําแหน่งหัวฉีดแบบแผนที่อยู่นอกระยะหัวฉีดปรับแต่ง"
+
+msgid "The selected physical nozzle diameter is invalid."
+msgstr "เส้นผ่าศูนย์กลางหัวกระดาษที่เลือกไว้ไม่ถูกต้อง"
+
+msgid "The selected physical nozzle flow type is invalid."
+msgstr "ชนิดของหัวฉีดอากาศที่เลือกไว้ไม่ถูกต้อง"
+
+msgid "Nozzle position: %1%."
+msgstr "ตําแหน่งของหัวฉีด: %1%."
+
+msgid "Specification entry: %1%."
+msgstr "รายการกําหนด: %1%."
+
+msgid "Filament %1% (%2%), nozzle %3% (%4% mm, %5%):"
+msgstr "ฟิลาเมนต์ %1% (%2%), หัวฉีด %3% (%4% mm, %5%):"
+
+msgid "Change the filament assignment, nozzle specification or filament before slicing."
+msgstr "เปลี่ยนการมอบหมายส่วนตัดกระดาษ, การกําหนดหัวพิมพ์หรือเส้นประก่อนตัดภาพ"
+
+msgid "The physical nozzle flow types do not match the nozzle count."
+msgstr "คน ประเภท หัวฉีด ที่ ไหล ไม่ ตรง กับ จํานวน หัวฉีด."
+
+msgid "Generating walls: preparing layer %1%/%2%"
+msgstr "กําแพง ที่ ก่อ สร้าง: ชั้น %1% / %2%"
+
+msgid "Generating walls: layer %1%/%2%"
+msgstr "การ ผนวก ผนัง: ชั้น %1% / %2%"
+
+msgid "Object \"%1%\": the variable layer height profile exceeds the printable layer height range for this nozzle setup. This slice uses the process layer height."
+msgstr "ออบเจ็กต์ \"%1%\": โพรไฟล์ความสูงชั้นเสียงตัวแปรเกินช่วงความสูงชั้นพิมพ์ได้ สําหรับการตั้งค่าหัวฉีดนี้ ชิ้นนี้ใช้ความสูงชั้นของโพรเซส"
+
+msgid "The variable layer height profile for object \"%1%\" exceeds the printable range. This slice uses the process layer height and any height range overrides."
+msgstr "โพรไฟล์ความสูงชั้นของตัวแปร สําหรับวัตถุ \"%1%\" เกินช่วงการพิมพ์ได้ ชิ้นนี้ใช้ความสูงชั้นในโพรเซส และค่าช่วงความสูงใดๆ ที่มากกว่า"
+
+msgid "Log in now"
+msgstr "เข้าสู่ระบบเดี๋ยวนี้"
+
+msgid "Log out"
+msgstr "ออกจากระบบ"
+
+msgid "Login status expired"
+msgstr "สถานะล็อกอินหมดอายุแล้ว"
+
+msgid "Log in again"
+msgstr "ล็อกอินอีกครั้ง"
+
+msgid "Masked SLA file exported to %1%"
+msgstr "ซ่อนแฟ้ม SLA ที่ส่งออกเป็น %1%"
+
+#, c-format
+msgid "Check the material and nozzle for these filament slots before slicing: %s"
+msgstr "ก่อนแบ่งชั้นพิมพ์ ให้ตรวจสอบวัสดุและหัวฉีดสำหรับช่องเส้นพลาสติกเหล่านี้: %s"
+
+#, c-format
+msgid "The following process settings use local defaults: %s"
+msgstr "การตั้งค่าโพรเซสต่อไปนี้ ใช้ค่าปริยายภายในเครื่อง: %s"
+
+msgid "Printer model mismatch"
+msgstr "รุ่นเครื่องพิมพ์ไม่ตรงกัน"
+
+msgid "The printer model in the 3MF differs from the current one. Select a printer preset for slicing.\nThe preset saved in the 3MF is selected by default."
+msgstr "รุ่นเครื่องพิมพ์ใน 3MF แตกต่างจากรุ่นปัจจุบัน เลือกชุดสําเร็จของเครื่องพิมพ์สําหรับใช้ตัดภาพ\n ชุดสําเร็จของชุดสําเร็จที่บันทึกใน 3MF ถูกเลือกโดยปริยาย"
+
+msgid "Cancelling..."
+msgstr "กําลังยกเลิก"
+
+msgid "Unzipping..."
+msgstr "Unzip..."
+
+#, c-format
+msgid "Inner wall first, then the outer wall, each with the recipe it prints. Wall count: 2; outer-wall width: %.2f mm."
+msgstr "ผนังภายในก่อน แล้วก็ผนังด้านนอก แต่ละชิ้นมีสูตรที่พิมพ์ จํานวนกําแพง: 2; ความกว้างนอกกําแพง: %.2f มม."
+
+msgid "%1% cannot exceed the shell layers (%2%), otherwise the painted color would reach the sparse infill."
+msgstr "%1% ไม่สามารถเกินชั้นชั้นชั้นเปลือก (%2%) ได้ มิฉะนั้นสีที่วาด จะถึงชั้นบาง ๆ ของชั้นสี"
+
+msgid "Changing X or Y applies that coordinate to all nozzles."
+msgstr "การเปลี่ยนแปลง X หรือ Y ใช้พิกัดกับหัวฉีดทั้งหมด"
+
+msgid "Multiple values"
+msgstr "หลายค่า"
+
+#, c-format
+msgid "%s (Not supported)"
+msgstr "%s (ยังไม่รองรับ)"
+
+msgid "Select nozzle specification"
+msgstr "เลือกขนาดหัวกระดาษ"
+
+msgid "To select this nozzle, change the nozzle settings first."
+msgstr "ในการเลือกหัวฉีดนี้ ให้เปลี่ยนการตั้งค่าหัวฉีดก่อน"
+
+msgid "This filament does not support this nozzle specification."
+msgstr "คอมโพเนนท์นี้ไม่รองรับการกําหนดหัวฉีดนี้"
+
+msgid "Invalid nozzle parameter configuration."
+msgstr "การปรับแต่งหัวกระดาษไม่ถูกต้อง"
+
+msgid "No matching nozzle is installed. Check the nozzle settings or select another specification in the filament list."
+msgstr "ไม่มีหัวฉีดที่เข้าคู่กับการติดตั้ง เลือกการตั้งค่าหัวฉีด หรือเลือกข้อกําหนดอื่นในรายการมัลติมีเดีย"
+
+msgid "No available specification. Change the installed nozzle or filament."
+msgstr "ไม่มีการกําหนดสิทธิ์ เปลี่ยนหัวฉีดที่ติดตั้งอยู่"
+
+msgid "The current nozzle settings do not match this filament."
+msgstr "การตั้งค่าหัวฉีดปัจจุบันไม่ตรงกับแถบกํากับนี้"
+
+#, c-format
+msgid "Selected flow type %s does not match nozzle %d (%s)."
+msgstr "เลือกประเภท flow %s ไม่ตรงกับหัวฉีด %d (%s)."
+
+#, c-format
+msgid "Selected %s does not match nozzle %d (%s)."
+msgstr "%s เลือกไม่ตรงกับหัวฉีด %d (%s)."
+
+#, c-format
+msgid "Filament %d (%s), nozzle %d:"
+msgstr "ฟิลาเมนต์ %d (%s), หัวฉีด %d:"
+
+#, c-format
+msgid "Cannot slice: filament %d (%s) has no usable nozzle. Change the nozzle specification or filament."
+msgstr "ตัดไม่ได้ %d (%s) ไม่มีหัวฉีดที่ใช้ได้ เปลี่ยนค่ากําหนดหัวฉีดหรือเส้นประ"
+
+msgid "Choose a nozzle specification installed on this printer and supported by this filament."
+msgstr "เลือกกําหนดหัวฉีดที่ติดตั้งบนเครื่องพิมพ์นี้ และรองรับโดยแท่งกระดาษนี้"
+
+msgid "Set the filaments used on the plate to the same nozzle diameter in the filament list, then switch to single-diameter mode."
+msgstr "ตั้งค่าแกนกลางที่จะใช้บนแผ่นนี้ ให้เป็นเส้นผ่าศูนย์กลางหัวฉีดเดียวกันในรายการแถบแกน จากนั้นเปลี่ยนเป็นโหมด Diamine"
+
+msgid "The current plate uses mixed filament and more than one nozzle diameter."
+msgstr "แผ่น ที่ ใช้ อยู่ ใน ปัจจุบัน ใช้ เส้นใย ผสม และ มี เส้น ผ่า ศูนย์กลาง มาก กว่า หนึ่ง หัว."
+
+#, c-format
+msgid "Mixed filament %d uses different nozzle diameters (%s)."
+msgstr "เส้นใยผสม %d ใช้เส้นผ่านศูนย์กลางหัวฉีดต่าง ๆ (Shortcuts)%s)."
+
+msgid "Nozzle settings"
+msgstr "การตั้งค่าหัวฉีด"
+
+msgid "Drag filaments only to nozzles with the same diameter and flow type. To change the specification, use the filament list."
+msgstr "ลากสายยางเฉพาะหัวฉีด ที่มีเส้นผ่าศูนย์กลางและเส้น flow แบบเดียวกันเท่านั้น เพื่อเปลี่ยนค่าการกําหนด ให้ใช้รายการคอมโพสิต"
+
+#, c-format
+msgid "Filament %s: %s"
+msgstr "ฟิลาเมนต์ %s: %s"
+
+#, c-format
+msgid "Reassign to nozzle %d."
+msgstr "Reasident to moint %d."
+
+msgid "Compatibility will be checked again if this filament is used by the generated paths."
+msgstr "ความเข้ากันได้จะถูกตรวจสอบอีกครั้ง หากพาธที่ใช้คอมโพเนนท์นี้ถูกใช้งานโดยพาธที่สร้างมา"
+
+#, c-format
+msgid "Current effective first layer height: %s mm, layer height: %s mm"
+msgstr "ความสูงชั้นแรกที่ใช้ได้ผลในปัจจุบัน: %s มม. ความสูงชั้น: %s มม."
+
+msgid "Flushing purpose"
+msgstr "วัตถุประสงค์การลอย"
+
+msgid "Support flush receiver"
+msgstr "ตัวรับฟลัชที่รองรับ"
+
+msgid "Skeleton flush receiver"
+msgstr "ตัวรับฟลัชของ Skleton"
+
+msgid "Ordinary paths"
+msgstr "พาธปกติ"
+
+msgid "Purpose"
+msgstr "วัตถุประสงค์"
+
+msgid "Machine Cost"
+msgstr "ค่าใช้จ่ายเครื่อง"
+
+msgid "Total Cost"
+msgstr "ค่าใช้จ่ายรวม"
+
+msgid "No flushing receivers allocated:"
+msgstr "ไม่มีตัวรับการล้างข้อมูล:"
+
+msgid "Receiver volumes are included in the model and support totals. They are not additional consumption or saved flushing volume."
+msgstr "หนังสือ ที่ ได้ รับ จะ รวม อยู่ ใน แบบ จําลอง และ การ สนับสนุน ทั้ง หมด. พวก มัน ไม่ ใช่ การ บริโภค เพิ่ม หรือ ประหยัด ปริมาณ."
+
+msgid "Line type and filament views retain the actual role and filament. Use the move slider to inspect each path purpose."
+msgstr "ชนิดของเส้นและมุมมองแกนกลางคงบทบาทและเส้นประไว้ ใช้แถบเลื่อนตรวจสอบแต่ละพาธ"
+
+msgid "Lite Mode simplifies ordinary internal paths. Disable Lite Mode to inspect all ordinary paths."
+msgstr "โหมด Lite ช่วยทําให้พาธภายในปกติง่ายขึ้น ปิดการใช้โหมด Lite เพื่อตรวจสอบพาธทั่วไปทั้งหมด"
+
+msgid "object selection"
+msgstr "เลือกวัตถุ"
+
+msgid "part selection"
+msgstr "การเลือกส่วน"
+
+msgid "number keys"
+msgstr "ปุ่มตัวเลข"
+
+msgid "number keys can quickly change the color of objects"
+msgstr "ปุ่มตัวเลขสามารถเปลี่ยนสีของวัตถุได้อย่างรวดเร็ว"
+
+msgid "Change camera perspective"
+msgstr "เปลี่ยนมุมมองของกล้อง"
+
+msgid "Click to open Assembly View"
+msgstr "คลิกเพื่อเปิดมุมมองแบบรวม"
+
+msgid "Isometric"
+msgstr "ตัวแบ่งประเภท"
+
+msgid "This border is used to distinguish it from the background"
+msgstr "ชายแดนนี้ใช้ในการแยกมันจากพื้นหลัง"
+
+msgid "Selection Mode"
+msgstr "โหมดการเลือก"
+
+#, c-format
+msgid "A new version %s is available. Open the Mac App Store to update?"
+msgstr "รุ่นใหม่ %s มีให้ใช้ เปิด Mac App Store เพื่อปรับปรุง?"
+
+msgid "Creality Print"
+msgstr "Creality Print"
+
+msgid "Open App Store"
+msgstr "เปิดร้านขาย แอป"
+
+msgid "Later"
+msgstr "ทีหลัง"
+
+msgid "You are running the latest version."
+msgstr "คุณกําลังดําเนินการรุ่นล่าสุด"
+
+msgid "Download incomplete, please check your network and try again"
+msgstr "ดาวน์โหลดยังไม่สมบูรณ์ โปรดตรวจสอบเครือข่ายของคุณ แล้วลองใหม่อีกครั้ง"
+
+msgid "Download Failed"
+msgstr "การดาวน์โหลดล้มเหลว"
+
+msgid "Parameter package update failed. The existing profiles have been kept."
+msgstr "การปรับปรุงแพกเกจพารามิเตอร์ล้มเหลว โพรไฟล์ที่มีอยู่ถูกเก็บไว้"
+
+#, c-format
+msgid "The nozzle configuration of %s requires a native parameter package. The existing profiles have been kept."
+msgstr "การปรับแต่งหัวฉีดของ %s ต้องการแพกเกจพารามิเตอร์พื้นเมือง โพรไฟล์ที่มีอยู่ถูกเก็บไว้"
+
+msgid "Updates for TestFlight builds are delivered through the TestFlight app."
+msgstr "ปรับปรุงสําหรับ TestFlight อาคารส่งผ่าน TestFlight App"
+
+msgid "Open File"
+msgstr "เปิดแฟ้ม"
+
+#, c-format
+msgid "Texture Mapping %d"
+msgstr "การแมปพื้นผิว %d"
+
+msgid "unavailable"
+msgstr "ไม่พร้อมใช้งาน"
+
+msgid "Add to New Step"
+msgstr "เพิ่มไปยังขั้นตอนใหม่"
+
+msgid "Add to Current Step"
+msgstr "เพิ่มไปยังขั้นปัจจุบัน"
+
+msgid "Add to Existing Step"
+msgstr "เพิ่มขั้นการไม่อยู่"
+
+msgid "Set printer nozzle status"
+msgstr "ตั้งค่าสถานะหัวฉีดของเครื่องพิมพ์"
+
+msgid "Filament supply"
+msgstr "การป้อนเส้นพลาสติก"
+
+msgid "Direct feed (no CFS)"
+msgstr "ป้อนตรง (ไม่มี CFS)"
+
+msgid "CFS attached"
+msgstr "เชื่อมต่อ CFS แล้ว"
+
+msgid "Uses the printer's report when available. You can change the saved setting offline."
+msgstr "ใช้รายงานของเครื่องพิมพ์เมื่อมีใช้งาน คุณสามารถเปลี่ยนการตั้งค่าการออฟไลน์ของการบันทึกได้"
+
+msgctxt "Nozzle diameter mode"
+msgid "Single"
+msgstr "ขนาดเดียว"
+
+msgctxt "Nozzle diameter mode"
+msgid "Multiple"
+msgstr "หลายขนาด"
+
+#, c-format
+msgid "The current printer has no %s mm nozzle configured. Configure it in Settings before slicing."
+msgstr "เครื่องพิมพ์ปัจจุบันไม่มีการปรับแต่งหัวฉีด %s มม. ปรับแต่งมันในการตั้งค่า ก่อนที่จะทําการตัดภาพ"
+
+msgid "Not used at the selected single diameter."
+msgstr "ไม่ใช้ที่เส้นผ่าศูนย์กลางเดี่ยวที่เลือกไว้"
+
+msgid "No installed nozzle matches the selected diameter."
+msgstr "ไม่มีหัวฉีดที่ถูกติดตั้งแล้วตรงกับเส้นผ่าศูนย์กลางที่เลือก"
+
+msgid "Please confirm explosion ratio = 1 and select at least two volumes."
+msgstr "กรุณายืนยันอัตราส่วนการระเบิด = 1 และเลือกอย่างน้อยสองเล่ม"
+
+msgid "Face and face assembly"
+msgstr "เผชิญ หน้า และ เผชิญ การ ประชุม ใหญ่"
+
+msgid "Point and point assembly"
+msgstr "จุด และ จุด การ ประชุม"
+
+msgid "Please select features on two different parts."
+msgstr "กรุณาเลือกคุณสมบัติในส่วนต่าง ๆ"
+
+msgid "Please select two planar faces."
+msgstr "กรุณาเลือกสองหน้า"
+
+msgid "Please select two points or circle centers."
+msgstr "กรุณาเลือกสองจุดหรือศูนย์วงกลม"
+
+msgid "Parallel distance"
+msgstr "ระยะห่างด้านขนาน"
+
+msgid "Rotate around face normal"
+msgstr "หมุนรอบใบหน้าปกติ"
+
+msgid "Flip by Face 2"
+msgstr "พลิกโดยหน้า 2"
+
+msgid "Entering Assembly gizmo"
+msgstr "เข้าสู่ระบบ gizmo"
+
+msgid "Leaving Assembly gizmo"
+msgstr "ออก จาก การ ประชุม ใหญ่ กิซ โม"
+
+msgid "Assembly gizmo editing"
+msgstr "การแก้ไขกลุ่มภาพ"
+
+msgid "Gap fill could not be prepared."
+msgstr "ไม่สามารถทําการเติมช่องว่างได้"
+
+msgid "Preparing gap fill..."
+msgstr "กําลังเตรียมการเติมช่องว่าง..."
+
+msgid "Projection in progress..."
+msgstr "ความคืบหน้าของโครงการ..."
+
+msgid "Canceling projection..."
+msgstr "กําลังยกเลิกการนําเสนอ..."
+
+msgid "Image Projection"
+msgstr "โปรเจคชันของภาพ"
+
+msgid "The target is not visible from the current view."
+msgstr "ไม่พบเป้าหมายในมุมมองปัจจุบัน"
+
+msgid "Unable to display the selected image."
+msgstr "ไม่สามารถแสดงภาพที่เลือกไว้ได้"
+
+msgid "Preparing projection..."
+msgstr "กําลังเตรียมการนําเสนอภาพ..."
+
+msgid "Edit image"
+msgstr "แก้ไขภาพ"
+
+msgid "Canceling..."
+msgstr "กําลังยกเลิก..."
+
+msgid "Drag the image to position it. Rotate the camera to change projection direction."
+msgstr "ลากภาพไปวางตําแหน่งมัน หมุนกล้องเพื่อเปลี่ยนทิศทางการฉาย"
+
+msgid "Preview Opacity"
+msgstr "ระดับความทึบแสง"
+
+msgid "Fit to Model"
+msgstr "พอดีกับโมเดล"
+
+msgid "Apply to Model"
+msgstr "ปรับใช้กับโมเดล"
+
+msgid "Connected same color"
+msgstr "เชื่อมต่อสีเดียวกัน"
+
+msgid "Preparing paint display"
+msgstr "กําลังเตรียมการแสดงผลสี"
+
+msgid "Paint colors may be incomplete"
+msgstr "สีของสีอาจจะยังไม่สมบูรณ์"
+
+msgid "Rotate horizontally"
+msgstr "หมุนภาพทางแนวนอน"
+
+msgid "View: keep horizontal"
+msgstr "มุมมอง: ให้คงทางแนวนอน"
+
+msgid "Pending paint strokes"
+msgstr "เส้นพริ้วไหว"
+
+msgid "Automatic painting recovery could not be completed. Successful painting has been retained."
+msgstr "ไม่สามารถกู้คืนรูปภาพได้โดยอัตโนมัติ ภาพวาดสําเร็จแล้ว"
+
+msgid "Restoring the last successful painting..."
+msgstr "วาดภาพที่ประสบความสําเร็จครั้งสุดท้าย..."
+
+msgid "Finishing pending strokes before leaving painting."
+msgstr "เสร็จสิ้นการรอจังหวะ ก่อนที่จะออกจากการวาดภาพ"
+
+msgid "Finishing pending strokes before clearing painting."
+msgstr "เสร็จสิ้นการรอจังหวะจังหวะ ก่อนที่จะล้างภาพเขียน"
+
+msgid "Preparing painting geometry..."
+msgstr "กําลังเตรียมเรขาคณิตของภาพ..."
+
+msgid "Preparing GPU painting data..."
+msgstr "กําลังเตรียม GPU วาดภาพข้อมูล..."
+
+msgid "Enter a new name for this Texture Mapping zone:"
+msgstr "ป้อนชื่อใหม่ของพื้นที่การพริ้วไหวของพื้นผิว:"
+
+msgid "No active project."
+msgstr "ไม่มีโครงการใช้งาน"
+
+msgid "These Texture Mapping definitions use an unsupported schema and are preserved read-only."
+msgstr "คําจํากัดความแบบพื้นผิวนี้ ใช้ตัวช่วยรองรับและรักษาไว้เท่านั้น"
+
+msgid "No Texture Mapping zones. Add a zone to begin."
+msgstr "ไม่มีจุดรบกวน เพิ่มพื้นที่เริ่มต้น"
+
+msgid " (Disabled)"
+msgstr " (ตัดได้)"
+
+msgid "Duplicate"
+msgstr "ทําซ้ํา"
+
+msgid "Project Texture"
+msgstr "พื้นผิวโครงการ"
+
+msgid "Select Object"
+msgstr "เลือกวัตถุ"
+
+msgid "Unnamed Object"
+msgstr "วัตถุที่ยังไม่กําหนดชื่อ"
+
+msgid "Load projection image"
+msgstr "โหลดรูปภาพ"
+
+msgid "PNG/JPEG images (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg"
+msgstr "PNG/JPEG แฟ้มรูปภาพ (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg"
+
+msgid "Unable to decode the selected image."
+msgstr "ไม่สามารถถอดรหัสภาพที่เลือกไว้ได้"
+
+msgid "Perimeter path modulation v2"
+msgstr "พาธของขอบเขตสี"
+
+msgid "Texture Mapping"
+msgstr "การจับพื้นผิว"
+
+msgid "Embossing or applying fuzzy skin to a double-wall mixed-color region may change wall thickness and the color blending effect. The printed color and surface appearance may be unpredictable. Please check the sliced preview and make a test print."
+msgstr "การตัดผิวหรือทาสีแบบกํามะหยี่ ทําให้ส่วนที่ผสมสีสองสีเปลี่ยนความหนาของผนัง และเปลี่ยนลูกเล่นการผสมสี อาจ เป็น ไป ไม่ ได้ ที่ จะ พิมพ์ สี และ สี ผิว ออก มา. โปรดตรวจสอบส่วนแสดงตัวอย่างและทําการพิมพ์ทดสอบ"
+
+msgid "Preparing painting"
+msgstr "กําลังเตรียมวาดภาพ"
+
+msgid "Finishing painting"
+msgstr "กําลังวาดภาพให้เสร็จ"
+
+msgid "Preparing painting data. Please wait."
+msgstr "เตรียมข้อมูลการวาดภาพ โปรดรอ."
+
+msgid "Cancelling painting preparation..."
+msgstr "กําลังยกเลิกการเตรียมการวาดภาพ..."
+
+msgid "Preparing scene display..."
+msgstr "กําลังเตรียมการแสดงผลหน้าจอ..."
+
+msgid "There is not enough memory to open this model for CPU painting. Your painting is retained. You can edit a smaller model, free memory, or enable GPU painting and try again."
+msgstr "มีหน่วยความจําไม่เพียงพอที่จะเปิดรุ่นนี้สําหรับ CPU ภาพ ภาพวาดของคุณถูกเก็บรักษาไว้ คุณสามารถแก้ไขแบบจําลองที่มีขนาดเล็กลง, หน่วยความจําอิสระ, หรือเปิดใช้ GPU ภาพแล้วลองใหม่อีกครั้ง"
+
+msgid "This model exceeds the current memory limits for painting. Your painting is retained."
+msgstr "รุ่นนี้เกินขีดจํากัดหน่วยความจําในปัจจุบันสําหรับการวาดภาพ ภาพวาดของคุณถูกเก็บรักษาไว้"
+
+msgid "This model could not be prepared for painting. Your painting is retained."
+msgstr "ไม่สามารถเตรียมการวาดภาพได้ ภาพวาดของคุณถูกเก็บรักษาไว้"
+
+msgid "Publishing painting data..."
+msgstr "กําลังเผยแพร่ข้อมูลการวาดภาพ..."
+
+msgid "Converting painting data..."
+msgstr "กําลังแปลงข้อมูลการวาด..."
+
+msgid "Completing paint strokes..."
+msgstr "ผสานการตัดต่อสี..."
+
+msgid "GPU painting is unavailable for this model. CPU painting is ready; your painting is retained."
+msgstr "GPU วาดภาพไม่สามารถใช้ได้สําหรับรุ่นนี้ CPU ภาพวาดพร้อม ภาพวาดของคุณยังคง."
+
+msgid "Not enough memory to finish painting. Your painting is retained. Free some memory, then retry the operation."
+msgstr "หน่วยความจําไม่เพียงพอในการวาดภาพให้เสร็จ ภาพวาดของคุณถูกเก็บรักษาไว้ ฟรีหน่วยความจําบางส่วนแล้วลองดําเนินการใหม่"
+
+msgid "Painting data could not be prepared. Your painting is retained. Please retry the operation."
+msgstr "ไม่สามารถเตรียมการวาดภาพได้ ภาพวาดของคุณถูกเก็บรักษาไว้ กรุณาลองปฏิบัติการอีกครั้ง"
+
+msgid "Unable to prepare painting history. This stroke was not applied; previous painting is retained. Try a smaller stroke."
+msgstr "ไม่สามารถเตรียมประวัติการวาดภาพได้ ยังไม่มีการปรับใช้จังหวะนี้; การวาดก่อนหน้านี้ยังคงใช้ได้อยู่ ลองเส้นเลือดในสมองที่เล็กกว่า"
+
+msgid "The painting preview is incomplete. Your painting is retained."
+msgstr "การแสดงตัวอย่างภาพยังไม่สมบูรณ์ ภาพวาดของคุณถูกเก็บรักษาไว้"
+
+msgid "Preparing CPU painting data..."
+msgstr "กําลังเตรียม CPU วาดภาพข้อมูล..."
+
+msgid "Validating painting data..."
+msgstr "กําลังตรวจสอบข้อมูลการวาด..."
+
+msgid "There is not enough memory available for painting to complete this stroke."
+msgstr "มีหน่วยความจําไม่พอสําหรับวาดภาพ เพื่อทําให้เส้นเลือดอุดตันได้"
+
+msgid "This stroke exceeds the current painting processing limit."
+msgstr "เส้นตัดขวางนี้เกินขีด จํากัดการประมวลผลภาพปัจจุบัน"
+
+msgid "This stroke took too long to process."
+msgstr "โรคนี้ใช้เวลานานเกินจะดําเนินการได้"
+
+msgid "A problem with the model's local data prevented this stroke from completing."
+msgstr "ปัญหาเกี่ยวกับข้อมูลท้องถิ่นของโมเดล ป้องกันไม่ให้เส้นเลือดในสมองแตก"
+
+msgid "The painting source changed during processing."
+msgstr "แหล่งภาพวาดมีการเปลี่ยนแปลงระหว่างการประมวลผล"
+
+msgid "GPU painting execution or display failed."
+msgstr "GPU การดําเนินการวาดภาพหรือการแสดงผลล้มเหลว"
+
+msgid "The painting operation could not be completed."
+msgstr "ไม่สามารถดําเนินการวาดภาพสําเร็จได้"
+
+msgid "Unfinished painting was cancelled automatically. Previously completed painting has been retained."
+msgstr "ภาพวาดที่ยังไม่เสร็จถูกยกเลิกโดยอัตโนมัติ ความเดิมตอนที่แล้วใน PhotoWrite"
+
+msgid "Try painting in shorter strokes."
+msgstr "ลองวาดแบบสั้น ๆ สิ"
+
+msgid "This tool operation must wait until pending painting finishes."
+msgstr "ปฏิบัติการเครื่องมือนี้จะต้องรอจนกระทั่งการวาดเสร็จสิ้น"
+
+msgid "Painting input is full. The accepted strokes are being processed; please wait before continuing."
+msgstr "การใส่ภาพเต็มแล้ว กําลังมีการประมวลผลเส้นเลือดในสมองที่ยอมรับได้ โปรดรอก่อนที่จะทํางานต่อไป"
+
+msgid "There is not enough memory to display all painting colors. Your painting is retained. You can edit a smaller model or save the project and free memory."
+msgstr "มีหน่วยความจําไม่เพียงพอสําหรับการแสดงผลสีทั้งหมด ภาพวาดของคุณถูกเก็บรักษาไว้ คุณสามารถแก้ไขรุ่นที่มีขนาดเล็กกว่า หรือบันทึกโครงการและหน่วยความจําฟรีได้"
+
+msgid "The image raster is invalid."
+msgstr "raster อิมเมจใช้งานไม่ได้"
+
+msgid "A target mesh is invalid."
+msgstr "เป้าหมายเมชไม่ถูกต้อง"
+
+msgid "The camera or projection parameters are invalid."
+msgstr "พารามิเตอร์ของกล้องหรือพารามิเตอร์ต่าง ๆ ไม่ถูกต้อง"
+
+msgid "The model is too detailed for the fixed texture-atlas budget."
+msgstr "โมเดลนี้ละเอียดเกินไป สําหรับงบประมาณที่จับต้องได้"
+
+msgid "Projection canceled. You may adjust the image and try again."
+msgstr "ยกเลิกโครงการแล้ว คุณ อาจ ปรับ รูป ปั้น แล้ว ลอง ทํา อีก."
+
+msgid "Image Projection failed while building the texture atlas."
+msgstr "โปรเจคชันของรูปภาพล้มเหลวขณะสร้างพื้นผิว"
+
+msgid "Image Projection failed unexpectedly."
+msgstr "การฉายภาพล้มเหลวอย่างไม่คาดคิด"
+
+msgid "The active project is no longer available."
+msgstr "โปรเจกต์ที่ใช้งานอยู่ไม่มีอยู่"
+
+msgid "Filament or Texture Mapping state changed. The uncommitted projection was discarded."
+msgstr "การค้นหาหรือพื้นผิว เปลี่ยนแปลงสถานะ mapping การ คาด คะเน ที่ ไม่ มี การ ลง โทษ ถูก ยก เลิก."
+
+msgid "The selected Texture Mapping zone is no longer valid."
+msgstr "เขตเวลาของพื้นผิวที่เลือกไว้ ใช้ไม่ได้"
+
+msgid "Apply Texture Mapping zone layout changes before starting Image Projection, then reopen the editor."
+msgstr "ปรับใช้รูปแบบพื้นผิว Mapple point change ก่อนเริ่มการนําเสนอภาพ จากนั้นเรียกเครื่องมือแก้ไขภาพใหม่อีกครั้ง"
+
+msgid "The projection target project is no longer current."
+msgstr "โครงการสํารวจเป้าหมายไม่ได้ปัจจุบันแล้ว"
+
+msgid "The Image Projection selection changed. The uncommitted projection was discarded."
+msgstr "มีการเปลี่ยนแปลงการเลือกโครงการอิมเมจ การ คาด คะเน ที่ ไม่ มี การ ลง โทษ ถูก ยก เลิก."
+
+msgid "The projection target changed or was deleted."
+msgstr "เป้าหมายการฉายเปลี่ยนหรือถูกลบออกไป"
+
+msgid "The target material, layer-range, modifier, or MMU assignments changed."
+msgstr "วัตถุเป้าหมาย, ชั้นนอก, การแบ่งชั้น, หรือ MMU ได้รับมอบหมายเปลี่ยนแปลง"
+
+msgid "The projection target volumes changed."
+msgstr "โปรเจคชันของเป้าหมายมีการเปลี่ยนแปลง"
+
+msgid "The target geometry, transform, surface colors, MMU painting, or volume settings changed."
+msgstr "เรขาคณิตเป้าหมาย, การแปลง, สีผิว, MMU ภาพ, หรือค่าปริมาตรเปลี่ยนแปลง"
+
+msgid "The Image Projection target or selection changed. The edit session was discarded."
+msgstr "แก้ไขโครงการหลัก... การประชุมแก้ไขถูกยกเลิกแล้ว"
+
+msgid "An Image Projection task is already running."
+msgstr "งานของโครงการอิมเมจกําลังทํางานอยู่"
+
+msgid "The image placement or Prepare viewport is invalid."
+msgstr "ตําแหน่งของรูปภาพหรือบริการมุมมองเตรียมงาน ไม่ถูกต้อง"
+
+msgid "Unable to freeze the target geometry for projection."
+msgstr "ไม่สามารถหยุดเรขาคณิตของเป้าหมายสําหรับการนําเสนอได้"
+
+msgid "Unable to start the Image Projection worker."
+msgstr "ไม่สามารถเริ่มตัวจัดการโครงการอิมเมจได้"
+
+msgid "Projecting image colors onto the selected object..."
+msgstr "เลือกสีของภาพลงบนวัตถุที่เลือก..."
+
+msgid "The Image Projection selection changed before the result could be committed. The edit session was discarded."
+msgstr "การเลือกโครงการอิมเมจได้มีการเปลี่ยนแปลง ก่อนที่จะมีผลสําเร็จ การประชุมแก้ไขถูกยกเลิกแล้ว"
+
+msgid "The projection could not be committed safely."
+msgstr "ไม่ สามารถ ทํา การ คาดการณ์ ได้ อย่าง ปลอด ภัย."
+
+msgid "The mapped object is not visible from the current view."
+msgstr "ไม่พบวัตถุในแผนที่ในมุมมองปัจจุบัน"
+
+msgid "Unable to start the Image Projection event timer."
+msgstr "ไม่สามารถเริ่มตัวจับเวลาสําหรับอิมเมจได้"
+
+msgid "Unable to start automatic image projection."
+msgstr "ไม่สามารถเริ่มการฉายภาพอัตโนมัติได้"
+
+msgid "Finish or cancel the current Image Projection task before starting another one."
+msgstr "เสร็จสิ้นหรือยกเลิกงานสําหรับโครงการอิมเมจปัจจุบัน ก่อนที่จะเริ่มโครงการอื่น"
+
+msgid "The Prepare image editor is unavailable."
+msgstr "ไม่มีเครื่องมือแก้ไขภาพแบบเตรียมงาน"
+
+msgid "Close the current tool and try opening Image Projection again."
+msgstr "ปิดเครื่องมือปัจจุบันและลองเปิดโครงการอิมเมจอีกครั้ง"
+
+#, c-format
+msgid "Object %s has zero size and can't be arranged."
+msgstr "วัตถุ %s มีขนาดศูนย์ และไม่สามารถจัดได้"
+
+msgid "Failed to initialize web browser component.\nPlease ensure Microsoft Edge WebView2 is installed."
+msgstr "ล้มเหลวในการเริ่มส่วนประกอบเว็บเบราว์เซอร์\n โปรดแน่ใจว่าได้ติดตั้ง Microsoft Edge WebView2"
+
+msgid "Failed to initialize web browser component."
+msgstr "ล้มเหลวในการเริ่มส่วนประกอบเว็บเบราว์เซอร์"
+
+msgid "Login Error"
+msgstr "การล็อกอินผิดพลาด"
+
+msgid "AI chat history could not be saved. Finish any active AI operation and retry, or close without saving the latest messages?"
+msgstr "ไม่สามารถบันทึกประวัติการคุยของ AI ได้ เสร็จสิ้นการดําเนินการ AI และพยายามใหม่ หรือปิดโดยไม่บันทึกข้อความล่าสุดหรือไม่"
+
+msgid "AI chat history"
+msgstr "ประวัติการคุยของ AI"
+
+msgid "Go to Wiki"
+msgstr "ไปยัง Wiki"
+
+msgid "Create Inner Wall Mixed Filament"
+msgstr "สร้างส่วนภายในของกําแพงที่ผสมด้วยสี"
+
+msgid "Edit Inner Wall Mixed Filament"
+msgstr "แก้ไขส่วนภายในของผนังที่ผสมด้วยสี"
+
+msgid "Manual Mixing"
+msgstr "ผสมเอง"
+
+msgid "Color Matching"
+msgstr "จับคู่สี"
+
+msgid "Target Filament"
+msgstr "เส้นพลาสติกเป้าหมาย"
+
+msgid "Target color filament"
+msgstr "เส้นพลาสติกสีเป้าหมาย"
+
+msgid "Select Target Color"
+msgstr "เลือกสีเป้าหมาย"
+
+msgid "Mixing Result"
+msgstr "ผลการผสม"
+
+msgid "Use official translucent filaments"
+msgstr "ใช้รูปแบบการไล่ระดับสีแบบทางการ"
+
+msgid "Load the Hyper PLA-Translucent CMYW set into the project filament list before matching."
+msgstr "โหลดรายการ Hyper PLA-Translucent CMYW ที่ตั้งค่าไว้ในรายการโครงการมัลติมีเดียก่อนที่จะเข้าคู่"
+
+msgid "How to use standard mixing kits"
+msgstr "จะใช้ชุดการผสมมาตรฐานอย่างไร"
+
+msgid "Choose a mixing kit"
+msgstr "เลือกเครื่องมือผสมเสียง"
+
+msgid "Each kit uses its own measured color recipes. Choose the kit that matches your physical filaments."
+msgstr "แต่ ละ ชุด ใช้ สูตร สี ที่ วัด ได้ เอง. เลือกชุดที่ตรงกับสายใยร่างกายของคุณ"
+
+msgid "Standard CMYW - Creality Hyper PLA-Translucent"
+msgstr "มาตรฐาน CMYW - ความ เป็น จริง Hyper PLA-Translucent"
+
+msgid "4-color CMYW"
+msgstr "4-สี CMYW"
+
+msgid "Creality Hyper PLA Translucent"
+msgstr "Creality Hyper PLA Translucent"
+
+msgid "Cyan / Magenta / Yellow / White"
+msgstr "ฟ้า / สี ม่วง / เหลือง / ขาว"
+
+msgid "After adding the kit, you can match colors using its filaments and their mixes."
+msgstr "หลัง จาก เพิ่ม กล่อง นี้ แล้ว คุณ สามารถ ใช้ เส้นใย และ ส่วนผสม ของ มัน ได้."
+
+msgid "The mixing kit is already in the project filament list. Use it now?"
+msgstr "ชุดผสมนี้อยู่ในรายการของโครงการแล้ว ใช้มันตอนนี้?"
+
+msgid "Use now"
+msgstr "ใช้เดี๋ยวนี้"
+
+msgid "Add to project filament list"
+msgstr "เพิ่มไปยังรายการโครงการ"
+
+msgid "Could not add the official filament set."
+msgstr "ไม่สามารถเพิ่มชุดแท่งควบคุมอย่างเป็นทางการได้"
+
+msgid "The official translucent filament color data is unavailable."
+msgstr "ไม่มีข้อมูลสีแบบโปร่งแสงอย่างเป็นทางการ"
+
+msgid "Not enough filament slots for this kit and a new mixture."
+msgstr "ช่องว่างของฟันเฟืองไม่พอสําหรับชุดนี้และส่วนผสมใหม่"
+
+msgid "No matching result"
+msgstr "ผลไม่ตรงกัน"
+
+msgid "Replace the target color on models with the mixing result"
+msgstr "แทนที่สีเป้าหมายบนโมเดลด้วยผลลัพธ์การผสม"
+
+msgid "Mixed result preview"
+msgstr "แสดงตัวอย่างผลลัพธ์ผสม"
+
+msgid "New Mix"
+msgstr "ที่อยู่ติดต่อใหม่..."
+
+msgid "The current process has no inner walls."
+msgstr "กระบวนการ ปัจจุบัน ไม่ มี ผนัง ด้าน ใน."
+
+msgid "Select a filament whose color differs from the outer wall."
+msgstr "เลือกแถบ ไหม ซึ่ง สี ของ มัน ต่าง จาก ผนัง ด้าน นอก."
+
+msgid "Select a physical or mixed filament for this inner wall."
+msgstr "เลือก ส่วน ผสม ที่ เป็น ส่วน ผสม ของ ผนัง ด้าน ใน."
+
+msgid "This inner wall filament is no longer available. Select a replacement."
+msgstr "ผนัง ชั้น ใน นี้ ไม่ มี แผ่น ดิน ไหว อีก ต่อ ไป. เลือกตัวแทนที่"
+
+msgid "Add a filament whose color differs from the outer wall."
+msgstr "เพิ่มแถบ ไหม ซึ่ง สี ของ มัน ต่าง จาก ผนัง ชั้น นอก."
+
+msgid "The mixed color matches the outer wall. Select different filaments or ratios."
+msgstr "สีผสมที่เข้ากับผนังชั้นนอก เลือกค่าสถิติหรือสัดส่วนต่าง ๆ"
+
+msgid "Inner Wall Color"
+msgstr "สีภายใน:"
+
+msgid "The inner wall mixed filament could not be saved. Check the filament recipe and available slots, then try again."
+msgstr "ผนัง ชั้น ใน ที่ ปน เปื้อน ไม่ สามารถ เก็บ รักษา ไว้ ได้. โปรดตรวจสอบสูตรของมัลติมีเดียและช่องที่มี แล้วลองใหม่อีกครั้ง"
+
+msgid "No compatible filament combinations are available."
+msgstr "ไม่มีการจัดหมู่ที่เข้ากันได้ร่วมกัน"
+
+msgid "No recipe found. Add at least two compatible filaments of other colors."
+msgstr "ไม่พบสูตร เพิ่มสีที่เข้ากันได้อย่างน้อยสองสี"
+
+msgid "Select at least two different filaments to build an inner wall color."
+msgstr "เลือกแท่งกระดาษอย่างน้อย 2 อัน เพื่อสร้างสีภายในฝาผนัง"
+
+msgid "Select a filament for at least one inner wall."
+msgstr "เลือกแท่งกระดาษสําหรับผนังภายในอย่างน้อยหนึ่งอัน"
+
+msgid "The selected inner wall filament is no longer available. Select another one."
+msgstr "แผ่น ผนัง ชั้น ใน ที่ เลือก ไม่ มี อีก ต่อ ไป. เลือกอีกอัน"
+
+msgid "Select an inner wall color that differs from the outer wall."
+msgstr "เลือกสีฝาผนังที่แตกต่างจากผนังชั้นนอก"
+
+msgid "Select at least two different filaments"
+msgstr "เลือกคอมโพเนนท์ที่แตกต่างกันอย่างน้อย 2 ตัว"
+
+msgid "Select another filament for the inner wall"
+msgstr "เลือกแท่งกระดาษอีกอันสําหรับผนังชั้นใน"
+
+msgid "The inner wall color must differ from the outer wall"
+msgstr "สีฝาผนังด้านในต้องแตกต่างจากผนังชั้นนอก"
+
+msgid "Remove the last material"
+msgstr "ลบเนื้อหาล่าสุดออก"
+
+msgid "Ask AI"
+msgstr "ถาม AI"
+
+msgid "Direct Drive"
+msgstr "ไดรฟ์โดยตรง"
+
+msgid "Inherit from the parent setting"
+msgstr "มรดก ตก ทอด จาก การ จัด เตรียม ของ บิดา มารดา"
+
+msgid "Choose settings for this 3MF"
+msgstr "เลือกการตั้งค่าสําหรับ 3MF นี้"
+
+msgid "The old project saved several values for the same local setting. Select one value for each setting to continue."
+msgstr "โปรเจกต์เก่าได้บันทึกค่าไว้หลายค่า สําหรับค่าที่ตั้งในท้องถิ่นเดียวกัน เลือกค่าหนึ่งสําหรับแต่ละค่าที่จะทําต่อไป"
+
+msgid "Shared across nozzle types"
+msgstr "มีการใช้ร่วมกันในประเภทหัวฉีด"
+
+msgid "Continue import"
+msgstr "ทําการนําเข้าต่อไป"
+
+msgid "Go"
+msgstr "ไป"
+
+msgid "Ejecting."
+msgstr "ดันออกไป"
+
+msgid "The model may be at risk of layer lines caused by changes in cross-section. Review the affected areas and adjust the relevant print settings."
+msgstr "แบบจําลองอาจมีความเสี่ยงต่อเส้นชั้น ที่เกิดจากการเปลี่ยนส่วนตัดขวาง ตรวจ ดู บริเวณ ที่ ได้ รับ ผล กระทบ และ ปรับ เปลี่ยน การ จัด พิมพ์ ที่ เกี่ยว ข้อง."
+
+msgid "Expand"
+msgstr "ขยาย"
+
+msgid "Export file Settings"
+msgstr "ตั้งค่าต่าง ๆ ของแฟ้ม"
+
+msgid "Homepage  title"
+msgstr "ชื่อหน้าหลัก"
+
+msgid "For privacy reasons, image paths are not saved or restored.Just for pdf/md file."
+msgstr "ด้วยเหตุผลส่วนบุคคล พาธของภาพจะไม่ถูกจัดเก็บหรือเรียกคืน เพียงสําหรับแฟ้ม pdf/md เท่านั้น"
+
+msgid "Homepage image"
+msgstr "อิมเมจในหน้าเว็บ"
+
+msgid "Second page image"
+msgstr "ภาพหน้าสอง"
+
+msgid "Image files"
+msgstr "แฟ้มรูปภาพ"
+
+msgid "All files"
+msgstr "แฟ้มทั้งหมด"
+
+msgid "Open image file"
+msgstr "เปิดแฟ้ม"
+
+msgid "Inherited Step"
+msgstr "ขั้น ตอน ที่ ได้ รับ สืบ ทอด มา"
+
+msgid "start frame"
+msgstr "เริ่มเฟรม"
+
+msgid "Final assembly"
+msgstr "การ ประชุม สุด ท้าย"
+
+msgid "Merged Step"
+msgstr "ขั้น ตอน ที่ รวม เข้า ด้วย กัน"
+
+msgid "end frame"
+msgstr "กรอบสิ้นสุด"
+
+msgid "Apply the final assembly pose to the objects or parts added in the current step?"
+msgstr "ใช้ ท่า ทาง การ ประชุม ครั้ง สุด ท้าย กับ วัตถุ หรือ ส่วน ต่าง ๆ ที่ เพิ่ม เข้า มา ใน ขั้น ตอน ปัจจุบัน?"
+
+msgid "Apply final assembly pose"
+msgstr "ใช้ ท่า ทาง การ ประชุม สุด ท้าย"
+
+msgid "The export file is in use by the system. Please close it or export with a different file name, then try again."
+msgstr "แฟ้มส่งออกจะถูกใช้โดยระบบ โปรดปิดหรือส่งออกด้วยชื่อแฟ้มอื่น แล้วลองใหม่อีกครั้ง"
+
+msgid "PDF files"
+msgstr "PDF แฟ้ม"
+
+msgid "Markdown files"
+msgstr "Markdown แฟ้ม"
+
+msgid "MP4 files"
+msgstr "MP4 แฟ้ม"
+
+msgid "Export Assembly Guide to PDF"
+msgstr "ส่งออกคู่มือของการประชุมใหญ่ไปยัง PDF"
+
+msgid "Export Assembly Guide to Markdown"
+msgstr "ส่งออกคู่มือของการประชุมใหญ่ไปยัง Markdown"
+
+msgid "Export Assembly Guide to MP4"
+msgstr "ส่งออกคู่มือของการประชุมใหญ่ไปยัง MP4"
+
+msgid "Exporting file"
+msgstr "กําลังส่งออกแฟ้ม"
+
+msgid "PDF export is unavailable because libharu is not installed."
+msgstr "PDF ไม่สามารถส่งออกได้ เนื่องจากไม่มีการติดตั้ง libharu ไว้"
+
+msgid "Failed to export the assembly guide."
+msgstr "ล้มเหลวในการส่งออกคู่มือการใช้งาน"
+
+msgid "Saving project will automatically switch to end frame"
+msgstr "การบันทึกโครงการจะสลับกับจบเฟรมโดยอัตโนมัติ"
+
+msgid "Are you sure you want to delete all assembly steps?"
+msgstr "คุณแน่ใจหรือว่าต้องการจะลบขั้นตอนการรวมทั้งหมด?"
+
+msgid "Delete all steps"
+msgstr "ลบทุกขั้นตอน"
+
+msgid "New Step"
+msgstr "ความคืบหน้าใหม่"
+
+msgctxt "AssemblyStructure"
+msgid "Default"
+msgstr "ค่าปริยาย"
+
+msgid "Assembly Module"
+msgstr "มอดูลรวม"
+
+msgid "Volume"
+msgstr "ระดับเสียง"
+
+msgid "Click to add objects to the current step"
+msgstr "คลิกเพื่อเพิ่มวัตถุไปยังขั้นตอนปัจจุบัน"
+
+msgid "_copy"
+msgstr "_คัดลอก"
+
+msgid "Are you sure you want to delete the current step?"
+msgstr "คุณแน่ใจหรือว่าต้องการจะลบขั้นตอนปัจจุบันนี้?"
+
+msgid "Delete step"
+msgstr "ลบขั้นตอน"
+
+msgid "transition frame"
+msgstr "กรอบเปลี่ยน"
+
+msgid "Explosion"
+msgstr "การ ระเบิด"
+
+msgid "Unassembled"
+msgstr "ยังไม่ประกอบ"
+
+msgid "Assembly Step"
+msgstr "ขั้น ตอน ต่าง ๆ ที่ เกี่ยว ข้อง"
+
+msgid "Start frame"
+msgstr "เริ่มเฟรม"
+
+msgid "End frame"
+msgstr "จบเฟรม"
+
+msgid "Transition frame"
+msgstr "กรอบการเปลี่ยนภาพ"
+
+msgid "Frame"
+msgstr "กรอบ"
+
+msgid "Show Current Step Parts Only"
+msgstr "แสดงส่วนขั้นตอนปัจจุบันเท่านั้น"
+
+msgid "X-Ray Other Parts"
+msgstr "ส่วนอื่น ๆ ของ X-ray"
+
+msgid "Play from the current step."
+msgstr "เล่นจากขั้นตอนปัจจุบัน"
+
+msgid "Play all frames for all steps."
+msgstr "เล่นทุกเฟรมทุกขั้นตอน"
+
+msgid "Play previous frame."
+msgstr "เล่นเฟรมก่อนหน้า"
+
+msgid "Play next frame."
+msgstr "เล่นเฟรมต่อไป"
+
+msgid "Playback speed"
+msgstr "ความเร็วการเล่นกลับ"
+
+msgid "Display Mode"
+msgstr "โหมดการแสดงผล"
+
+msgid "Show world axes"
+msgstr "แสดงแกนโลก"
+
+msgid "Show explosion state column"
+msgstr "แสดงคอลัมน์สถานะระเบิด"
+
+msgid "Allow modify text note foreground"
+msgstr "อนุญาตให้แก้ไขค่าบันทึกย่อข้อความ"
+
+msgid "Allow modify text note background"
+msgstr "อนุญาตให้แก้ไขพื้นหลังข้อความ"
+
+msgid "Camera margin factor for the current frame. The larger the value, the more margin."
+msgstr "ตัวแยกขอบกล้องสําหรับเฟรมปัจจุบัน ยิ่งค่ามากขึ้น ค่าขอบมากขึ้น"
+
+msgid "Modify camera margin"
+msgstr "แก้ไขขอบกล้อง"
+
+msgid "Edit step name"
+msgstr "แก้ไขชื่อขั้นตอน"
+
+msgid "Insert step before"
+msgstr "แทรกขั้นตอนก่อน"
+
+msgid "Insert step after"
+msgstr "แทรกขั้นตอนหลังจาก"
+
+msgid "Delete all assembly steps"
+msgstr "ลบขั้นตอนการรวมทั้งหมด"
+
+msgid "There's no step to delete"
+msgstr "ไม่มีขั้นตอนที่จะลบ"
+
+msgid "Inherit the state of Step"
+msgstr "มรดก ตก ทอด ของ สภาพ ขั้น ตอน"
+
+msgid "Assembled parts are not exploded"
+msgstr "ส่วน ที่ รวบ รวม ไว้ ไม่ ได้ ระเบิด"
+
+msgid "Copy and inherit this step"
+msgstr "คัดลอกและสืบทอดขั้นตอนนี้"
+
+msgid "Add objects to this step before copying"
+msgstr "เพิ่มวัตถุไปยังขั้นนี้ก่อนที่จะคัดลอก"
+
+msgid "Delete current step"
+msgstr "ลบขั้นปัจจุบัน"
+
+msgid "Add some objects to current step"
+msgstr "เพิ่มวัตถุบางส่วนไปยังขั้นตอนปัจจุบัน"
+
+msgid "Merge and add steps."
+msgstr "ผนวกรวมและเพิ่มขั้นตอน"
+
+msgid "Click to exit assembly step editing, or press Esc."
+msgstr "คลิกเพื่อออกจากการแก้ไขขั้นตอนการคอมไพล์ หรือกด ESC"
+
+msgid "Not"
+msgstr "ไม่"
+
+msgid "Please click Confirm first. After labels are generated on the canvas, this label control can be used."
+msgstr "กรุณาคลิกก่อน หลังจากสร้างป้ายบนผ้าใบแล้ว จะสามารถใช้ตัวควบคุมป้ายได้"
+
+msgid "Click to add Cyber Brick"
+msgstr "คลิกเพื่อเพิ่มโปรแกรมไซเบอร์"
+
+msgid "Delete this keyframe"
+msgstr "ลบกรอบกุญแจนี้"
+
+msgid "Export PDF"
+msgstr "ส่งออกเมื่อ PDF"
+
+msgid "Export Markdown"
+msgstr "ส่งออกเมื่อ Markdown"
+
+msgid "Export MP4"
+msgstr "ส่งออกเมื่อ MP4"
+
+msgid "Set export file parameters"
+msgstr "ตั้งพารามิเตอร์การส่งออกแฟ้ม"
+
+msgid "After exporting the Markdown document, you can edit it in third-party software such as Zettlr and then export it to PDF."
+msgstr "หลังจากส่งออกเอกสาร Markdown คุณสามารถแก้ไขได้ในซอฟท์แวร์ที่สาม เช่น Zettlr และส่งออกไปยัง PDF."
+
+msgid "Auto recommend"
+msgstr "ขอแนะนําให้ใช้อัตโนมัติ"
+
+msgid "Model objects only"
+msgstr "วัตถุต้นแบบเท่านั้น"
+
+msgid "Model parts only"
+msgstr "ส่วนรุ่นเท่านั้น"
+
+msgid "Automatically choose object-or-part-level labels: objects already shown in earlier steps are collapsed into a single object label, while the rest are labeled per individual part."
+msgstr "เลือกป้ายของออบเจ็กต์หรือส่วน parts-ระดับ: วัตถุที่แสดงในขั้นแรกแล้วจะถูกยุบเป็นป้ายของออบตาเดียว ในขณะที่ที่เหลือจะถูกติดป้ายต่อส่วนบุคคล"
+
+msgid "Show one label per model object."
+msgstr "แสดงป้ายหนึ่งป้ายต่อออบเจกต์ตัวอย่าง"
+
+msgid "Show one label per model part."
+msgstr "แสดงป้ายหนึ่งป้ายต่อส่วนโมเดล"
+
+msgid "Label settings"
+msgstr "ตั้งค่าป้าย"
+
+msgid "Reset all closed labels"
+msgstr "ตั้งค่าป้ายปิดทั้งหมดใหม่"
+
+msgid "Show object and part names  on models"
+msgstr "แสดงชื่อและส่วนของออบเจกต์บนโมเดล"
+
+msgid "Automatically select the optimal camera perspective and auto-arrange auto recommend labels each time the checkbox is re-ticked."
+msgstr "เลือกมุมมองกล้องที่เหมาะสมที่สุดอัตโนมัติ และรายการที่ควรใช้ในการปรับเทียบข้อมูลอัตโนมัติ สําหรับแต่ละครั้ง จะทําการตรวจสอบอีกครั้ง"
+
+msgid "Label Settings"
+msgstr "ตั้งค่าป้าย"
+
+msgid "Font size"
+msgstr "ขนาดตัวอักษร"
+
+msgid "Display mode"
+msgstr "โหมดการแสดงผล"
+
+msgid "Automatically choose object-or-part-level labels: a fully-used object already shown in earlier steps is collapsed into a single object label; partial objects and first appearances are labeled per individual part."
+msgstr "เลือกป้ายของออบเจกต์หรือส่วนของระดับวัตถุโดยอัตโนมัติ: วัตถุที่ถูกใช้อย่างเต็มที่ ซึ่งแสดงในขั้นแรกแล้ว จะถูกยุบเป็นป้ายของออบตาเดียว วัตถุบางส่วนและภาพแรกที่ปรากฏจะถูกติดป้ายไว้ต่อส่วนบุคคล"
+
+msgid "Please create an assembly step before exporting."
+msgstr "โปรดสร้างขั้นตอนการรวมก่อนการส่งออก"
+
+msgid "Export assembly guide PDF, Markdown or MP4"
+msgstr "ส่งออกคู่มือการชุมนุม PDF, Markdown หรือ MP4"
+
+msgid "Add Rectangle"
+msgstr "เพิ่มสี่เหลี่ยม"
+
+msgid "Add Circle"
+msgstr "เพิ่มวงกลม"
+
+msgid "Add Arrow"
+msgstr "เพิ่มลูกศร"
+
+msgid "Add Text"
+msgstr "เพิ่มข้อความ"
+
+msgid "Background"
+msgstr "พื้นหลัง"
+
+msgid "Timeline"
+msgstr "เส้นเวลา"
+
+msgid "Add the selected object or part to the current step first"
+msgstr "เพิ่มวัตถุหรือส่วนที่เลือกไว้ไปยังขั้นที่ทํางานอยู่ก่อน"
+
+msgid "Add a new object to the current step first"
+msgstr "เพิ่มวัตถุใหม่ไปยังขั้นแรก"
+
+msgid "Apply the final assembly pose to the currently selected object or part(if none is selected, apply it to all objects added in the current frame)"
+msgstr "ปรับใช้การนําเสนอสุดท้ายกับวัตถุหรือส่วนที่เลือกไว้ในปัจจุบัน (หากยังไม่มีการเลือก ให้ปรับใช้กับวัตถุทั้งหมดที่เพิ่มเข้าไปในเฟรมปัจจุบัน)"
+
+msgid "Automatically explode objects that are new to this step. Objects already assembled in earlier steps stay together."
+msgstr "ระเบิดวัตถุที่ใหม่กับขั้นตอนนี้โดยอัตโนมัติ วัตถุที่ประกอบกันแล้ว ในขั้นตอนก่อนหน้านี้ อยู่ด้วยกัน"
+
+msgid "Automatically explode new parts. Objects inherited or already assembled in earlier steps stay together as one whole."
+msgstr "ระเบิดชิ้นส่วนใหม่โดยอัตโนมัติ วัตถุที่สืบทอดมาหรือประกอบแล้วในขั้นตอนก่อนหน้านี้ จะอยู่รวมกันเป็นหนึ่งทั้ง"
+
+msgid "Apply current camera angle to all frames of the current step"
+msgstr "ปรับใช้มุมกล้องปัจจุบันไปยังทุกเฟรมของระยะปัจจุบัน"
+
+msgid "Play all frames for current step"
+msgstr "เล่นเฟรมสําหรับระดับปัจจุบัน"
+
+msgid "At least two keyframes are required to play."
+msgstr "จําเป็น ต้อง มี แท่น พิมพ์ อย่าง น้อย สอง แผ่น."
+
+msgid "Add keyframe"
+msgstr "เพิ่มกรอบกุญแจ"
+
+msgid "Click to select this frame"
+msgstr "คลิกเพื่อเลือกเฟรมนี้"
+
+msgid "Assembly tree"
+msgstr "ต้น ไม้ ที่ ประกอบ กัน เป็น ต้น"
+
+msgid "List"
+msgstr "รายการ"
+
+msgid "Assembly list"
+msgstr "รายการประกอบ"
+
+msgid "Show all objects"
+msgstr "แสดงวัตถุทั้งหมด"
+
+msgid "Show unassembled only"
+msgstr "แสดงเฉพาะที่ยังไม่ประกอบ"
+
+msgid "Expand all objects"
+msgstr "ขยายวัตถุทั้งหมด"
+
+msgid "Collapse all objects"
+msgstr "ยุบวัตถุทั้งหมด"
+
+msgid "Select all parts in a step"
+msgstr "เลือกทุกส่วนในหนึ่งขั้น"
+
+msgid "Orange"
+msgstr "ส้ม"
+
+msgid "Black"
+msgstr "ดํา"
+
+msgid "Grey"
+msgstr "เทา"
+
+msgid "No matching presets"
+msgstr "ไม่มีชุดสําเร็จที่เข้ากันได้"
+
+msgid "Used Filament (mm3)"
+msgstr "ใช้ Filatment (m3) Name"
+
+msgid "The prospective filament layout is not executable for Image Projection."
+msgstr "ผังแป้นพิมพ์ที่คาดหวังนั้น ไม่สามารถประมวลผลสําหรับโครงการอิมเมจได้"
+
+msgid "The selected Texture Mapping zone is unavailable in the prospective filament layout."
+msgstr "ไม่สามารถใช้ขอบเขตพื้นผิวต่าง ๆ ในผังแป้นพิมพ์ได้"
+
+msgid "Image Projection cannot safely override an explicit '"
+msgstr "โปรเจคชันของรูปภาพไม่สามารถยกเลิกค่าโดยตรงได้"
+
+msgid "' assignment at "
+msgstr "'ภารกิจที่ "
+
+msgid "."
+msgstr "."
+
+#, c-format
+msgid "target volume %zu"
+msgstr "ระดับเสียงเป้าหมาย %zu"
+
+msgid "Image Projection found a missing material at "
+msgstr "โปรเจคชันของรูปภาพพบเนื้อหาที่หายไปที่ "
+
+msgid " material"
+msgstr " วัสดุ"
+
+#, c-format
+msgid "target layer range %zu"
+msgstr "ช่วงของเลเยอร์เป้าหมาย %zu"
+
+msgid "Invalid negative filament assignment at "
+msgstr "การกําหนดพาราเมทริกเป็นลบ ใช้ไม่ได้ที่ "
+
+msgid "Invalid filament assignment at "
+msgstr "การมอบหมายของไดเรกทอรีไม่ถูกต้องที่ "
+
+msgid "Unavailable virtual filament assignment at "
+msgstr "ไม่สามารถเรียกใช้งานโปรแกรมอื่น ๆ ได้ "
+
+msgid "Texture Mapping zones may be assigned only to sidewalls. Invalid assignment at "
+msgstr "อาจ มี การ มอบ หมาย เขต งาน ให้ ทํา เฉพาะ กําแพง ด้าน ข้าง เท่า นั้น. งานที่ได้รับมอบหมายไม่ถูกต้อง "
+
+msgid "Invalid negative filament ID at "
+msgstr "หมายเลขแท่งลบไม่ถูกต้องที่ "
+
+msgid "Invalid filament ID at "
+msgstr "หมายเลขประจําใบรับรองไม่ถูกต้องที่ "
+
+msgid "Texture Mapping zones are not valid print-sequence entries at "
+msgstr "ห้ามใช้เขตการแมปพื้นผิวเป็นรายการลำดับการพิมพ์ที่ "
+
+msgid "Wipe tower filament must reference a physical filament."
+msgstr "ผ้าเช็ดหอต้องอ้างอิง ใยกระดูก"
+
+msgid "The Image Projection target object is no longer in the active project."
+msgstr "วัตถุเป้าหมายของภาพไม่ได้อยู่ในโครงการที่ทํางานอยู่"
+
+msgid "The Image Projection target has no printable instance on a plate."
+msgstr "เป้าหมายของรูปภาพ ไม่มีตัวพิมพ์บนจาน"
+
+msgid "Structured ColorChange must reference a physical filament at "
+msgstr "ColorChange ต้องอ้างอิงสายสัมพันธ์ทางกายภาพที่ "
+
+msgid "Image Projection found a missing model material at "
+msgstr "Projection พบวัสดุต้นแบบที่หายไปที่ "
+
+msgid "Texture Mapping is unavailable for editing."
+msgstr "ไม่สามารถใช้ meture maping สําหรับแก้ไขได้"
+
+msgid "The selected Texture Mapping zone is unavailable."
+msgstr "ไม่มีเนื้อความแบบ texture mapping อยู่"
+
+msgid "The selected object is no longer available."
+msgstr "วัตถุที่เลือกไว้ไม่มีอยู่"
+
+msgid "The active project changed before projection completed."
+msgstr "โปรเจกต์ที่ทํางานอยู่มีการเปลี่ยนแปลง ก่อนที่จะทําโปรเจคชันเสร็จ"
+
+msgid "Filament, FullSpectrum, or Texture Mapping state changed. Nothing was committed."
+msgstr "FullSpectrum หรือ Texture Maping State ได้มีการเปลี่ยนแปลง ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "The projected Texture Mapping zone is no longer valid."
+msgstr "ขอบเขตพื้นผิวที่ฉายออกมา ใช้ไม่ได้อีกต่อไป"
+
+msgid "The Texture Mapping runtime IDs cannot be remapped safely. Nothing was committed."
+msgstr "พื้นผิว mapping ID เวลาไม่สามารถเรียกข้อมูลได้อย่างปลอดภัย ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "Apply Texture Mapping zone layout changes first, then reopen Image Projection. Nothing was committed."
+msgstr "ปรับใช้การจัดวางขอบเขตพื้นผิวก่อน แล้วเรียกโครงการอิมเมจใหม่อีกครั้ง ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "The projection target changed or was deleted. Nothing was committed."
+msgstr "เป้าหมายการฉายเปลี่ยนหรือถูกลบออกไป ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "The target material, layer-range, modifier, or MMU assignments changed. Nothing was committed."
+msgstr "วัตถุเป้าหมาย, ชั้นนอก, การแบ่งชั้น, หรือ MMU ได้รับมอบหมายเปลี่ยนแปลง ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "The complete multi-volume projection result is unavailable."
+msgstr "ผลการฉายหลายโวลูเมตที่สมบูรณ์ ไม่ว่าง"
+
+msgid "The projection output no longer matches its target volumes."
+msgstr "โปรเจคชันไม่ตรงกับปริมาตรเป้าหมาย"
+
+msgid "The target geometry, transform, surface colors, MMU painting, or volume settings changed. Nothing was committed."
+msgstr "เรขาคณิตเป้าหมาย, การแปลง, สีผิว, MMU ภาพ, หรือค่าปริมาตรเปลี่ยนแปลง ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "The existing and new raw offset atlases cannot be merged."
+msgstr "ปรับค่าดิบที่มีอยู่และใหม่ไม่สามารถรวมกันได้"
+
+msgid "The projected raw offset atlas failed final validation."
+msgstr "การตรวจสอบการปรับค่าดิบล้มเหลวในการตรวจสอบครั้งสุดท้าย"
+
+msgid "The projected texture atlas failed final validation. Nothing was committed."
+msgstr "เนื้อ เยื่อ ที่ มี การ ฉาย ออก มา ไม่ ได้ รับ การ รับรอง ขั้น สุด ท้าย. ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "The active project configuration cannot store Texture Mapping definitions. Nothing was committed."
+msgstr "การปรับแต่งโครงการที่ทํางานอยู่ ไม่สามารถจัดเก็บค่าคําจํากัดความของ meture Maping ได้ ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "Texture Mapping definitions are protected and cannot be edited."
+msgstr "นิยามพื้นผิว Maping มีการป้องกันและไม่สามารถแก้ไขได้"
+
+msgid "Texture Mapping Zones"
+msgstr "ขอบเขตพื้นผิว"
+
+msgid "Texture Mapping data is out of sync with the active project. Reload the project before editing Texture Mapping zones."
+msgstr "ข้อมูลพื้นผิว mapping ไม่ตรงกับโครงการที่ทํางานอยู่ เรียกโครงการใหม่อีกครั้งก่อนที่จะทําการแก้ไขขอบเขตพื้นผิว Mapping"
+
+msgid "The Texture Mapping change cannot be committed because the runtime filament layout is unavailable."
+msgstr "ไม่สามารถทําการเปลี่ยนแปลงพื้นผิว Maping ได้ เนื่องจากไม่มีผังแป้นพิมพ์ของเวลาทํางาน"
+
+msgid "The Texture Mapping change cannot be committed because runtime IDs cannot be remapped safely."
+msgstr "ไม่สามารถทําการเปลี่ยนแปลงค่าพื้นผิว maping ได้ เนื่องจากไม่สามารถเรียกหมายเลขเวลาทํางานได้อย่างปลอดภัย"
+
+msgid "Filament, FullSpectrum, or Texture Mapping state changed while the dialog was open. Nothing was committed; reopen the dialog and try again."
+msgstr "Filmament, FullSpectrum, หรือ textur Maping States เปลี่ยนแปลงขณะที่มีการเปิดกล่องโต้ตอบ ไม่ มี การ กระทํา; เปิดกล่องโต้ตอบ แล้ว ลอง ทํา อีก."
+
+msgid "The texture zone change was rejected:\n"
+msgstr "การเปลี่ยนขอบเขตถูกปฏิเสธ:\n"
+
+msgid "Mapped Object"
+msgstr "วัตถุที่โยงไป"
+
+msgid "A Texture Mapping zone needs at least one physical filament."
+msgstr "ขอบเขตการปั้มหัวใจ ต้องมีอย่างต่ําหนึ่งเส้น"
+
+msgid "No runtime filament channel is available for another Texture Mapping zone."
+msgstr "ไม่มีช่องทางการทํางานของแบตเตอรีสําหรับ ขอบเขตพื้นผิวอื่น ๆ"
+
+msgid "Choose one to four physical filaments."
+msgstr "เลือกหนึ่งถึงสี่สายยาง"
+
+msgid "Texture Mapping state changed while Advanced Options was open. Nothing was committed."
+msgstr "พื้นผิว: มีการเปลี่ยนแปลงเมื่อเปิดตัวเลือกขั้นสูง ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "Disabling keeps existing assignments to this zone and will block slicing until it is enabled again or those assignments are changed. Continue?"
+msgstr "การ เลิก การ ทํา งาน ยัง คง ทํา งาน มอบ หมาย อยู่ ใน เขต นี้ และ จะ ปิดกั้น การ กลั่น กรอง จน กว่า จะ เปิด อีก หรือ ไม่ ก็ เปลี่ยน งาน มอบ หมาย เหล่า นั้น. พูดต่อ?"
+
+msgid "Disable Texture Mapping zone"
+msgstr "ปิดใช้งานเขตการแมปพื้นผิว"
+
+msgid "Deleting releases this zone's runtime slot. Existing references will be remapped to a safe physical default. Continue?"
+msgstr "การลบปล่อยเวลาการทํางานของโซนนี้ การอ้างอิงที่มีอยู่จะถูกเรียกกลับไปใช้ค่าปริยายอย่างปลอดภัย พูดต่อ?"
+
+msgid "Check the flushing volumes and confirm the filament grouping before editing."
+msgstr "Check loading load และยืนยันการจัดกลุ่มของแท่งควบคุม ก่อนที่จะทําการแก้ไข"
+
+msgid "Too many mixed filaments. Reduce the number of target colors and try again."
+msgstr "มีเศษผ้าผสมมากเกินไป ลดจํานวนสีเป้าหมายแล้วลองใหม่อีกครั้ง"
+
+msgid "Unable to apply the double-wall recipes. Please match the colors again."
+msgstr "ไม่สามารถปรับใช้สูตรแบบดับเบิลวอลล์ได้ กรุณาจับคู่สีอีกครั้ง"
+
+msgid "Texture Mapping preview settings are invalid or out of sync with the active project. Reload the project before editing them."
+msgstr "การตั้งค่าการแสดงตัวอย่างพื้นผิวไม่ถูกต้องหรือไม่ถูกต้องในการจับคู่กับโครงการที่ทํางานอยู่ เรียกโครงการใหม่อีกครั้งก่อนที่จะทําการแก้ไข"
+
+msgid "FullSpectrum data is out of sync with the active project. Reload the project before editing Texture Mapping zones."
+msgstr "FullSpectrum ข้อมูลไม่ตรงกับโครงการที่ใช้งานอยู่ เรียกโครงการใหม่อีกครั้งก่อนที่จะทําการแก้ไขขอบเขตพื้นผิว Mapping"
+
+msgid "The selected Texture Mapping zone is not ready for image projection."
+msgstr "ขอบเขตพื้นผิวที่เลือกไว้ยังไม่พร้อมสําหรับการนําเสนอภาพ"
+
+msgid "The active project changed while Texture Mapping was open. Nothing was committed."
+msgstr "มีการเปลี่ยนแปลงโครงการที่ทํางานอยู่ขณะมีการใช้งาน Texture Maping ไม่มีความผิดอะไรทั้งนั้น"
+
+msgid "Texture Mapping preview settings changed while the dialog was open. Nothing was committed; reopen the dialog and try again."
+msgstr "ตั้งค่าการแสดงตัวอย่างพื้นผิวมีการเปลี่ยนแปลงระหว่างที่ทําการเปิดกล่องโต้ตอบ ไม่ มี การ กระทํา; เปิดกล่องโต้ตอบ แล้ว ลอง ทํา อีก."
+
+msgid "Select an enabled, valid Texture Mapping zone and a readable image before projecting."
+msgstr "เลือกขอบเขตพื้นผิวที่ถูกต้อง และภาพที่สามารถอ่านได้ ก่อนที่จะทําการนําเสนอ"
+
+msgid "The Prepare view is unavailable."
+msgstr "ไม่มีมุมมองการเตรียมการ"
+
+msgid "Select a printable object in Mapped Object before projecting."
+msgstr "เลือกวัตถุที่สามารถพิมพ์ได้ในแผนที่วัตถุ ก่อนที่จะทําการนําเสนอ"
+
+msgid "Select exactly one model instance (or one or more volumes from that instance) before projecting."
+msgstr "เลือกโมเดลหนึ่งตัวเป๊ะ ๆ (หรือมากกว่าหนึ่งเล่มจากตัวอย่างนั้น) ก่อนฉาย"
+
+msgid "The selected model instance is no longer available."
+msgstr "ไม่มีข้อมูลรุ่นที่เลือกอยู่"
+
+msgid "The selected model instance is invalid."
+msgstr "โมเดลที่เลือกไว้ไม่ถูกต้อง"
+
+msgid "Unable to resize the selected image."
+msgstr "ไม่สามารถปรับขนาดภาพที่เลือกไว้ได้"
+
+msgid "The selected image has invalid pixel data."
+msgstr "ภาพที่เลือกไว้มีข้อมูลพิกเซลไม่ถูกต้อง"
+
+msgid "The selected image could not be converted to an RGBA raster."
+msgstr "ไม่สามารถแปลงภาพที่เลือกไว้เป็นภาพ RGBA raster ได้"
+
+msgid "The atlas channel count must match the selected Texture Mapping zone."
+msgstr "จํานวนช่อง Atlas ต้องตรงกับขอบเขตพื้นผิวที่เลือกไว้"
+
+msgid "The selected zone must contain the physical filament slots encoded in this atlas."
+msgstr "พื้นที่ที่เลือกต้องบรรจุช่องสีหลักที่เข้ารหัสอยู่ในแอทลาสนี้"
+
+msgid "Unable to preview the raw offset atlas."
+msgstr "ไม่สามารถแสดงตัวอย่างที่อยู่กึ่งกลางภาพดิบได้"
+
+msgid "A projection volume references a missing material."
+msgstr "ปริมาตรการประมาณอ้างอิงวัสดุที่หายไป"
+
+msgid "A selected model volume has no mesh."
+msgstr "ปริมาตรโมเดลที่ถูกเลือก ไม่มีเมช"
+
+msgid "The selected object has no printable model-part volumes."
+msgstr "วัตถุที่เลือกไว้ไม่มีปริมาตรที่พิมพ์ได้"
+
+msgid "The Texture Mapping change cannot be committed because its old and new runtime IDs cannot be remapped safely. Protected definitions must remain unchanged."
+msgstr "ไม่สามารถทําการเปลี่ยนแปลงพื้นผิว maping ได้เนื่องจากหมายเลขเก่าและเวลาทํางานใหม่ไม่สามารถเรียกกลับมาอย่างปลอดภัย นิยามที่ป้องกันแล้วยังคงเปลี่ยนแปลงไม่ได้"
+
+msgid "CFS filament sync is unavailable while Texture Mapping definitions are protected. Reset or repair the Texture Mapping data first."
+msgstr "CFS การปรับคลื่นเสียงไม่สามารถทํางานได้ ในขณะที่คําจํากัดความแบบ texture Maping มีการป้องกันอยู่ ตั้งค่าหรือซ่อมแซมข้อมูลพื้นผิวก่อน"
+
+#, c-format
+msgid "The current version will skip %u unrecognized setting. This may affect slicing."
+msgid_plural "The current version will skip %u unrecognized settings. This may affect slicing."
+msgstr[0] "เวอร์ชันนี้จะข้ามการตั้งค่าที่ไม่รู้จัก %u รายการ ซึ่งอาจมีผลต่อการแบ่งชั้นพิมพ์"
+
+#, c-format
+msgid "View %u skipped setting"
+msgid_plural "View %u skipped settings"
+msgstr[0] "ดูการตั้งค่าที่ข้ามไป %u รายการ"
+
+msgid "Continue opening"
+msgstr "เปิดต่อไป"
+
+msgid "Hide details"
+msgstr "ซ่อนรายละเอียด"
+
+msgid "3MF color references are invalid. Geometry was imported without color mapping."
+msgstr "3MF ที่อ้างถึงสีไม่ถูกต้อง! เรขาคณิตถูกนําเข้าโดยไม่มีการจับคู่สี"
+
+msgid "3MF color transparency is ignored for printing."
+msgstr "3MF ความโปร่งใสของสี ถูกละเลยในการพิมพ์"
+
+msgid "3MF color"
+msgstr "3MF สี"
+
+msgid "No filament is available for 3MF color mapping."
+msgstr "ไม่มีแท่งควบคุมสําหรับการจับคู่สี 3MF"
+
+msgid "3MF colors could not be mapped to filaments."
+msgstr "3MF สีไม่สามารถโยงไปยังคอมโพสิตได้"
+
+#, c-format
+msgid "This 3MF was saved with version %s. Your %s version is %s."
+msgstr "3MF นี้ได้ถูกบันทึกด้วยเวอร์ชัน %s (พ.ศ. %s ของคุณเป็น %s."
+
+msgid "The model references material/texture files next to it. Please grant access to the folder containing the model so they can be loaded."
+msgstr "แฟ้มอ้างอิงเนื้อหา/ ข้อความ รุ่น ถัดไป โปรดอนุญาตให้มีการใช้งานโฟลเดอร์ที่เก็บรุ่นดังกล่าวเพื่อให้มันโหลดได้"
+
+msgid "Could not apply the selected printer preset. Check the printer before slicing."
+msgstr "ไม่สามารถปรับใช้ชุดของเครื่องพิมพ์ที่เลือกไว้ได้ Check เครื่องพิมพ์ก่อนที่จะทําการตัดภาพ"
+
+msgid "Disable Auto-Drop to preserve Z positioning?"
+msgstr "ปิดการกดปุ่มพิมพ์อัตโนมัติเพื่อรักษาตําแหน่ง Z ไว้หรือไม่?"
+
+msgid "Object with floating parts was detected"
+msgstr "พบวัตถุที่มีชิ้นส่วนลอย"
+
+msgid "The mixed-diameter prime tower now includes a first-layer brim (estimated width %1% mm). Check the footprint or set the brim width to 0 mm."
+msgstr "หอล้างตัวแบบผสมตอนนี้รวมขอบชั้นแรกด้วย (ความกว้าง %1% มม. ตรวจสอบรอยเท้าหรือตั้งค่าความกว้างขอบเป็น 0 มม."
+
+msgid "Failed to generate the wipe tower."
+msgstr "ล้มเหลวในการสร้างหอกวาดล้าง"
+
+msgid "Suggested move (X %1% mm, Y %2% mm). The rotation stays the same."
+msgstr "การเคลื่อนไหวที่แนะนํา (X%1% mm, Y%2% mm). การหมุนยังคงเหมือนเดิม"
+
+msgid "Move and continue slicing"
+msgstr "ย้ายและทําการตัดต่อ"
+
+msgid "Move prime tower"
+msgstr "ย้ายหอล้าง บาป"
+
+msgid "PETG is selected for the support base or interface. See the Wiki for recommended PLA/PETG support settings."
+msgstr "PETG ถูกเลือกสําหรับฐานรองรับหรือส่วนเชื่อมต่อ ดูการตั้งค่าการรองรับ PLA/ PETG ของ Wiki นี้"
+
+msgid "The no-tower algorithm for plate %1% requires %2% external purge visits, exceeding 100.\nThe model has limited internal infill available for purging. Enabling a prime tower may reduce external purge travel and improve print quality.\n\nEnable the prime tower and slice again, or keep the current no-tower result?"
+msgstr "อัลกอริธึมไม่ใส่เครื่องช่วยหายใจสําหรับแผ่นหมายเลข %1% ต้องการการเยี่ยมที่สะอาดภายนอก %2%, เกิน 100.\n รุ่นนี้มีข้อจํากัดภายในในการล้างออก การ ทํา งาน ใน หอ ประชุม ที่ ได้ รับ การ ชําระ แล้ว อาจ ช่วย ลด การ เดิน ทาง ที่ สะอาด ภาย นอก และ ปรับ ปรุง คุณภาพ การ พิมพ์ ให้ ดี ขึ้น.\n\nเปิดใช้งานการล้างหอคอยแล้วตัดอีกครั้ง หรือจะเก็บผลที่ไม่สามารถใช้ได้ในปัจจุบันไว้?"
+
+msgid "No-tower infill"
+msgstr "ไม่มีผู้ส่งเข้ามา"
+
+msgid "Enable prime tower and slice again"
+msgstr "เปิดใช้งานป้อมล้างข้อมูลและตัดอีกครั้ง"
+
+msgid "Continue without prime tower"
+msgstr "ทําต่อไปโดยไม่ล้างหอ"
+
+msgid "Some assembly guide data could not be restored. The affected data was safely reset. Backup details are shown below."
+msgstr "ไม่สามารถกู้ข้อมูลคําแนะนําของกลุ่มงานบางส่วนกลับคืนมาได้ ข้อมูลที่ได้รับผลกระทบถูกรีเซ็ตอย่างปลอดภัย แสดงรายละเอียดการสํารองข้อมูลด้านล่างนี้"
+
+msgid "Assembly Guide Recovery"
+msgstr "เครื่อง นํา ทาง สําหรับ การ ประชุม ใหญ่"
+
+msgid "Undo/Redo was blocked because the physical or FullSpectrum filament layout changed. This protects Texture Mapping runtime IDs from being reassigned to the wrong zone."
+msgstr "เลิกทํา/ รีโด ถูกบล็อค เนื่องจากรูปแบบผังแป้นพิมพ์ทางกายภาพ หรือ FullSpectrum มีการเปลี่ยนแปลง นี่ป้องกันค่าพื้นผิว amping IDs ที่ทํางานจากการถูกย้ายไปยังพื้นที่ที่ผิด"
+
+msgid "The paint conversion history could not be verified. The previous state has been restored."
+msgstr "ไม่สามารถตรวจสอบประวัติการแปลงของสีได้ รัฐก่อนหน้าได้รับการฟื้นฟูแล้ว"
+
+msgid "3MF export was cancelled because painting could not be completed. Your painting has been retained."
+msgstr "การส่งออก 3MF ถูกยกเลิก เนื่องจากภาพเขียนไม่สามารถเสร็จสมบูรณ์ได้ ภาพวาดของคุณถูกเก็บรักษาไว้"
+
+msgid "Failed to export the 3MF file."
+msgstr "ล้มเหลวในการส่งออกแฟ้ม 3MF"
+
+msgid "Painting mode could not be changed. Your painting and current mode have been retained."
+msgstr "ไม่สามารถเปลี่ยนโหมดการวาดได้ ภาพเขียนและโหมดปัจจุบันของคุณได้ถูกคงไว้"
+
+msgid "Switch painting mode"
+msgstr "สลับโหมดการวาด"
+
+msgid "There is not enough memory to switch to CPU painting. Your painting and current mode have been retained."
+msgstr "หน่วยความจําไม่พอให้เปลี่ยนไปใช้ CPU ภาพวาด ภาพเขียนและโหมดปัจจุบันของคุณได้ถูกคงไว้"
+
+msgid "GPU painting is off. To reduce memory use, the current scene keeps its existing display. Further painting uses the CPU; available memory will be checked for the selected model."
+msgstr "GPU ภาพวาดออก. เพื่อลดการใช้งานหน่วยความจํา หน้าจอปัจจุบันจะคงการแสดงผลอยู่ วาดภาพเพิ่มเติมโดยใช้โปรแกรม CPU; หน่วยความจําที่มีอยู่จะถูกตรวจสอบสําหรับรุ่นที่เลือกไว้"
+
+msgid "The mixed filament was created, but no model uses the selected target filament. Select the filament used by the model."
+msgstr "มีการสร้างแท่งควบคุมผสมขึ้นมา แต่ไม่มีรุ่นใด ๆ ที่ใช้แท่งควบคุมของเป้าหมายที่เลือกไว้ เลือกรูปแบบแถบกํากับค่าแสงที่ใช้ในโมเดล"
+
+msgid "The mixed filament was created, but the target color could not be replaced on models."
+msgstr "ส่วน ผสม ของ เส้นใย ถูก สร้าง ขึ้น แต่ ไม่ สามารถ นํา มา ใช้ แทน สี ของ เป้า หมาย ได้."
+
+msgid "Replace filament on models"
+msgstr "แทนที่การแทนที่บนโมเดล"
+
+msgid "Exit the current editing tool and return to Prepare before switching painting mode."
+msgstr "ออกจากเครื่องมือแก้ไขในปัจจุบัน และกลับไปเตรียมการก่อนเปลี่ยนโหมดการเขียน"
+
+msgid "GPU-accelerated painting is unavailable on this system. CPU painting will be used."
+msgstr "GPU - ภาพวาดสําเร็จรูปไม่สามารถใช้ได้ในระบบนี้ CPU ภาพวาดจะถูกใช้"
+
+msgid "GPU-accelerated painting"
+msgstr "GPU- ภาพเขียนแบบเร่งความเร็ว"
+
+msgid "Changing moire removal requires application restart."
+msgstr "การเปลี่ยนแนวแกนหมุน ต้องการเริ่มโปรแกรมใหม่อีกครั้ง"
+
+#. TRN %1% is the name of a preference.
+#: src/slic3r/GUI/Preferences.cpp
+#, possible-boost-format
+msgid "%1% (effective after restart)"
+msgstr "%1% (มีผลเมื่อเริ่มแอปใหม่)"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "The following settings have changed and require a restart to take effect:"
+msgstr "มีการเปลี่ยนแปลงการตั้งค่าต่อไปนี้ โปรดเริ่มแอปพลิเคชันใหม่เพื่อให้การเปลี่ยนแปลงมีผล:"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Restart Creality Print now?"
+msgstr "ต้องการเริ่ม Creality Print ใหม่ตอนนี้หรือไม่?"
+
+#: src/slic3r/GUI/GUI_App.cpp
+msgid "Restart application"
+msgstr "เริ่มแอปพลิเคชันใหม่"
+
+msgid "Remove moire"
+msgstr "ลบรายการออก"
+
+msgid "On supported devices with sufficient system memory and GPU memory, GPU acceleration can speed up color, support, seam and fuzzy skin painting. When disabled, painting uses the CPU."
+msgstr "บนอุปกรณ์ที่รองรับด้วยหน่วยความจําที่เพียงพอ และหน่วยความจํา GPU, ความเร่ง GPU สามารถเร่งความเร็วสี, การรองรับ, การเขียนสีตะเข็บและสีเบลอ เมื่อพิการ สีจะใช้ CPU."
+
+msgid "Exit the current editing tool before switching. No restart is required."
+msgstr "ออกจากเครื่องมือแก้ไขในปัจจุบันก่อนที่จะเปลี่ยน ไม่ต้องเริ่มการทํางานใหม่"
+
+msgid "Reduce moire patterns in G-code preview. When enabled, this takes priority over preview LOD."
+msgstr "ลดรูปแบบการแสดงตัวอย่างใน G-code. หากเปิดใช้ จะทําให้การแสดงตัวอย่างมีระดับความสําคัญ"
+
+msgid "Display overview"
+msgstr "แสดงภาพรวม"
+
+msgid "Available Nozzles"
+msgstr "หัวฉีดที่มี"
+
+msgid "For support enforcers only"
+msgstr "สําหรับโปรแกรมรองรับเท่านั้น"
+
+msgid "Support on build plate only"
+msgstr "การรองรับการสร้างจานเท่านั้น"
+
+msgid "Around object"
+msgstr "วัตถุรอบ ๆ"
+
+msgid "Below object"
+msgstr "วัตถุด้านล่าง"
+
+msgid "This filament is not recommended for the support base. Do you want to use it anyway?"
+msgstr "ไม่แนะนําให้ใช้แท่งควบคุมนี้กับฐานรองรับ คุณอยากใช้มันไหม?"
+
+#, c-format
+msgid "The layer height of %.5g mm is outside the recommended range for multi-diameter printing (%.2f to %.2f mm).\n\nThe slicer may adjust the layer height for some nozzles. This can increase print time or affect print quality.\n\nAdjust to the recommended range?"
+msgstr "ความสูงชั้นของ %.5g มม. อยู่นอกช่วงที่แนะนําสําหรับการพิมพ์หลายมิติ (%.2f ถึง %.2f มม.)\n\n เครื่อง หั่น อาจ ปรับ ความ สูง ชั้น ของ ชั้น ใน สําหรับ หัว ฉีด บาง อัน. นี่ อาจ เพิ่ม เวลา พิมพ์ หรือ มี ผล กระทบ ต่อ คุณภาพ การ พิมพ์.\n\n ปรับให้เข้ากับช่วงที่แนะนําหรือไม่?"
+
+#, c-format
+msgid "Adjust to %.2f mm"
+msgstr "ปรับเป็น %.2f มม."
+
+msgid "Keep current setting"
+msgstr "คงค่าเดิม"
+
+msgid "Cannot transfer nozzle parameters between different configuration formats."
+msgstr "ไม่สามารถย้ายค่าต่าง ๆ ของค่าหัวพิมพ์ได้ ระหว่างรูปแบบการปรับแต่งต่าง ๆ"
+
+msgid "Outer wall line width"
+msgstr "ความกว้างเส้นนอกสุด"
+
+msgid "Inner wall line width"
+msgstr "ความกว้างเส้นภายใน"
+
+msgid "Changing %1% will change the expected color of the double-wall mixed filament.\n\nConfirm to recalculate and update its color in the filament panel."
+msgstr "การเปลี่ยน %1% จะเปลี่ยนสีตามที่คาดหวังของแผ่นผสมแบบสองผนัง\n\n ยืนยันการปรับคํานวณและปรับสีของสีในแผงกระดาษควบคุม"
+
+msgid "Tower settings for this plate are pending until the model and nozzle mapping are ready."
+msgstr "การตั้งค่าหอบังคับการสําหรับแผ่นนี้ อยู่ระหว่างการวางตัวจําลองและหัวฉีดพร้อม"
+
+msgid "Square mode or corner ribs set the tower width automatically. The manual width is saved."
+msgstr "โหมดสี่เหลี่ยมหรือซี่โครงมุมตั้งค่าความกว้างของหอโดยอัตโนมัติ บันทึกความกว้างคู่มือแล้ว"
+
+msgid "Mixed-diameter towers need closed walls to support the next wall. Gaps are disabled on this plate."
+msgstr "หอควบคุมแบบผสมต้องการผนังปิดเพื่อรองรับกําแพงถัดไป ช่องถูกปิดบนจานนี้"
+
+msgid "Nozzles print at different layer heights on this plate. There is no shared layer count for extra interlayer wipes."
+msgstr "หัวฉีดพิมพ์ที่ความสูงชั้นต่างๆบนจานนี้ ไม่นับชั้นร่วมสําหรับผ้าเช็ดปากแบบพิเศษ"
+
+msgid "Corner ribs and the stabilizing cone require a shared outer wall. The selected filaments need separate walls."
+msgstr "ซี่โครงมุมและกรวยแข็งแรง ต้องการผนังด้านนอกร่วมกัน เส้นใยที่เลือกไว้ต้องการผนังที่แยกต่างหาก"
+
+msgid "This plate needs no prime tower. The process settings are kept."
+msgstr "จานนี้ไม่จําเป็นต้องล้างหอ. เก็บค่าที่ตั้งไว้ในโพรเซส"
+
+msgid "This plate uses a mixed-diameter tower. Switch to a plate with a regular tower to edit settings unavailable here."
+msgstr "แผ่นนี้ใช้หอวัดผสม สลับไปยังจานที่มีหอบังคับการปกติ เพื่อแก้ไขการตั้งค่าที่ไม่สามารถใช้ได้ที่นี่"
+
+msgid "On a mixed-diameter tower, the purge starts inside the first line. The nozzle fills the short end first. Short lines limit the offset."
+msgstr "บนหอวัดผสม การกวาดล้างเริ่มต้นภายในเส้นแรก หัวฉีดเติมปลายสั้นก่อน เส้นสั้นจํากัดการปรับค่า"
+
+msgid "Sets the target spacing above the first layer. Rows stay aligned for support. Material changes and uneven partitions may require closer spacing."
+msgstr "ตั้งค่าช่องว่างของเป้าหมายให้อยู่เหนือเลเยอร์ชั้นแรก แถวยังคงตรงสําหรับการสนับสนุน การ เปลี่ยน แปลง ทาง ด้าน วัตถุ และ ส่วน ที่ ไม่ เสมอ ต้น เสมอ ปลาย อาจ ต้อง มี ระยะ ห่าง ใกล้ กว่า."
+
+msgid "Wider purge lines and support tracks above the first layer may reduce print speed. The target purge volume and outer wall width stay the same."
+msgstr "การ ล้าง เส้น และ การ รองรับ ราง เลื่อน ที่ อยู่ เหนือ ชั้น แรก ๆ อาจ ช่วย ลด ความ เร็ว ใน การ พิมพ์ ได้. เป้าหมายล้างปริมาตร และความกว้างของกําแพงด้านนอกยังคงเหมือนเดิม"
+
+msgid "The nozzle moves back and forth over the printed start of the first purge line without adding material."
+msgstr "หัว ฉีด จะ ขยับ ไป มา อยู่ เหนือ จุด เริ่ม ต้น ที่ พิมพ์ ออก มา ของ เส้น การ กวาด ล้าง สาย แรก โดย ไม่ เพิ่ม วัสดุ."
+
+msgid "This plate uses the saved brim width on the first layer of the mixed-diameter tower. Set it to 0 mm to disable the brim."
+msgstr "แผ่นนี้ใช้ความกว้างขอบที่บันทึกไว้ บนชั้นแรกของหอผสมไดอะมิเตอร์ ตั้งเป็น 0 มม. เพื่อปิดขอบหน้าต่าง"
+
+msgid "Keeps each partition at its full depth and retains the support grid even where the purge lines alone could support the next layer."
+msgstr "เก็บแต่ละพาร์ทิชันที่ความลึกเต็ม และรักษาตารางการรองรับ แม้ที่บรรทัดการล้างเพียงอย่างเดียวสามารถรองรับชั้นต่อไป"
+
+msgid "The cone extends beyond the wall only where its radius exceeds half the wall depth. Each layer must rest on the wall below."
+msgstr "กรวย ยื่น ออก ไป ข้าง นอก ผนัง ซึ่ง รัศมี ของ มัน สูง กว่า ความ ลึก ครึ่ง หนึ่ง ของ ผนัง. แต่ ละ ชั้น ต้อง วาง อยู่ บน ผนัง ข้าง ล่าง."
+
+msgid "Corner ribs and the cone follow the shared wall. A chamfer tapers inward from the brim by one loop per wall layer, starting within 3 mm."
+msgstr "ซี่โครงมุมและกรวยตามผนังร่วมกัน เทปคามเฟอร์จากขอบ โดยหนึ่งวงต่อชั้นผนัง เริ่มต้นภายใน 3 มม."
+
+msgid "Separate walls support a chamfer where the brim is present. The taper stops when the wall depth changes. Corner ribs and the cone require a shared wall."
+msgstr "กําแพงที่แยกออกมารองรับ แชมเฟอร์ ตรงที่ขอบอยู่ เทปปิดเมื่อความลึกของผนังมีการเปลี่ยนแปลง ซี่โครงมุมและกรวย ต้องการผนังร่วมกัน"
+
+msgid "For a normal filament change, the minimum volume on the tower is the larger of this value and the filament's minimum purge volume."
+msgstr "สําหรับการเปลี่ยนแปลงแกนหมุนปกติ, ปริมาตรต่ําสุดบนหอ คือ ค่าที่มากขึ้น และปริมาตรที่ล้างตัวน้อยที่สุดของแท่งควบคุม"
+
+msgid "This is a speed limit. The tower also respects path speed, first-layer speed and the filament flow limit."
+msgstr "นี่คือค่าจํากัดความเร็ว หอยังเคารพความเร็วเส้นทาง ความเร็วที่ 1 และขีด จํากัดการไหลของเส้นเชือก"
+
+msgid "Enable (pending)"
+msgstr "เปิดใช้ (รอตรวจสอบ)"
+
+msgid "Enable (unused)"
+msgstr "เปิดใช้ (ไม่ได้ใช้)"
+
+msgid "Enable (mixed diameters)"
+msgstr "เปิดใช้ (หลายขนาด)"
+
+msgid "Search parameters"
+msgstr "พารามิเตอร์การค้นหา"
+
+msgid "Some changes to the following settings could not be transferred. The selected printer kept its original values for those changes."
+msgstr "ไม่สามารถเปลี่ยนการตั้งค่าต่อไปนี้ได้ เครื่องพิมพ์ที่เลือกไว้จะคงค่าเดิมสําหรับการเปลี่ยนแปลงดังกล่าวไว้"
+
+msgid "Flushing options were adapted to the target printer."
+msgstr "ตัวเลือกการลอยน้ําได้ถูกปรับใช้เป็นเครื่องพิมพ์เป้าหมาย"
+
+msgid "Newly available no-tower plates use skeleton flushing, with infill flushing off and support flushing set to the target process default."
+msgstr "เปิดให้บริการใหม่โดยไม่ต้องใช้จานตัวพิมพ์ใหญ่ ใช้การล้างโครงกระดูก ด้วยการล้างทิ้ง และรองรับการตั้งค่าการล้างข้อมูลไปยังโพรเซสเป้าหมายโดยปริยาย"
+
+msgid "Existing available no-tower selections are preserved; unavailable options cannot receive flushing."
+msgstr "ไม่มีรายการที่เลือกไว้อยู่; ตัวเลือกที่ไม่สามารถทําการล้างข้อมูลได้"
+
+msgid "This filament cannot use any selected nozzle with this specification."
+msgstr "เส้นพลาสติกนี้ไม่รองรับหัวฉีดที่เลือกซึ่งมีข้อมูลจำเพาะนี้"
+
+msgid "Invalid filament nozzle parameter configuration."
+msgstr "การปรับแต่งหัวกระดาษแบบสานไม่ถูกต้อง"
+
+msgid "Color decomposition"
+msgstr "การย่อยของสี"
+
+msgid "One-click CMYW double-wall mix (Beta)"
+msgstr "คลิกหนึ่งครั้ง CMYW ผสมดับเบิลวอลล์ (Beta)"
+
+msgid "One-click RYBW double-wall mix (Beta)"
+msgstr "คลิกหนึ่งครั้ง RYBW ผสมดับเบิลวอลล์ (Beta)"
+
+msgid "One-click CMYW translucent filament double-wall mix (Beta)"
+msgstr "คลิก 1 ครั้ง CMYW เส้นผ่าศูนย์กลางคู่แบบดับเบิลวอลล์ (Beta)"
+
+msgid "One-click CMYW translucent filament auto-mix"
+msgstr "คลิกหนึ่งครั้ง CMYW แบบกึ่งโปร่งแสง (transflunc) แบบอัตโนมัติMix"
+
+msgid "Mesh precision"
+msgstr "ความแม่นยําของเมช"
+
+msgid "Fast (10k triangle target)"
+msgstr "เป้าหมายสามเหลี่ยมแบบเร็ว (10k)"
+
+msgid "Fine (100k triangle target)"
+msgstr "ปรับได้ (เป้าหมายสามเหลี่ยม 100k)"
+
+msgid "Extra fine (400k triangle target)"
+msgstr "ปรับเพิ่มเติม (เป้าหมายสามเหลี่ยม 400 กิโลกรัม)"
+
+msgid "Controls texture sampling detail, independently of color count and smoothing. Higher precision uses more time and memory. Subdivision stops before exceeding 1,000,000 triangles, so the target may not be reached. Existing denser meshes are not reduced. Applies only to textured models."
+msgstr "ควบคุมรายละเอียดของพื้นผิว โดยอิสระของจํานวนสีและความเรียบ ความ เที่ยง ตรง กว่า ใช้ เวลา และ ความ จํา มาก กว่า. การย่อยหยุดก่อนที่จะมีสามเหลี่ยมมากกว่า 1,000,000 อัน ดังนั้นเป้าหมายอาจจะไม่ได้ถึง การมีเมียน้อยหนาแน่นขึ้น ไม่ได้ลดจํานวนลง จับคู่เฉพาะกับนางแบบ"
+
+msgid "Convert texture to painting using the specified color count, smooth level and mesh precision"
+msgstr "แปลงพื้นผิวเป็นสีโดยใช้จํานวนสีที่ระบุ, ระดับความนุ่มนวลและความละเอียดเมช"
+
+#, c-format
+msgid "%d color(s) could not be mapped to Translucent cmyw two-wall recipes because the recipe data was unavailable or the filament limit was reached."
+msgstr "%d ไม่สามารถโยงสีไปยังสูตร Transluentcyw สองผนังได้ เนื่องจากไม่มีการใช้ข้อมูลในสูตร หรือได้จํากัดการจํากัดการประกอบ"
+
+#, c-format
+msgid "%d color(s) could not be mapped to RYBW two-wall recipes because the recipe data was unavailable or the filament limit was reached."
+msgstr "%d ไม่สามารถโยงสีไปยังสูตรสองกําแพง RYBW ได้ เนื่องจากไม่มีการใช้ข้อมูลสูตรหรือจํากัดการถอดกระดาษได้"
+
+#, c-format
+msgid "%d color(s) could not be mapped to CMYW two-wall recipes because the recipe data was unavailable or the filament limit was reached."
+msgstr "%d ไม่สามารถโยงสีไปยังสูตรสองกําแพง CMYW ได้ เนื่องจากไม่มีการใช้ข้อมูลสูตรหรือจํากัดการถอดกระดาษได้"
+
+#, c-format
+msgid "%d color(s) are outside the %s printable gamut and were approximated with the closest base color; the printed color may deviate noticeably from the original texture."
+msgstr "%d สีอยู่นอก gummut พิมพ์ได้ %s และถูกประมาณด้วยสีฐานที่ใกล้เคียงที่สุด สีที่พิมพ์อาจผิดสังเกตจากเนื้อเรื่องเดิม"
+
+#, c-format
+msgid "%d color(s) could not be decomposed (%s data unavailable or filament limit reached) and keep their original filament mapping."
+msgstr "%d สีไม่สามารถย่อยสลายได้ (หมายเลข %s ไม่สามารถใช้งานได้หรือจํากัดการใช้พาเนลได้) และคงการโยงของข้อมูลเดิมไว้ได้"
+
+msgid "One-click auto-mix"
+msgstr "คลิกเมาส์ปุ่มเดียว"
+
+msgid "Choose one to four physical filaments. Component order follows physical ID."
+msgstr "เลือกหนึ่งถึงสี่สายยาง การสั่งซื้อส่วนประกอบตาม ID ทางกายภาพ"
+
+#, c-format
+msgid "%zu components selected."
+msgstr "%zu ส่วนประกอบที่เลือก"
+
+msgid "Select at least one physical filament."
+msgstr "เลือกไดเรกทอรีที่ใช้งานได้อย่างน้อยหนึ่งตัว"
+
+msgid "Select no more than four physical filaments."
+msgstr "เลือก เส้นใย ไม่ เกิน สี่ มัด."
+
+msgid "Texture zones use physical filament IDs only. FullSpectrum virtual slots remain reserved before these zones."
+msgstr "ขอบเขตพื้นผิวเท่านั้นที่ใช้ ID ทางกายภาพเท่านั้น FullSpectrum ช่องเสมือนยังคงสงวนไว้ก่อนโซนเหล่านี้ ค.ศ."
+
+msgid "Stable ID"
+msgstr "หมายเลขที่จับต้องได้"
+
+msgid "Physical components"
+msgstr "ส่วนประกอบทางกายภาพ"
+
+msgid "Runtime ID"
+msgstr "หมายเลขเวลาทํางาน"
+
+msgid "Definition"
+msgstr "การ ลด น้อย ลง"
+
+msgid "Edit components"
+msgstr "แก้ไขส่วนประกอบ"
+
+msgid "Project image..."
+msgstr "อิมเมจโครงการ..."
+
+msgid "Show predicted printable mixture colors in the Prepare preview."
+msgstr "แสดงรายการผสมที่พิมพ์ได้ในภาพตัวอย่าง"
+
+msgid "Reset protected data"
+msgstr "ตั้งค่าข้อมูลการป้องกันใหม่"
+
+msgid "Ready"
+msgstr "พร้อม"
+
+msgid "Needs repair"
+msgstr "จําเป็น ต้อง ซ่อมแซม"
+
+msgid "Read-only protection is active. The original definitions are preserved byte-for-byte. Only an explicit reset can discard them."
+msgstr "การป้องกันแบบอ่านอย่างเดียว เปิดใช้งาน นิยามดั้งเดิมถูกเก็บรักษาไว้โดยกําหนด เพียง แต่ การ ปรับ ตั้ง อย่าง ตรง ไป ตรง มา เท่า นั้น ที่ สามารถ ทิ้ง มัน ได้."
+
+msgid "Texture zones cannot be applied: "
+msgstr "ไม่สามารถปรับใช้พื้นที่พื้นผิวได้: "
+
+msgid "One or more zone definitions need repair before Apply or OK is available."
+msgstr "การกําหนดเขตหนึ่งหรือมากกว่านั้น คือต้องซ่อมแซมก่อนจะปรับใช้หรือ OK มีให้ใช้"
+
+#, c-format
+msgid "Ready: %zu physical + %zu FullSpectrum virtual + %zu texture zone channels."
+msgstr "พร้อม: %zu ทางกายภาพ + %zu FullSpectrum ออกอากาศเสมือน + %zu ช่องสัญญาณพื้นผิว."
+
+msgid "Add a Texture Mapping zone, then use 'Project image...' to open the Prepare editor."
+msgstr "เพิ่มขอบเขตพื้นผิวที่รบกวนอยู่ จากนั้นให้ใช้ 'Project image...' เพื่อเปิดเครื่องมือแก้ไขภาพ"
+
+msgid "Image Projection needs at least one physical filament before a Texture Mapping zone can be added."
+msgstr "การฉายภาพต้องการยางมะตอยทางกายภาพอย่างน้อย 1 ตัว ก่อนที่จะเพิ่มจุดรบกวนพื้นผิวได้"
+
+msgid "Select a ready Texture Mapping zone to project an image."
+msgstr "เลือกขอบเขตพื้นผิวที่พร้อมในการทําการนําเสนอภาพ"
+
+msgid "Enable or repair the selected zone before projecting an image."
+msgstr "เปิดหรือซ่อมแซมพื้นที่ที่เลือก ก่อนที่จะทําการนําเสนอภาพ"
+
+msgid "The runtime filament channel limit is reached; delete a zone before adding or duplicating one."
+msgstr "มีข้อจํากัดของช่องไดเรกทริกซ์ที่ทํางานอยู่ ลบพื้นที่ก่อนทําการเพิ่มหรือขยายสัญญาณเข้าไป"
+
+msgid "Apply zone deletions or reordering before projecting an image, then reopen this editor."
+msgstr "ปรับใช้การลดจุดรบกวนหรือการเรียงลําดับของพื้นที่ ก่อนที่จะทําการนําเสนอภาพ จากนั้นเรียกเครื่องมือแก้ไขภาพใหม่อีกครั้ง"
+
+msgid "Add texture zone"
+msgstr "เพิ่มช่องว่างของพื้นผิว"
+
+msgid "Duplicate texture zone"
+msgstr "ขอบเขตพื้นผิวซ้ํากัน"
+
+msgid "Edit texture zone"
+msgstr "แก้ไขพื้นที่พื้นผิว"
+
+msgid "Disabling keeps every existing assignment to this zone. Slicing will be blocked until the zone is enabled again or those assignments are changed. Continue?"
+msgstr "การปลดล็อกเก็บทุกภารกิจที่มีอยู่ในพื้นที่นี้ การตัดขวางจะถูกบล็อคจนกว่าพื้นที่จะถูกเปิดใช้งานอีกครั้ง หรือการเปลี่ยนแปลงงานดังกล่าว พูดต่อ?"
+
+msgid "Deleting releases this zone's runtime slot. When the draft is applied, existing references to the deleted zone are cleared or restored to a safe physical default. Continue?"
+msgstr "การลบปล่อยเวลาการทํางานของโซนนี้ เมื่อปรับใช้ฉบับร่าง การอ้างถึงพื้นที่ที่ถูกลบแล้ว จะเป็นการล้างหรือเรียกคืนกลับไปใช้ค่าปริยายที่ใช้ได้ พูดต่อ?"
+
+msgid "Delete Texture Mapping zone"
+msgstr "ลบขอบเขตพื้นผิว"
+
+msgid "Resetting permanently discards the protected texture mapping definitions. Continue?"
+msgstr "การปรับค่าใหม่ จะเป็นการทิ้งนิยามการจับคู่พื้นผิวที่ป้องกันไว้อย่างถาวร พูดต่อ?"
+
+msgid "Texture Mapping Options"
+msgstr "ตัวเลือกการแปะพื้นผิว"
+
+msgid "Image Options"
+msgstr "ตัวเลือกต่าง ๆ ของภาพ"
+
+msgid "Filament Calibration"
+msgstr "การปรับตั้งฟิลม์"
+
+msgid "Modulation Mode"
+msgstr "โหมดปรับตั้ง"
+
+msgid "Interpret texture color as"
+msgstr "แปลสีพื้นผิวเป็น"
+
+msgid "Target color"
+msgstr "สีเป้าหมาย"
+
+msgid "Color distance"
+msgstr "ระยะห่างสี"
+
+msgid "Oklab soft cap dark correction"
+msgstr "Oklab เครื่องราชอิสริยาภรณ์มืด"
+
+msgid "Oklab"
+msgstr "Oklab"
+
+msgid "RGB"
+msgstr "RGB"
+
+msgid "Tone gamma"
+msgstr "แกมมาโทน"
+
+msgid "Enable dithering"
+msgstr "เปิดใช้การปรับเกลี่ยสี"
+
+msgid "Ordered Bayer"
+msgstr "เบย์เออร์แบบสั่งซื้อ"
+
+msgid "Absolute TD"
+msgstr "TD สัมบูรณ์"
+
+msgid "Neighbour TD"
+msgstr "แก้ไขโครงการหลัก..."
+
+#, c-format
+msgid "F%u transmission distance"
+msgstr "F%u ระยะทางการส่งสัญญาณ"
+
+msgid "All TD values are zero. Calibration has no optical effect until non-zero values are entered."
+msgstr "ค่า TD ทุกค่าเป็นศูนย์ การปรับตั้งไม่มีผลกระทบทางแสงจนกว่าค่าที่ไม่ใช่ศูนย์จะป้อนเข้าไป"
+
+msgid "Choose how perimeter geometry carries the sidewall color signal."
+msgstr "เลือกวิธีการที่ความยาวรอบรูปเรขาคณิต จะนําสัญญาณสีด้านฝาผนัง"
+
+msgid "Cancel import and exit"
+msgstr "ยกเลิกนําเข้าและออก"
+
+msgid "Cancelling import and closing..."
+msgstr "กําลังยกเลิกการนําเข้าและทําการปิด..."
+
+msgid "Editing or recalculating this table and clicking OK will merge different saved flushing volumes using the current filament grouping."
+msgstr "แก้ไขหรือทําการคํานวณตารางนี้ใหม่ แล้วคลิก ตกลง จะทําการรวมระดับเสียงแบบต่าง ๆ ที่บันทึกไว้ โดยใช้การจัดกลุ่มแบบแท่งควบคุมปัจจุบัน"
+
+msgid "Recalculation keeps the current values for unassigned filaments until grouping is confirmed."
+msgstr "การคํานวณจะคงค่าที่ใช้อยู่ในปัจจุบันของแท่งกระดาษที่ยังไม่มีการเซ็น จนกว่าการจัดกลุ่มจะได้รับการยืนยัน"
+
+msgid "Failed to save the project."
+msgstr "ล้มเหลวในการบันทึกโครงการ"
+
+msgid "Calibration is not yet supported for this printer configuration."
+msgstr "การปรับตั้งยังไม่สนับสนุนสําหรับการปรับแต่งเครื่องพิมพ์นี้"
+
+msgid "Multi-diameter spiral vase requires one print region per object, without supports, raft or flushing into the object."
+msgstr "โหมดแจกันเกลียวที่ใช้หัวฉีดหลายขนาดต้องมีพื้นที่พิมพ์เพียงหนึ่งบริเวณต่อวัตถุ โดยไม่มีโครงรองรับ แพรองพิมพ์ หรือการล้างเส้นพลาสติกลงในวัตถุ"
+
+msgid "Spiral vase requires one wall, no extra walls, no top shell layers and zero sparse infill."
+msgstr "โหมดแจกันเกลียวต้องมีผนังหนึ่งชั้น ไม่มีผนังเสริมหรือชั้นเปลือกด้านบน และต้องตั้งความหนาแน่นของเนื้อเติมแบบโปร่งเป็นศูนย์"
+
+msgid "Remove layer-based filament changes before printing in spiral vase mode."
+msgstr "ลบการเปลี่ยนเส้นพลาสติกที่กำหนดตามชั้นก่อนพิมพ์ในโหมดแจกันเกลียว"
+
+#: src/libslic3r/PrintApply.cpp
+#, boost-format
+msgid "Filament %1% was not found. Please select another filament before slicing."
+msgstr "ไม่พบฟิลาเมนต์ %1% โปรดเลือกฟิลาเมนต์อื่นก่อนสไลซ์"

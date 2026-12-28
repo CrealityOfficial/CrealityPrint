@@ -1,4 +1,6 @@
 #include "ReleaseNote.hpp"
+#include "Widgets/DialogRaster.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "I18N.hpp"
 
 #include "libslic3r/GlobalConfig.hpp"
@@ -22,6 +24,7 @@
 #include <wx/progdlg.h>
 #include <wx/clipbrd.h>
 #include <wx/dcgraph.h>
+#include <wx/dcclient.h>
 #include <wx/stdpaths.h>
 #include <wx/filename.h>
 #include <wx/dir.h>
@@ -49,57 +52,95 @@ wxDEFINE_EVENT(EVT_UPDATE_NOZZLE, wxCommandEvent);
 wxDEFINE_EVENT(EVT_JUMP_TO_HMS, wxCommandEvent);
 wxDEFINE_EVENT(EVT_JUMP_TO_LIVEVIEW, wxCommandEvent);
 
+namespace {
+// These notice bodies are native labels in a scrolled panel. Leave the
+// separate WebView-based version window and its content untouched.
+void set_notice_text(Label* label, const wxString& text, int width_dip, bool warning = false)
+{
+    wxClientDC dc(label);
+    dc.SetFont(label->GetFont());
+    wxString wrapped;
+    const int width = label->FromDIP(width_dip);
+    const wxSize extent = Label::split_lines(dc, width - label->FromDIP(4), text, wrapped);
+    label->SetLabelText(wrapped);
+    label->SetForegroundColour(warning ? wxColour("#E88120") : DialogStyle::Text());
+    label->SetBackgroundColour(DialogStyle::Surface());
+    label->SetMinSize(wxSize(width, extent.y + label->FromDIP(2)));
+}
+
+wxScrolledWindow* add_notice_body(wxDialog* owner, wxSizer& layout)
+{
+    auto* body = new DialogStyle::ScrollView(owner, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE | wxVSCROLL);
+    body->SetScrollRate(0, owner->FromDIP(10));
+    body->SetBackgroundColour(DialogStyle::Surface());
+    body->SetSizer(new wxBoxSizer(wxVERTICAL));
+    layout.Add(DialogStyle::ScrollArea(*body), 1, wxEXPAND | wxALL, owner->FromDIP(20));
+    return body;
+}
+
+void fit_notice_body(wxDialog* dialog, wxScrolledWindow* body, int width_dip = 400)
+{
+    const int height = body->GetSizer()->GetMinSize().y;
+    body->SetMinSize(wxSize(dialog->FromDIP(width_dip), std::clamp(height, dialog->FromDIP(32), dialog->FromDIP(340))));
+    dialog->Fit();
+    dialog->Layout();
+    body->FitInside();
+    body->Scroll(0, 0);
+    body->Layout();
+}
+
+wxCheckBox* add_notice_checkbox(wxDialog* owner, wxSizer& layout, bool& value)
+{
+    auto* box = new wxCheckBox(owner, wxID_ANY, _L("Don't show again"));
+    box->SetBackgroundColour(DialogStyle::Surface());
+    box->SetForegroundColour(DialogStyle::Text());
+    box->SetFont(Label::Body_14);
+    box->Bind(wxEVT_CHECKBOX, [&value](wxCommandEvent& event) { value = event.IsChecked(); });
+    layout.Add(box, 0, wxLEFT | wxRIGHT | wxBOTTOM, owner->FromDIP(20));
+    return box;
+}
+
+struct NoticeActions
+{
+    wxPanel* panel;
+    wxBoxSizer* row = new wxBoxSizer(wxHORIZONTAL);
+
+    NoticeActions(wxDialog* owner, wxSizer& layout) : panel(new wxPanel(owner))
+    {
+        DialogStyle::StyleFooter(*panel);
+        row->AddStretchSpacer();
+        layout.Add(panel, 0, wxEXPAND);
+    }
+
+    Button* add(const wxString& title, bool primary = false, int id = wxID_ANY)
+    {
+        auto* button = new Button(panel, title, wxEmptyString, 0, 0, id);
+        DialogStyle::StyleAction(*button, primary);
+        row->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, panel->FromDIP(8));
+        return button;
+    }
+
+    void finish() { DialogStyle::SetFooterActions(*panel, row, 12); }
+};
+} // namespace
+
 ReleaseNoteDialog::ReleaseNoteDialog(Plater *plater /*= nullptr*/)
     : DPIDialog(static_cast<wxWindow *>(wxGetApp().mainframe), wxID_ANY, _L("Release Note"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
 {
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
-    SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
-
-    SetBackgroundColour(*wxWHITE);
-    wxBoxSizer *m_sizer_main = new wxBoxSizer(wxVERTICAL);
-    auto        m_line_top   = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-    m_sizer_main->Add(m_line_top, 0, wxEXPAND, 0);
-    m_sizer_main->Add(0, 0, 0, wxTOP, FromDIP(30));
-
-    wxBoxSizer *m_sizer_body = new wxBoxSizer(wxHORIZONTAL);
-
-    m_sizer_body->Add(0, 0, 0, wxLEFT, FromDIP(38));
-
-    auto sm = create_scaled_bitmap("CrealityPrint", nullptr,  70);
-    auto brand = new wxStaticBitmap(this, wxID_ANY, sm, wxDefaultPosition, wxSize(FromDIP(70), FromDIP(70)));
-
-    m_sizer_body->Add(brand, 0, wxALL, 0);
-
-    m_sizer_body->Add(0, 0, 0, wxRIGHT, FromDIP(25));
-
-    wxBoxSizer *m_sizer_right = new wxBoxSizer(wxVERTICAL);
-
-    m_text_up_info = new Label(this, Label::Head_14, wxEmptyString, LB_AUTO_WRAP);
-    m_text_up_info->SetForegroundColour(wxColour(0x26, 0x2E, 0x30));
-    m_sizer_right->Add(m_text_up_info, 0, wxEXPAND, 0);
-
-    m_text_up_subInfo = new Label(this, Label::Head_14, wxEmptyString, LB_AUTO_WRAP);
-    m_text_up_subInfo->SetForegroundColour(wxColour(0x26, 0x2E, 0x30));
-    m_sizer_right->Add(m_text_up_subInfo, 0, wxEXPAND, 0);
-
-    m_sizer_right->Add(0, 0, 1, wxTOP, FromDIP(15));
-
-    m_vebview_release_note = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(560), FromDIP(430)), wxVSCROLL);
-    m_vebview_release_note->SetScrollRate(5, 5);
-    m_vebview_release_note->SetBackgroundColour(wxColour(0xF8, 0xF8, 0xF8));
-    m_vebview_release_note->SetMaxSize(wxSize(FromDIP(560), FromDIP(430)));
-
-    m_sizer_right->Add(m_vebview_release_note, 0, wxEXPAND | wxRIGHT, FromDIP(20));
-    m_sizer_body->Add(m_sizer_right, 1, wxBOTTOM | wxEXPAND, FromDIP(30));
-    m_sizer_main->Add(m_sizer_body, 0, wxEXPAND, 0);
-
-    SetSizer(m_sizer_main);
-    Layout();
-    m_sizer_main->Fit(this);
-
-    Centre(wxBOTH);
-    wxGetApp().UpdateDlgDarkUI(this);
+    SetBackgroundColour(DialogStyle::Surface());
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    m_text_up_info = new Label(this, Label::Head_16, wxEmptyString);
+    layout->Add(m_text_up_info, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, FromDIP(20));
+    m_text_up_subInfo = new Label(this, Label::Body_14, wxEmptyString);
+    m_text_up_subInfo->SetForegroundColour(DialogStyle::Text());
+    layout->Add(m_text_up_subInfo, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(20));
+    m_vebview_release_note = add_notice_body(this, *layout);
+    NoticeActions actions(this, *layout);
+    actions.add(_L("Close"), false, wxID_CANCEL)->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_CANCEL); });
+    actions.finish();
+    SetSizer(layout);
+    fit_notice_body(this, m_vebview_release_note, 520);
+    CentreOnParent();
 }
 
 ReleaseNoteDialog::~ReleaseNoteDialog() {}
@@ -111,112 +152,35 @@ void ReleaseNoteDialog::on_dpi_changed(const wxRect &suggested_rect)
 
 void ReleaseNoteDialog::update_release_note(wxString release_note, std::string version)
 {
-    m_text_up_info->SetLabel(wxString::Format(_L("version %s update information :"), version));
-    wxBoxSizer * sizer_text_release_note = new wxBoxSizer(wxVERTICAL);
-    auto        m_staticText_release_note = new ::Label(m_vebview_release_note, release_note, LB_AUTO_WRAP);
-    m_staticText_release_note->SetMinSize(wxSize(FromDIP(530), -1));
-    m_staticText_release_note->SetMaxSize(wxSize(FromDIP(530), -1));
-    sizer_text_release_note->Add(m_staticText_release_note, 0, wxALL, 5);
-    m_vebview_release_note->SetSizer(sizer_text_release_note);
-    m_vebview_release_note->Layout();
-    m_vebview_release_note->Fit();
-    wxGetApp().UpdateDlgDarkUI(this);
+    set_notice_text(m_text_up_info, wxString::Format(_L("version %s update information :"), version), 520);
+    m_vebview_release_note->GetSizer()->Clear(true);
+    auto* note = new Label(m_vebview_release_note, Label::Body_14, wxEmptyString);
+    set_notice_text(note, release_note, 500);
+    m_vebview_release_note->GetSizer()->Add(note);
+    fit_notice_body(this, m_vebview_release_note, 520);
+    CentreOnParent();
 }
 
 UpdatePluginDialog::UpdatePluginDialog(wxWindow* parent /*= nullptr*/)
     : DPIDialog(static_cast<wxWindow*>(wxGetApp().mainframe), wxID_ANY, _L("Network plug-in update"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
 {
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
-    SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
-
-    SetBackgroundColour(*wxWHITE);
-    wxBoxSizer* m_sizer_main = new wxBoxSizer(wxVERTICAL);
-    auto        m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-    m_sizer_main->Add(m_line_top, 0, wxEXPAND, 0);
-    m_sizer_main->Add(0, 0, 0, wxTOP, FromDIP(30));
-
-    wxBoxSizer* m_sizer_body = new wxBoxSizer(wxHORIZONTAL);
-
-
-
-    auto sm = create_scaled_bitmap("CrealityPrint", nullptr, 55);
-    auto brand = new wxStaticBitmap(this, wxID_ANY, sm, wxDefaultPosition, wxSize(FromDIP(55), FromDIP(55)));
-
-    wxBoxSizer* m_sizer_right = new wxBoxSizer(wxVERTICAL);
-
-    m_text_up_info = new Label(this, Label::Head_13, wxEmptyString, LB_AUTO_WRAP);
-    m_text_up_info->SetMaxSize(wxSize(FromDIP(260), -1));
-    m_text_up_info->SetForegroundColour(wxColour(0x26, 0x2E, 0x30));
-
-
-    operation_tips = new ::Label(this, Label::Body_12, _L("Click OK to update the Network plug-in when Creality Print launches next time."), LB_AUTO_WRAP);
-    operation_tips->SetMinSize(wxSize(FromDIP(260), -1));
-    operation_tips->SetMaxSize(wxSize(FromDIP(260), -1));
-
-    m_vebview_release_note = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
-    m_vebview_release_note->SetScrollRate(5, 5);
-    m_vebview_release_note->SetBackgroundColour(wxColour(0xF8, 0xF8, 0xF8));
-    m_vebview_release_note->SetMinSize(wxSize(FromDIP(260), FromDIP(150)));
-    m_vebview_release_note->SetMaxSize(wxSize(FromDIP(260), FromDIP(150)));
-
-    auto sizer_button = new wxBoxSizer(wxHORIZONTAL);
-
-    StateColor btn_bg_green(std::pair<wxColour, int>(wxColour(0, 137, 123), StateColor::Pressed), std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Hovered),
-        std::pair<wxColour, int>(AMS_CONTROL_BRAND_COLOUR, StateColor::Normal));
-
-    StateColor btn_bg_white(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-        std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
-
-    auto m_button_ok = new Button(this, _L("OK"));
-    m_button_ok->SetBackgroundColor(btn_bg_green);
-    m_button_ok->SetBorderColor(*wxWHITE);
-    m_button_ok->SetTextColor(wxColour(0xFFFFFE));
-    m_button_ok->SetFont(Label::Body_12);
-    m_button_ok->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetCornerRadius(FromDIP(12));
-
-    m_button_ok->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        EndModal(wxID_OK);
-        });
-
-    auto m_button_cancel = new Button(this, _L("Cancel"));
-    m_button_cancel->SetBackgroundColor(btn_bg_white);
-    m_button_cancel->SetBorderColor(wxColour(38, 46, 48));
-    m_button_cancel->SetFont(Label::Body_12);
-    m_button_cancel->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetCornerRadius(FromDIP(12));
-
-    m_button_cancel->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        EndModal(wxID_NO);
-        });
-
-    sizer_button->AddStretchSpacer();
-    sizer_button->Add(m_button_ok, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_cancel, 0, wxALL, FromDIP(5));
-
-    m_sizer_right->Add(m_text_up_info, 0, wxEXPAND, 0);
-    m_sizer_right->Add(0, 0, 0, wxTOP, FromDIP(5));
-    m_sizer_right->Add(m_vebview_release_note, 0, wxEXPAND | wxRIGHT, FromDIP(20));
-    m_sizer_right->Add(0, 0, 0, wxTOP, FromDIP(5));
-    m_sizer_right->Add(operation_tips, 1, wxEXPAND | wxRIGHT, FromDIP(20));
-    m_sizer_right->Add(0, 0, 0, wxTOP, FromDIP(5));
-    m_sizer_right->Add(sizer_button, 0, wxEXPAND | wxRIGHT, FromDIP(20));
-
-    m_sizer_body->Add(0, 0, 0, wxLEFT, FromDIP(24));
-    m_sizer_body->Add(brand, 0, wxALL, 0);
-    m_sizer_body->Add(0, 0, 0, wxRIGHT, FromDIP(20));
-    m_sizer_body->Add(m_sizer_right, 1, wxBOTTOM | wxEXPAND, FromDIP(18));
-    m_sizer_main->Add(m_sizer_body, 0, wxEXPAND, 0);
-
-    SetSizer(m_sizer_main);
-    Layout();
-    m_sizer_main->Fit(this);
-
-    Centre(wxBOTH);
-    wxGetApp().UpdateDlgDarkUI(this);
+    SetBackgroundColour(DialogStyle::Surface());
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    m_text_up_info = new Label(this, Label::Head_16, wxEmptyString);
+    layout->Add(m_text_up_info, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, FromDIP(20));
+    m_text_up_info->Hide();
+    m_vebview_release_note = add_notice_body(this, *layout);
+    m_vebview_release_note->Hide();
+    operation_tips = new Label(this, Label::Body_14, wxEmptyString);
+    set_notice_text(operation_tips, _L("Click OK to update the Network plug-in when Creality Print launches next time."), 432);
+    layout->Add(operation_tips, 0, wxEXPAND | wxALL, FromDIP(20));
+    NoticeActions actions(this, *layout);
+    actions.add(_L("Cancel"), false, wxID_NO)->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_NO); });
+    actions.add(_L("OK"), true, wxID_OK)->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
+    actions.finish();
+    SetSizer(layout);
+    Fit();
+    CentreOnParent();
 }
 
 UpdatePluginDialog::~UpdatePluginDialog() {}
@@ -248,22 +212,19 @@ void UpdatePluginDialog::update_info(std::string json_path)
     version = from_u8(version_str);
     description = from_u8(description_str);
 
-    m_text_up_info->SetLabel(wxString::Format(_L("A new Network plug-in(%s) available, Do you want to install it?"), version));
-    m_text_up_info->SetMinSize(wxSize(FromDIP(260), -1));
-    m_text_up_info->SetMaxSize(wxSize(FromDIP(260), -1));
-    wxBoxSizer* sizer_text_release_note = new wxBoxSizer(wxVERTICAL);
-    auto        m_text_label            = new ::Label(m_vebview_release_note, Label::Body_13, description, LB_AUTO_WRAP);
-    m_text_label->SetMinSize(wxSize(FromDIP(235), -1));
-    m_text_label->SetMaxSize(wxSize(FromDIP(235), -1));
-
-    sizer_text_release_note->Add(m_text_label, 0, wxALL, 5);
-    m_vebview_release_note->SetSizer(sizer_text_release_note);
-    m_vebview_release_note->Layout();
-    m_vebview_release_note->Fit();
-    wxGetApp().UpdateDlgDarkUI(this);
-    Layout();
-    Fit();
+    set_notice_text(m_text_up_info, wxString::Format(_L("A new Network plug-in(%s) available, Do you want to install it?"), version), 432);
+    m_text_up_info->Show();
+    m_vebview_release_note->GetSizer()->Clear(true);
+    m_vebview_release_note->Show(!description.empty());
+    if (!description.empty()) {
+        auto* note = new Label(m_vebview_release_note, Label::Body_14, wxEmptyString);
+        set_notice_text(note, description, 412);
+        m_vebview_release_note->GetSizer()->Add(note);
+    }
+    fit_notice_body(this, m_vebview_release_note, 432);
+    CentreOnParent();
 }
+
 CustomScrolledWindow::CustomScrolledWindow(wxWindow* parent,
                      wxWindowID     id,
                      const wxPoint& pos,
@@ -308,7 +269,7 @@ void CustomScrolledWindow::OnDraw(wxDC& dc)
 }
 
 UpdateVersionDialog::UpdateVersionDialog(wxWindow *parent)
-    : DPIDialog(parent, wxID_ANY, _L("New version of Creality Print"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX| wxRESIZE_BORDER)
+    : DPIWebDialog(parent, wxID_ANY, _L("New version of Creality Print"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX| wxRESIZE_BORDER)
 {
     std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
@@ -377,9 +338,9 @@ UpdateVersionDialog::UpdateVersionDialog(wxWindow *parent)
     m_simplebook_release_note->AddPage(m_scrollwindows_release_note, wxEmptyString, false);
     m_simplebook_release_note->AddPage(m_vebview_release_note, wxEmptyString, false);
 
-    wxPanel* btnsBg       = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, FromDIP(48)));
-    btnsBg->SetSize(wxSize(-1, FromDIP(48)));
-    btnsBg->SetMinSize(wxSize(-1, FromDIP(48)));
+    wxPanel* btnsBg       = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, FromDIP(40)));
+    btnsBg->SetSize(wxSize(-1, FromDIP(40)));
+    btnsBg->SetMinSize(wxSize(-1, FromDIP(40)));
     btnsBg->SetBackgroundColour(m_simplebook_release_note->GetBackgroundColour());
     auto sizer_button = new wxBoxSizer(wxHORIZONTAL);
     btnsBg->SetSizer(sizer_button);
@@ -401,8 +362,8 @@ UpdateVersionDialog::UpdateVersionDialog(wxWindow *parent)
     m_button_download->SetTextColor(wxColour(255, 255, 255));
     m_button_download->SetBorderColor(wxColour(38, 46, 48));
     m_button_download->SetFont(Label::Body_12);
-    m_button_download->SetSize(wxSize(FromDIP(104), FromDIP(32)));
-    m_button_download->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
+    m_button_download->SetSize(wxSize(FromDIP(72), FromDIP(26)));
+    m_button_download->SetMinSize(wxSize(FromDIP(72), FromDIP(26)));
     m_button_download->SetCornerRadius(FromDIP(4));
 
     m_button_download->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
@@ -428,8 +389,8 @@ UpdateVersionDialog::UpdateVersionDialog(wxWindow *parent)
     m_button_skip_version->SetBackgroundColor(btn_bg_white);
     m_button_skip_version->SetBorderColor(wxColour(38, 46, 48));
     m_button_skip_version->SetFont(Label::Body_12);
-    m_button_skip_version->SetSize(wxSize(FromDIP(104), FromDIP(32)));
-    m_button_skip_version->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
+    m_button_skip_version->SetSize(wxSize(FromDIP(72), FromDIP(26)));
+    m_button_skip_version->SetMinSize(wxSize(FromDIP(72), FromDIP(26)));
     m_button_skip_version->SetCornerRadius(FromDIP(4));
 
     m_button_skip_version->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) { 
@@ -454,8 +415,8 @@ UpdateVersionDialog::UpdateVersionDialog(wxWindow *parent)
     m_button_cancel->SetBackgroundColor(btn_bg_white);
     m_button_cancel->SetBorderColor(wxColour(38, 46, 48));
     m_button_cancel->SetFont(Label::Body_12);
-    m_button_cancel->SetSize(wxSize(FromDIP(104), FromDIP(32)));
-    m_button_cancel->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
+    m_button_cancel->SetSize(wxSize(FromDIP(72), FromDIP(26)));
+    m_button_cancel->SetMinSize(wxSize(FromDIP(72), FromDIP(26)));
     m_button_cancel->SetCornerRadius(FromDIP(4));
 
     m_button_cancel->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
@@ -703,176 +664,35 @@ void UpdateVersionDialog::update_version_info(wxString release_note, wxString ve
 }
 
 SecondaryCheckDialog::SecondaryCheckDialog(wxWindow* parent, wxWindowID id, const wxString& title, enum ButtonStyle btn_style, const wxPoint& pos, const wxSize& size, long style, bool not_show_again_check)
-    :DPIFrame(parent, id, title, pos, size, style)
+    :DPIDialog(parent, id, title, pos, size, style)
 {
-    m_button_style = btn_style;
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
-    SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
-
-    SetBackgroundColour(*wxWHITE);
+    SetBackgroundColour(DialogStyle::Surface());
     m_sizer_main = new wxBoxSizer(wxVERTICAL);
-    auto        m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(400), 1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-    m_sizer_main->Add(m_line_top, 0, wxEXPAND, 0);
-    m_sizer_main->Add(0, 0, 0, wxTOP, FromDIP(5));
-
-    wxBoxSizer* m_sizer_right = new wxBoxSizer(wxVERTICAL);
-
-    m_sizer_right->Add(0, 0, 1, wxTOP, FromDIP(15));
-
-    m_vebview_release_note = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
-    m_vebview_release_note->SetScrollRate(0, 5);
-    m_vebview_release_note->SetBackgroundColour(*wxWHITE);
-    m_vebview_release_note->SetMinSize(wxSize(FromDIP(400), FromDIP(380)));
-    m_sizer_right->Add(m_vebview_release_note, 0, wxEXPAND | wxRIGHT | wxLEFT, FromDIP(15));
-
-
-    auto bottom_sizer = new wxBoxSizer(wxVERTICAL);
-    auto sizer_button = new wxBoxSizer(wxHORIZONTAL);
-    btn_bg_green = StateColor(std::pair<wxColour, int>(wxColour(0, 137, 123), StateColor::Pressed), std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Hovered),
-        std::pair<wxColour, int>(AMS_CONTROL_BRAND_COLOUR, StateColor::Normal));
-
-    btn_bg_white = StateColor(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-        std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
-
-
-    if (not_show_again_check) {
-        auto checkbox_sizer = new wxBoxSizer(wxHORIZONTAL);
-        m_show_again_checkbox = new wxCheckBox(this, wxID_ANY, _L("Don't show again"), wxDefaultPosition, wxDefaultSize, 0);
-        m_show_again_checkbox->Bind(wxEVT_COMMAND_CHECKBOX_CLICKED, [this](wxCommandEvent& e) {
-            not_show_again = !not_show_again;
-            m_show_again_checkbox->SetValue(not_show_again);
-        });
-        checkbox_sizer->Add(FromDIP(15), 0, 0, 0);
-        checkbox_sizer->Add(m_show_again_checkbox, 0, wxALL, FromDIP(5));
-        bottom_sizer->Add(checkbox_sizer, 0, wxBOTTOM | wxEXPAND, 0);
-    }
-    m_button_ok = new Button(this, _L("Confirm"));
-    m_button_ok->SetBackgroundColor(btn_bg_green);
-    m_button_ok->SetBorderColor(*wxWHITE);
-    m_button_ok->SetTextColor(wxColour("#FFFFFE"));
-    m_button_ok->SetFont(Label::Body_12);
-    m_button_ok->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetMinSize(wxSize(-1, FromDIP(24)));
-    m_button_ok->SetMaxSize(wxSize(-1, FromDIP(24)));
-    m_button_ok->SetCornerRadius(FromDIP(12));
-
-    m_button_ok->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        wxCommandEvent evt(EVT_SECONDARY_CHECK_CONFIRM, GetId());
-        e.SetEventObject(this);
-        GetEventHandler()->ProcessEvent(evt);
-        this->on_hide();
-    });
-
-    m_button_retry = new Button(this, _L("Retry"));
-    m_button_retry->SetBackgroundColor(btn_bg_green);
-    m_button_retry->SetBorderColor(*wxWHITE);
-    m_button_retry->SetTextColor(wxColour("#FFFFFE"));
-    m_button_retry->SetFont(Label::Body_12);
-    m_button_retry->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_retry->SetMinSize(wxSize(-1, FromDIP(24)));
-    m_button_retry->SetMaxSize(wxSize(-1, FromDIP(24)));
-    m_button_retry->SetCornerRadius(FromDIP(12));
-
-    m_button_retry->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        wxCommandEvent evt(EVT_SECONDARY_CHECK_RETRY, GetId());
-        e.SetEventObject(this);
-        GetEventHandler()->ProcessEvent(evt);
-        this->on_hide();
-    });
-
-    m_button_cancel = new Button(this, _L("Cancel"));
-    m_button_cancel->SetBackgroundColor(btn_bg_white);
-    m_button_cancel->SetBorderColor(wxColour(38, 46, 48));
-    m_button_cancel->SetFont(Label::Body_12);
-    m_button_cancel->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetMinSize(wxSize(-1, FromDIP(24)));
-    m_button_cancel->SetMaxSize(wxSize(-1, FromDIP(24)));
-    m_button_cancel->SetCornerRadius(FromDIP(12));
-
-    m_button_cancel->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-            wxCommandEvent evt(EVT_SECONDARY_CHECK_CANCEL);
-            e.SetEventObject(this);
-            GetEventHandler()->ProcessEvent(evt);
-            this->on_hide();
-        });
-
-    m_button_fn = new Button(this, _L("Done"));
-    m_button_fn->SetBackgroundColor(btn_bg_white);
-    m_button_fn->SetBorderColor(wxColour(38, 46, 48));
-    m_button_fn->SetFont(Label::Body_12);
-    m_button_fn->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_fn->SetMinSize(wxSize(-1, FromDIP(24)));
-    m_button_fn->SetMaxSize(wxSize(-1, FromDIP(24)));
-    m_button_fn->SetCornerRadius(FromDIP(12));
-
-    m_button_fn->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-            post_event(wxCommandEvent(EVT_SECONDARY_CHECK_DONE));
-            e.Skip();
-        });
-
-    m_button_resume = new Button(this, _L("resume"));
-    m_button_resume->SetBackgroundColor(btn_bg_white);
-    m_button_resume->SetBorderColor(wxColour(38, 46, 48));
-    m_button_resume->SetFont(Label::Body_12);
-    m_button_resume->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_resume->SetMinSize(wxSize(-1, FromDIP(24)));
-    m_button_resume->SetMaxSize(wxSize(-1, FromDIP(24)));
-    m_button_resume->SetCornerRadius(FromDIP(12));
-
-    m_button_resume->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_SECONDARY_CHECK_RESUME));
-        e.Skip();
-        });
-    m_button_resume->Hide();
-
-    if (btn_style == CONFIRM_AND_CANCEL) {
-        m_button_cancel->Show();
-        m_button_fn->Hide();
-        m_button_retry->Hide();
-    } else if (btn_style == CONFIRM_AND_DONE) {
-        m_button_cancel->Hide();
-        m_button_fn->Show();
-        m_button_retry->Hide();
-    } else if (btn_style == CONFIRM_AND_RETRY) {
-        m_button_retry->Show();
-        m_button_cancel->Hide();
-        m_button_fn->Hide();
-    } else if (style == DONE_AND_RETRY) {
-        m_button_retry->Show();
-        m_button_fn->Show();
-        m_button_cancel->Hide();
-    }
-    else {
-        m_button_retry->Hide();
-        m_button_cancel->Hide();
-        m_button_fn->Hide();
-    }
-
-    sizer_button->AddStretchSpacer();
-    sizer_button->Add(m_button_resume, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_retry, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_fn, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_ok, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_cancel, 0, wxALL, FromDIP(5));
-    sizer_button->Add(FromDIP(5),0, 0, 0);
-    bottom_sizer->Add(sizer_button, 0, wxEXPAND | wxRIGHT | wxLEFT, 0);
-
-
-    m_sizer_right->Add(bottom_sizer, 0, wxEXPAND | wxRIGHT | wxLEFT, FromDIP(15));
-    m_sizer_right->Add(0, 0, 0, wxTOP,FromDIP(10));
-
-    m_sizer_main->Add(m_sizer_right, 0, wxBOTTOM | wxEXPAND, FromDIP(5));
-
-    Bind(wxEVT_CLOSE_WINDOW, [this](auto& e) {this->on_hide();});
-    Bind(wxEVT_ACTIVATE, [this](auto& e) { if (!e.GetActive()) this->RequestUserAttention(wxUSER_ATTENTION_ERROR); });
-
+    m_vebview_release_note = add_notice_body(this, *m_sizer_main);
+    m_show_again_checkbox = not_show_again_check ? add_notice_checkbox(this, *m_sizer_main, not_show_again) : nullptr;
+    NoticeActions actions(this, *m_sizer_main);
+    m_button_cancel = actions.add(_L("Cancel"), false, wxID_CANCEL);
+    m_button_fn = actions.add(_L("Done"));
+    m_button_resume = actions.add(_L("resume"));
+    m_button_retry = actions.add(_L("Retry"), false, wxID_RETRY);
+    m_button_ok = actions.add(_L("Confirm"), true, wxID_OK);
+    const auto send = [this](wxEventType type, int id) {
+        wxCommandEvent event(type, id);
+        event.SetEventObject(this);
+        GetEventHandler()->ProcessEvent(event);
+        on_hide();
+    };
+    m_button_ok->Bind(wxEVT_BUTTON, [this, send](wxCommandEvent&) { send(EVT_SECONDARY_CHECK_CONFIRM, GetId()); });
+    m_button_retry->Bind(wxEVT_BUTTON, [this, send](wxCommandEvent&) { send(EVT_SECONDARY_CHECK_RETRY, GetId()); });
+    m_button_cancel->Bind(wxEVT_BUTTON, [send](wxCommandEvent&) { send(EVT_SECONDARY_CHECK_CANCEL, 0); });
+    m_button_fn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { post_event(wxCommandEvent(EVT_SECONDARY_CHECK_DONE)); });
+    m_button_resume->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { post_event(wxCommandEvent(EVT_SECONDARY_CHECK_RESUME)); });
+    actions.finish();
     SetSizer(m_sizer_main);
-    Layout();
-    m_sizer_main->Fit(this);
-
-    CenterOnParent();
-    wxGetApp().UpdateFrameDarkUI(this);
+    update_title_style(title, btn_style, parent);
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { on_hide(); });
+    fit_notice_body(this, m_vebview_release_note);
+    CentreOnParent();
 }
 
 void SecondaryCheckDialog::post_event(wxCommandEvent&& event)
@@ -887,110 +707,44 @@ void SecondaryCheckDialog::post_event(wxCommandEvent&& event)
 
 void SecondaryCheckDialog::update_text(wxString text)
 {
-    wxBoxSizer* sizer_text_release_note = new wxBoxSizer(wxVERTICAL);
-
     if (!m_staticText_release_note) {
-        m_staticText_release_note = new Label(m_vebview_release_note, text, LB_AUTO_WRAP);
-        wxBoxSizer* top_blank_sizer = new wxBoxSizer(wxVERTICAL);
-        wxBoxSizer* bottom_blank_sizer = new wxBoxSizer(wxVERTICAL);
-        top_blank_sizer->Add(FromDIP(5), 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-        bottom_blank_sizer->Add(FromDIP(5), 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-
-        sizer_text_release_note->Add(top_blank_sizer, 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-        sizer_text_release_note->Add(m_staticText_release_note, 0, wxALIGN_CENTER, FromDIP(5));
-        sizer_text_release_note->Add(bottom_blank_sizer, 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-        m_vebview_release_note->SetSizer(sizer_text_release_note);
+        m_staticText_release_note = new Label(m_vebview_release_note, Label::Body_14, wxEmptyString);
+        m_vebview_release_note->GetSizer()->Add(m_staticText_release_note);
     }
-    m_staticText_release_note->SetMaxSize(wxSize(FromDIP(330), -1));
-    m_staticText_release_note->SetMinSize(wxSize(FromDIP(330), -1));
-    m_staticText_release_note->SetLabelText(text);
-    m_vebview_release_note->Layout();
-
-    //auto text_size = m_staticText_release_note->GetBestSize();
-    //if (text_size.y < FromDIP(360))
-    //    m_vebview_release_note->SetMinSize(wxSize(FromDIP(360), text_size.y + FromDIP(25)));
-    //else {
-    //    m_vebview_release_note->SetMinSize(wxSize(FromDIP(360), FromDIP(360)));
-    //}
-
-    Layout();
-    Fit();
+    set_notice_text(m_staticText_release_note, text, 380);
+    fit_notice_body(this, m_vebview_release_note);
 }
 
 void SecondaryCheckDialog::on_show()
 {
-    wxGetApp().UpdateFrameDarkUI(this);
-    // recover button color
-    wxMouseEvent evt_ok(wxEVT_LEFT_UP);
-    m_button_ok->GetEventHandler()->ProcessEvent(evt_ok);
-    wxMouseEvent evt_cancel(wxEVT_LEFT_UP);
-    m_button_cancel->GetEventHandler()->ProcessEvent(evt_cancel);
-
-    this->Show();
-    this->Raise();
+    if (!IsShown())
+        CentreOnParent();
+    Show();
+    Raise();
 }
 
 void SecondaryCheckDialog::on_hide()
 {
-    if (m_show_again_checkbox != nullptr && not_show_again && show_again_config_text != "")
+    if (m_show_again_checkbox && not_show_again && !show_again_config_text.empty())
         wxGetApp().app_config->set(show_again_config_text, "1");
-
-    this->Hide();
-    if (wxGetApp().mainframe != nullptr) {
-        wxGetApp().mainframe->Show();
-        wxGetApp().mainframe->Raise();
-    }
+    if (IsModal())
+        EndModal(wxID_CANCEL);
+    else
+        Hide();
 }
 
 void SecondaryCheckDialog::update_title_style(wxString title, SecondaryCheckDialog::ButtonStyle style, wxWindow* parent)
 {
-    if (m_button_style == style && title == GetTitle() == title) return;
-
     SetTitle(title);
-
     event_parent = parent;
-
-    if (style == CONFIRM_AND_CANCEL) {
-        m_button_cancel->Show();
-        m_button_fn->Hide();
-        m_button_retry->Hide();
-        m_button_resume->Hide();
-    }
-    else if (style == CONFIRM_AND_DONE) {
-        m_button_cancel->Hide();
-        m_button_fn->Show();
-        m_button_retry->Hide();
-        m_button_resume->Hide();
-    }
-    else if (style == CONFIRM_AND_RETRY) {
-        m_button_retry->Show();
-        m_button_cancel->Hide();
-        m_button_fn->Hide();
-        m_button_resume->Hide();
-    }
-    else if (style == DONE_AND_RETRY) {
-        m_button_retry->Show();
-        m_button_fn->Show();
-        m_button_cancel->Hide();
-        m_button_resume->Hide();
-    }
-    else if(style == CONFIRM_AND_RESUME)
-    {
-        m_button_retry->Hide();
-        m_button_fn->Hide();
-        m_button_cancel->Hide();
-        m_button_resume->Show();
-    }
-    else {
-        m_button_retry->Hide();
-        m_button_cancel->Hide();
-        m_button_fn->Hide();
-        m_button_resume->Hide();
-
-    }
-
-
+    m_button_style = style;
+    m_button_cancel->Show(style == CONFIRM_AND_CANCEL);
+    m_button_fn->Show(style == CONFIRM_AND_DONE || style == DONE_AND_RETRY);
+    m_button_retry->Show(style == CONFIRM_AND_RETRY || style == DONE_AND_RETRY);
+    m_button_resume->Show(style == CONFIRM_AND_RESUME);
+    Fit();
     Layout();
+    m_button_ok->GetParent()->Layout();
 }
 
 void SecondaryCheckDialog::update_btn_label(wxString ok_btn_text, wxString cancel_btn_text)
@@ -1011,67 +765,42 @@ void SecondaryCheckDialog::on_dpi_changed(const wxRect& suggested_rect)
 }
 
 void SecondaryCheckDialog::msw_rescale() { 
-    wxGetApp().UpdateFrameDarkUI(this); 
     Refresh();
 }
 
 void SecondaryCheckDialog::rescale()
 {
-    m_button_ok->Rescale();
-    m_button_cancel->Rescale();
+    for (auto* button : {m_button_ok, m_button_retry, m_button_cancel, m_button_fn, m_button_resume})
+        button->Rescale();
+    Fit();
+    Layout();
+    m_button_ok->GetParent()->Layout();
 }
 
 PrintErrorDialog::PrintErrorDialog(wxWindow* parent, wxWindowID id, const wxString& title, const wxPoint& pos, const wxSize& size, long style)
-    :DPIFrame(parent, id, title, pos, size, style)
+    :DPIDialog(parent, id, title, pos, size, style)
 {
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
-    SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
-    SetBackgroundColour(*wxWHITE);
-
-    btn_bg_white = StateColor(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-        std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
-
+    SetBackgroundColour(DialogStyle::Surface());
     m_sizer_main = new wxBoxSizer(wxVERTICAL);
-    auto        m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(350), 1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-    m_sizer_main->Add(m_line_top, 0, wxEXPAND, 0);
-    m_sizer_main->Add(0, 0, 0, wxTOP, FromDIP(5));
+    m_vebview_release_note = add_notice_body(this, *m_sizer_main);
+    auto* content = m_vebview_release_note->GetSizer();
+    m_error_prompt_pic_static = new wxStaticBitmap(m_vebview_release_note, wxID_ANY, wxNullBitmap);
+    m_error_prompt_pic_static->SetMinSize(FromDIP(wxSize(320, 180)));
+    content->Add(m_error_prompt_pic_static, 0, wxALIGN_CENTER_HORIZONTAL | wxBOTTOM, FromDIP(12));
+    m_error_prompt_pic_static->Hide();
+    m_staticText_release_note = new Label(m_vebview_release_note, Label::Body_14, wxEmptyString);
+    content->Add(m_staticText_release_note);
 
-    wxBoxSizer* m_sizer_right = new wxBoxSizer(wxVERTICAL);
-
-    m_sizer_right->Add(0, 0, 1, wxTOP, FromDIP(5));
-
-    m_vebview_release_note = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
-    m_vebview_release_note->SetScrollRate(0, 5);
-    m_vebview_release_note->SetBackgroundColour(*wxWHITE);
-    m_vebview_release_note->SetMinSize(wxSize(FromDIP(320), FromDIP(250)));
-    m_sizer_right->Add(m_vebview_release_note, 0, wxEXPAND | wxRIGHT | wxLEFT, FromDIP(15));
-
-    m_error_prompt_pic_static = new wxStaticBitmap(m_vebview_release_note, wxID_ANY, wxBitmap(), wxDefaultPosition, wxSize(FromDIP(300), FromDIP(180)));
-
-    auto bottom_sizer = new wxBoxSizer(wxVERTICAL);
+    auto* footer = new wxPanel(this);
+    DialogStyle::StyleFooter(*footer);
     m_sizer_button = new wxBoxSizer(wxVERTICAL);
-
-    bottom_sizer->Add(m_sizer_button, 0, wxEXPAND | wxRIGHT | wxLEFT, 0);
-
-    m_sizer_right->Add(bottom_sizer, 0, wxEXPAND | wxRIGHT | wxLEFT, FromDIP(15));
-    m_sizer_right->Add(0, 0, 0, wxTOP, FromDIP(10));
-
-    m_sizer_main->Add(m_sizer_right, 0, wxBOTTOM | wxEXPAND, FromDIP(5));
-
-    Bind(wxEVT_CLOSE_WINDOW, [this](auto& e) {this->on_hide(); });
-    Bind(wxEVT_ACTIVATE, [this](auto& e) { if (!e.GetActive()) this->RequestUserAttention(wxUSER_ATTENTION_ERROR); });
+    DialogStyle::SetFooterActions(*footer, m_sizer_button);
+    m_sizer_main->Add(footer, 0, wxEXPAND);
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { on_hide(); });
     Bind(wxEVT_WEBREQUEST_STATE, &PrintErrorDialog::on_webrequest_state, this);
-
-
     SetSizer(m_sizer_main);
-    Layout();
-    m_sizer_main->Fit(this);
-
-    init_button_list();
-
-    CenterOnParent();
-    wxGetApp().UpdateFrameDarkUI(this);
+    fit_notice_body(this, m_vebview_release_note);
+    CentreOnParent();
 }
 
 void PrintErrorDialog::post_event(wxCommandEvent&& event)
@@ -1112,18 +841,7 @@ void PrintErrorDialog::on_webrequest_state(wxWebRequestEvent& evt)
 
 void PrintErrorDialog::update_text_image(wxString text, wxString image_url)
 {
-    //if (!m_sizer_text_release_note) {
-    //    m_sizer_text_release_note = new wxBoxSizer(wxVERTICAL);
-    //}
-    wxBoxSizer* sizer_text_release_note = new wxBoxSizer(wxVERTICAL);
-
-    
-    if (!m_staticText_release_note) {
-        m_staticText_release_note = new Label(m_vebview_release_note, text, LB_AUTO_WRAP);
-        sizer_text_release_note->Add(m_error_prompt_pic_static, 0, wxALIGN_CENTER, FromDIP(5));
-        sizer_text_release_note->Add(m_staticText_release_note, 0, wxALIGN_CENTER , FromDIP(5));
-        m_vebview_release_note->SetSizer(sizer_text_release_note);
-    }
+    set_notice_text(m_staticText_release_note, text, 380);
     if (!image_url.empty()) {
         web_request = wxWebSession::GetDefault().CreateRequest(this, image_url);
         BOOST_LOG_TRIVIAL(trace) << "monitor: create new webrequest, state = " << web_request.GetState() << ", url = " << image_url;
@@ -1136,168 +854,148 @@ void PrintErrorDialog::update_text_image(wxString text, wxString image_url)
     else {
         m_error_prompt_pic_static->Hide();
     }
-    sizer_text_release_note->Layout();
-    m_staticText_release_note->SetMaxSize(wxSize(FromDIP(300), -1));
-    m_staticText_release_note->SetMinSize(wxSize(FromDIP(300), -1));
-    m_staticText_release_note->SetLabelText(text);
-    m_vebview_release_note->Layout();
-
-    auto text_size = m_staticText_release_note->GetBestSize();
-    if (text_size.y < FromDIP(360))
-        if (!image_url.empty()) {
-            m_vebview_release_note->SetMinSize(wxSize(FromDIP(320), text_size.y + FromDIP(220)));
-        }
-        else {
-            m_vebview_release_note->SetMinSize(wxSize(FromDIP(320), text_size.y + FromDIP(25)));
-        }
-    else {
-        m_vebview_release_note->SetMinSize(wxSize(FromDIP(320), FromDIP(340)));
-    }
-
-    Layout();
-    Fit();
+    fit_notice_body(this, m_vebview_release_note);
 }
 
 void PrintErrorDialog::on_show()
 {
-    wxGetApp().UpdateFrameDarkUI(this);
-
-    this->Show();
-    this->Raise();
+    if (!IsShown())
+        CentreOnParent();
+    Show();
+    Raise();
 }
 
 void PrintErrorDialog::on_hide()
 {
-    //m_sizer_button->Clear();
-    //m_sizer_button->Layout();
-    //m_used_button.clear();
-    this->Hide();
-    if (web_request.IsOk() && web_request.GetState() == wxWebRequest::State_Active) {
-        BOOST_LOG_TRIVIAL(info) << "web_request: cancelled";
+    if (web_request.IsOk() && web_request.GetState() == wxWebRequest::State_Active)
         web_request.Cancel();
-    }
-    m_error_prompt_pic_static->SetBitmap(wxBitmap());
-
-    if (wxGetApp().mainframe != nullptr) {
-        wxGetApp().mainframe->Show();
-        wxGetApp().mainframe->Raise();
-    }
+    if (IsModal())
+        EndModal(wxID_CANCEL);
+    else
+        Hide();
 }
 
 void PrintErrorDialog::update_title_style(wxString title, std::vector<int> button_style, wxWindow* parent)
 {
     SetTitle(title);
     event_parent = parent;
-    for (int used_button_id : m_used_button) {
-        if (m_button_list.find(used_button_id) != m_button_list.end()) {
-            m_button_list[used_button_id]->Hide();
-        }
-    }
-    m_sizer_button->Clear();
+    if (button_style == m_used_button)
+        return;
+
+    // The set of printer actions may change when an error is retried.
+    // Build a single primary action on the right without changing its event.
+    m_sizer_button->Clear(false);
+    for (auto& action : m_button_list)
+        action.second->Destroy();
+    m_button_list.clear();
     m_used_button = button_style;
-    for (int button_id : button_style) {
-        if (m_button_list.find(button_id) != m_button_list.end()) {
-            m_sizer_button->Add(m_button_list[button_id], 0, wxALL, FromDIP(5));
-            m_button_list[button_id]->Show();
-        }
+    std::vector<int> visible;
+    int primary = -1;
+    for (int id : button_style) {
+        if (id < RESUME_PRINTING || id >= ERROR_BUTTON_COUNT ||
+            std::find(visible.begin(), visible.end(), id) != visible.end())
+            continue;
+        if (primary == -1 && (id == OK_BUTTON || id == RESUME_PRINTING || id == FILAMENT_LOAD_RESUME ||
+                              id == CONTINUE || id == FILAMENT_EXTRUDED || id == RETRY_FILAMENT_EXTRUDED))
+            primary = id;
+        visible.push_back(id);
     }
-    Layout();
+    if (primary != -1) {
+        auto action = std::find(visible.begin(), visible.end(), primary);
+        std::rotate(action, action + 1, visible.end());
+    }
+    init_button_list();
+
+    // Long translated actions can occupy more than one standard-height row.
+    wxBoxSizer* row = nullptr;
+    int used = 0;
+    const int limit = std::max(FromDIP(400), std::min(FromDIP(620), wxGetClientDisplayRect().width - FromDIP(60)));
+    for (int id : visible) {
+        auto found = m_button_list.find(id);
+        if (found == m_button_list.end())
+            continue;
+        auto* button = found->second;
+        DialogStyle::StyleAction(*button, id == primary);
+        button->SetPaddingSize(FromDIP(wxSize(10, 0)));
+        button->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
+        button->Show();
+        const int width = button->GetEffectiveMinSize().x + FromDIP(8);
+        if (!row || used + width > limit) {
+            row = new wxBoxSizer(wxHORIZONTAL);
+            row->SetMinSize(0, FromDIP(DialogStyle::footer_height_dip));
+            row->AddStretchSpacer();
+            m_sizer_button->Add(row, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(12));
+            used = 0;
+        }
+        row->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(8));
+        used += width;
+    }
     Fit();
-
+    Layout();
+    m_sizer_button->GetContainingWindow()->Layout();
 }
 
-void PrintErrorDialog::init_button(PrintErrorButton style,wxString buton_text) {
-    Button* print_error_button = new Button(this, buton_text);
-    print_error_button->SetBackgroundColor(btn_bg_white);
-    print_error_button->SetBorderColor(wxColour(38, 46, 48));
-    print_error_button->SetFont(Label::Body_14);
-    print_error_button->SetSize(wxSize(FromDIP(300), FromDIP(30)));
-    print_error_button->SetMinSize(wxSize(FromDIP(300), FromDIP(30)));
-    print_error_button->SetMaxSize(wxSize(-1, FromDIP(30)));
-    print_error_button->SetCornerRadius(FromDIP(5));
-    print_error_button->Hide();
-    m_button_list[style] = print_error_button;
-
+void PrintErrorDialog::init_button(PrintErrorButton style, wxString button_text)
+{
+    if (std::find(m_used_button.begin(), m_used_button.end(), style) == m_used_button.end())
+        return;
+    auto* button = new Button(m_sizer_button->GetContainingWindow(), button_text, wxEmptyString, 0, 0,
+                              style == STOP_PRINTING ? wxID_DELETE : wxID_ANY);
+    button->Hide();
+    m_button_list[style] = button;
+    button->Bind(wxEVT_BUTTON, [this, style](wxCommandEvent&) {
+        switch (style) {
+        case RESUME_PRINTING:
+        case RESUME_PRINTING_DEFECTS:
+        case RESUME_PRINTING_PROBELM_SOLVED:
+        case FILAMENT_LOAD_RESUME:
+            post_event(wxCommandEvent(EVT_SECONDARY_CHECK_RESUME));
+            break;
+        case STOP_PRINTING:
+            post_event(wxCommandEvent(EVT_PRINT_ERROR_STOP));
+            break;
+        case CHECK_ASSISTANT:
+            post_event(wxCommandEvent(EVT_JUMP_TO_HMS));
+            on_hide();
+            break;
+        case FILAMENT_EXTRUDED:
+        case CONTINUE:
+            post_event(wxCommandEvent(EVT_SECONDARY_CHECK_DONE));
+            break;
+        case RETRY_FILAMENT_EXTRUDED:
+        case OK_BUTTON: {
+            wxCommandEvent event(style == OK_BUTTON ? EVT_SECONDARY_CHECK_CONFIRM : EVT_SECONDARY_CHECK_RETRY, GetId());
+            event.SetEventObject(this);
+            GetEventHandler()->ProcessEvent(event);
+            on_hide();
+            break;
+        }
+        case LOAD_VIRTUAL_TRAY:
+            post_event(wxCommandEvent(EVT_LOAD_VAMS_TRAY));
+            break;
+        case JUMP_TO_LIVEVIEW:
+            post_event(wxCommandEvent(EVT_JUMP_TO_LIVEVIEW));
+            break;
+        default:
+            break;
+        }
+    });
 }
 
-void PrintErrorDialog::init_button_list() {
-    
+void PrintErrorDialog::init_button_list()
+{
     init_button(RESUME_PRINTING, _L("Resume Printing"));
-    m_button_list[RESUME_PRINTING]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_SECONDARY_CHECK_RESUME));
-        e.Skip();
-    });
-
     init_button(RESUME_PRINTING_DEFECTS, _L("Resume Printing(defects acceptable)"));
-    m_button_list[RESUME_PRINTING_DEFECTS]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_SECONDARY_CHECK_RESUME));
-        e.Skip();
-    });
-
-
     init_button(RESUME_PRINTING_PROBELM_SOLVED, _L("Resume Printing(problem solved)"));
-    m_button_list[RESUME_PRINTING_PROBELM_SOLVED]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_SECONDARY_CHECK_RESUME));
-        e.Skip();
-    });
-
     init_button(STOP_PRINTING, _L("Stop Printing"));
-    m_button_list[STOP_PRINTING]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_PRINT_ERROR_STOP));
-        e.Skip();
-    });
-
     init_button(CHECK_ASSISTANT, _L("Check Assistant"));
-    m_button_list[CHECK_ASSISTANT]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_JUMP_TO_HMS));
-        this->on_hide();
-    });
-
     init_button(FILAMENT_EXTRUDED, _L("Filament Extruded, Continue"));
-    m_button_list[FILAMENT_EXTRUDED]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_SECONDARY_CHECK_DONE));
-        e.Skip();
-    });
-
     init_button(RETRY_FILAMENT_EXTRUDED, _L("Not Extruded Yet, Retry"));
-    m_button_list[RETRY_FILAMENT_EXTRUDED]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        wxCommandEvent evt(EVT_SECONDARY_CHECK_RETRY, GetId());
-        e.SetEventObject(this);
-        GetEventHandler()->ProcessEvent(evt);
-        this->on_hide();
-    });
-
     init_button(CONTINUE, _L("Finished, Continue"));
-    m_button_list[CONTINUE]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_SECONDARY_CHECK_DONE));
-        e.Skip();
-    });
-
     init_button(LOAD_VIRTUAL_TRAY, _L("Load Filament"));
-    m_button_list[LOAD_VIRTUAL_TRAY]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_LOAD_VAMS_TRAY));
-        e.Skip();
-    });
-
     init_button(OK_BUTTON, _L("OK"));
-    m_button_list[OK_BUTTON]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        wxCommandEvent evt(EVT_SECONDARY_CHECK_CONFIRM, GetId());
-        e.SetEventObject(this);
-        GetEventHandler()->ProcessEvent(evt);
-        this->on_hide();
-    });
-
     init_button(FILAMENT_LOAD_RESUME, _L("Filament Loaded, Resume"));
-    m_button_list[FILAMENT_LOAD_RESUME]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_SECONDARY_CHECK_RESUME));
-        e.Skip();
-    });
-
     init_button(JUMP_TO_LIVEVIEW, _L("View Liveview"));
-    m_button_list[JUMP_TO_LIVEVIEW]->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        post_event(wxCommandEvent(EVT_JUMP_TO_LIVEVIEW));
-        e.Skip();
-    });
 }
 
 PrintErrorDialog::~PrintErrorDialog()
@@ -1311,207 +1009,73 @@ void PrintErrorDialog::on_dpi_changed(const wxRect& suggested_rect)
 }
 
 void PrintErrorDialog::msw_rescale() {
-    wxGetApp().UpdateFrameDarkUI(this);
+    wxGetApp().UpdateDlgDarkUI(this);
     Refresh();
 }
 
 void PrintErrorDialog::rescale()
 {
-    for(auto used_button:m_used_button)
-        m_button_list[used_button]->Rescale();
+    for (auto& item : m_button_list)
+        item.second->Rescale();
+    Fit();
+    Layout();
 }
 
 ConfirmBeforeSendDialog::ConfirmBeforeSendDialog(wxWindow* parent, wxWindowID id, const wxString& title, enum ButtonStyle btn_style, const wxPoint& pos, const wxSize& size, long style, bool not_show_again_check)
     :DPIDialog(parent, id, title, pos, size, style)
 {
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
-    SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
-
-    SetBackgroundColour(*wxWHITE);
+    SetBackgroundColour(DialogStyle::Surface());
     m_sizer_main = new wxBoxSizer(wxVERTICAL);
-    auto        m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(400), 1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-    m_sizer_main->Add(m_line_top, 0, wxEXPAND, 0);
-    m_sizer_main->Add(0, 0, 0, wxTOP, FromDIP(5));
-
-    wxBoxSizer* m_sizer_right = new wxBoxSizer(wxVERTICAL);
-
-    m_sizer_right->Add(0, 0, 1, wxTOP, FromDIP(15));
-
-    m_vebview_release_note = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
-    m_vebview_release_note->SetScrollRate(0, 5);
-    m_vebview_release_note->SetBackgroundColour(*wxWHITE);
-    m_vebview_release_note->SetMinSize(wxSize(FromDIP(400), FromDIP(380)));
-    m_sizer_right->Add(m_vebview_release_note, 0, wxEXPAND | wxRIGHT | wxLEFT, FromDIP(15));
-
-
-    auto bottom_sizer = new wxBoxSizer(wxVERTICAL);
-    auto sizer_button = new wxBoxSizer(wxHORIZONTAL);
-    StateColor btn_bg_green(std::pair<wxColour, int>(wxColour(21, 191, 89), StateColor::Pressed), 
-        std::pair<wxColour, int>(wxColour(21, 191, 89), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(21, 191, 89), StateColor::Normal));
-
-    StateColor btn_bg_white(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-        std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
-
-
-    if (not_show_again_check) {
-        auto checkbox_sizer = new wxBoxSizer(wxHORIZONTAL);
-        m_show_again_checkbox = new wxCheckBox(this, wxID_ANY, _L("Don't show again"), wxDefaultPosition, wxDefaultSize, 0);
-        m_show_again_checkbox->Bind(wxEVT_COMMAND_CHECKBOX_CLICKED, [this](wxCommandEvent& e) {
-            not_show_again = !not_show_again;
-            m_show_again_checkbox->SetValue(not_show_again);
-        });
-        checkbox_sizer->Add(FromDIP(15), 0, 0, 0);
-        checkbox_sizer->Add(m_show_again_checkbox, 0, wxALL, FromDIP(5));
-        bottom_sizer->Add(checkbox_sizer, 0, wxBOTTOM | wxEXPAND, 0);
-    }
-    m_button_ok = new Button(this, _L("Confirm"));
-    m_button_ok->SetBackgroundColor(btn_bg_green);
-    m_button_ok->SetBorderColor(wxColour(255,255,255));
-    m_button_ok->SetTextColor(wxColour("#FFFFFE"));
-    m_button_ok->SetFont(Label::Body_12);
-    m_button_ok->SetSize(wxSize(-1, FromDIP(24)));
-    m_button_ok->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetCornerRadius(FromDIP(12));
-
-    m_button_ok->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        wxCommandEvent evt(EVT_SECONDARY_CHECK_CONFIRM, GetId());
-        e.SetEventObject(this);
-        GetEventHandler()->ProcessEvent(evt);
-        this->on_hide();
-    });
-
-    m_button_cancel = new Button(this, _L("Cancel"));
-    m_button_cancel->SetBackgroundColor(btn_bg_white);
-    m_button_cancel->SetBorderColor(wxColour(38, 46, 48));
-    m_button_cancel->SetFont(Label::Body_12);
-    m_button_cancel->SetSize(wxSize(-1, FromDIP(24)));
-    m_button_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetCornerRadius(FromDIP(12));
-
-    m_button_cancel->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        wxCommandEvent evt(EVT_SECONDARY_CHECK_CANCEL);
-        e.SetEventObject(this);
-        GetEventHandler()->ProcessEvent(evt);
-        this->on_hide();
-        });
-
-    if (btn_style != CONFIRM_AND_CANCEL)
-        m_button_cancel->Hide();
-    else
-        m_button_cancel->Show();
-    
-    m_button_update_nozzle = new Button(this, _L("Confirm and Update Nozzle"));
-    m_button_update_nozzle->SetBackgroundColor(btn_bg_white);
-    m_button_update_nozzle->SetBorderColor(wxColour(38, 46, 48));
-    m_button_update_nozzle->SetFont(Label::Body_12);
-    m_button_update_nozzle->SetSize(wxSize(-1, FromDIP(24)));
-    m_button_update_nozzle->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_update_nozzle->SetCornerRadius(FromDIP(12));
-
-    m_button_update_nozzle->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& e) {
-        wxCommandEvent evt(EVT_UPDATE_NOZZLE);
-        e.SetEventObject(this);
-        GetEventHandler()->ProcessEvent(evt);
-        this->on_hide();
-    });
-
-    m_button_update_nozzle->Hide();
-
-    sizer_button->AddStretchSpacer();
-    sizer_button->Add(m_button_ok, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_update_nozzle, 0, wxALL, FromDIP(5));
-    sizer_button->Add(m_button_cancel, 0, wxALL, FromDIP(5));
-    sizer_button->Add(FromDIP(5),0, 0, 0);
-    bottom_sizer->Add(sizer_button, 0, wxEXPAND | wxRIGHT | wxLEFT, 0);
-
-
-    m_sizer_right->Add(bottom_sizer, 0, wxEXPAND | wxRIGHT | wxLEFT, FromDIP(20));
-    m_sizer_right->Add(0, 0, 0, wxTOP, FromDIP(10));
-
-    m_sizer_main->Add(m_sizer_right, 0, wxBOTTOM | wxEXPAND, FromDIP(5));
-
-    Bind(wxEVT_CLOSE_WINDOW, [this](auto& e) {this->on_hide(); });
-
+    m_vebview_release_note = add_notice_body(this, *m_sizer_main);
+    m_show_again_checkbox = not_show_again_check ? add_notice_checkbox(this, *m_sizer_main, not_show_again) : nullptr;
+    NoticeActions actions(this, *m_sizer_main);
+    m_button_cancel = actions.add(_L("Cancel"), false, wxID_CANCEL);
+    m_button_update_nozzle = actions.add(_L("Confirm and Update Nozzle"));
+    m_button_ok = actions.add(_L("Confirm"), true, wxID_OK);
+    const auto send = [this](wxEventType type, int id) {
+        wxCommandEvent event(type, id);
+        event.SetEventObject(this);
+        GetEventHandler()->ProcessEvent(event);
+        on_hide();
+    };
+    m_button_ok->Bind(wxEVT_BUTTON, [this, send](wxCommandEvent&) { send(EVT_SECONDARY_CHECK_CONFIRM, GetId()); });
+    m_button_cancel->Bind(wxEVT_BUTTON, [send](wxCommandEvent&) { send(EVT_SECONDARY_CHECK_CANCEL, 0); });
+    m_button_update_nozzle->Bind(wxEVT_BUTTON, [send](wxCommandEvent&) { send(EVT_UPDATE_NOZZLE, 0); });
+    actions.finish();
     SetSizer(m_sizer_main);
-    Layout();
-    m_sizer_main->Fit(this);
-
-    CenterOnParent();
-    wxGetApp().UpdateDlgDarkUI(this);
+    m_button_cancel->Show(btn_style == CONFIRM_AND_CANCEL);
+    m_button_update_nozzle->Hide();
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { on_hide(); });
+    fit_notice_body(this, m_vebview_release_note);
+    CentreOnParent();
 }
 
 void ConfirmBeforeSendDialog::update_text(wxString text)
 {
-    wxBoxSizer* sizer_text_release_note = new wxBoxSizer(wxVERTICAL);
-    if (!m_staticText_release_note){
-        m_staticText_release_note = new Label(m_vebview_release_note, text, LB_AUTO_WRAP);
-        wxBoxSizer* top_blank_sizer = new wxBoxSizer(wxVERTICAL);
-        wxBoxSizer* bottom_blank_sizer = new wxBoxSizer(wxVERTICAL);
-        top_blank_sizer->Add(FromDIP(5), 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-        bottom_blank_sizer->Add(FromDIP(5), 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-
-        sizer_text_release_note->Add(top_blank_sizer, 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-        sizer_text_release_note->Add(m_staticText_release_note, 0, wxALIGN_CENTER, FromDIP(5));
-        sizer_text_release_note->Add(bottom_blank_sizer, 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-        m_vebview_release_note->SetSizer(sizer_text_release_note);
-    }
-    m_staticText_release_note->SetMaxSize(wxSize(FromDIP(380), -1));
-    m_staticText_release_note->SetMinSize(wxSize(FromDIP(380), -1));
-    m_staticText_release_note->SetLabelText(text);
-    m_vebview_release_note->Layout();
-
-    auto text_size = m_staticText_release_note->GetBestSize();
-    if (text_size.y < FromDIP(380))
-        m_vebview_release_note->SetMinSize(wxSize(FromDIP(400), text_size.y + FromDIP(25)));
-    else {
-        m_vebview_release_note->SetMinSize(wxSize(FromDIP(400), FromDIP(380)));
-    }
-
-    Layout();
-    Fit();
+    update_text(std::vector<ConfirmBeforeSendInfo>{ConfirmBeforeSendInfo(text)});
 }
 
 void ConfirmBeforeSendDialog::update_text(std::vector<ConfirmBeforeSendInfo> texts)
 {
-    wxBoxSizer* sizer_text_release_note = new wxBoxSizer(wxVERTICAL);
-    m_vebview_release_note->SetSizer(sizer_text_release_note);
-
-    auto height = 0;
-    for (auto text : texts) {
-        auto label_item = new Label(m_vebview_release_note, text.text, LB_AUTO_WRAP);
-        if (text.level == ConfirmBeforeSendInfo::InfoLevel::Warning) {
-            label_item->SetForegroundColour(wxColour(0xFF, 0x6F, 0x00));
-        }
-        label_item->SetMaxSize(wxSize(FromDIP(380), -1));
-        label_item->SetMinSize(wxSize(FromDIP(380), -1));
-        label_item->Wrap(FromDIP(380));
-        label_item->Layout();
-        sizer_text_release_note->Add(label_item, 0, wxALIGN_CENTER | wxALL, FromDIP(3));
-        height += label_item->GetSize().y;
+    auto* rows = m_vebview_release_note->GetSizer();
+    rows->Clear(true);
+    m_staticText_release_note = nullptr;
+    for (const auto& item : texts) {
+        auto* label = new Label(m_vebview_release_note, Label::Body_14, wxEmptyString);
+        set_notice_text(label, item.text, 380, item.level == ConfirmBeforeSendInfo::Warning);
+        if (!m_staticText_release_note)
+            m_staticText_release_note = label;
+        else
+            rows->AddSpacer(FromDIP(8));
+        rows->Add(label);
     }
-    
-    m_vebview_release_note->Layout();
-    if (height < FromDIP(380))
-        m_vebview_release_note->SetMinSize(wxSize(FromDIP(400), height + FromDIP(25)));
-    else {
-        m_vebview_release_note->SetMinSize(wxSize(FromDIP(400), FromDIP(380)));
-    }
-
-    Layout();
-    Fit();
+    fit_notice_body(this, m_vebview_release_note);
 }
 
 void ConfirmBeforeSendDialog::on_show()
 {
-    wxGetApp().UpdateDlgDarkUI(this);
-    // recover button color
-    wxMouseEvent evt_ok(wxEVT_LEFT_UP);
-    m_button_ok->GetEventHandler()->ProcessEvent(evt_ok);
-    wxMouseEvent evt_cancel(wxEVT_LEFT_UP);
-    m_button_cancel->GetEventHandler()->ProcessEvent(evt_cancel);
-    this->ShowModal();
+    CentreOnParent();
+    ShowModal();
 }
 
 void ConfirmBeforeSendDialog::on_hide()
@@ -1560,39 +1124,31 @@ void ConfirmBeforeSendDialog::on_dpi_changed(const wxRect& suggested_rect)
 void ConfirmBeforeSendDialog::show_update_nozzle_button(bool show)
 {
     m_button_update_nozzle->Show(show);
-    Layout();
+    rescale();
 }
 
 void ConfirmBeforeSendDialog::hide_button_ok()
 {
     m_button_ok->Hide();
+    rescale();
 }
 
 void ConfirmBeforeSendDialog::edit_cancel_button_txt(wxString txt)
 {
     m_button_cancel->SetLabel(txt);
+    rescale();
 }
 
-void ConfirmBeforeSendDialog::disable_button_ok()
-{
-    m_button_ok->Disable();
-    m_button_ok->SetBackgroundColor(wxColour(0x90, 0x90, 0x90));
-    m_button_ok->SetBorderColor(wxColour(0x90, 0x90, 0x90));
-}
-
-void ConfirmBeforeSendDialog::enable_button_ok()
-{
-    m_button_ok->Enable();
-    StateColor btn_bg_green(std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Pressed), std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Hovered),
-        std::pair<wxColour, int>(AMS_CONTROL_BRAND_COLOUR, StateColor::Normal));
-    m_button_ok->SetBackgroundColor(btn_bg_green);
-    m_button_ok->SetBorderColor(btn_bg_green);
-}
+void ConfirmBeforeSendDialog::disable_button_ok() { m_button_ok->Disable(); }
+void ConfirmBeforeSendDialog::enable_button_ok() { m_button_ok->Enable(); }
 
 void ConfirmBeforeSendDialog::rescale()
 {
-    m_button_ok->Rescale();
-    m_button_cancel->Rescale();
+    for (auto* button : {m_button_ok, m_button_cancel, m_button_update_nozzle})
+        button->Rescale();
+    Fit();
+    Layout();
+    m_button_ok->GetParent()->Layout();
 }
 
 InputIpAddressDialog::InputIpAddressDialog(wxWindow* parent)
@@ -1615,17 +1171,14 @@ InputIpAddressDialog::InputIpAddressDialog(wxWindow* parent)
     comfirm_after_enter_text = _L("Step 2, if the IP and Access Code below are different from the actual values on your printer, please correct them.");
 
 
-    m_tip1 = new Label(this, ::Label::Body_13, comfirm_before_enter_text, LB_AUTO_WRAP);
-    m_tip1->SetMinSize(wxSize(FromDIP(352), -1));
-    m_tip1->SetMaxSize(wxSize(FromDIP(352), -1));
-    m_tip1->Wrap(FromDIP(352));
+    m_tip1 = new Label(this, Label::Body_14, wxEmptyString);
+    set_notice_text(m_tip1, comfirm_before_enter_text, 400);
 
     auto        m_line_tips = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1));
-    m_line_tips->SetBackgroundColour(wxColour(0xEEEEEE));
+    m_line_tips->SetBackgroundColour(DialogStyle::Divider());
 
-    m_tip2 = new Label(this, ::Label::Body_13, comfirm_after_enter_text, LB_AUTO_WRAP);
-    m_tip2->SetMinSize(wxSize(FromDIP(352), -1));
-    m_tip2->SetMaxSize(wxSize(FromDIP(352), -1));
+    m_tip2 = new Label(this, Label::Body_14, wxEmptyString);
+    set_notice_text(m_tip2, comfirm_after_enter_text, 400);
 
     auto m_input_tip_area = new wxBoxSizer(wxHORIZONTAL);
     auto m_input_area = new wxBoxSizer(wxHORIZONTAL);
@@ -1665,7 +1218,7 @@ InputIpAddressDialog::InputIpAddressDialog(wxWindow* parent)
     m_test_wrong_msg->SetForegroundColour(wxColour(208, 27, 27));
     m_test_wrong_msg->Hide();
 
-    m_tip3 = new Label(this, Label::Body_12, _L("Where to find your printer's IP and Access Code?"), LB_AUTO_WRAP);
+    m_tip3 = new Label(this, Label::Body_13, _L("Where to find your printer's IP and Access Code?"), LB_AUTO_WRAP);
     m_tip3->SetMinSize(wxSize(FromDIP(352), -1));
     m_tip3->SetMaxSize(wxSize(FromDIP(352), -1));
 
@@ -1724,8 +1277,8 @@ InputIpAddressDialog::InputIpAddressDialog(wxWindow* parent)
     auto m_step_icon_panel1 = new wxWindow(this, wxID_ANY);
     auto m_step_icon_panel2 = new wxWindow(this, wxID_ANY);
    
-    m_step_icon_panel1->SetBackgroundColour(*wxWHITE);
-    m_step_icon_panel2->SetBackgroundColour(*wxWHITE);
+    m_step_icon_panel1->SetBackgroundColour(DialogStyle::Surface());
+    m_step_icon_panel2->SetBackgroundColour(DialogStyle::Surface());
    
 
     auto m_sizer_step_icon_panel1 = new wxBoxSizer(wxVERTICAL);
@@ -1736,7 +1289,7 @@ InputIpAddressDialog::InputIpAddressDialog(wxWindow* parent)
     m_img_step1 = new wxStaticBitmap(m_step_icon_panel1, wxID_ANY, create_scaled_bitmap("ip_address_step", this, 6), wxDefaultPosition, wxSize(FromDIP(6), FromDIP(6)), 0);
 
     auto        m_line_tips_left = new wxPanel(m_step_icon_panel1, wxID_ANY, wxDefaultPosition, wxSize(-1, 1));
-    m_line_tips_left->SetBackgroundColour(wxColour(0xEEEEEE));
+    m_line_tips_left->SetBackgroundColour(DialogStyle::Divider());
     m_img_step2 = new wxStaticBitmap(m_step_icon_panel2, wxID_ANY, create_scaled_bitmap("ip_address_step", this, 6), wxDefaultPosition, wxSize(FromDIP(6), FromDIP(6)), 0);
     m_img_step3 = new wxStaticBitmap(this, wxID_ANY, create_scaled_bitmap("ip_address_step", this, 6), wxDefaultPosition, wxSize(FromDIP(6), FromDIP(6)), 0);
 
@@ -1823,6 +1376,8 @@ InputIpAddressDialog::InputIpAddressDialog(wxWindow* parent)
     CentreOnParent(wxBOTH);
     Move(wxPoint(GetScreenPosition().x, GetScreenPosition().y - FromDIP(50)));
     wxGetApp().UpdateDlgDarkUI(this);
+    m_tip1->SetForegroundColour(DialogStyle::Text());
+    m_tip2->SetForegroundColour(DialogStyle::Text());
 
     Bind(EVT_CHECK_IP_ADDRESS_FAILED, &InputIpAddressDialog::on_check_ip_address_failed, this);
 

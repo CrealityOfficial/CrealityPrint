@@ -1,3 +1,5 @@
+#include <cstdint>
+#include <cstring>
 #include "clipper/clipper_z.hpp"
 #include "ClipperUtils.hpp"
 #include "ExtrusionEntityCollection.hpp"
@@ -220,51 +222,139 @@ static std::vector<unsigned char> rasterize_polygons(const Vec2i &grid_size, con
     agg::render_scanlines(rasterizer, scanline, renderer);
     return data;
 }
+// Conservative half-open column interval for one row; begin >= end means empty.
+struct SupportGridScanRange {
+    int begin;
+    int end;
+};
 // Grid has to have the boundary pixels unset.
-static Polygons contours_simplified(const Vec2i &grid_size, const double pixel_size, Point left_bottom, const std::vector<unsigned char> &grid, coord_t offset, bool fill_holes)
+static Polygons contours_simplified(const Vec2i &grid_size, const double pixel_size, Point left_bottom, const std::vector<unsigned char> &grid, coord_t offset, bool fill_holes, const std::vector<SupportGridScanRange> *ranges = nullptr, bool compress_edges = true)
 {
     assert(std::abs(2 * offset) < pixel_size - 10);
 
-    // Fill in empty cells, which have a left / right neighbor filled.
-    // Fill in empty cells, which have the top / bottom neighbor filled.
-    std::vector<unsigned char>        cell_inside_data;
-    const std::vector<unsigned char> &cell_inside = fill_holes ? cell_inside_data : grid;
+    const int width = grid_size.x(), height = grid_size.y();
+    assert(ranges == nullptr || ranges->size() == size_t(height));
+    std::vector<Line> lines;
+    std::vector<std::pair<Point, int>> start_point_to_line_idx;
+    const bool compact = compress_edges && fill_holes && ranges != nullptr;
+    std::vector<int> vertical_runs;
+    if (compact)
+        vertical_runs.assign(width, -1);
+    auto append_edge = [&](const Point &a, const Point &b, int *run, bool vertical) {
+        if (run != nullptr && *run >= 0) {
+            Line &previous = lines[*run];
+            const bool forward = vertical ? b.y() > a.y() : b.x() > a.x();
+            const bool previous_forward = vertical ? previous.b.y() > previous.a.y() : previous.b.x() > previous.a.x();
+            if (forward == previous_forward) {
+                if (previous.b == a) { previous.b = b; return; }
+                if (previous.a == b) { previous.a = a; return; }
+            }
+        }
+        if (run != nullptr)
+            *run = int(lines.size());
+        lines.emplace_back(a, b);
+        if (!compact)
+            start_point_to_line_idx.emplace_back(a, int(lines.size()) - 1);
+    };
+
     if (fill_holes) {
-        cell_inside_data = grid;
-        for (int r = 1; r + 1 < grid_size.y(); ++ r) {
-            for (int c = 1; c + 1 < grid_size.x(); ++ c) {
-                int addr = r * grid_size.x() + c;
-                if ((grid[addr - 1] != 0 && grid[addr + 1] != 0) ||
-                    (grid[addr - grid_size.x()] != 0 && grid[addr + grid_size.x()] != 0))
-                    cell_inside_data[addr] = true;
+        // Keep only the previous filled row. Hole tests still read the original grid,
+        // so newly filled pixels never affect another pixel's hole test.
+        std::vector<unsigned char> previous_row(grid.begin(), grid.begin() + width);
+        for (int row = 1; row < height; ++row) {
+            const int begin = ranges ? (*ranges)[row].begin : 1;
+            const int end = ranges ? (*ranges)[row].end : width;
+            // Outside the conservative two-pixel halo, current/top/left filled values are all zero.
+            bool left = begin == 1 ? grid[row * width] != 0 : false;
+            bool top_left = previous_row[begin - 1] != 0;
+            int horizontal_run = -1;
+            for (int col = begin; col < end; ++col) {
+                const int addr = row * width + col;
+                // Uniform eight-pixel spans emit no edge. Preserve the row state
+                // exactly; mixed spans keep the original scalar hole/edge rules.
+                if (compact && ((col - begin) & 7) == 0 && col + 8 <= end) {
+                    uint64_t current_word, top_word;
+                    std::memcpy(&current_word, grid.data() + addr, sizeof(current_word));
+                    std::memcpy(&top_word, previous_row.data() + col, sizeof(top_word));
+                    constexpr uint64_t ones = UINT64_C(0x0101010101010101);
+                    const auto all_nonzero = [](uint64_t word) {
+                        return ((word - UINT64_C(0x0101010101010101)) & ~word & UINT64_C(0x8080808080808080)) == 0;
+                    };
+                    if (left && all_nonzero(current_word) && all_nonzero(top_word)) {
+                        std::memcpy(previous_row.data() + col, &ones, sizeof(ones));
+                        top_left = true;
+                        col += 7;
+                        continue;
+                    }
+                    if (!left && current_word == 0 && top_word == 0) {
+                        uint64_t above_word;
+                        std::memcpy(&above_word, grid.data() + addr - width, sizeof(above_word));
+                        if (above_word == 0) {
+                            // Horizontal holes need a nonzero left neighbor; vertical
+                            // holes need a nonzero original top pixel. Neither exists.
+                            top_left = false;
+                            col += 7;
+                            continue;
+                        }
+                    }
+                }
+                bool current = grid[addr] != 0;
+                if (!current && row + 1 < height && col + 1 < width)
+                    current = (grid[addr - 1] != 0 && grid[addr + 1] != 0) ||
+                              (grid[addr - width] != 0 && grid[addr + width] != 0);
+                const bool top = previous_row[col] != 0;
+                previous_row[col] = current;
+                if (left != current) {
+                    if (compact && top != current && top_left == current) {
+                        // Touching corners have equal sort keys. Preserve the complete
+                        // original unit-edge array and its tie-breaking by restarting.
+                        std::vector<Line>().swap(lines);
+                        std::vector<int>().swap(vertical_runs);
+                        std::vector<unsigned char>().swap(previous_row);
+                        return contours_simplified(grid_size, pixel_size, left_bottom, grid, offset, fill_holes, ranges, false);
+                    }
+                    append_edge(left ? Point(col, row + 1) : Point(col, row),
+                                left ? Point(col, row) : Point(col, row + 1),
+                                compact ? &vertical_runs[col] : nullptr, true);
+                }
+                if (top != current) {
+                    append_edge(top ? Point(col, row) : Point(col + 1, row),
+                                top ? Point(col + 1, row) : Point(col, row),
+                                compact ? &horizontal_run : nullptr, false);
+                }
+                top_left = top;
+                left = current;
+            }
+        }
+    } else {
+        const std::vector<unsigned char> &cell_inside = grid;
+        for (int r = 1; r < grid_size.y(); ++ r) {
+            for (int c = 1; c < grid_size.x(); ++ c) {
+                int  addr    = r * grid_size.x() + c;
+                bool left    = cell_inside[addr - 1] != 0;
+                bool top     = cell_inside[addr - grid_size.x()] != 0;
+                bool current = cell_inside[addr] != 0;
+                if (left != current) {
+                    lines.push_back(
+                        left ?
+                            Line(Point(c, r+1), Point(c, r  )) :
+                            Line(Point(c, r  ), Point(c, r+1)));
+                    start_point_to_line_idx.emplace_back(lines.back().a, int(lines.size()) - 1);
+                }
+                if (top != current) {
+                    lines.push_back(
+                        top ?
+                            Line(Point(c  , r), Point(c+1, r)) :
+                            Line(Point(c+1, r), Point(c  , r)));
+                    start_point_to_line_idx.emplace_back(lines.back().a, int(lines.size()) - 1);
+                }
             }
         }
     }
-
-    // 1) Collect the lines.
-    std::vector<Line> lines;
-    std::vector<std::pair<Point, int>> start_point_to_line_idx;
-    for (int r = 1; r < grid_size.y(); ++ r) {
-        for (int c = 1; c < grid_size.x(); ++ c) {
-            int  addr    = r * grid_size.x() + c;
-            bool left    = cell_inside[addr - 1] != 0;
-            bool top     = cell_inside[addr - grid_size.x()] != 0;
-            bool current = cell_inside[addr] != 0;
-            if (left != current) {
-                lines.push_back(
-                    left ? 
-                        Line(Point(c, r+1), Point(c, r  )) : 
-                        Line(Point(c, r  ), Point(c, r+1)));
-                start_point_to_line_idx.emplace_back(lines.back().a, int(lines.size()) - 1);
-            }
-            if (top != current) {
-                lines.push_back(
-                    top ? 
-                        Line(Point(c  , r), Point(c+1, r)) :
-                        Line(Point(c+1, r), Point(c  , r))); 
-                start_point_to_line_idx.emplace_back(lines.back().a, int(lines.size()) - 1);
-            }
-        }
+    if (compact) {
+        start_point_to_line_idx.reserve(lines.size());
+        for (size_t i = 0; i < lines.size(); ++i)
+            start_point_to_line_idx.emplace_back(lines[i].a, int(i));
     }
     std::sort(start_point_to_line_idx.begin(), start_point_to_line_idx.end(), [](const auto &l, const auto &r){ return l.first < r.first; });
 
@@ -279,7 +369,7 @@ static Polygons contours_simplified(const Vec2i &grid_size, const double pixel_s
         poly.points.push_back(lines[i_candidate].b);
         int i_line_current = i_candidate;
         for (;;) {
-            auto line_range = std::equal_range(std::begin(start_point_to_line_idx), std::end(start_point_to_line_idx), 
+            auto line_range = std::equal_range(std::begin(start_point_to_line_idx), std::end(start_point_to_line_idx),
                 std::make_pair(lines[i_line_current].b, 0), [](const auto& l, const auto& r) { return l.first < r.first; });
             // The interval has to be non empty, there shall be at least one line continuing the current one.
             assert(line_range.first != line_range.second);
@@ -341,7 +431,7 @@ static Polygons contours_simplified(const Vec2i &grid_size, const double pixel_s
                 p(1) += (v(0) < 0) ? - offset : offset;
                 p(0) += (v(1) > 0) ? - offset : offset;
                 pts.push_back(p);
-            } 
+            }
         }
         poly.points = std::move(pts);
     }
@@ -356,6 +446,16 @@ PrintObjectSupportMaterial::PrintObjectSupportMaterial(const PrintObject *object
     m_support_params        (*object),
 	m_object                (object)
 {
+    m_support_params.gap_xy = resolved_xy_distance(*m_object_config);
+}
+
+// Resolve distance priority once, in mm. Only model contours may trim support:
+// adding the projected support itself to the mask erases the entire column.
+coordf_t PrintObjectSupportMaterial::resolved_xy_distance(const PrintObjectConfig &config)
+{
+    const auto gap = config.support_object_xy_distance.value;
+    return config.support_xy_overrides_z == SupportDistPriority::Z_OVERRIDES_XY ?
+        std::min(gap, std::max(0.2, config.support_top_z_distance.value)) : gap;
 }
 
 // Using the std::deque as an allocator.
@@ -451,8 +551,32 @@ static constexpr const std::initializer_list<SupporLayerType> support_types_inte
     SupporLayerType::sltRaftInterface, SupporLayerType::sltBottomContact, SupporLayerType::sltBottomInterface, SupporLayerType::sltTopContact, SupporLayerType::sltTopInterface
 };
 
-void PrintObjectSupportMaterial::generate(PrintObject &object)
+// These are the native first-layer rules, shared by direct contact creation and
+// contacts whose actual model-facing Z is supplied by a planning consumer.
+static bool normalize_top_contact_bed_span(const SlicingParameters &slicing_params,
+                                          coordf_t support_layer_height_min,
+                                          coordf_t &print_z, coordf_t &bottom_z, coordf_t &height)
 {
+    if (print_z < slicing_params.first_print_layer_height - EPSILON)
+        return false;
+    const bool has_raft = slicing_params.raft_layers() > 1;
+    const coordf_t min_print_z = has_raft ? slicing_params.raft_contact_top_z : slicing_params.first_print_layer_height;
+    if (print_z < min_print_z + support_layer_height_min) {
+        print_z = min_print_z;
+        bottom_z = has_raft ? slicing_params.raft_interface_top_z : 0.;
+        height = has_raft ? slicing_params.contact_raft_layer_height : min_print_z;
+    }
+    return true;
+}
+
+static void merge_contact_layers(const SlicingParameters &slicing_params, double support_layer_height_min,
+                                 SupportGeneratorLayersPtr &layers);
+
+void PrintObjectSupportMaterial::generate(PrintObject &object,
+                                          const TopContactFilter &prepare_top_contacts,
+                                          const NativeLayerConsumer &consume_layers)
+{
+    m_defer_top_contact_adjustments = bool(consume_layers);
     BOOST_LOG_TRIVIAL(info) << "Support generator - Start";
 
     coordf_t max_object_layer_height = 0.;
@@ -485,6 +609,22 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
         return;
 
     clip_support_layers_to_bed(top_contacts, bed_clip);
+    if (consume_layers && prepare_top_contacts) {
+        prepare_top_contacts(top_contacts);
+        if (top_contacts.empty()) return;
+    }
+    if (consume_layers) {
+        // Only now is the contact Z final. Apply the same near-bed rules as
+        // native creation, then merge/sort before projecting support columns.
+        top_contacts.erase(std::remove_if(top_contacts.begin(), top_contacts.end(), [&](SupportGeneratorLayer *contact) {
+            if (contact->idx_object_layer_above == 0 || m_slicing_params.soluble_interface)
+                return false;
+            return !normalize_top_contact_bed_span(m_slicing_params, m_support_params.support_layer_height_min,
+                contact->print_z, contact->bottom_z, contact->height);
+        }), top_contacts.end());
+        merge_contact_layers(m_slicing_params, m_support_params.support_layer_height_min, top_contacts);
+        if (top_contacts.empty()) return;
+    }
 
 #ifdef SLIC3R_DEBUG
     static int iRun = 0;
@@ -531,9 +671,8 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
     SupportGeneratorLayersPtr intermediate_layers = this->raft_and_intermediate_support_layers(
         object, bottom_contacts, top_contacts, layer_storage);
 
-    this->trim_support_layers_by_object(object, top_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy
-        , m_slicing_params.use_xy_distance_overhang, m_slicing_params.threshold_rad, m_slicing_params.xy_distance_overhang);
-    //this->trim_support_layers_by_object(object, top_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy);
+    this->trim_support_layers_by_object(object, top_contacts, m_slicing_params.gap_support_object,
+        m_slicing_params.gap_object_support, m_support_params.gap_xy);
 
 #ifdef SLIC3R_DEBUG
     for (const SupportGeneratorLayer *layer : top_contacts)
@@ -619,6 +758,11 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
         clip_support_layers_to_bed(base_interface_layers, bed_clip);
     }
 
+    if (consume_layers) {
+        consume_layers(bottom_contacts, top_contacts, intermediate_layers, interface_layers, base_interface_layers);
+        return;
+    }
+
 #ifdef SLIC3R_DEBUG
     SupportGeneratorLayersPtr layers_sorted =
 #endif // SLIC3R_DEBUG
@@ -654,7 +798,7 @@ void PrintObjectSupportMaterial::generate(PrintObject &object)
 #endif /* SLIC3R_DEBUG */
 
     // Generate the actual toolpaths and save them into each layer.
-    generate_support_toolpaths(object.support_layers(), *m_object_config, m_support_params, m_slicing_params, raft_layers, bottom_contacts, top_contacts, intermediate_layers, interface_layers, base_interface_layers);
+    generate_support_toolpaths(object, object.support_layers(), *m_object_config, m_support_params, m_slicing_params, raft_layers, bottom_contacts, top_contacts, intermediate_layers, interface_layers, base_interface_layers);
 
 #ifdef SLIC3R_DEBUG
     {
@@ -744,7 +888,7 @@ public:
         const Polygons          *support_polygons, 
         // Trimming polygons, to trim the stretched support islands. support_polygons were already trimmed with trimming_polygons.
         const Polygons          *trimming_polygons,
-        const SupportGridParams &params) :
+        const SupportGridParams &params, bool sparse_projection = false) :
         m_style(params.style),
         m_support_polygons(support_polygons), m_trimming_polygons(trimming_polygons),
         m_support_spacing(params.grid_resolution), m_support_angle(params.support_angle),
@@ -796,8 +940,9 @@ public:
             m_grid2 = rasterize_polygons(m_grid_size, m_pixel_size, m_bbox.min, *m_support_polygons);
 
             seed_fill_block(m_grid2, m_grid_size,
-                dilate_trimming_region(rasterize_polygons(m_grid_size, m_pixel_size, m_bbox.min, *m_trimming_polygons), m_grid_size),
-                grid_blocks, oversampling);
+                rasterize_polygons(m_grid_size, m_pixel_size, m_bbox.min, *m_trimming_polygons),
+                grid_blocks, oversampling,
+                sparse_projection ? &m_scan_ranges : nullptr);
 
     #ifdef SLIC3R_DEBUG
             {
@@ -855,7 +1000,8 @@ public:
         case smsGrid:
         {
     #ifdef SUPPORT_USE_AGG_RASTERIZER
-            Polygons support_polygons_simplified = contours_simplified(m_grid_size, m_pixel_size, m_bbox.min, m_grid2, offset_in_grid, fill_holes);
+            const auto *ranges = fill_holes && !m_scan_ranges.empty() ? &m_scan_ranges : nullptr;
+            Polygons support_polygons_simplified = contours_simplified(m_grid_size, m_pixel_size, m_bbox.min, m_grid2, offset_in_grid, fill_holes, ranges);
     #else // SUPPORT_USE_AGG_RASTERIZER
             // Generate islands, so each island may be tested for overlap with island_samples.
             assert(std::abs(2 * offset_in_grid) < m_grid.resolution());
@@ -1078,67 +1224,139 @@ private:
     SupportGridPattern& operator=(const SupportGridPattern &rhs);
 
 #ifdef SUPPORT_USE_AGG_RASTERIZER
-    // Dilate the trimming region (unmask the boundary pixels).
-    static std::vector<unsigned char> dilate_trimming_region(const std::vector<unsigned char> &trimming, const Vec2i &grid_size)
-    {
-        std::vector<unsigned char> dilated(trimming.size(), 0);
-        for (int r = 1; r + 1 < grid_size.y(); ++ r)
-            for (int c = 1; c + 1 < grid_size.x(); ++ c) {
-                //int addr = c + r * m_grid_size.x();
-                // 4-neighborhood is not sufficient.
-                // dilated[addr] = trimming[addr] != 0 && trimming[addr - 1] != 0 && trimming[addr + 1] != 0 && trimming[addr - m_grid_size.x()] != 0 && trimming[addr + m_grid_size.x()] != 0;
-                // 8-neighborhood
-                int addr = c + (r - 1) * grid_size.x();
-                bool b = trimming[addr - 1] != 0 && trimming[addr] != 0 && trimming[addr + 1] != 0;
-                addr += grid_size.x();
-                b = b && trimming[addr - 1] != 0 && trimming[addr] != 0 && trimming[addr + 1] != 0;
-                addr += grid_size.x();
-                b = b && trimming[addr - 1] != 0 && trimming[addr] != 0 && trimming[addr + 1] != 0;
-                dilated[addr - grid_size.x()] = b;
-            }
-        return dilated;
-    }
-
-    // Seed fill each of the (oversampling x oversampling) block up to the dilated trimming region.
-    static void seed_fill_block(std::vector<unsigned char> &grid, Vec2i grid_size, const std::vector<unsigned char> &trimming,const Vec2i &grid_blocks, int oversampling)
+    // Seed fill each macro-cell; derive its dilated mask only when it contains seeds.
+    static void seed_fill_block(std::vector<unsigned char> &grid, Vec2i grid_size, const std::vector<unsigned char> &raw_trimming,const Vec2i &grid_blocks, int oversampling, std::vector<SupportGridScanRange> *ranges = nullptr)
     {
         int size      = oversampling;
         int stride    = grid_size.x();
+        // For a 7-wide cell, the extra loaded byte remains inside the grid row.
+        // Build the valid-byte mask without assuming the host byte order.
+        // Only projection supplies ranges; contact calls keep scalar checks.
+        const bool batch_occupancy = ranges != nullptr && size == 7;
+        std::uint64_t valid_bytes = 0;
+        if (batch_occupancy)
+            std::memset(&valid_bytes, 0xff, 7);
+        std::vector<SupportGridScanRange> macro_rows;
+        if (ranges)
+            macro_rows.assign(grid_blocks.y(), SupportGridScanRange{grid_blocks.x(), 0});
         for (int block_r = 0; block_r < grid_blocks.y(); ++ block_r)
             for (int block_c = 0; block_c < grid_blocks.x(); ++ block_c) {
-                // Propagate the support pixels over the macro cell up to the trimming mask.
+                // Propagate the support pixels over the macro cell up to the raw_trimming mask.
                 int                  addr      = block_c * size + 1 + (block_r * size + 1) * stride;
                 unsigned char       *grid_data = grid.data() + addr;
-                const unsigned char *mask_data = trimming.data() + addr;
+
+                // Propagation never crosses macro-cell boundaries. Without an initial seed,
+                // every write condition stays false, so this cell is already the exact result.
+                bool seeded = false;
+                if (batch_occupancy) {
+                    for (int rr = 0; rr < size; ++rr) {
+                        std::uint64_t word;
+                        std::memcpy(&word, grid_data + rr * stride, sizeof(word));
+                        if ((word & valid_bytes) != 0) { seeded = true; break; }
+                    }
+                } else {
+                    for (int rr = 0; rr < size && !seeded; ++rr)
+                        for (int cc = 0; cc < size; ++cc)
+                            if (grid_data[rr * stride + cc] != 0) { seeded = true; break; }
+                }
+                if (!seeded)
+                    continue;
+                if (ranges) {
+                    auto &span = macro_rows[block_r];
+                    span.begin = std::min(span.begin, block_c);
+                    span.end = block_c + 1;
+                }
+                // Only boolean occupancy is consumed by contour extraction. A fully
+                // occupied cell cannot gain another occupied pixel during propagation.
+                // Keep its recorded scan bounds, but avoid building an unused mask.
+                if (ranges != nullptr) {
+                    bool fully_filled = true;
+                    if (batch_occupancy) {
+                        for (int rr = 0; rr < size; ++rr) {
+                            std::uint64_t word;
+                            std::memcpy(&word, grid_data + rr * stride, sizeof(word));
+                            // A zero-byte test on unsigned words; ignore the extra byte.
+                            word |= ~valid_bytes;
+                            if (((word - UINT64_C(0x0101010101010101)) & ~word & UINT64_C(0x8080808080808080)) != 0) {
+                                fully_filled = false; break;
+                            }
+                        }
+                    } else {
+                        for (int rr = 0; rr < size && fully_filled; ++rr)
+                            for (int cc = 0; cc < size; ++cc)
+                                if (grid_data[rr * stride + cc] == 0) { fully_filled = false; break; }
+                    }
+                    if (fully_filled)
+                        continue;
+                }
+                // Only nonempty macro-cells can consume the mask. Compute the same
+                // 3x3 test locally, in a compact buffer, after the seed check.
+                unsigned char local_mask[64];
+                assert(size <= 8);
+                for (int rr = 0; rr < size; ++rr)
+                    for (int cc = 0; cc < size; ++cc) {
+                        int source = addr + (rr - 1) * stride + cc;
+                        bool masked = raw_trimming[source - 1] != 0 && raw_trimming[source] != 0 && raw_trimming[source + 1] != 0;
+                        source += stride;
+                        masked = masked && raw_trimming[source - 1] != 0 && raw_trimming[source] != 0 && raw_trimming[source + 1] != 0;
+                        source += stride;
+                        masked = masked && raw_trimming[source - 1] != 0 && raw_trimming[source] != 0 && raw_trimming[source + 1] != 0;
+                        local_mask[rr * size + cc] = masked;
+                    }
                 // Top to bottom propagation.
-                #define PROPAGATION_STEP(offset) \
+                #define PROPAGATION_STEP(offset, mask_offset) \
                     do { \
                         int addr = r * stride + c; \
                         int addr2 = addr + offset; \
-                        if (grid_data[addr2] && ! mask_data[addr] && ! mask_data[addr2]) \
+                        int mask_addr = r * size + c; \
+                        if (grid_data[addr2] && ! local_mask[mask_addr] && ! local_mask[mask_addr + mask_offset]) \
                             grid_data[addr] = 1; \
                     } while (0);
                 for (int r = 0; r < size; ++ r) {
                     if (r > 0)
                         for (int c = 0; c < size; ++ c)
-                            PROPAGATION_STEP(- stride);
+                            PROPAGATION_STEP(- stride, - size);
                     for (int c = 1; c < size; ++ c)
-                        PROPAGATION_STEP(- 1);
+                        PROPAGATION_STEP(- 1, - 1);
                     for (int c = size - 2; c >= 0; -- c)
-                        PROPAGATION_STEP(+ 1);
+                        PROPAGATION_STEP(+ 1, + 1);
                 }
                 // Bottom to top propagation.
                 for (int r = size - 2; r >= 0; -- r) {
                     for (int c = 0; c < size; ++ c)
-                        PROPAGATION_STEP(+ stride);
+                        PROPAGATION_STEP(+ stride, + size);
                     for (int c = 1; c < size; ++ c)
-                        PROPAGATION_STEP(- 1);
+                        PROPAGATION_STEP(- 1, - 1);
                     for (int c = size - 2; c >= 0; -- c)
-                        PROPAGATION_STEP(+ 1);
+                        PROPAGATION_STEP(+ 1, + 1);
                 }
                 #undef PROPAGATION_STEP
             }
+        if (ranges) {
+            // Propagation cannot leave seeded macro-cells. Hole filling reads original
+            // neighbors one pixel away; edge emission also compares the top/left pixel.
+            // A two-pixel halo therefore covers every possible emitted edge, including
+            // the reset of previous_row before a column leaves its active interval.
+            // Keep original grid coordinates and row-major edge order, without cropping.
+            constexpr int halo = 2;
+            ranges->assign(grid_size.y(), SupportGridScanRange{stride, 0});
+            for (int br = 0; br < grid_blocks.y(); ++br) {
+                const auto span = macro_rows[br];
+                if (span.begin >= span.end)
+                    continue;
+                const int x0 = std::max(1, span.begin * size + 1 - halo);
+                const int x1 = std::min(stride, span.end * size + 1 + halo);
+                const int y0 = std::max(1, br * size + 1 - halo);
+                const int y1 = std::min(grid_size.y(), (br + 1) * size + 1 + halo);
+                for (int y = y0; y < y1; ++y) {
+                    auto &range = (*ranges)[y];
+                    range.begin = std::min(range.begin, x0);
+                    range.end = std::max(range.end, x1);
+                }
+            }
+        }
     }
+
 #endif // SUPPORT_USE_AGG_RASTERIZER
 
 #if 0
@@ -1214,6 +1432,7 @@ private:
     double                      m_pixel_size;
     BoundingBox                 m_bbox;
     std::vector<unsigned char>  m_grid2;
+    std::vector<SupportGridScanRange> m_scan_ranges;
 #else // SUPPORT_USE_AGG_RASTERIZER
     Slic3r::EdgeGrid::Grid      m_grid;
 #endif // SUPPORT_USE_AGG_RASTERIZER
@@ -1561,7 +1780,6 @@ static inline ExPolygons detect_overhangs(
                     // This is done to increase size of the supporting columns below, as they are calculated by 
                     // propagating these contact surfaces downwards.
                     diff_polygons = diff(intersection(expand(diff_polygons, lower_layer_offset, SUPPORT_SURFACES_OFFSET_PARAMETERS), layerm_polygons), lower_layer_polygons);
-                    if (xy_expansion != 0) { diff_polygons = expand(diff_polygons, xy_expansion, SUPPORT_SURFACES_OFFSET_PARAMETERS); }
                 }
                 //FIXME add user defined filtering here based on minimal area or minimum radius or whatever.
 
@@ -1613,16 +1831,26 @@ static inline ExPolygons detect_overhangs(
             if (diff_polygons.empty() || offset(diff_polygons, -0.1 * fw).empty())
                 continue;
 
+            if (xy_expansion > 0) {
+                // Step-wise expand and diff against the lower layer outline so that the expansion
+                // cannot bridge over thin model walls into regions that don't actually need support.
+                diff_polygons = safe_offset_inc(diff_polygons, xy_expansion, lower_layer_polygons,
+                                                scale_(0.5), 0, 1);
+            } else if (xy_expansion < 0) {
+                diff_polygons = shrink(diff_polygons, -xy_expansion, SUPPORT_SURFACES_OFFSET_PARAMETERS);
+            }
+
             polygons_append(overhang_polygons, diff_polygons);
         } // for each layer.region
     }
 
     ExPolygons overhang_areas = union_ex(overhang_polygons);
     // check cantilever
-    if (layer.lower_layer) {
-        for (ExPolygon& poly : overhang_areas) {
-            float fw = float(layer.regions().front()->flow(frExternalPerimeter).scaled_width());
-            auto cluster_boundary_ex = intersection_ex(poly, offset_ex(layer.lower_layer->lslices, std::max(fw, lower_layer_offset) + scale_(0.1)));
+    if (layer.lower_layer && !overhang_areas.empty()) {
+        const float fw = float(layer.regions().front()->flow(frExternalPerimeter).scaled_width());
+        const ExPolygons expanded_lower_slices = offset_ex(layer.lower_layer->lslices, std::max(fw, lower_layer_offset) + scale_(0.1));
+        for (const ExPolygon& poly : overhang_areas) {
+            auto cluster_boundary_ex = intersection_ex(poly, expanded_lower_slices);
             Polygons cluster_boundary = to_polygons(cluster_boundary_ex);
             if (cluster_boundary.empty()) continue;
             double dist_max = 0;
@@ -1709,6 +1937,7 @@ static inline std::tuple<Polygons, Polygons, Polygons, double> detect_contacts(
             [](float acc, const LayerRegion* layerm) { return std::min(acc, float(layerm->flow(frExternalPerimeter).scaled_width())); });
 
         float lower_layer_offset = 0;
+        const coordf_t xy_expansion = scale_(object_config.support_expansion.value);
         for (LayerRegion* layerm : layer.regions()) {
             Polygons layerm_polygons = to_polygons(layerm->slices.surfaces);
 
@@ -1740,7 +1969,14 @@ static inline std::tuple<Polygons, Polygons, Polygons, double> detect_contacts(
                         slices_margin.polygons);
                 }
 #else
-                diff_polygons = diff(diff_polygons, slices_margin.polygons);
+                if (xy_expansion > 0) {
+                    // Step-wise expand against slices_margin (lower layer outline + gap_xy) so that the
+                    // expansion cannot bridge over thin model walls into regions that don't need support.
+                    diff_polygons = safe_offset_inc(diff_polygons, xy_expansion, slices_margin.polygons,
+                                                    scale_(0.5), 0, 1);
+                } else {
+                    diff_polygons = diff(offset(diff_polygons, xy_expansion), slices_margin.polygons);
+                }
 #endif
             }
             polygons_append(contact_polygons, diff_polygons);
@@ -1826,7 +2062,8 @@ static inline std::pair<SupportGeneratorLayer*, SupportGeneratorLayer*> new_cont
     const SlicingParameters                             &slicing_params,
     const coordf_t                                       support_layer_height_min,
     const Layer                                         &layer, 
-    SupportGeneratorLayerStorage                        &layer_storage)
+    SupportGeneratorLayerStorage                        &layer_storage,
+    bool defer_top_contact_adjustments = false)
 {
     double print_z, bottom_z, height;
     SupportGeneratorLayer* bridging_layer = nullptr;
@@ -1862,22 +2099,11 @@ static inline std::pair<SupportGeneratorLayer*, SupportGeneratorLayer*> new_cont
         // Don't want to print a layer below the first layer height as it may not stick well.
         //FIXME there may be a need for a single layer support, then one may decide to print it either as a bottom contact or a top contact
         // and it may actually make sense to do it with a thinner layer than the first layer height.
-        if (print_z < slicing_params.first_print_layer_height - EPSILON) {
-            // This contact layer is below the first layer height, therefore not printable. Don't support this surface.
+        if (!defer_top_contact_adjustments &&
+            !normalize_top_contact_bed_span(slicing_params, support_layer_height_min, print_z, bottom_z, height))
             return std::pair<SupportGeneratorLayer*, SupportGeneratorLayer*>(nullptr, nullptr);
-        }
         const bool     has_raft    = slicing_params.raft_layers() > 1;
         const coordf_t min_print_z = has_raft ? slicing_params.raft_contact_top_z : slicing_params.first_print_layer_height;
-        if (print_z < min_print_z + support_layer_height_min) {
-            // Align the layer with the 1st layer height or the raft contact layer.
-            // With raft active, any contact layer below the raft_contact_top_z will be brought to raft_contact_top_z to extend the raft area.
-            print_z  = min_print_z;
-            bottom_z = has_raft ? slicing_params.raft_interface_top_z : 0;
-            height   = has_raft ? slicing_params.contact_raft_layer_height : min_print_z;
-        } else {
-            // Don't know the height of the top contact layer yet. The top contact layer is printed with a normal flow and 
-            // its height will be set adaptively later on.
-        }
 
         // Contact layer will be printed with a normal flow, but
         // it will support layers printed with a bridging flow.
@@ -1890,9 +2116,9 @@ static inline std::pair<SupportGeneratorLayer*, SupportGeneratorLayer*> new_cont
             if (!print_config.independent_support_layer_height)
                 bridging_height = std::ceil(bridging_height / object_config.layer_height - EPSILON) * object_config.layer_height;
             coordf_t bridging_print_z = layer.print_z - bridging_height - slicing_params.gap_support_object;
-            if (bridging_print_z >= min_print_z) {
-                // Not below the first layer height means this layer is printable.
-                if (print_z < min_print_z + support_layer_height_min) {
+            if (defer_top_contact_adjustments || bridging_print_z >= min_print_z) {
+                // Planning consumers finalize the actual contact Z before these rules.
+                if (!defer_top_contact_adjustments && print_z < min_print_z + support_layer_height_min) {
                     // Align the layer with the 1st layer height or the raft contact layer.
                     bridging_print_z = min_print_z;
                 }
@@ -1901,7 +2127,7 @@ static inline std::pair<SupportGeneratorLayer*, SupportGeneratorLayer*> new_cont
                     bridging_layer = &layer_storage.allocate(SupporLayerType::sltTopContact);
                     bridging_layer->idx_object_layer_above = layer_id;
                     bridging_layer->print_z = bridging_print_z;
-                    if (bridging_print_z == slicing_params.first_print_layer_height) {
+                    if (!defer_top_contact_adjustments && bridging_print_z == slicing_params.first_print_layer_height) {
                         bridging_layer->bottom_z = 0;
                         bridging_layer->height = slicing_params.first_print_layer_height;
                     } else {
@@ -2258,7 +2484,9 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(const P
         const std::string message = !phase.empty() && phase.back() == ')' ?
                                         phase.substr(0, phase.size() - 1) + ", " + percent + ")" :
                                         phase + ": " + percent;
-        object.print()->set_status(71, message);
+        // The detached support planner owns its export-stage progress.
+        if (!object.is_detached_model_geometry())
+            object.print()->set_status(71, message);
         BOOST_LOG_TRIVIAL(info) << message;
     };
     // For each overhang layer, two supporting layers may be generated: One for the overhangs extruded with a bridging flow, 
@@ -2299,7 +2527,10 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(const P
     const PrintConfig &print_config = object.print()->config();
     const size_t nozzle_index = get_physical_nozzle_index(print_config, object.config().support_interface_filament - 1);
     const double nozzle_diameter = print_config.nozzle_diameter.get_at(nozzle_index);
-    const double configured_width = nozzle_variant_abs_value(m_object_config->line_width, nozzle_index, nozzle_diameter);
+    const double configured_width = Flow::width_for_nozzle(
+        nozzle_variant_option(m_object_config->line_width, nozzle_index),
+        primary_nozzle_diameter(object.print()->full_print_config()), nozzle_diameter,
+        multi_nozzle_diameter_mode_enabled(object.print()->full_print_config())).get_abs_value(nozzle_diameter);
     const coordf_t extrusion_width = configured_width > 0 ? configured_width :
         Flow::auto_extrusion_width(FlowRole::frPerimeter, float(nozzle_diameter));
     const coordf_t extrusion_width_scaled = scale_(extrusion_width);
@@ -2443,19 +2674,12 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(const P
 
             if (!cluster.is_sharp_tail && !cluster.is_cantilever) {
                 //// 2. check overhang cluster size is small
-                //cluster.is_small_overhang = false;
-                //auto erode1 = offset_ex(cluster.merged_overhangs_dilated, -1.0 * fw_scaled);
-                //Point bbox_sz = get_extents(erode1).size();
-                //if (bbox_sz.x() < 2 * fw_scaled || bbox_sz.y() < 2 * fw_scaled) {
-                //    cluster.is_small_overhang = true;
-                //}
-
-                // 4. check minimum support area
-                float supported_area = area(cluster.merged_overhangs_dilated);
-                if (supported_area < minimum_support_area) {
-                    cluster.is_small_overhang = true;
-                } else
-                    cluster.is_small_overhang = false;
+                cluster.is_small_overhang = false;
+                auto erode1 = offset_ex(cluster.merged_overhangs_dilated, -1.0 * fw_scaled);
+                Point bbox_sz = get_extents(erode1).size();
+                if (bbox_sz.x() < 2 * fw_scaled || bbox_sz.y() < 2 * fw_scaled) {
+                   cluster.is_small_overhang = true;
+                }
             }
 
 #ifdef SUPPORT_TREE_DEBUG_TO_SVG
@@ -2504,71 +2728,107 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(const P
     layer_support_areas.assign(object.total_layer_count(), Polygons());
     size_t completed_contact_layers = 0;
     report_progress(generating_contacts_text, completed_contact_layers, total_contact_layers, true);
-    for (size_t layer_id = layer_id_start; layer_id < num_layers; layer_id++) {
-        const Layer& layer = *object.layers()[layer_id];
-        Polygons            overhang_polygons = to_polygons(overhangs_per_layers[layer_id]);
-        Polygons            lower_layer_polygons = (layer_id == 0) ? Polygons() : to_polygons(object.layers()[layer_id - 1]->lslices);
-        SlicesMarginCache   slices_margin;
+    {
+        // Keep allocation/publication order independent of worker scheduling.
+        struct ContactDraft {
+            Polygons overhang_polygons, lower_layer_polygons, contact_polygons, enforcer_polygons;
+            SlicesMarginCache slices_margin;
+            double no_interface_offset {0.};
+            SupportGeneratorLayer *new_layer {nullptr}, *bridging_layer {nullptr};
+        };
+        std::vector<ContactDraft> drafts(num_layers);
+        tbb::parallel_for(tbb::blocked_range<size_t>(layer_id_start, num_layers),
+            [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t layer_id = range.begin(); layer_id < range.end(); ++layer_id) {
+                auto &draft = drafts[layer_id];
+                const Layer& layer = *object.layers()[layer_id];
+                draft.overhang_polygons = to_polygons(overhangs_per_layers[layer_id]);
+                draft.lower_layer_polygons = (layer_id == 0) ? Polygons() : to_polygons(object.layers()[layer_id - 1]->lslices);
 
-        auto [contact_polygons, enforcer_polygons,enforcer_cubes, no_interface_offset] =
-            detect_contacts(layer, layer_id, overhang_polygons, lower_layer_polygons, *m_print_config, *m_object_config, annotations, slices_margin, m_support_params.gap_xy
+
+                Polygons enforcer_cubes;
+                std::tie(draft.contact_polygons, draft.enforcer_polygons, enforcer_cubes, draft.no_interface_offset) =
+                    detect_contacts(layer, layer_id, draft.overhang_polygons, draft.lower_layer_polygons, *m_print_config, *m_object_config, annotations, draft.slices_margin, m_support_params.gap_xy
 #ifdef SLIC3R_DEBUG
-                , iRun
+                        , iRun
 #endif // SLIC3R_DEBUG
-            );
+                    );
 
-        //
-        layer_support_areas[layer_id] = enforcer_cubes;
+                //
+                layer_support_areas[layer_id] = enforcer_cubes;
 
-        // Now apply the contact areas to the layer where they need to be made.
-        if (!contact_polygons.empty() || !overhang_polygons.empty()) {
-            // Allocate the two empty layers.
-            auto [new_layer, bridging_layer] = new_contact_layer(*m_print_config, *m_object_config, m_slicing_params, m_support_params.support_layer_height_min, layer, layer_storage);
-            if (new_layer) {
-                // Fill the non-bridging layer with polygons.
-                fill_contact_layer(*new_layer, layer_id, m_slicing_params,
-                    *m_object_config, slices_margin, overhang_polygons, contact_polygons, enforcer_polygons, lower_layer_polygons,
-                    m_support_params.support_material_flow, no_interface_offset
-#ifdef SLIC3R_DEBUG
-                    , iRun, layer
-#endif // SLIC3R_DEBUG
-                );
-
-                // Ensure contact, overhang and enforcer polygons stay within layer_support_areas[layer_id]
-                const bool      belt_machine = m_print_config->machine_is_belt.value;
-                const Polygons* support_mask = (belt_machine && !layer_support_areas[layer_id].empty()) ? &layer_support_areas[layer_id] :
-                                                                                                          nullptr;
-                if (support_mask != nullptr) {
-                    auto clip_to_mask = [support_mask](Polygons& polys) {
-                        if (!polys.empty())
-                            polys = intersection(polys, *support_mask);
-                    };
-                    if (new_layer->contact_polygons)
-                        clip_to_mask(*new_layer->contact_polygons);
-                    if (new_layer->overhang_polygons)
-                        clip_to_mask(*new_layer->overhang_polygons);
-                    if (new_layer->enforcer_polygons)
-                        clip_to_mask(*new_layer->enforcer_polygons);
-                    clip_to_mask(new_layer->polygons);
-                }
-
-
-                // Insert new layer even if there is no interface generated: Likely the support angle is not steep enough to require dense interface,
-                // however generating a sparse support will be useful for the object stability.
-                // if (! new_layer->polygons.empty())
-                contact_out[layer_id * 2] = new_layer;
-                if (bridging_layer != nullptr) {
-                    bridging_layer->polygons = new_layer->polygons;
-                    bridging_layer->contact_polygons = std::make_unique<Polygons>(*new_layer->contact_polygons);
-                    bridging_layer->overhang_polygons = std::make_unique<Polygons>(*new_layer->overhang_polygons);
-                    if (new_layer->enforcer_polygons)
-                        bridging_layer->enforcer_polygons = std::make_unique<Polygons>(*new_layer->enforcer_polygons);
-                    contact_out[layer_id * 2 + 1] = bridging_layer;
-                }
             }
+        });
+        for (size_t layer_id = layer_id_start; layer_id < num_layers; ++layer_id) {
+            auto &draft = drafts[layer_id];
+            if (!draft.contact_polygons.empty() || !draft.overhang_polygons.empty())
+                std::tie(draft.new_layer, draft.bridging_layer) = new_contact_layer(
+                    *m_print_config, *m_object_config, m_slicing_params,
+                    m_support_params.support_layer_height_min, *object.layers()[layer_id], layer_storage);
         }
-        ++completed_contact_layers;
-        report_progress(generating_contacts_text, completed_contact_layers, total_contact_layers, false);
+        std::atomic<size_t> completed_parallel_contacts {0};
+        tbb::parallel_for(tbb::blocked_range<size_t>(layer_id_start, num_layers),
+            [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t layer_id = range.begin(); layer_id < range.end(); ++layer_id) {
+                auto &draft = drafts[layer_id];
+#ifdef SLIC3R_DEBUG
+                const Layer &layer = *object.layers()[layer_id];
+#endif
+                auto &overhang_polygons = draft.overhang_polygons;
+                auto &lower_layer_polygons = draft.lower_layer_polygons;
+                auto &contact_polygons = draft.contact_polygons;
+                auto &enforcer_polygons = draft.enforcer_polygons;
+                auto &slices_margin = draft.slices_margin;
+                auto no_interface_offset = draft.no_interface_offset;
+                auto *new_layer = draft.new_layer;
+                auto *bridging_layer = draft.bridging_layer;
+                if (new_layer) {
+                    // Fill the non-bridging layer with polygons.
+                    fill_contact_layer(*new_layer, layer_id, m_slicing_params,
+                        *m_object_config, slices_margin, overhang_polygons, contact_polygons, enforcer_polygons, lower_layer_polygons,
+                        m_support_params.support_material_flow, no_interface_offset
+#ifdef SLIC3R_DEBUG
+                        , iRun, layer
+#endif // SLIC3R_DEBUG
+                    );
+
+                    // Ensure contact, overhang and enforcer polygons stay within layer_support_areas[layer_id]
+                    const bool      belt_machine = m_print_config->machine_is_belt.value;
+                    const Polygons* support_mask = (belt_machine && !layer_support_areas[layer_id].empty()) ? &layer_support_areas[layer_id] :
+                                                                                                              nullptr;
+                    if (support_mask != nullptr) {
+                        auto clip_to_mask = [support_mask](Polygons& polys) {
+                            if (!polys.empty())
+                                polys = intersection(polys, *support_mask);
+                        };
+                        if (new_layer->contact_polygons)
+                            clip_to_mask(*new_layer->contact_polygons);
+                        if (new_layer->overhang_polygons)
+                            clip_to_mask(*new_layer->overhang_polygons);
+                        if (new_layer->enforcer_polygons)
+                            clip_to_mask(*new_layer->enforcer_polygons);
+                        clip_to_mask(new_layer->polygons);
+                    }
+
+
+                    // Insert new layer even if there is no interface generated: Likely the support angle is not steep enough to require dense interface,
+                    // however generating a sparse support will be useful for the object stability.
+                    // if (! new_layer->polygons.empty())
+                    contact_out[layer_id * 2] = new_layer;
+                    if (bridging_layer != nullptr) {
+                        bridging_layer->polygons = new_layer->polygons;
+                        bridging_layer->contact_polygons = std::make_unique<Polygons>(*new_layer->contact_polygons);
+                        bridging_layer->overhang_polygons = std::make_unique<Polygons>(*new_layer->overhang_polygons);
+                        if (new_layer->enforcer_polygons)
+                            bridging_layer->enforcer_polygons = std::make_unique<Polygons>(*new_layer->enforcer_polygons);
+                        contact_out[layer_id * 2 + 1] = bridging_layer;
+                    }
+                }
+                const size_t completed = completed_parallel_contacts.fetch_add(1, std::memory_order_relaxed) + 1;
+                report_progress(generating_contacts_text, completed, total_contact_layers, false);
+            }
+        });
+        completed_contact_layers = total_contact_layers;
     }
     report_progress(generating_contacts_text, completed_contact_layers, total_contact_layers, true);
 
@@ -2577,7 +2837,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(const P
 
     // Merge close contact layers conservatively: If two layers are closer than the minimum allowed print layer height (the min_layer_height parameter),
     // the top contact layer is merged into the bottom contact layer.
-    merge_contact_layers(m_slicing_params, m_support_params.support_layer_height_min, contact_out);
+    if (!m_defer_top_contact_adjustments)
+        merge_contact_layers(m_slicing_params, m_support_params.support_layer_height_min, contact_out);
 
     BOOST_LOG_TRIVIAL(debug) << "PrintObjectSupportMaterial::top_contact_layers() in parallel - end";
 
@@ -2635,14 +2896,15 @@ static inline SupportGeneratorLayer* detect_bottom_contacts(
     // with some spacing from object - it looks we don't need the actual
     // top shapes so this can be done here
     Layer* upper_layer = layer.upper_layer;
+    const bool bottom_in_contact = slicing_params.gap_object_support == 0.;
     if (object.print()->config().independent_support_layer_height) {
         // If the layer is extruded with no bridging flow, support just the normal extrusions.
-        layer_new.height = slicing_params.soluble_interface ?
+        layer_new.height = bottom_in_contact ?
             // Align the interface layer with the object's layer height.
             upper_layer->height :
             // Place a bridge flow interface layer or the normal flow interface layer over the top surface.
             support_params.support_material_bottom_interface_flow.height();
-        layer_new.print_z = slicing_params.soluble_interface ? upper_layer->print_z :
+        layer_new.print_z = bottom_in_contact ? upper_layer->print_z :
             layer.print_z + layer_new.height + slicing_params.gap_object_support;
     }
     else {
@@ -2652,11 +2914,11 @@ static inline SupportGeneratorLayer* detect_bottom_contacts(
     }
     layer_new.bottom_z = layer.print_z;
     layer_new.idx_object_layer_below = layer_id;
-    layer_new.bridging = !slicing_params.soluble_interface && object.config().thick_bridges;
+    layer_new.bridging = !bottom_in_contact && object.config().thick_bridges;
     //FIXME how much to inflate the bottom surface, as it is being extruded with a bridging flow? The following line uses a normal flow.
     layer_new.polygons = expand(touching, float(support_params.support_material_flow.scaled_width()), SUPPORT_SURFACES_OFFSET_PARAMETERS);
 
-    if (! slicing_params.soluble_interface) {
+    if (!bottom_in_contact) {
         // Walk the top surfaces, snap the top of the new bottom surface to the closest top of the top surface,
         // so there will be no support surfaces generated with thickness lower than m_support_layer_height_min.
         for (size_t top_idx = size_t(std::max<int>(0, contact_idx));
@@ -2755,7 +3017,7 @@ static inline std::pair<Polygons, Polygons> project_support_to_grid(const Layer 
           { { union_ex(overhangs_projection) },  { "overhangs_projection", "red", "black", "", scaled<coord_t>(0.1f), 0.5f } } });
 #endif /* SLIC3R_DEBUG */
 
-    SupportGridPattern support_grid_pattern(&overhangs_projection, &trimming, grid_params);
+    SupportGridPattern support_grid_pattern(&overhangs_projection, &trimming, grid_params, true);
     tbb::task_group task_group_inner;
 
     std::pair<Polygons, Polygons> out;
@@ -2966,9 +3228,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_and_
     } // over all layers downwards
 
     std::reverse(bottom_contacts.begin(), bottom_contacts.end());
-        this->trim_support_layers_by_object(object, bottom_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy
-        , m_slicing_params.use_xy_distance_overhang, m_slicing_params.threshold_rad, m_slicing_params.xy_distance_overhang);
-    //trim_support_layers_by_object(object, bottom_contacts, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy);
+    this->trim_support_layers_by_object(object, bottom_contacts, m_slicing_params.gap_support_object,
+        m_slicing_params.gap_object_support, m_support_params.gap_xy);
     return bottom_contacts;
 }
 
@@ -3338,9 +3599,8 @@ void PrintObjectSupportMaterial::generate_base_layers(
     ++ iRun;
 #endif /* SLIC3R_DEBUG */
 
-    this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy
-        , m_slicing_params.use_xy_distance_overhang, m_slicing_params.threshold_rad, m_slicing_params.xy_distance_overhang);
-    //this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy);
+    this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object,
+        m_slicing_params.gap_object_support, m_support_params.gap_xy);
 }
 
 void PrintObjectSupportMaterial::trim_support_layers_by_object(
@@ -3348,10 +3608,7 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
     SupportGeneratorLayersPtr         &support_layers,
     const coordf_t       gap_extra_above,
     const coordf_t       gap_extra_below,
-    const coordf_t       gap_xy,
-    const bool			 use_xy_distance_overhang,
-    double               threshold_rad,
-    const coordf_t       xy_distance_overhang) const
+    const coordf_t       gap_xy) const
 {
     const float gap_xy_scaled = float(scale_(gap_xy));
 
@@ -3365,83 +3622,12 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
             // Non-empty support layer and not a raft layer.
             nonempty_layers.push_back(support_layer);
     }
-        auto xy_distance_overhang_z = [&](const int layer_idx, const Layer& cur_object_layer, const Layer& below_object_layer,
-                                      Polygons& overhang_areas) -> Polygons& {
-        // we also want to use the min XY distance when the support is resting on a sloped surface so we calculate the area of the
-        // layer below that protrudes beyond the current layer's area and combine it with the current layer's overhang disallowed area
-
-        Polygons cur_outlines;
-        for (auto& exPolygon : cur_object_layer.lslices)
-            cur_outlines.push_back(exPolygon.contour);
-        Polygons below_outlines;
-        for (auto& exPolygon : below_object_layer.lslices)
-            below_outlines.push_back(exPolygon.contour);
-        auto  layer_thickness    = cur_object_layer.height;
-        auto& xy_distance        = gap_xy;
-        float support_line_width = cur_object_layer.regions().front()->flow(frExternalPerimeter).scaled_width();
-
-        float tan_angle =
-            // Overhang defined by an angle.
-            threshold_rad > 0. ? float(scale_(layer_thickness / tan(threshold_rad))) :
-                                 // Overhang defined by half the extrusion width.
-                                 0.5f * support_line_width;
-
-        Polygons larger_area_below; // the areas in the layer below that protrude beyond the area of the current layer
-        if (layer_idx > 1) {
-            // shrink a little so that areas that only protrude very slightly are ignored
-            // larger_area_below = below_outlines.difference(cur_outlines).offset(-layer_thickness / 10);
-            larger_area_below = diff(larger_area_below, cur_outlines);
-            larger_area_below = offset(larger_area_below, -layer_thickness / 10, SUPPORT_SURFACES_OFFSET_PARAMETERS);
-
-            if (larger_area_below.size()) {
-                // if the layer below protrudes sufficiently such that a normal support at xy_distance could be placed there,
-                // we don't want to use the min XY distance in that area and so we remove the wide area from larger_area_below
-
-                // assume that a minimal support structure would be one line spaced at xy_distance from the model (verified by experiment)
-
-                const coord_t limit_distance = xy_distance + support_line_width;
-
-                // area_beyond_limit is the portion of the layer below's outline that lies further away from the current layer's outline
-                // than limit_distance
-                // Polygons area_beyond_limit = mesh.layers[layer_idx -
-                // 1].getOutlines().difference(mesh.layers[layer_idx].getOutlines().offset(limit_distance));
-                Polygons area_beyond_limit = diff(below_outlines, offset(cur_outlines, limit_distance, SUPPORT_SURFACES_OFFSET_PARAMETERS));
-
-                if (area_beyond_limit.size()) {
-                    // expand area_beyond_limit so that the inner hole fills in all the way back to the current layer's outline
-                    // and use that to remove the regions in larger_area_below that should not use min XY because the regions are
-                    // wide enough for a normal support to be placed there
-                    // larger_area_below = larger_area_below.difference(area_beyond_limit.offset(limit_distance + 10));
-                    larger_area_below = diff(larger_area_below,
-                                             offset(area_beyond_limit, limit_distance + 10, SUPPORT_SURFACES_OFFSET_PARAMETERS));
-                }
-            }
-        }
-
-        // Compute the areas that are too close to the model.
-        // Polygons xy_overhang_disallowed = mesh.overhang_areas[layer_idx].offset(z_distance_top * tan_angle);
-        Polygons xy_overhang_disallowed = offset(overhang_areas, gap_extra_above * tan_angle, SUPPORT_SURFACES_OFFSET_PARAMETERS);
-        // Polygons xy_non_overhang_disallowed =
-        // outlines.difference(mesh.overhang_areas[layer_idx].unionPolygons(larger_area_below).offset(xy_distance)).offset(xy_distance);
-        Polygons xy_non_overhang_disallowed = offset(diff(cur_outlines, offset(union_(overhang_areas, larger_area_below), xy_distance,
-                                                                               SUPPORT_SURFACES_OFFSET_PARAMETERS)),
-                                                     xy_distance);
-        // xy_disallowed_per_layer[layer_idx] =
-        // xy_overhang_disallowed.unionPolygons(xy_non_overhang_disallowed.unionPolygons(outlines.offset(xy_distance_overhang)));
-        // 
-        // for mac build
-        //return union_(xy_overhang_disallowed,
-        //              union_(xy_non_overhang_disallowed, offset(cur_outlines, xy_distance_overhang, SUPPORT_SURFACES_OFFSET_PARAMETERS)));
-        Polygons xy_ontlines = offset(cur_outlines, xy_distance_overhang, SUPPORT_SURFACES_OFFSET_PARAMETERS);
-        Polygons result      = union_(xy_overhang_disallowed, union_(xy_non_overhang_disallowed, xy_ontlines));
-        return result;
-    };
 
     // For all intermediate support layers:
     BOOST_LOG_TRIVIAL(debug) << "PrintObjectSupportMaterial::trim_support_layers_by_object() in parallel - start";
     tbb::parallel_for(
         tbb::blocked_range<size_t>(0, nonempty_layers.size()),
-        [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below, gap_xy_scaled, use_xy_distance_overhang, xy_distance_overhang_z](const tbb::blocked_range<size_t>& range) {
+        [this, &object, &nonempty_layers, gap_extra_above, gap_extra_below, gap_xy_scaled](const tbb::blocked_range<size_t>& range) {
             size_t idx_object_layer_overlapping = size_t(-1);
 
             auto is_layers_overlap = [](const SupportGeneratorLayer& support_layer, const Layer& object_layer, coordf_t bridging_height = 0.f) -> bool {
@@ -3481,12 +3667,7 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
                         coordf_t trimming_offset = is_sharptail ? scale_(sharp_tail_xy_gap) :
                                                    is_overlap ? gap_xy_scaled :
                                                    scale_(no_overlap_xy_gap);
-                        if (use_xy_distance_overhang && i > 1)
-                        {
-                            polygons_append(polygons_trimming, xy_distance_overhang_z(i, *object.layers()[i], *object.layers()[i - 1], support_layer.polygons));
-                        }
-                        else
-                            polygons_append(polygons_trimming, offset({ expoly }, trimming_offset, SUPPORT_SURFACES_OFFSET_PARAMETERS));
+                        polygons_append(polygons_trimming, offset({ expoly }, trimming_offset, SUPPORT_SURFACES_OFFSET_PARAMETERS));
                     }
                 }
                 if (! m_slicing_params.soluble_interface && m_object_config->thick_bridges) {

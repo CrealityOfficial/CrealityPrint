@@ -35,7 +35,8 @@ public:
                 float minimum, float maximum, const GCodeProcessorResult& result);
     void start_periodic(double time);
     enum class SiteKind { ToolChange, TowerEntry, Tower, Infill };
-    bool periodic_site(double time, double interval, size_t pending_change, SiteKind kind, unsigned tool);
+    bool periodic_site(double time, double interval, size_t pending_change, SiteKind kind, unsigned tool,
+                       std::optional<double> channel_idle = std::nullopt);
     void flushed(double end_time, double next_interval);
     // Prefer the same safe nodes as a measured pass while the actual deadline permits it.
     void prefer_periodic_sites(const WipeTowerTiming* reference) { m_reference = reference; }
@@ -71,6 +72,7 @@ private:
     bool m_missed_window = false;
     double m_max_deferred_lateness = -1.;
     bool m_dynamic_interval = false;
+    bool m_channel_schedule = false;
 };
 }
 #endif

@@ -48,7 +48,7 @@ private:
     double m_gui_scale{ 1.0 };
     double m_cr30_rotate_y_offset = 0.0f; // only be used in cr30
 
-    std::array<int, 4> m_viewport;
+    std::array<int, 4> m_viewport{};
     Transform3d m_view_matrix{ Transform3d::Identity() };
     // We are calculating the rotation part of the m_view_matrix from m_view_rotation.
     Eigen::Quaterniond m_view_rotation{ 1.0, 0.0, 0.0, 0.0 };
@@ -94,6 +94,8 @@ public:
     const std::array<int, 4>& get_viewport() const { return m_viewport; }
     const Transform3d& get_view_matrix() const { return m_view_matrix; }
     const Transform3d& get_projection_matrix() const { return m_projection_matrix; }
+    void set_view_projection(const Transform3d& view, const Transform3d& projection,
+                             const Vec3d& target, double zoom);
 
     //BBS
     const Eigen::Quaterniond& get_view_rotation() const {return m_view_rotation; }
@@ -139,6 +141,7 @@ public:
     // BBS rotate the camera on a sphere having center == target
     void rotate_on_sphere_with_target(double delta_azimut_rad, double delta_zenit_rad, bool apply_limits, Vec3d target);
     void rotate_local_with_target(const Vec3d& rotation_rad, Vec3d target);
+    void calc_horizontal_rotate_rad(float& rotation_rad) const;
 
     // rotate the camera on a sphere having center == m_target and radius == m_distance
     // using the given variations of spherical coordinates

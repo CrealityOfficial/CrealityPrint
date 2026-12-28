@@ -1,4 +1,6 @@
-﻿#include "slic3r/GUI/simple/MCPChatPanel.hpp"
+﻿#include "slic3r/GUI/simple/parameterRecommendation/RecommendationComputeService.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/simple/MCPChatPanel.hpp"
 #include "slic3r/GUI/simple/toolcalls/MCPToolCallsCommon.hpp"
 
 #include <boost/log/trivial.hpp>
@@ -12,6 +14,23 @@ bool MCPChatPanel::TryHandleSceneContextToolCall(const std::string& request_id,
                                                  const std::string& tool,
                                                  const json& args)
 {
+    if (tool == "recommendation_compute") {
+        m_cxagent_bridge->MarkRequestStarted(request_id);
+        if (!m_recommendation_compute)
+            m_recommendation_compute = std::make_unique<ParameterRecommendation::RecommendationComputeService>();
+        std::weak_ptr<int> lifetime = m_async_lifetime;
+        m_recommendation_compute->Handle(args, [this, lifetime, request_id](json result) {
+            if (lifetime.expired()) return;
+            wxGetApp().CallAfter([this, lifetime, request_id, result = std::move(result)]() {
+                if (lifetime.expired() || !m_cxagent_bridge) return;
+                m_cxagent_bridge->SendToolResult(request_id, true, result);
+                m_cxagent_bridge->MarkRequestFinished(request_id);
+                NotifyCxAgentStatus();
+            });
+        });
+        return true;
+    }
+
     if (tool == "get_project_context") {
         m_cxagent_bridge->MarkRequestStarted(request_id);
         m_cxagent_bridge->SendToolProgress(request_id, 5, "Collecting project context", "collecting");
@@ -64,6 +83,8 @@ bool MCPChatPanel::TryHandleSceneContextToolCall(const std::string& request_id,
                 {"views", bridge_result.value("views", json::array())},
                 {"source_action", Bridge::ActionID::CAPTURE_MODEL_VIEWS}
             };
+            for (const auto* key : {"object_uid", "a2a_snapshot", "a2a_object_images", "a2a_global_images"})
+                if (bridge_result.contains(key)) result[key] = bridge_result[key];
             if (bridge_result.contains("object_index"))
                 result["object_index"] = bridge_result["object_index"];
             if (bridge_result.contains("object_name"))

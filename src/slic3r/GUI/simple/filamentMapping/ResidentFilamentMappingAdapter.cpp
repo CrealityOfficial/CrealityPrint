@@ -196,7 +196,7 @@ static std::vector<PopupMaterialOption> collect_popup_options(const DM::Device& 
     return options;
 }
 
-static void append_plate_extruders_to_item_indices(
+static void append_physical_extruders_to_item_indices(
     const std::vector<int>& extruders,
     int item_count,
     std::unordered_set<int>& item_indices)
@@ -230,10 +230,17 @@ static PlateRowSplit collect_plate_row_split(int item_count)
         if (plate == nullptr)
             continue;
 
+        // Resident mapping rows are physical device-spool mappings. Expand both
+        // virtual families through PartPlate's authoritative N+M+T resolver and
+        // never reinterpret a runtime suffix ID as a physical row index.
         if (plate_index == split.current_plate_index)
-            append_plate_extruders_to_item_indices(plate->get_extruders(true), item_count, split.current_plate_item_indices);
+            append_physical_extruders_to_item_indices(
+                plate->get_potential_physical_extruders(true), item_count,
+                split.current_plate_item_indices);
         else
-            append_plate_extruders_to_item_indices(plate->get_extruders(true), item_count, split.other_plate_item_indices);
+            append_physical_extruders_to_item_indices(
+                plate->get_potential_physical_extruders(true), item_count,
+                split.other_plate_item_indices);
     }
 
     for (const int item_index : split.current_plate_item_indices)

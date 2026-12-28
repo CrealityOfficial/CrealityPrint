@@ -1,38 +1,28 @@
 #ifndef slic3r_AppUpdateDialogs_hpp_
 #define slic3r_AppUpdateDialogs_hpp_
 
-#include <wx/dialog.h>
-#include <wx/stattext.h>
-#include <wx/sizer.h>
+#include "MsgDialog.hpp"
+#include "Widgets/DownloadStatusDialog.hpp"
 #include <cstddef>
-#include "GUI_Utils.hpp"
-#include "Widgets/ProgressBar.hpp"
-#include "Widgets/Button.hpp"
 
 namespace Slic3r {
 namespace GUI {
 
-class AppUpdateProgressDialog : public DPIDialog
+class AppUpdateProgressDialog : public DownloadStatusDialog
 {
 public:
     AppUpdateProgressDialog(wxWindow* parent);
     ~AppUpdateProgressDialog() override;
     
+    void prepare_download(const std::string& version);
     void update_progress(int percent, const wxString& msg);
     bool Show(bool show = true) override;
     void close_imgui_notification();
 
-protected:
-    void on_dpi_changed(const wxRect& suggested_rect) override;
-    
 private:
-    void apply_theme();
+    void cancel_download();
 
-    wxWindow* m_title_bar{ nullptr };
-    wxWindow* m_progress_panel{ nullptr };
-    ProgressBar* m_progress;
-    wxStaticText* m_status_text;
-    Button* m_cancel_btn;
+    wxString m_update_name;
     int m_last_percent;
     wxString m_last_msg;
 
@@ -41,32 +31,18 @@ private:
     static size_t imgui_notification_id();
 };
 
-class AppUpdateFinishDialog : public DPIDialog
+class AppUpdateFinishDialog final : public MessageDialog
 {
 public:
-    AppUpdateFinishDialog(wxWindow* parent);
-    bool Show(bool show = true) override;
-
-protected:
-    void on_dpi_changed(const wxRect& suggested_rect) override;
-
-private:
-    void apply_theme();
-
-    wxWindow* m_title_bar{ nullptr };
-    wxStaticText* m_text{ nullptr };
-    Button* m_btn_later{ nullptr };
-    Button* m_btn_now{ nullptr };
+    explicit AppUpdateFinishDialog(wxWindow* parent);
 };
 
-class AppUpdateErrorDialog : public DPIDialog
+class AppUpdateErrorDialog final : public MsgDialog
 {
 public:
-    AppUpdateErrorDialog(wxWindow* parent);
+    explicit AppUpdateErrorDialog(wxWindow* parent);
     void SetErrorMsg(const wxString& msg);
 
-protected:
-    void on_dpi_changed(const wxRect& suggested_rect) override;
 private:
     wxStaticText* m_text;
 };

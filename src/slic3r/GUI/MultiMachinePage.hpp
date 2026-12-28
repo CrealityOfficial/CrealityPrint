@@ -58,8 +58,6 @@ public:
     void OnEnterWindow(wxMouseEvent& evt);
     void OnLeaveWindow(wxMouseEvent& evt);
     void OnSelectedDevice(wxCommandEvent& evt);
-    void OnLeftDown(wxMouseEvent& evt);
-    void OnMove(wxMouseEvent& evt);
 
     void         paintEvent(wxPaintEvent& evt);
     void         render(wxDC& dc);
@@ -69,9 +67,6 @@ public:
 
 public:
     bool m_hover{ false };
-    ScalableBitmap m_bitmap_check_disable;
-    ScalableBitmap m_bitmap_check_off;
-    ScalableBitmap m_bitmap_check_on;
 };
 
 

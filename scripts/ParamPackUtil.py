@@ -12,6 +12,9 @@ import tempfile
 import zipfile
 import shutil
 import appdirs
+from pathlib import Path
+import stat
+from native_preset_bundle import safe_relative_path
 from typing import Dict, List, Optional
 from urllib3 import HTTPConnectionPool, HTTPSConnectionPool
 https_adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=5)
@@ -62,7 +65,7 @@ def _request_printer_catalog(base_url: str, engine_version: str, app_version: st
     response = requests.post(
         base_url + "api/cxy/v2/slice/profile/official/printerList",
         data=json.dumps({"engineVersion": engine_version}),
-        headers=getCommonHeaders(app_version, token))
+        headers=getCommonHeaders(app_version, token), timeout=30)
     response.raise_for_status()
     payload = response.json()
     if payload.get("code") != 0:
@@ -113,6 +116,36 @@ def _merge_requested_unreleased_printers(published_result: Dict, all_result: Dic
         merged_result["series"] = published_series
 
     return merged_result
+
+
+def multi_config_required_models():
+    policy_dir = Path(__file__).resolve().parents[1] / "resources/printers/preset_policy"
+    require_multi = set()
+    for path in policy_dir.iterdir():
+        if path.suffix == ".json" and path.is_file():
+            required = json.loads(path.read_text(encoding="utf-8"))["requireMultiConfigInOne"]
+            if not isinstance(required, bool):
+                raise ValueError(f"Expected boolean requireMultiConfigInOne in {path}")
+            if required:
+                require_multi.add(path.stem)
+
+    return require_multi
+
+
+def filter_preset_packages(printers):
+    require_multi = multi_config_required_models()
+    selected = []
+    for printer in printers:
+        model = printer.get("printerIntName")
+        url = printer.get("zipUrl")
+        if model in require_multi and (printer.get("isMultiConfigInOne") is not True or
+                                       not isinstance(url, str) or not url):
+            print(f"Skipping {model} package {printer.get('showVersion')}: requires isMultiConfigInOne=true and zipUrl")
+            continue
+        selected.append(printer)
+    return selected
+
+
 def processLocalParamPack(working_path, build_type, engine_type, engine_version) -> None:
     server_path_prefixes = ["server_0", "server_1"]
     for server_path_prefix in server_path_prefixes:
@@ -126,16 +159,73 @@ def processLocalParamPack(working_path, build_type, engine_type, engine_version)
             shutil.rmtree(default_path)
         shutil.copytree(os.path.join(working_path, "resources", "sliceconfig", server_path_prefix), default_path)    
         print("use local parampack:"+os.path.join(working_path, "resources", "sliceconfig", server_path_prefix))     
-def downloadParamPack(working_path, build_type, engine_type, engine_version, app_version) -> None:
+def resolve_base_url(build_type, environment=None, server_index=0):
+    if environment is None:
+        environment = 'dev' if build_type.lower() == 'dev' else ('prod' if build_type in ('Release', 'Beta') else 'pre')
+    urls = {
+        'prod': ('https://api.crealitycloud.cn/', 'https://api.crealitycloud.com/'),
+        'pre': ('https://admin-pre.crealitycloud.cn/', 'https://admin-pre.crealitycloud.cn/'),
+        'dev': ('https://api-dev.crealitycloud.cn/', 'https://api-dev.crealitycloud.cn/'),
+    }
+    if environment not in urls:
+        raise ValueError("environment must be one of: prod, pre, dev")
+    return urls[environment][server_index]
+
+
+def _download_cached(session, url, cache_path):
+    cache_path = Path(cache_path)
+    if cache_path.exists():
+        return
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache_path.with_name(cache_path.name + '.' + uuid.uuid4().hex + '.part')
+    try:
+        with session.get(url, stream=True, timeout=60) as response:
+            response.raise_for_status()
+            with temporary.open('wb') as output:
+                for chunk in response.iter_content(chunk_size=128 * 1024):
+                    if chunk:
+                        output.write(chunk)
+        os.replace(temporary, cache_path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def extract_parameter_archive(archive, destination):
+    root = Path(destination).resolve()
+    entries, names, total = [], set(), 0
+    for item in archive.infolist():
+        # Older exporters used Windows separators; normalize before validation.
+        name = item.filename.replace('\\', '/').rstrip('/') if item.is_dir() else item.filename.replace('\\', '/')
+        while name.startswith('./'):
+            name = name[2:]
+        if item.is_dir() and name in ('', '.'):
+            continue
+        relative = safe_relative_path(name)
+        if name.casefold() in names or stat.S_ISLNK(item.external_attr >> 16):
+            raise ValueError(f"Duplicate or symlink ZIP entry: {name}")
+        names.add(name.casefold())
+        total += item.file_size
+        if item.file_size > 32 * 1024 * 1024 or total > 256 * 1024 * 1024:
+            raise ValueError("Parameter archive exceeds the size limit")
+        target = root / relative
+        if not target.resolve().is_relative_to(root):
+            raise ValueError(f"ZIP entry escapes package directory: {name}")
+        entries.append((item, target))
+    for item, target in entries:
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(item) as source, target.open('wb') as output:
+                shutil.copyfileobj(source, output)
+
+
+def downloadParamPack(working_path, build_type, engine_type, engine_version, app_version, environment=None) -> None:
     server_path_prefixes = ["server_0"]
-    base_urls = ['https://api.crealitycloud.cn/', 'https://api.crealitycloud.com/']
-    base_alpha_urls = ['https://admin-pre.crealitycloud.cn/', 'https://admin-pre.crealitycloud.cn/']
     idx = 0
     for server_path_prefix in server_path_prefixes:
-        if build_type == 'Release' or build_type == 'Beta':
-            base_url = base_urls[idx]
-        else:
-            base_url = base_alpha_urls[idx]     
+        base_url = resolve_base_url(build_type, environment, idx)
         print("Base url:"+base_url)
         idx+=1        
         if sys.platform.startswith('win'):
@@ -171,6 +261,7 @@ def downloadParamPack(working_path, build_type, engine_type, engine_version, app
             printer_result = _request_printer_catalog(
                 base_url, engine_version, app_version, token or None)
 
+        printer_result["printerList"] = filter_preset_packages(printer_result["printerList"])
         file_path = os.path.join(default_path, "machineList.json")
         print(file_path)
         if os.path.exists(default_path):
@@ -190,28 +281,26 @@ def downloadParamPack(working_path, build_type, engine_type, engine_version, app
             unique_printer_name = printer['printerIntName']
             for nozzleDiameter in printer['nozzleDiameter']:
                 unique_printer_name = unique_printer_name + "-" + nozzleDiameter
+            if len(safe_relative_path(unique_printer_name).parts) != 1:
+                raise ValueError("Invalid parameter package directory name")
             print(unique_printer_name)
-            unique_file_name = zip_url.split('/')[-2]
+            unique_file_name = hashlib.sha256(zip_url.encode('utf-8')).hexdigest()
             cache_dir = appdirs.user_cache_dir("CrealityPrint")
             tmpdirname = os.path.join(cache_dir, "temp")
             if not os.path.exists(tmpdirname):
                 os.makedirs(tmpdirname)
             tmpdirname = os.path.join(tmpdirname, unique_file_name + '.zip')
             print(tmpdirname)
-            if not os.path.exists(tmpdirname):
-                r = session.get(zip_url, stream=True)
-                open(tmpdirname, 'wb+').write(r.content)
+            _download_cached(session, zip_url, tmpdirname)
             with zipfile.ZipFile(tmpdirname, 'r') as zObject:
-                zObject.extractall(path=os.path.join(default_path, "parampack", unique_printer_name))
+                extract_parameter_archive(zObject, os.path.join(default_path, "parampack", unique_printer_name))
             # download thumb
             thumb_url = printer['thumbnail']
             if thumb_url == "":
                 continue
-            unique_file_name = thumb_url.split('/')[-1]
+            unique_file_name = hashlib.sha256(thumb_url.encode('utf-8')).hexdigest()
             tmpdirname = os.path.join(cache_dir,"temp", unique_file_name + '.png')
-            if not os.path.exists(tmpdirname):
-                r = session.get(thumb_url, stream=True)
-                open(tmpdirname, 'wb+').write(r.content)
+            _download_cached(session, thumb_url, tmpdirname)
             imagedir = os.path.join(default_path, "machineImages")
             if not os.path.exists(imagedir):
                 os.makedirs(imagedir)

@@ -1,3 +1,4 @@
+#include "GLCoreShader.hpp"
 #include "libslic3r/libslic3r.h"
 #include "GLShader.hpp"
 
@@ -72,10 +73,11 @@ GLShaderProgram::~GLShaderProgram()
         glsafe(::glDeleteProgram(m_id));
 }
 
-bool GLShaderProgram::init_from_files(const std::string& name, const ShaderFilenames& filenames, const std::initializer_list<std::string_view> &defines)
+bool GLShaderProgram::init_from_files(const std::string& name, const ShaderFilenames& filenames,
+    const std::initializer_list<std::string_view> &defines, unsigned glsl_version)
 {
     // Load a shader program from file, prepend defs block.
-    auto load_from_file = [](const std::string& filename, const std::string &defs) {
+    auto load_from_file = [glsl_version](const std::string& filename, const std::string &defs) {
         std::string path = resources_dir() + "/shaders/" + filename;
         boost::nowide::ifstream s(path, boost::nowide::ifstream::binary);
         if (!s.good()) {
@@ -94,6 +96,20 @@ bool GLShaderProgram::init_from_files(const std::string& name, const ShaderFilen
             return std::string();
         }
         s.close();
+
+        if (glsl_version != 0u) {
+            // Keep a single version directive, before all feature defines.
+            // The opt-in diagnostic renderer uses the same source at 4.30;
+            // all existing callers retain the original file dialect.
+            const size_t version_end = source.find('\n', defs.size());
+            if (version_end == std::string::npos ||
+                source.compare(defs.size(), 8u, "#version") != 0) {
+                BOOST_LOG_TRIVIAL(error) << "Missing shader version directive: '" << path << "'";
+                return std::string();
+            }
+            source.replace(defs.size(), version_end - defs.size() + 1u,
+                "#version " + std::to_string(glsl_version) + "\r\n");
+        }
 
         if (! defs.empty()) {
             // Extract the version and flip the order of "defines" and version in the source block.
@@ -119,6 +135,10 @@ bool GLShaderProgram::init_from_files(const std::string& name, const ShaderFilen
     ShaderSources sources = {};
     for (size_t i = 0; i < static_cast<size_t>(EShaderType::Count); ++i) {
         sources[i] = filenames[i].empty() ? std::string() : load_from_file(filenames[i], defines_program);
+#ifdef __APPLE__
+        if (GLAD_GL_VERSION_3_2 && !sources[i].empty())
+            sources[i] = gl_core_shader_source(std::move(sources[i]), i == size_t(EShaderType::Fragment));
+#endif
     }
 
     bool valid = !sources[static_cast<size_t>(EShaderType::Vertex)].empty() && !sources[static_cast<size_t>(EShaderType::Fragment)].empty() && sources[static_cast<size_t>(EShaderType::Compute)].empty();

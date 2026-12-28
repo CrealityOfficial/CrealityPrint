@@ -1,7 +1,10 @@
 #ifndef _WIPE_TOWER_DIALOG_H_
 #define _WIPE_TOWER_DIALOG_H_
 
-#include "GUI_Utils.hpp"
+#include "Widgets/StyledDialog.hpp"
+#include "libslic3r/FlushVolCalc.hpp"
+#include <optional>
+#include <wx/scrolwin.h>
 
 #include <wx/sizer.h>
 #include <wx/spinctrl.h>
@@ -19,7 +22,9 @@ class ComboBox;
 
 struct WipingNozzleData {
     wxString           label;
-    std::vector<float> matrix;
+    std::vector<double> matrix;
+    std::optional<Slic3r::SharedFlushVolumes> shared;
+    bool               merge_on_edit { false };
     std::vector<int>   min_flush_volumes;
     int                nozzle_volume { 0 };
 };
@@ -44,7 +49,7 @@ private:
 };
 
 
-class RammingDialog : public wxDialog {
+class RammingDialog : public Slic3r::GUI::DialogWindow {
 public:
     RammingDialog(wxWindow* parent,const std::string& parameters);    
     std::string get_parameters() { return m_output_data; }
@@ -56,27 +61,31 @@ private:
 class WipingPanel : public wxPanel {
 public:
     // BBS
-    WipingPanel(wxWindow* parent, const std::vector<float>& matrix, const std::vector<float>& extruders,
+    WipingPanel(wxWindow* parent, const WipingNozzleData& data, const std::vector<float>& extruders,
         const std::vector<std::string>& extruder_colours, unsigned int filament_count, Button* calc_button,
-        const std::vector<int>& extra_flush_volume, int nozzle_volume, float flush_multiplier);
-    std::vector<float> read_matrix_values();
+        double flush_multiplier);
+    std::vector<double> read_matrix_values();
+    bool was_recalculated() const { return m_recalculated; }
     std::vector<float> read_extruders_values();
-    bool load_matrix(const std::vector<float>& matrix, const std::vector<int>& extra_flush_volume, int nozzle_volume);
+    bool load_matrix(const std::vector<double>& matrix, const std::vector<int>& extra_flush_volume, int nozzle_volume);
     void toggle_advanced(bool user_action = false);
-    void create_panels(wxWindow* parent, const int num);
+    void layout_matrix_rows(const std::vector<wxPanel*>& rows);
     void calc_flushing_volumes();
     void msw_rescale();
     wxBoxSizer* create_calc_btn_sizer(wxWindow* parent);
 
-    float get_flush_multiplier()
+    double get_flush_multiplier()
     {
         if (m_flush_multiplier_ebox == nullptr)
             return 1.f;
 
+        if (m_shared && m_flush_multiplier_ebox->GetValue() == wxString::Format("%.2f", m_initial_multiplier))
+            return m_initial_multiplier;
         return wxAtof(m_flush_multiplier_ebox->GetValue());
     }
 
 private:
+    int column_width();
     void fill_in_matrix();
     bool advanced_matches_simple();
     int calc_flushing_volume(const wxColour& from, const wxColour& to,int min_flush_volume);
@@ -110,23 +119,27 @@ private:
     wxStaticText* m_min_flush_label = nullptr;
     wxStaticText* m_type_flush_label      = nullptr;
 
-    std::vector<float> m_matrix;
+    std::vector<double> m_matrix;
+    std::optional<Slic3r::SharedFlushVolumes> m_shared;
+    double m_initial_multiplier;
+    bool m_recalculated { false };
+    void refresh_shared_matrix();
 };
 
 
 
 
 
-class WipingDialog : public Slic3r::GUI::DPIDialog
+class WipingDialog : public Slic3r::GUI::StyledDialog
 {
 public:
     WipingDialog(wxWindow* parent, const std::vector<WipingNozzleData>& nozzle_data,
-        const std::vector<float>& extruders, const std::vector<std::string>& extruder_colours, float flush_multiplier);
-    std::vector<float> get_matrix() const    { return m_output_matrix; }
+        const std::vector<float>& extruders, const std::vector<std::string>& extruder_colours, double flush_multiplier);
+    std::vector<double> get_matrix() const   { return m_output_matrix; }
+    bool was_recalculated() const { return m_panel_wiping && m_panel_wiping->was_recalculated(); }
     std::vector<float> get_extruders() const { return m_output_extruders; }
-    wxBoxSizer* create_btn_sizer(long flags);
 
-    float get_flush_multiplier()
+    double get_flush_multiplier()
     {
         if (m_panel_wiping == nullptr)
             return 1.f;
@@ -144,9 +157,9 @@ private:
     ComboBox*     m_nozzle_choice = nullptr;
     std::vector<WipingNozzleData> m_nozzle_data;
     size_t        m_current_nozzle_id { 0 };
-    std::vector<float> m_output_matrix;
+    std::vector<double> m_output_matrix;
     std::vector<float> m_output_extruders;
-    std::unordered_map<int, Button *> m_button_list;
+    wxScrolledWindow* m_scroll = nullptr;
 };
 
 #endif  // _WIPE_TOWER_DIALOG_H_

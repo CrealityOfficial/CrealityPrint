@@ -164,13 +164,35 @@
         },
         {
             "name": "Creality K3",
-            "showVersion": "V3.5.0",
             "nozzleDiameter": [
-                "0.4",
-                "0.4",
-                "0.4",
                 "0.4"
-            ]
+            ],
+            "showVersion": "V2.0.18",
+            "package_version": "1797214160022"
+        },
+        {
+            "name": "Creality K3",
+            "nozzleDiameter": [
+                "0.2"
+            ],
+            "showVersion": "V2.0.18",
+            "package_version": "1797214160022"
+        },
+        {
+            "name": "Creality K3",
+            "nozzleDiameter": [
+                "0.6"
+            ],
+            "showVersion": "V2.0.18",
+            "package_version": "1797214160022"
+        },
+        {
+            "name": "Creality K3",
+            "nozzleDiameter": [
+                "0.8"
+            ],
+            "showVersion": "V2.0.18",
+            "package_version": "1797214160022"
         },
         {
             "name": "Creality mBox",

@@ -79,7 +79,7 @@ bool View3D::init(wxWindow* parent, Bed3D& bed, Model* model, DynamicPrintConfig
     //BBS: GUI refactor: GLToolbar
     m_canvas->enable_select_plate_toolbar(false);
     //m_canvas->enable_assemble_view_toolbar(true);
-    m_canvas->enable_assemble_view_toolbar(false);  //assembly view has been integrate in main toolbar
+    m_canvas->enable_assemble_view_toolbar(false);  // assembly view has been integrated into the main toolbar
     m_canvas->enable_separator_toolbar(true);
     m_canvas->enable_labels(true);
     m_canvas->enable_slope(true);
@@ -495,11 +495,11 @@ void Preview::update_layers_slider_mode()
     // BBS
     if (wxGetApp().filaments_cnt() > 1) {
         //const ModelObjectPtrs& objects = wxGetApp().plater()->model().objects;
-        auto plate_extruders = wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_extruders_without_support();
-        for (auto extruder : plate_extruders) {
-            if (extruder != plate_extruders[0])
-                can_change_color = false;
-        }
+        const auto plate_extruders = wxGetApp().plater()->get_partplate_list()
+                                         .get_curr_plate()
+                                         ->get_potential_physical_extruders_without_support();
+        one_extruder_printed_model = plate_extruders.size() <= 1;
+        can_change_color = plate_extruders.size() == 1;
         // check if whole model uses just only one extruder
         if (!plate_extruders.empty()) {
             //const int extruder = objects[0]->config.has("extruder") ? objects[0]->config.option("extruder")->getInt() : 0;
@@ -575,16 +575,37 @@ void Preview::update_layers_slider(const std::vector<double>& layers_z, bool kee
     Plater* plater = wxGetApp().plater();
     //BBS: replace model custom gcode with current plate custom gcode
     CustomGCode::Info ticks_info_from_curr_plate;
-    if (wxGetApp().is_editor())
+    if (wxGetApp().is_editor()) {
         ticks_info_from_curr_plate = plater->model().get_curr_plate_custom_gcodes();
-    else {
+        // The ordinary slider rounds upwards. Use the actual nearest-layer
+        // bindings from the completed K3 export instead.
+        const Print &print = plater->fff_print();
+        if (!ticks_info_from_curr_plate.gcodes.empty() && print.is_step_done(psGCodeExport) &&
+            print.uses_multi_diameter_execution() && !m_gcode_result->moves.empty()) {
+            ticks_info_from_curr_plate.gcodes.clear();
+            for (const auto &item : m_gcode_result->custom_gcode_per_print_z)
+                if (item.type == CustomGCode::PausePrint)
+                    ticks_info_from_curr_plate.gcodes.push_back(item);
+        }
+    } else {
         ticks_info_from_curr_plate.mode   = CustomGCode::Mode::SingleExtruder;
         ticks_info_from_curr_plate.gcodes = m_canvas->get_custom_gcode_per_print_z();
     }
     check_layers_slider_values(ticks_info_from_curr_plate.gcodes, layers_z);
 
     // first of all update extruder colors to avoid crash, when we are switching printer preset from MM to SM
-    m_layers_slider->SetExtruderColors(plater->get_extruder_colors_from_plater_config(wxGetApp().is_editor() ? nullptr : m_gcode_result));
+    std::vector<std::string> slider_filament_colors =
+        plater->get_extruder_colors_from_plater_config(
+            wxGetApp().is_editor() ? nullptr : m_gcode_result);
+    if (wxGetApp().is_editor() && wxGetApp().preset_bundle != nullptr) {
+        // Layer-change tool sequences support the stable N + M prefix only;
+        // Texture Mapping slots are wall treatments resolved during slicing.
+        const size_t structured_count =
+            wxGetApp().preset_bundle->filament_presets.size() +
+            wxGetApp().preset_bundle->mixed_filaments.virtual_count();
+        slider_filament_colors.resize(structured_count, "#FFFFFF");
+    }
+    m_layers_slider->SetExtruderColors(slider_filament_colors);
     m_layers_slider->SetSliderValues(layers_z);
     assert(m_layers_slider->GetMinValue() == 0);
     m_layers_slider->SetMaxValue(layers_z.empty() ? 0 : layers_z.size() - 1);
@@ -841,12 +862,12 @@ bool AssembleView::init(wxWindow* parent, Bed3D& bed, Model* model, DynamicPrint
     m_canvas->set_config(config);
     m_canvas->enable_gizmos(true);
     m_canvas->enable_selection(true);
-    m_canvas->enable_main_toolbar(false);
+    // Assembly View follows BambuStudio: assembly gizmos are hosted by the main toolbar.
+    m_canvas->enable_main_toolbar(true);
     m_canvas->enable_easymode_main_toolbar(false);
     m_canvas->enable_labels(false);
     m_canvas->enable_slope(false);
     //BBS: GUI refactor: GLToolbar
-    // m_canvas->enable_assemble_view_toolbar(true);
     m_canvas->enable_assemble_view_toolbar(false);
     m_canvas->enable_return_toolbar(true);
     m_canvas->enable_separator_toolbar(false);

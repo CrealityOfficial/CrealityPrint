@@ -1,0 +1,13 @@
+{
+    "alias": "Generic PLA-HT-GF",
+    "compatible_printers": [
+        "Creality K3 0.8 nozzle"
+    ],
+    "filament_id": "00040",
+    "from": "system",
+    "inherits": "fdm_filament_pla_gf_k3",
+    "instantiation": "true",
+    "name": "Generic PLA-HT-GF @Creality K3 0.8 nozzle",
+    "setting_id": "CPF-e0d34b7767135f9f0490e232e3282180",
+    "type": "filament"
+}

@@ -160,6 +160,9 @@ bool ExPolygon::overlaps(const ExPolygon &other) const
     if (this->empty() || other.empty())
         return false;
 
+    if (!get_extents(*this).overlap(get_extents(other)))
+        return false;
+
     #if 0
     BoundingBox bbox = get_extents(other);
     bbox.merge(get_extents(*this));

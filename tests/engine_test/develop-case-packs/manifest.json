@@ -1,0 +1,319 @@
+{
+  "description": "Repository development pack: 15 retained cases; simple-box, multi-color and t-command retired by user; dragon and no-wipe-tower use plate 1.",
+  "cases": [
+    {
+      "name": "multi-object",
+      "input": "inputs/multi-object.3mf",
+      "plate": 0,
+      "performance": {
+        "metrics": {
+          "path.slice.process": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.gcode.export": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      },
+      "modules": [
+        "wall",
+        "infill"
+      ]
+    },
+    {
+      "name": "multi-plate",
+      "input": "inputs/multi-plate.3mf",
+      "plate": 1,
+      "performance": {
+        "metrics": {
+          "path.slice.process": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.gcode.export": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      },
+      "modules": [
+        "wall",
+        "infill"
+      ]
+    },
+    {
+      "name": "support-hybrid",
+      "input": "inputs/support-hybrid.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-hybrid-ePolygon",
+      "input": "inputs/support-hybrid-ePolygon.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-gojira-hybrid",
+      "input": "inputs/support-gojira-hybrid.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-gojira",
+      "input": "inputs/support-gojira.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-normal",
+      "input": "inputs/support-normal.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "args": [
+        "--no-check"
+      ],
+      "performance": {
+        "metrics": {
+          "path.slice.process": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.gcode.export": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-normal-grid",
+      "input": "inputs/support-normal-grid.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.slice.process": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.gcode.export": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-ePolygon",
+      "input": "inputs/support-ePolygon.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.slice.process": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.gcode.export": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-organic",
+      "input": "inputs/support-organic.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-organic2",
+      "input": "inputs/support-organic2.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "support-organic-multiobject",
+      "input": "inputs/support-organic-multiobject.3mf",
+      "plate": 0,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "wipe-tower",
+      "input": "inputs/wipe-tower.3mf",
+      "plate": 0,
+      "performance": {
+        "metrics": {
+          "path.slice.process": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          },
+          "path.gcode.export": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      },
+      "modules": [
+        "wall",
+        "infill"
+      ]
+    },
+    {
+      "name": "dragon-i8-multicolor",
+      "input": "inputs/dragon-i8.3mf",
+      "input_sha256": "619eb8ccdeb8783b24abb7b4d1a29f9d1262cc6ca13060bd4a28126ba97a6a95",
+      "plate": 1,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "args": [
+        "--allow-newer-file"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    },
+    {
+      "name": "no-wipe-tower",
+      "input": "inputs/no-wipe-tower.3mf",
+      "input_sha256": "2b08b26ac777cf79a4248d54a5199205fb820bd8afa1e478ad373e44911c6a55",
+      "plate": 1,
+      "modules": [
+        "support",
+        "wall",
+        "infill"
+      ],
+      "args": [
+        "--allow-newer-file"
+      ],
+      "performance": {
+        "metrics": {
+          "path.support.total": {
+            "relative": 0.05,
+            "absolute_ms": 50
+          }
+        }
+      }
+    }
+  ]
+}

@@ -23,6 +23,7 @@
 
 #ifdef __WXMSW__
 void                msw_rescale_menu(wxMenu* menu, wxWindow* owner = nullptr);
+wxBitmap create_popup_menu_item_bitmap(const wxMenuItem& item, wxWindow& popup);
 #else /* __WXMSW__ */
 inline void         msw_rescale_menu(wxMenu* /* menu */, wxWindow* /* owner */ = nullptr) {}
 #endif /* __WXMSW__ */
@@ -54,6 +55,24 @@ void    edit_tooltip(wxString& tooltip);
 void    msw_buttons_rescale(wxDialog* dlg, const int em_unit, const std::vector<int>& btn_ids);
 int     em_unit(wxWindow* win);
 int     mode_icon_px_size();
+
+// Pixel count for create_scaled_bitmap()/ScalableBitmap()/ScalableButton():
+// those helpers scale the count by the window DPI themselves, so callers must
+// hand them logical DIP values. On GTK3 wx FromDIP() follows the GTK text
+// scaling factor (deps/wxWidgets 0004 patch), so a pre-scaled value would be
+// grown a second time and icons overshoot (CrealityPrint GitHub #440
+// follow-up). On GTK3 the logical value is therefore passed through as-is; on
+// the other platforms the historical pre-scaled (FromDIP'd) value is
+// reproduced exactly, leaving their look unchanged.
+inline int bitmap_px_cnt(int logical_dip, const wxWindow* win = nullptr)
+{
+#ifdef __WXGTK3__
+    (void)win;
+    return logical_dip;
+#else
+    return win ? win->FromDIP(logical_dip) : logical_dip;
+#endif
+}
 
 wxBitmap create_menu_bitmap(const std::string& bmp_name, wxWindow* owner = nullptr);
 

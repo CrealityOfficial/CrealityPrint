@@ -11,15 +11,48 @@
 #include <wx/event.h>
 #include <wx/gdicmn.h>
 #include <wx/colour.h>
+#include <wx/graphics.h>
+#include <memory>
+#include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/MainFrame.hpp"
 
 namespace RemotePrint {
 
+namespace {
+
+struct CfsSlotColours {
+    wxColour top;
+    wxColour bottom;
+    wxColour border;
+};
+
+CfsSlotColours cfs_slot_colours(const wxColour& filament)
+{
+    static const CfsSlotColours design_colours[] = {
+        {wxColour("#EF4246"), wxColour("#BF1D27"), wxColour("#FF7B7E")},
+        {wxColour("#1148E2"), wxColour("#062AAA"), wxColour("#3B74FF")},
+        {wxColour("#15B1C0"), wxColour("#15B1C0"), wxColour(255, 255, 255, 102)},
+        {wxColour("#9215C0"), wxColour("#9215C0"), wxColour("#D257FF")}
+    };
+    // Match the material colour regardless of which slot it occupies.
+    for (const auto& colours : design_colours)
+        if (filament == colours.top || filament == colours.bottom)
+            return colours;
+
+    // Keep the device colour at the top and derive a subtle shade for other colours.
+    const auto shade = [](int channel) { return (84 * channel + 50) / 100; };
+    return {filament, wxColour(shade(filament.Red()), shade(filament.Green()), shade(filament.Blue())),
+            wxColour(255, 255, 255, 102)};
+}
+
+} // namespace
+
 OneFilamentColorItem::OneFilamentColorItem(wxWindow* parent, const wxSize& size)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, size)
 {
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
     Bind(wxEVT_PAINT, &OneFilamentColorItem::OnPaint, this);
-    m_bmpNoColour = ScalableBitmap(this, "null_colour", FromDIP(18));
+    m_bmpNoColour = ScalableBitmap(this, "null_colour", bitmap_px_cnt(18, this));
 }
 
 OneFilamentColorItem::~OneFilamentColorItem()
@@ -92,64 +125,82 @@ void OneFilamentColorItem::update_item_info_by_material(int box_id, const DM::Ma
 }
 
 // draw one color rectangle and text "1A" or "1B" or "1C" or "1D" over this rectangle
-void OneFilamentColorItem::OnPaint(wxPaintEvent& event)
+void OneFilamentColorItem::OnPaint(wxPaintEvent&)
 {
-    wxAutoBufferedPaintDC dc(this); // Use double-buffering to avoid flicker
-    if (Slic3r::GUI::wxGetApp().dark_mode())
-        dc.SetBackground(wxBrush(wxColour(75, 75, 75)));
-    else
-        dc.SetBackground(wxBrush(wxColour(255, 255, 255)));
-    dc.Clear();
-
-    // Set the background color and border color
-    if (m_bk_color != wxNullColour) {
-        dc.SetBrush(wxBrush(m_bk_color));
-        dc.SetPen(wxPen(m_bk_color));
-        if (!Slic3r::GUI::wxGetApp().dark_mode() && m_bk_color == wxColour("#FFFFFF"))
-            dc.SetPen(wxPen(wxColour("#D0D4DE"), 1, wxPENSTYLE_SOLID));
-        if (m_bMaterialNoColour) {
-            dc.SetBrush(wxBrush(m_bmpNoColour.bmp()));
+    wxAutoBufferedPaintDC dc(this);
+    const bool dark = Slic3r::GUI::wxGetApp().dark_mode();
+    if (!Slic3r::GUI::paint_settings_panel_background(dc, *this)) {
+        wxColour backdrop = GetParent()->GetBackgroundColour();
+        for (wxWindow* parent = GetParent(); parent && !parent->IsTopLevel(); parent = parent->GetParent()) {
+            if (parent->GetName() == "right_settings_material_body") {
+                backdrop = Slic3r::GUI::settings_panel_background(parent, *wxWHITE);
+                break;
+            }
         }
-        // Draw the rectangle
-        // dc.DrawRectangle(m_border_width, m_border_width, size.GetWidth() - 2 * m_border_width, size.GetHeight() - 2 * m_border_width);
-    } else {
-        // Set the brush and pen to transparent
-        dc.SetBrush(wxColour(75, 75, 75));
-        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBackground(wxBrush(backdrop));
+        dc.Clear();
     }
 
-    // // Get the size of the panel
-    // wxSize size = wxSize(FromDIP(50), FromDIP(50));
+    const bool styled_ext = dark && m_is_ext;
+    const bool show_unknown_pattern = m_bMaterialNoColour && !styled_ext;
+    const wxColour fill = styled_ext && m_bMaterialNoColour ? wxColour("#3B414A") :
+        m_bk_color.IsOk() ? m_bk_color : wxColour(75, 75, 75);
+    const bool coloured_cfs = m_sync && !m_is_ext && !m_bMaterialNoColour;
+    const CfsSlotColours colours = coloured_cfs ? cfs_slot_colours(fill) : CfsSlotColours{fill, fill, wxNullColour};
+    const wxColour border = !dark && fill == *wxWHITE ? wxColour("#D0D4DE") : colours.border;
+    const wxBrush brush = show_unknown_pattern ? wxBrush(m_bmpNoColour.bmp()) : wxBrush(colours.top);
+    const int stroke = FromDIP(1);
+    const wxPen pen = border.IsOk() ? wxPen(border, stroke) : *wxTRANSPARENT_PEN;
+    const wxSize size = GetClientSize();
+    const wxRect face(m_border_width, m_border_width,
+                      size.x - 2 * m_border_width, size.y - 2 * m_border_width);
+    if (!face.IsEmpty()) {
+        if (std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::Create(dc)}) {
+            gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
+            if (colours.top == colours.bottom)
+                gc->SetBrush(brush);
+            else
+                gc->SetBrush(gc->CreateLinearGradientBrush(0, face.y, 0, face.y + face.height, colours.top, colours.bottom));
 
-    // Get the size of the panel
-    wxSize size = GetClientSize();
-
-    // Draw the rectangle
-    dc.DrawRoundedRectangle(m_border_width, m_border_width, size.GetWidth() - 2 * m_border_width, size.GetHeight() - 2 * m_border_width, 4);
-
-    // Set the text color
-    // dc.SetTextForeground(*wxWHITE);
-    dc.SetTextForeground(RemotePrint::Utils::should_dark(m_bk_color) ? *wxBLACK : *wxWHITE);
-
-    // Calculate the position to draw the text
-    wxCoord textWidth, textHeight;
-
-    wxString tmpText = m_material_index_info;
-    //if(m_bk_color == wxNullColour)
-    if (m_bMaterialNoColour)
-    {
-        tmpText = "?";
+            const double radius = FromDIP(4);
+            const double inset = border.IsOk() ? stroke * 0.5 : 0.0;
+            gc->SetPen(pen);
+            gc->DrawRoundedRectangle(face.x + inset, face.y + inset,
+                                     face.width - 2 * inset, face.height - 2 * inset, radius - inset);
+            if (styled_ext) {
+                const double blur = FromDIP(23);
+                // Approximate the blurred white inset by fading inwards from each edge.
+                // A centred blur places half of the 10% opacity at a straight edge.
+                const wxColour clear_white(255, 255, 255, 0);
+                wxGraphicsGradientStops glow(wxColour(255, 255, 255, 13), clear_white);
+                glow.Add(wxColour(255, 255, 255, 4), 0.5);
+                const auto draw_glow = [&](double x1, double y1, double x2, double y2) {
+                    gc->SetBrush(gc->CreateLinearGradientBrush(x1, y1, x2, y2, glow));
+                    gc->DrawRoundedRectangle(face.x, face.y, face.width, face.height, radius);
+                };
+                const int right = face.x + face.width;
+                const int bottom = face.y + face.height;
+                draw_glow(face.x, 0, face.x + blur, 0);
+                draw_glow(right, 0, right - blur, 0);
+                draw_glow(0, face.y, 0, face.y + blur);
+                draw_glow(0, bottom, 0, bottom - blur);
+            }
+        } else {
+            dc.SetBrush(brush);
+            dc.SetPen(pen);
+            dc.DrawRoundedRectangle(face, FromDIP(4));
+        }
     }
+
+    const int brightness = (299 * (colours.top.Red() + colours.bottom.Red()) +
+                            587 * (colours.top.Green() + colours.bottom.Green()) +
+                            114 * (colours.top.Blue() + colours.bottom.Blue())) / 2000;
+    const bool dark_text = coloured_cfs || styled_ext ? brightness >= 145 : RemotePrint::Utils::should_dark(fill);
+    dc.SetTextForeground(dark_text ? *wxBLACK : *wxWHITE);
     dc.SetFont(Label::Body_12);
-    dc.GetTextExtent(tmpText, &textWidth, &textHeight);
-    wxCoord x = (size.GetWidth() - textWidth) / 2;
-    wxCoord y = (size.GetHeight() - textHeight) / 2;
-
-    // Draw the text
-    dc.DrawText(tmpText, x, y);
-
-    // Restore the previous state of the device context
-    event.Skip();
+    const wxString text = show_unknown_pattern ? wxString("?") : m_material_index_info;
+    const wxSize text_size = dc.GetTextExtent(text);
+    dc.DrawText(text, (size.x - text_size.x) / 2, (size.y - text_size.y) / 2);
 }
 
 
@@ -164,6 +215,7 @@ OneBoxFilamentColorItem::OneBoxFilamentColorItem(wxWindow* parent, const wxSize&
 
     // SetBackgroundStyle(wxBG_STYLE_PAINT); // 使得双缓冲绘图生效
     Bind(wxEVT_PAINT, &OneBoxFilamentColorItem::OnPaint, this);
+    Slic3r::GUI::bind_settings_panel_background(*this);
 }
 
 OneBoxFilamentColorItem::~OneBoxFilamentColorItem()
@@ -204,11 +256,10 @@ void OneBoxFilamentColorItem::update_ui_item_info_by_material_box_info(const DM:
             cfs_label->SetForegroundColour(wxColour("#000000"));
         //m_box_sizer->AddSpacer(FromDIP(8));
         m_box_sizer->Add(cfs_label, 0, wxALIGN_CENTRE_VERTICAL);
-        m_box_sizer->AddSpacer(FromDIP(8));
 
         for (int i = 0; i < 4; i++) {
             material_id                         = i;
-            OneFilamentColorItem* filament_item = new OneFilamentColorItem(this, wxSize(FromDIP(24), FromDIP(24)));
+            OneFilamentColorItem* filament_item = new OneFilamentColorItem(this, FromDIP(wxSize(32, 24)));
             assert(filament_item);
             if (material_box_info.materials.size() > i)
                 filament_item->setOriginMaterial(material_box_info.materials[i]);
@@ -237,9 +288,7 @@ void OneBoxFilamentColorItem::update_ui_item_info_by_material_box_info(const DM:
             }
 
             m_filament_color_items.push_back(filament_item);
-            m_box_sizer->Add(filament_item, 0, wxALIGN_CENTRE_VERTICAL);
-            m_box_sizer->AddSpacer(FromDIP(8));
-            m_box_sizer->Layout();
+            m_box_sizer->Add(filament_item, 0, wxALIGN_CENTRE_VERTICAL | wxLEFT, FromDIP(4));
         }
 
     } 
@@ -259,11 +308,9 @@ void OneBoxFilamentColorItem::update_ui_item_info_by_material_box_info(const DM:
             cfs_label->SetForegroundColour(wxColour("#000000"));
         cfs_label->SetFont(Label::Body_12);
         m_box_sizer->Add(cfs_label, 0, wxALIGN_CENTRE_VERTICAL);
-        m_box_sizer->AddSpacer(FromDIP(12));
 
         for (const auto& material : material_box_info.materials) {
-
-            OneFilamentColorItem* filament_item = new OneFilamentColorItem(this, wxSize(FromDIP(120), FromDIP(24)));
+            OneFilamentColorItem* filament_item = new OneFilamentColorItem(this, FromDIP(wxSize(144, 24)));
             assert(filament_item);
             filament_item->set_sync_state(true);
             filament_item->set_is_ext(true);
@@ -275,9 +322,7 @@ void OneBoxFilamentColorItem::update_ui_item_info_by_material_box_info(const DM:
             }
 
             m_filament_color_items.push_back(filament_item);
-            m_box_sizer->Add(filament_item, 0, wxALIGN_CENTRE_VERTICAL);
-            m_box_sizer->AddSpacer(FromDIP(3)); // Add some space before each filament_item
-	        m_box_sizer->Layout();
+            m_box_sizer->Add(filament_item, 0, wxALIGN_CENTRE_VERTICAL | wxLEFT, FromDIP(4));
         }
     } 
     else if (2 == material_box_info.box_type) // cfs-mini
@@ -294,7 +339,7 @@ void OneBoxFilamentColorItem::update_ui_item_info_by_material_box_info(const DM:
         m_box_sizer->Add(cfs_label, 0, wxALIGN_CENTRE_VERTICAL);
         m_box_sizer->AddSpacer(FromDIP(8));
 
-        OneFilamentColorItem* filament_item = new OneFilamentColorItem(this, wxSize(FromDIP(24), FromDIP(24)));
+        OneFilamentColorItem* filament_item = new OneFilamentColorItem(this, FromDIP(wxSize(32, 24)));
         assert(filament_item);
         if (material_box_info.materials.size() > 0)
             filament_item->setOriginMaterial(material_box_info.materials[0]);

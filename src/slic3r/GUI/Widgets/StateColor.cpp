@@ -6,6 +6,12 @@ static bool gDarkMode = false;
 static bool operator<(wxColour const &l, wxColour const &r) { return l.GetRGBA() < r.GetRGBA(); }
 
 static std::map<wxColour, wxColour> gDarkColors{
+    // Explicit settings surfaces may also be inherited by stateful child controls.
+    {"#222222", "#222222"},
+    {"#272727", "#272727"},
+    {"#15C059", "#15C059"}, // Diagnostic dialog actions keep their accent in both themes.
+    {"#686D79", "#B2BAC6"}, // Inactive preset settings tabs.
+    {"#20232D", "#DBDBDB"}, // Selected preset settings tab.
     {"#0B9B64", "#17CC5F"}, // AI entry links on dark process panels.
     {"#07110b", "#07110b"}, // AI creation text stays dark on the green selected tab.
     {"#009688", "#00675b"}, // rgb(0, 150, 136)    ORCA color
@@ -265,6 +271,9 @@ wxColour StateColor::defaultColor() {
 
 wxColour StateColor::colorForStates(int states)
 {
+    if (!useDarkModeMapping_)
+        return colorForStatesNoDark(states);
+
     bool focused = takeFocusedAsHovered_ && (states & Focused);
     for (int i = 0; i < statesList_.size(); ++i) {
         int s = statesList_[i];

@@ -1,6 +1,9 @@
 #ifndef slic3r_GUI_ParamsDialog_hpp_
 #define slic3r_GUI_ParamsDialog_hpp_
 
+#include <functional>
+#include <memory>
+#include <wx/utils.h>
 #include <wx/wx.h>
 #include <wx/intl.h>
 #include <wx/collpane.h>
@@ -21,25 +24,42 @@ public:
 };
 
 class ParamsPanel;
+#ifdef __WXMSW__
+class PresetDialogOutline;
+#endif
 
 class ParamsDialog : public DPIDialog
 {
 public:
     ParamsDialog(wxWindow * parent);
+    ~ParamsDialog() override;
 
     ParamsPanel * panel() { return m_panel; }
 
-    void Popup();
+    bool Popup(const std::function<bool()>& prepare = {});
+    bool Show(bool show = true) override;
+    bool IsEditing() const { return m_preparing || IsShown(); }
 
     void set_editing_filament_id(std::string id) { m_editing_filament_id = id; }
 
 protected:
     void on_dpi_changed(const wxRect& suggested_rect) override;
+#ifdef __WXMSW__
+    WXLRESULT MSWWindowProc(WXUINT message, WXWPARAM wparam, WXLPARAM lparam) override;
+#endif
 
 private:
-    std::string       m_editing_filament_id;
-    ParamsPanel * m_panel;
-    wxWindowDisabler *m_winDisabler = nullptr;
+    void apply_pending_dpi_change();
+
+    std::string m_editing_filament_id;
+    ParamsPanel* m_panel = nullptr;
+    bool m_preparing = false;
+    bool m_dpi_change_pending = false;
+#ifdef __WXMSW__
+    wxSize m_rounded_size;
+    int m_rounded_diameter = 0;
+    std::shared_ptr<PresetDialogOutline> m_outline;
+#endif
 };
 
 class PrinterDialog : public DPIDialog
@@ -51,9 +71,6 @@ public:
 
 protected:
     void on_dpi_changed(const wxRect& suggested_rect) override;
-
-private:
-    wxWindowDisabler* m_winDisabler = nullptr;
 };
 
 class CusTitlePanel :public wxPanel
@@ -100,7 +117,6 @@ protected:
     void on_dpi_changed(const wxRect& suggested_rect) override;
     
     wxPanel* m_ContentPanel = nullptr;
-    wxWindowDisabler* m_winDisabler = nullptr;
     CusTitlePanel* m_TitlePanel = nullptr;
     wxStaticText* m_TitleText = nullptr;
 

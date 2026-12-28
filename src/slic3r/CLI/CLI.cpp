@@ -12,6 +12,7 @@
 
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/PresetConfigCache.hpp"
 #include "libslic3r/Utils.hpp"
 
 #include <cstdio>
@@ -79,6 +80,14 @@ CliCommandPlan make_cli_command_plan(const std::vector<std::string> &actions)
 
     return plan;
 }
+
+struct PresetConfigCacheWriteDrainGuard
+{
+    ~PresetConfigCacheWriteDrainGuard()
+    {
+        wait_for_preset_config_cache_writes();
+    }
+};
 
 struct CommandContext
 {
@@ -267,6 +276,7 @@ int dispatch_command(CommandContext &context)
 
 int run(int argc, char **argv)
 {
+    PresetConfigCacheWriteDrainGuard cache_write_drain_guard;
     CommandContext context;
 
     if (!parse_arguments(context, argc, argv))

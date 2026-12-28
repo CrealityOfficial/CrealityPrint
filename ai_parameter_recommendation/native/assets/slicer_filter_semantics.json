@@ -1,0 +1,29 @@
+{
+  "version": "c3_source_filter_audit_20260922_v1",
+  "scope": "本机E:/C3DSlicer源码support_new分支；尚未验证当前二进制与源码逐文件一致，不外推其他版本",
+  "normal": {
+    "grouping": "跨层聚类；合并并膨胀的二维轮廓，不是原三角面面积",
+    "protected": ["已识别SharpTail", "已识别Cantilever"],
+    "removal": "非保护簇 merged_overhangs_dilated 面积 < minimum_support_area",
+    "width_rule": "新版该分支窄边尺寸判断已注释，不应套用旧版宽度阈值",
+    "zero_minimum_area": "该小面积过滤分支对非负面积不触发；不代表所有其他过滤均不触发"
+  },
+  "tree": {
+    "activation": "自动类型且局部config_remove_small_overhangs仍为true",
+    "protected": ["已识别SharpTail", "已识别Cantilever"],
+    "removal": "按跨层簇逐层宽度、平均面积、层数和轮廓腐蚀判定Small；不能用单个三角面面积模拟",
+    "short_cluster": "各层窄宽不超过线宽、平均窄宽<半线宽、平均截面积<4mm²、簇层数<3时判Small",
+    "erosion": "合并轮廓腐蚀2.5倍线宽后为空，且XY最大包围盒边不超过30mm时判Small",
+    "enforcer": "被判Small但命中强制支撑时，仅保留与强制区域相交部分",
+    "runtime_fallback": "检测耗时>30秒或当前层候选数>100的代码路径会把局部过滤开关置false，需结合实际分支和日志确认",
+    "suspected_unit_issue": "一个判断将height()层数与scaled长度阈值比较，不能将其解释成1mm高度；待单独验证",
+    "organic": "Organic调用相同detect_overhangs，但现有write_tree区域导出钩子被generate()提前返回绕过"
+  },
+  "recommendation_constraints": [
+    "不能因模型有细尖就一律关闭移除小悬空；应核对切片器是否识别为保护类型",
+    "切片器的保护类别不是人工必要区域标签，识别可能不完整",
+    "过滤开关开启不保证实际有区域减少",
+    "必须连同类型、样式、线宽、minimum_support_area、强制涂抹与运行时降级一起解释",
+    "源码规则只解释机制，不等于当前案例的区域覆盖已验证"
+  ]
+}

@@ -1,9 +1,14 @@
 ﻿#include "NotificationManager.hpp"
+#include "NotificationTextBitmap.hpp"
+#include "GpuSurfacePaint/Integration/PainterProjectSave.hpp"
+#include "MsgDialog.hpp"
+#include <wx/weakref.h>
 #include "UpdateParams.hpp"
 
 #include "HintNotification.hpp"
 #include "SlicingProgressNotification.hpp"
 #include "GUI.hpp"
+#include "GUI_Colors.hpp"
 #include "ImGuiWrapper.hpp"
 #include "GLTexture.hpp"
 #include "wxExtensions.hpp"
@@ -11,9 +16,13 @@
 #include "GUI_ObjectList.hpp"
 #include "ParamsPanel.hpp"
 #include "MainFrame.hpp"
+#include "simple/MCPChatPanel.hpp"
+#include "slic3r/Utils/FixModelByWin10.hpp"
 #include "libslic3r/Config.hpp"
+#include "libslic3r/DoubleWallValidation.hpp"
 #include "format.hpp"
 #include "../Config/DispConfig.h"
+#include "../Utils/TestHelper.hpp"
 
 #include <boost/algorithm/string.hpp>
 #include <boost/log/trivial.hpp>
@@ -21,6 +30,7 @@
 #include <boost/nowide/convert.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 
 #include <wx/glcanvas.h>
@@ -42,6 +52,44 @@ namespace Slic3r {
 namespace GUI {
 
 namespace {
+
+constexpr float block_alert_header_inset = 8.0f;
+constexpr float block_alert_close_size = 27.0f;
+constexpr float prepare_printer_warning_gap = 10.0f;
+constexpr int max_visible_notification_cards = 2;
+
+bool is_block_alert(NotificationManager::NotificationLevel level)
+{
+    using Level = NotificationManager::NotificationLevel;
+    return level == Level::ErrorNotificationLevel || level == Level::WarningNotificationLevel ||
+           level == Level::SeriousWarningNotificationLevel;
+}
+
+std::string ai_diagnostic_validation_scenario(StringExceptionType type)
+{
+    switch (type) {
+    case STRING_EXCEPT_OBJECT_COLLISION_IN_SEQ_PRINT:
+    case STRING_EXCEPT_OBJECT_COLLISION_IN_LAYER_PRINT:
+    case STRING_EXCEPT_TOO_CLOSE_TO_OTHERS:
+    case STRING_EXCEPT_SEQ_PRINT_TOO_TALL:
+    case STRING_EXCEPT_SEQ_PRINT_EXCLUSION_AREA_CONFLICT:
+        return "object_collision";
+    case STRING_EXCEPT_BUILD_VOLUME_HEIGHT_EXCEEDED:
+    case STRING_EXCEPT_LAST_LAYER_EXCEEDS_BUILD_VOLUME:
+        return "model_outside";
+    case STRING_EXCEPT_SUPPORT_ENFORCER_WITHOUT_SUPPORT:
+        return "floating_regions";
+    default:
+        return {};
+    }
+}
+
+void add_diagnostic_object(json& context, const ModelObject* object)
+{
+    if (!object) return;
+    context["facts"]["object_name"] = object->name;
+    context["facts"]["object_uid"] = std::to_string(object->id().id);
+}
 
 void schedule_notification_frames()
 {
@@ -171,6 +219,59 @@ NotificationManager::PopNotification::PopNotification(const NotificationData &n,
 {
 
 }
+NotificationManager::PopNotification::~PopNotification()
+{
+    if (m_id)
+        m_id_provider.release_id(m_id);
+}
+
+void NotificationManager::PopNotification::hide(bool hidden)
+{
+    if (is_finished())
+        return;
+    m_state = hidden ? EState::Hidden : EState::Unknown;
+    if (hidden) {
+        m_native_text.reset();
+        m_native_first_row = std::string::npos;
+    }
+}
+
+bool NotificationManager::PopNotification::prepare_native_text(ImFont* font, std::string_view text,
+    float size, float first_width, float width)
+{
+    const char* end = text.data() + text.size();
+    for (const char* cursor = text.data(); cursor < end;) {
+        unsigned int codepoint;
+        const int bytes = ImTextCharFromUtf8(&codepoint, cursor, end);
+        if (bytes <= 0)
+            break;
+        if (!font->FindGlyphNoFallback(static_cast<ImWchar>(codepoint)) || bytes == 4) {
+            if (!m_native_text)
+                m_native_text = std::make_unique<NotificationTextBitmap>();
+            m_native_text->layout(text, std::max(1, int(std::round(size))),
+                std::max(1, int(first_width)), std::max(1, int(width)));
+            return !m_native_text->lines().empty();
+        }
+        cursor += bytes;
+    }
+    m_native_text.reset();
+    return false;
+}
+
+bool NotificationManager::PopNotification::draw_native_rows(size_t& row, size_t& next_byte,
+    float row_height, size_t visible_rows)
+{
+    if (row != m_native_first_row ||
+        !m_native_text->draw(ImGui::GetCursorScreenPos(), row_height, visible_rows, ImGui::GetColorU32(ImGuiCol_Text)))
+        return false;
+
+    row += m_native_text->lines().size() - 1;
+    next_byte = m_endlines[row];
+    if (next_byte < m_text1.size() && m_text1[next_byte] == '\n')
+        ++next_byte;
+    return true;
+}
+
 json NotificationManager::get_all_notification()
 {
     // Map NotificationType integer to a human-readable string
@@ -184,9 +285,19 @@ json NotificationManager::get_all_notification()
         case NotificationType::PlaterError:           return "plater_error";
         case NotificationType::PlaterWarning:         return "plater_warning";
         case NotificationType::PathologicalSegmentRisk: return "pathological_segment_risk";
+        case NotificationType::VariableSectionRisk:     return "variable_section_risk";
         case NotificationType::ExportFinished:        return "export_finished";
         case NotificationType::BBLObjectInfo:         return "object_info_warning";
         case NotificationType::CustomNotification:    return "custom";
+        case NotificationType::GpuPaintPreviewIncomplete: return "gpu_paint_preview_incomplete";
+        case NotificationType::GpuPaintVisibilityIssue: return "gpu_paint_visibility_issue";
+        case NotificationType::GpuPaintEntryStatus: return "gpu_paint_entry_status";
+        case NotificationType::GpuPaintOperationStatus: return "gpu_paint_operation_status";
+        case NotificationType::GpuPaintFinishStatus: return "gpu_paint_finish_status";
+        case NotificationType::ProjectSaveStatus: return "project_save_status";
+        case NotificationType::GpuPaintInputBusy: return "gpu_paint_input_busy";
+        case NotificationType::GpuPaintSceneStatus: return "gpu_paint_scene_status";
+        case NotificationType::ProjectExportStatus: return "project_export_status";
         default:                                      return "other";
         }
     };
@@ -224,13 +335,25 @@ json NotificationManager::get_all_notification()
             t != NotificationType::SlicingSeriousWarning &&
             t != NotificationType::SlicingWarning  &&
             t != NotificationType::PlaterError     &&
-            t != NotificationType::PlaterWarning)
+            t != NotificationType::PlaterWarning   &&
+            t != NotificationType::VariableSectionRisk &&
+            t != NotificationType::GpuPaintPreviewIncomplete &&
+            t != NotificationType::GpuPaintVisibilityIssue &&
+            t != NotificationType::GpuPaintEntryStatus &&
+            t != NotificationType::GpuPaintOperationStatus &&
+            t != NotificationType::GpuPaintFinishStatus &&
+            t != NotificationType::ProjectSaveStatus &&
+            t != NotificationType::GpuPaintInputBusy &&
+            t != NotificationType::GpuPaintSceneStatus &&
+            t != NotificationType::ProjectExportStatus &&
+            !(Test::enable_test && t == NotificationType::CustomNotification))
             continue;
 
         json j;
         j["type"]  = type_to_str(t);
         j["level"] = level_to_str(notification->get_data().level);
         j["text"]  = notification->get_text1();
+        if (Test::enable_test) j["action"] = notification->get_data().hypertext;
         j2.push_back(j);
     }
     return j2;
@@ -266,84 +389,244 @@ void NotificationManager::PopNotification::on_change_color_mode(bool is_dark)
 
 // render as window
 void NotificationManager::ObjectInfoNotification::render(
-	GLCanvas3D& canvas, float& initial_y, bool move_from_overlay, float overlay_width)
+    GLCanvas3D& canvas, float& initial_y, bool move_from_overlay, float overlay_width)
 {
-	float sc = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-	ImVec2 win_size = DispConfig().getWindowSize(DispConfig::e_wt_msg,sc);
-	m_window_width = win_size.x + 10.0f * sc; // widen a bit
-
-	if (m_state == EState::Unknown)
-		init();
-	if (m_state == EState::ClosePending )
-		m_state = EState::Finished;
+    if (m_state == EState::ClosePending)
+        m_state = EState::Finished;
     if (m_state == EState::Hidden || m_state == EState::Finished)
         return;
-    if (m_line_height != ImGui::CalcTextSize("A").y)
-        init();
 
-    ensure_ui_inited();
-	Size cnv_size = canvas.get_canvas_size();
-	ImGuiWrapper& imgui = *wxGetApp().imgui();
-	set_next_window_size(imgui);
-    
-    win_size.x = m_window_width;
-    win_size.y = m_window_height;
-    ImVec2 bias = DispConfig().getWindowBias(DispConfig::e_wt_msg,sc);
+    const float sc = canvas.get_scale();
+    const Size canvas_size = canvas.get_canvas_size();
+    const float margin = 6.0f * sc;
+    const float padding = 12.0f * sc;
     const float safe_left = canvas.get_easy_mode_overlay_safe_left_px();
     const float safe_bottom = canvas.get_easy_mode_overlay_safe_bottom_px();
-    ImVec2 win_pos(safe_left + bias.x, cnv_size.get_height() - initial_y - m_window_height - safe_bottom);
+    m_window_width = std::min(300.0f * sc, std::max(1.0f, canvas_size.get_width() - safe_left - 2.0f * margin));
+    if (m_state == EState::Unknown)
+        init(); // Preserve notification lifetime and the existing mesh-error markers.
+    ensure_ui_inited();
 
-	ImGui::SetNextWindowSize(win_size);
-	ImGui::SetNextWindowPos(win_pos, ImGuiCond_Always, { 0,0 });
-	initial_y += win_size.y + 10;
+    ImGuiWrapper& imgui = *wxGetApp().imgui();
+    // The first atlas font is the regular UI font; never inherit a bold notification font.
+    const ImGuiIO& io = ImGui::GetIO();
+    ImFont* font = io.FontDefault ? io.FontDefault : io.Fonts->Fonts[0];
+    const float text_size = 15.0f * sc;
+    const float label_size = 15.0f * sc;
+    const float line_height = 22.0f * sc;
+    const float button_size = 20.0f * sc;
+    const float button_gap = 4.0f * sc;
+    struct TextRun {
+        size_t begin;
+        size_t end;
+        ImVec2 offset;
+        float size;
+        bool label;
+        bool error;
+    };
+    std::vector<TextRun> runs;
+    size_t row = 0;
+    size_t line_begin = 0;
+    float last_x = padding;
+    // The first row shares its width with the collapse and close controls.
+    const size_t name_end = m_text1.find('\n');
+    const float content_width = m_window_width - 2.0f * padding;
+    const bool native_name = prepare_native_text(font, std::string_view(m_text1).substr(0, name_end),
+        text_size, content_width - 2.0f * button_size - button_gap, content_width);
+    if (native_name) {
+        row = m_native_text->lines().size();
+        last_x += m_native_text->lines().back().width;
+        line_begin = name_end == std::string::npos ? m_text1.size() : name_end + 1;
+    }
+    // Measure and wrap the remaining text with the font used to draw it.
+    while (line_begin < m_text1.size()) {
+        size_t line_end = m_text1.find('\n', line_begin);
+        if (line_end == std::string::npos)
+            line_end = m_text1.size();
+        size_t colon = m_text1.find(':', line_begin);
+        const size_t fullwidth_colon = m_text1.find("\xef\xbc\x9a", line_begin);
+        size_t colon_bytes = 1;
+        if (fullwidth_colon < colon) {
+            colon = fullwidth_colon;
+            colon_bytes = 3;
+        }
+        const bool is_error = pos_start != std::string::npos && line_begin >= pos_start && line_begin < pos_end;
+        const size_t label_end = !is_error && colon < line_end ? colon + colon_bytes : line_begin;
+        size_t cursor = line_begin;
+        float x = padding;
+        while (cursor < line_end) {
+            const bool label = cursor < label_end;
+            const float size = label ? label_size : text_size;
+            const size_t segment_end = label ? label_end : line_end;
+            // Only the first row reserves space for the collapse and close controls.
+            const float right = m_window_width - padding - (row == 0 ? 2.0f * button_size + button_gap : 0.0f);
+            const char* start = m_text1.c_str() + cursor;
+            const char* end = m_text1.c_str() + segment_end;
+            const char* wrap = font->CalcWordWrapPositionA(size / font->FontSize, start, end, std::max(1.0f, right - x));
+            if (wrap == start) {
+                if (x > padding) {
+                    ++row;
+                    x = padding;
+                    continue;
+                }
+                unsigned int codepoint;
+                wrap += std::max(1, ImTextCharFromUtf8(&codepoint, start, end));
+            }
+            const size_t run_end = size_t(wrap - m_text1.c_str());
+            runs.push_back({cursor, run_end, ImVec2(x, padding + row * line_height), size, label, is_error});
+            x += font->CalcTextSizeA(size, FLT_MAX, 0.0f, start, wrap).x;
+            cursor = run_end;
+            if (cursor < segment_end || (cursor < line_end && x >= right)) {
+                ++row;
+                x = padding;
+            }
+        }
+        last_x = x;
+        ++row;
+        line_begin = line_end + 1;
+    }
+    const bool can_collapse = row > 2;
+    float link_y = padding + (row == 0 ? 0 : row - 1) * line_height;
+    if (!m_hypertext.empty()) {
+        const float link_width = font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, m_hypertext.c_str()).x;
+        if (last_x + link_width > m_window_width - padding) {
+            last_x = padding;
+            link_y = padding + row++ * line_height;
+        }
+    }
+    const size_t visible_rows = m_multiline ? std::max(size_t(1), row) : std::min(size_t(2), row);
+    m_window_height = 2.0f * padding + std::max(size_t(1), visible_rows) * line_height;
+    m_line_height = line_height;
+    const ImVec2 win_size(m_window_width, m_window_height);
+    const ImVec2 win_pos(safe_left + margin, canvas_size.get_height() - std::max(initial_y, margin) - safe_bottom - m_window_height);
+    initial_y = std::max(initial_y, margin) + m_window_height + margin;
+    if (m_id == 0)
+        m_id = m_id_provider.allocate_id();
+    const std::string name = "!!Ntfctn" + std::to_string(m_id);
 
-	if (m_id == 0)
-		m_id = m_id_provider.allocate_id();
-	//imgui.push_bold_font();
-	std::string name = "!!Ntfctn" + std::to_string(m_id);
-	DispConfig().processWindows(name, [&]() {
-        ImDrawList* draw_list = ImGui::GetWindowDrawList();
-        ImVec2      wpos      = ImGui::GetWindowPos();
-        ImVec2      wsz       = ImGui::GetWindowSize();
-        ImU32       bg        = ImGui::ColorConvertFloat4ToU32(m_is_dark ? ImVec4(0.1f,0.1f,0.1f,0.4f) : ImVec4(1.0f, 1.0f, 1.0f, 0.4f));
-        float       rounding  = 18.0f * sc;
-        draw_list->AddRectFilled(ImVec2(wpos.x, wpos.y - 3.0f * sc), ImVec2(wpos.x + wsz.x, wpos.y + wsz.y + 3.0f * sc), bg, rounding);
-        if (ImGui::IsMouseHoveringRect(win_pos, win_pos + win_size))
+    ImGui::SetNextWindowPos(win_pos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(win_size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * sc);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, m_is_dark ? ImVec4(43 / 255.0f, 43 / 255.0f, 43 / 255.0f, 0.6f) : ImVec4(1, 1, 1, 0.9f));
+    const int flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings;
+    const bool glass = m_data.type == NotificationType::BBLObjectInfo && wxGetApp().imgui()->prepare_glass_window(name.c_str());
+    if (ImGui::Begin(name.c_str(), nullptr, flags)) {
+        if (!glass && !m_is_dark) {
+            const ImVec2 position = ImGui::GetWindowPos();
+            const ImVec2 size = ImGui::GetWindowSize();
+            LightTheme::draw_shadow(ImGui::GetBackgroundDrawList(), position, position + size,
+                ImGui::GetStyle().WindowRounding, sc);
+        }
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (ImGui::IsWindowHovered())
             set_hovered();
-        bbl_render_left_sign(imgui, win_size.x, win_size.y, win_pos.x, win_pos.y);
-        render_left_sign(imgui);
-        ImGui::PushStyleColor(ImGuiCol_Text, m_is_dark ? ImVec4(1.0f,1.0f,1.0f,1.0f) : ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
-        render_text(imgui, win_size.x, win_size.y, win_pos.x, win_pos.y);
-        ImGui::PopStyleColor();
-        m_minimize_b_visible = false;
-        if (m_lines_count > 3)
-            render_minimize_button(imgui, win_pos.x, win_pos.y);
-        render_close_button(imgui, win_size.x, win_size.y, win_pos.x, win_pos.y);
-	});
-	//imgui.pop_bold_font();
+        const ImVec2 accent_top = win_pos + ImVec2(0.0f, 6.0f * sc);
+        const ImVec2 accent_bottom = win_pos + ImVec2(3.0f * sc, m_window_height - 6.0f * sc);
+        const float fade = std::min(8.0f * sc, (accent_bottom.y - accent_top.y) * 0.25f);
+        const ImU32 green = IM_COL32(31, 202, 99, 255);
+        const ImU32 transparent = green & ~IM_COL32_A_MASK;
+        const ImVec2 inset(0.0f, fade);
+        dl->AddRectFilledMultiColor(accent_top, ImVec2(accent_bottom.x, accent_top.y + fade),
+                                    transparent, transparent, green, green);
+        dl->AddRectFilled(accent_top + inset, accent_bottom - inset, green);
+        dl->AddRectFilledMultiColor(ImVec2(accent_top.x, accent_bottom.y - fade), accent_bottom,
+                                    green, green, transparent, transparent);
+        if (native_name) {
+            const ImVec2 origin = win_pos + ImVec2(padding, padding);
+            const ImU32 ink = m_is_dark ? IM_COL32_WHITE : IM_COL32(51, 51, 51, 255);
+            if (!m_native_text->draw(origin, line_height, visible_rows, ink))
+                dl->AddText(font, text_size, origin, ink, m_text1.data(), m_text1.data() +
+                    m_native_text->lines()[std::min(visible_rows, m_native_text->lines().size()) - 1].end, content_width);
+        }
+        for (const TextRun& run : runs) {
+            if (!m_multiline && run.offset.y >= padding + 2.0f * line_height)
+                break;
+            const ImU32 color = run.error ? ImGui::ColorConvertFloat4ToU32(DispConfig().getColor(DispConfig::e_ct_errorText)) :
+                (m_is_dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(51, 51, 51, 255));
+            const ImVec2 baseline(0, run.label ? (text_size - label_size) * 0.5f : 0);
+            dl->AddText(font, run.size, win_pos + run.offset + baseline, color, m_text1.c_str() + run.begin, m_text1.c_str() + run.end);
+        }
+        if (m_multiline && !m_hypertext.empty()) {
+            ImGui::PushFont(font);
+            const float old_scale = ImGui::GetCurrentWindow()->FontWindowScale;
+            ImGui::SetWindowFontScale(text_size / font->FontSize);
+            render_hypertext(imgui, last_x, link_y, m_hypertext);
+            ImGui::SetWindowFontScale(old_scale);
+            ImGui::PopFont();
+        }
+        auto control = [&](const char* id, float x, bool collapse) {
+            ImGui::SetCursorPos(ImVec2(x, 8.0f * sc));
+            const bool clicked = ImGui::InvisibleButton(id, ImVec2(button_size, button_size));
+            const ImVec2 p = ImGui::GetItemRectMin();
+            const bool hovered = ImGui::IsItemHovered();
+            if (hovered)
+                dl->AddRectFilled(p, p + ImVec2(button_size, button_size), IM_COL32(21, 192, 89, 38), 4.0f * sc);
+            const ImU32 color = hovered ? IM_COL32(21, 192, 89, 255) :
+                (m_is_dark ? IM_COL32(174, 174, 178, 255) : IM_COL32(85, 85, 85, 255));
+            const ImVec2 center = p + ImVec2(button_size * 0.5f, button_size * 0.5f);
+            const float d = 5.0f * sc;
+            if (collapse) {
+                // Use the same double chevrons in opposite directions: down to collapse, up to expand.
+                const float direction = m_multiline ? 1.0f : -1.0f;
+                for (int i = 0; i < 2; ++i) {
+                    const float y = center.y + (-2.5f + i * 5.0f) * sc;
+                    const ImVec2 tip(center.x, y + direction * 1.5f * sc);
+                    dl->AddLine(ImVec2(center.x - 4.0f * sc, y - direction * 1.5f * sc), tip, color, 1.5f * sc);
+                    dl->AddLine(tip, ImVec2(center.x + 4.0f * sc, y - direction * 1.5f * sc), color, 1.5f * sc);
+                }
+            } else {
+                dl->AddLine(center - ImVec2(d, d), center + ImVec2(d, d), color, 1.5f * sc);
+                dl->AddLine(center - ImVec2(d, -d), center + ImVec2(d, -d), color, 1.5f * sc);
+            }
+            return clicked;
+        };
+        const float close_x = m_window_width - 8.0f * sc - button_size;
+        m_minimize_b_visible = can_collapse;
+        if (can_collapse && control("##collapse_object_info", close_x - button_size - button_gap, true)) {
+            m_multiline = !m_multiline;
+            canvas.schedule_extra_frame(0);
+        }
+        if (control("##close_object_info", close_x, false))
+            close();
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
+}
+
+ImVec2 NotificationManager::PopNotification::measure_card(ImGuiWrapper& imgui, float width, bool block)
+{
+    const bool width_changed = m_window_width != width;
+    m_window_width = width;
+    if (m_state == EState::Unknown || m_line_height != ImGui::CalcTextSize("A").y)
+        init();
+    else if (width_changed && (block || m_data.type == NotificationType::ExportFinished))
+        count_lines();
+
+    set_next_window_size(imgui);
+    if (block) {
+        m_window_height += 2.0f * m_line_height;
+        if (has_diagnostic_action())
+            m_window_height += 2.5f * m_line_height;
+    }
+    return ImVec2(m_window_width, m_window_height);
 }
 
 void NotificationManager::PopNotification::bbl_render_block_notification(
 	GLCanvas3D &canvas, float &initial_y, bool move_from_overlay, float overlay_width)
 {
-    float  sc       = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-    ImVec2 win_size = DispConfig().getWindowSize(DispConfig::e_wt_error, sc);
-    m_window_width = win_size.x;
-    if (m_state == EState::Unknown)
-        init();
     if (m_state == EState::ClosePending)
         m_state = EState::Finished;
     if (m_state == EState::Hidden || m_state == EState::Finished)
         return;
-    if (m_line_height != ImGui::CalcTextSize("A").y)
-        init();
 
-	Size cnv_size = canvas.get_canvas_size();
-	ImGuiWrapper& imgui = *wxGetApp().imgui();
-	set_next_window_size(imgui);
-	m_window_height += 2 * m_line_height;
-	win_size.x = m_window_width;
-	win_size.y = m_window_height;
+    const Size cnv_size = canvas.get_canvas_size();
+    ImGuiWrapper& imgui = *wxGetApp().imgui();
+    const float width = DispConfig().getWindowSize(DispConfig::e_wt_error, canvas.get_scale()).x;
+    const ImVec2 win_size = measure_card(imgui, width, true);
 
     ImVec2 bias = DispConfig().getWindowBias(DispConfig::e_wt_error);
     ImVec2 win_pos(bias.x, cnv_size.get_height() - initial_y- m_window_height);
@@ -357,7 +640,7 @@ void NotificationManager::PopNotification::bbl_render_block_notification(
 	//DispConfig().processWindows(name, [&]() {
     
 	ImVec4 bg_color = ImVec4(0.f, 0.f, 0.f, 0.2f);
-	NotificationLevel level = get_data().level;
+	NotificationLevel level = get_display_level();
     switch (level) {
     case Slic3r::GUI::NotificationManager::NotificationLevel::ErrorNotificationLevel:
 	{
@@ -378,6 +661,11 @@ void NotificationManager::PopNotification::bbl_render_block_notification(
         bg_color = ImVec4(0.7, 0.51, 0.04, 0.8f);
     } break;
 
+    case NotificationLevel::NormalNotificationLevel:
+        if (!m_is_dark && get_type() == NotificationType::FilamentVendorTip)
+            bg_color.w = 0.0f;
+        break;
+
     case Slic3r::GUI::NotificationManager::NotificationLevel::HintNotificationLevel: break;
     case Slic3r::GUI::NotificationManager::NotificationLevel::RegularNotificationLevel: break;
     case Slic3r::GUI::NotificationManager::NotificationLevel::PrintInfoNotificationLevel: break;
@@ -391,12 +679,16 @@ void NotificationManager::PopNotification::bbl_render_block_notification(
     ImGui::PushStyleColor(ImGuiCol_ChildBg, bg_color);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0);
 	
-    ImGui::BeginChild(name.c_str(), win_size, true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse); //
-
+    const bool visible = imgui.begin_glass_child(name.c_str(), win_size, true,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse, bg_color);
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(2);
+    if (!visible) {
+        ImGui::EndChild();
+        return;
+    }
 
-    if (ImGui::IsMouseHoveringRect(win_pos, win_pos + win_size))
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows))
         set_hovered();
 
     bbl_render_block_notif_left_sign(imgui, win_size.x, win_size.y, win_pos.x, win_pos.y);
@@ -415,11 +707,12 @@ void NotificationManager::PopNotification::count_spaces()
 
 	m_left_indentation = m_line_height;
 
-	m_window_width_offset = m_left_indentation + m_line_height * 3.f;
+    const auto level = get_display_level();
+    const bool alert = is_block_alert(level);
+    const float right_padding = m_line_height * (alert ? 1.f : 3.f);
+    m_window_width_offset = m_left_indentation + right_padding;
 
-    if (m_data.level != NotificationLevel::ErrorNotificationLevel && m_data.level != NotificationLevel::WarningNotificationLevel
-        && m_data.level != NotificationLevel::SeriousWarningNotificationLevel
-		&& m_data.level != NotificationLevel::NormalNotificationLevel) {
+    if (!alert && level != NotificationLevel::NormalNotificationLevel) {
 		m_line_height += 5;
     }
 
@@ -449,10 +742,30 @@ void NotificationManager::PopNotification::count_lines()
         m_text1 = text;
     }
 
+    m_native_first_row = std::string::npos;
+    size_t native_start = std::string::npos;
+    if (m_data.type == NotificationType::SimplifySuggestion ||
+        (m_data.type == NotificationType::BBLObjectInfo && m_data.use_warn_color))
+        native_start = 0;
+    else if (m_data.type == NotificationType::ExportFinished && text.find('\n') != std::string::npos)
+        native_start = text.find('\n') + 1;
+
 	m_endlines.clear();
 	while (last_end < text.length())
 	{
 		size_t next_hard_end = text.find_first_of('\n', last_end);
+        if (last_end == native_start) {
+            const float width = m_window_width - m_window_width_offset;
+            const auto paragraph = std::string_view(text).substr(last_end, next_hard_end - last_end);
+            if (prepare_native_text(ImGui::GetFont(), paragraph, ImGui::GetFontSize(), width, width)) {
+                m_native_first_row = m_endlines.size();
+                for (const auto& line : m_native_text->lines())
+                    m_endlines.push_back(last_end + line.end);
+                m_lines_count += m_native_text->lines().size();
+                last_end = next_hard_end == std::string::npos ? text.size() : next_hard_end + 1;
+                continue;
+            }
+        }
 		if (next_hard_end != std::string::npos 
 			&& ImGui::CalcTextSize(
 				text.substr(last_end, next_hard_end - last_end).c_str()).x
@@ -536,6 +849,13 @@ void NotificationManager::PopNotification::init()
 	count_spaces();
 	count_lines();
 
+	// Coverage reports contain per-object height ranges. Keep every line available
+	// in the notification panel, which scrolls when the report exceeds its height.
+	if (m_data.type == NotificationType::ProjectVersionNotice ||
+		(m_data.type == NotificationType::SlicingWarning &&
+		 m_data.sub_msg_id == PrintStateBase::SlicingDoubleWallCoverage))
+		m_multiline = true;
+
 	if (m_lines_count <= 6) {
 		if (m_state == EState::Unknown) // if is default state
 			m_multiline = true;
@@ -556,7 +876,7 @@ void NotificationManager::PopNotification::set_next_window_size(ImGuiWrapper& im
 void NotificationManager::PopNotification::bbl_render_block_notif_text(ImGuiWrapper& imgui, const float win_size_x, const float win_size_y, const float win_pos_x, const float win_pos_y)
 {
 	float	x_offset = m_left_indentation;
-	int		last_end = 0;
+	size_t last_end = 0;
 	float	starting_y = m_line_height * 3;
 	float	shift_y = m_line_height;
 	std::string line;
@@ -566,6 +886,8 @@ void NotificationManager::PopNotification::bbl_render_block_notif_text(ImGuiWrap
 		line.clear();
 		ImGui::SetCursorPosX(x_offset);
 		ImGui::SetCursorPosY(starting_y + i * shift_y);
+        if (draw_native_rows(i, last_end, shift_y, m_multiline ? m_lines_count : 2))
+            continue;
 		if (m_endlines.size() > i && m_text1.size() >= m_endlines[i]) {
 			if (i == 1 && m_endlines.size() > 2 && !m_multiline) {
 				// second line with "more" hypertext
@@ -604,7 +926,7 @@ void NotificationManager::PopNotification::bbl_render_block_notif_text(ImGuiWrap
 	if (!m_multiline && m_lines_count > 2) {
 		//render_hypertext(imgui, x_offset + ImGui::CalcTextSize((line + " ").c_str()).x, starting_y + shift_y, _u8L("More"), true);
 	}
-	else if (!m_hypertext.empty()) {
+	else if (!m_hypertext.empty() && !has_diagnostic_action()) {
 		const ImVec2 button_size = {52, 28};
 		ImVec2 cursor_pos = { win_size_x - m_line_height * 6.0f, win_size_y / 2 - button_size.y / 2 };
 		ImGui::SetCursorPos(cursor_pos);
@@ -776,31 +1098,119 @@ void NotificationManager::PopNotification::render_close_button(ImGuiWrapper& img
     ImGui::PopID();
 }
 
+NotificationManager::NotificationLevel NotificationManager::PopNotification::get_display_level() const
+{
+    // Card styling must not change the notification's original severity/lifecycle.
+    if ((m_data.type == NotificationType::BBLObjectInfo && m_data.use_warn_color) ||
+        m_data.type == NotificationType::SimplifySuggestion)
+        return NotificationLevel::WarningNotificationLevel;
+    return m_data.level;
+}
+
+bool NotificationManager::PopNotification::has_diagnostic_action() const
+{
+    // CP 8.0 entry points are selected by their producer/type, never by text or severity alone.
+    switch (m_data.type) {
+    case NotificationType::SlicingError:
+    case NotificationType::SimplifySuggestion:
+    case NotificationType::BBLSliceEmptyLayer:
+    case NotificationType::BBLNeedSupportON:
+    case NotificationType::BBLGcodeOverlap:
+    case NotificationType::VariableSectionRisk:
+        return true;
+    case NotificationType::BBLObjectInfo:
+        return m_data.use_warn_color;
+    default:
+        return m_data.offer_ai;
+    }
+}
+
+json NotificationManager::PopNotification::diagnostic_context() const
+{
+    json context = m_data.diagnostic_context;
+    if (context.value("scenario", std::string()).empty()) {
+        const char* scenario = "";
+        switch (m_data.type) {
+        case NotificationType::SlicingError: scenario = "slicing_failed"; break;
+        case NotificationType::SimplifySuggestion: scenario = "too_many_triangles"; break;
+        case NotificationType::BBLSliceEmptyLayer: scenario = "empty_layer"; break;
+        case NotificationType::BBLNeedSupportON: scenario = "floating_regions"; break;
+        case NotificationType::BBLGcodeOverlap: scenario = "gcode_conflict"; break;
+        case NotificationType::VariableSectionRisk: scenario = "variable_section"; break;
+        case NotificationType::BBLObjectInfo: if (m_data.use_warn_color) scenario = "mesh_non_manifold"; break;
+        default: break;
+        }
+        context["scenario"] = scenario;
+    }
+    context["source"] = "slicer_notification";
+    context["severity"] = get_display_level() == NotificationLevel::ErrorNotificationLevel ? "error" : "warning";
+    context["message"] = m_data.ori_text.empty() ? m_text1 : m_data.ori_text;
+    return context;
+}
+
+void NotificationManager::PopNotification::render_diagnostic_actions(ImGuiWrapper& imgui)
+{
+    const bool error = get_display_level() == NotificationLevel::ErrorNotificationLevel;
+    const ImVec4 accent = error ? ImVec4(1.f, 0.22f, 0.22f, 1.f) : ImVec4(1.f, 0.50f, 0.f, 1.f);
+    const float height = 2.f * m_line_height;
+    const float gap = 0.75f * m_line_height;
+    const float icon_size = std::round(1.25f * m_line_height);
+    const std::string label = _u8L("Ask AI");
+    const float ask_width = std::max(7.125f * m_line_height, ImGui::CalcTextSize(label.c_str()).x + icon_size + 2.f * gap);
+    const float y = m_window_height - height - 0.5f * m_line_height;
+    float x = m_left_indentation;
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.25f * m_line_height);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(gap, 0.4f * m_line_height));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.f, 1.f, 1.f, 1.f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.95f, 0.95f, 1.f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.88f, 0.88f, 0.88f, 1.f));
+    ImGui::PushStyleColor(ImGuiCol_Text, accent);
+    if (!m_hypertext.empty()) {
+        const float available = std::max(2.f * m_line_height, m_window_width - 2.f * x - ask_width - gap);
+        const float width = std::min(available, ImGui::CalcTextSize(m_hypertext.c_str()).x + 2.f * gap);
+        ImGui::SetCursorPos(ImVec2(x, y));
+        if (ImGui::Button(m_hypertext.c_str(), ImVec2(width, height)) && on_text_click()) close();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", m_hypertext.c_str());
+        x += width + gap;
+    }
+    ImGui::SetCursorPos(ImVec2(x, y));
+    const bool clicked = ImGui::Button("##ask_ai", ImVec2(ask_width, height));
+    const ImVec2 start = ImGui::GetItemRectMin();
+    auto* draw = ImGui::GetWindowDrawList();
+    // Rasterize at the displayed size and align the quad to whole pixels.
+    const auto icon = error ? DispConfig::e_tt_ask_ai_error : DispConfig::e_tt_ask_ai_warning;
+    const auto* texture = DispConfig().getTexture(icon, false, false, -1, static_cast<unsigned int>(icon_size));
+    if (texture && texture->get_id()) {
+        const ImVec2 icon_pos(std::round(start.x + gap), std::round(start.y + (height - icon_size) * 0.5f));
+        draw->AddImage(reinterpret_cast<ImTextureID>(intptr_t(texture->get_id())), icon_pos, icon_pos + ImVec2(icon_size, icon_size));
+    }
+    draw->AddText(start + ImVec2(gap + icon_size + 0.25f * m_line_height, (height - m_line_height) * 0.5f),
+        ImGui::ColorConvertFloat4ToU32(accent), label.c_str());
+    ImGui::PopStyleColor(4);
+    ImGui::PopStyleVar(2);
+    if (clicked) {
+        const nlohmann::json diagnostic = diagnostic_context();
+        // Do not change the WebView/layout while ImGui is drawing this notification.
+        wxGetApp().CallAfter([diagnostic] { AskAIAboutDiagnostic(diagnostic); });
+    }
+}
+
 void NotificationManager::PopNotification::bbl_render_block_notif_buttons(ImGuiWrapper& imgui, ImVec2 win_size, ImVec2 win_pos)
 {
-	// close button
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.0f, .0f, .0f, .0f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(.0f, .0f, .0f, .0f));
-	ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(.0f, .0f, .0f, .0f));
-	ImGui::PushStyleColor(ImGuiCol_Text, DispConfig().getColor(DispConfig::e_ct_text));
-    /*
-	std::wstring button_text;
-	button_text = ImGui::CloseBlockNotifButton;
-	ImVec2 button_pic_size = ImGui::CalcTextSize(into_u8(button_text).c_str());
-	ImVec2 button_size(button_pic_size.x * 2.f, button_pic_size.y * 2.f);
-	ImVec2 cursor_pos = { win_size.x - m_line_height * 3.0f, win_size.y / 2 - button_size.y / 2 };
-	ImGui::SetCursorPos(cursor_pos);
-	if(ImGui::IsMouseHoveringRect(win_pos + cursor_pos, win_pos + cursor_pos + button_size))
-		button_text = ImGui::CloseBlockNotifHoverButton;
-	if (imgui.button(button_text.c_str(), button_size.x, button_size.y))
-		close();
-	*/
+    if (has_diagnostic_action())
+        render_diagnostic_actions(imgui);
 
-    float scale = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-    float button_px = 27.0f;
-    ImVec2 button_pic_size = ImVec2(button_px * scale, button_px * scale);
-    ImVec2 button_size     = button_pic_size;
-    ImVec2 cursor_pos = {win_size.x - button_size.x * 1.5f, win_size.y / 2 - button_size.y / 2};
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4());
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4());
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4());
+    ImGui::PushStyleColor(ImGuiCol_Text, DispConfig().getColor(DispConfig::e_ct_text));
+
+    const bool alert = is_block_alert(get_display_level());
+    const float scale = wxGetApp().plater()->get_current_canvas3D()->get_scale();
+    const float inset = block_alert_header_inset * scale;
+    const float button_size = block_alert_close_size * scale;
+    const ImVec2 cursor_pos = alert ? ImVec2(win_size.x - inset - button_size, inset)
+                                    : ImVec2(win_size.x - button_size * 1.5f, (win_size.y - button_size) / 2.f);
     ImGui::SetCursorPos(cursor_pos);
     auto normtx      = DispConfig().getTextureId(DispConfig::e_tt_block_notification_close, false, false);
     auto normHovertx = DispConfig().getTextureId(DispConfig::e_tt_block_notification_close_hover, false, false);
@@ -808,7 +1218,8 @@ void NotificationManager::PopNotification::bbl_render_block_notif_buttons(ImGuiW
         normtx      = DispConfig().getTextureId(DispConfig::e_tt_normal_tip_block_notification_close, false, false);
         normHovertx = DispConfig().getTextureId(DispConfig::e_tt_normal_tip_block_notification_close_hover, false, false);
 	}
-    if (ImGui::ImageButton3(normtx, normHovertx, ImVec2(button_px * scale, button_px * scale)))
+    if (ImGui::ImageButton3(normtx, normHovertx, ImVec2(button_size, button_size),
+        ImVec2(0, 0), ImVec2(1, 1), alert ? 0 : -1))
         close();
 
 	ImGui::PopStyleColor(4);
@@ -817,43 +1228,25 @@ void NotificationManager::PopNotification::bbl_render_block_notif_buttons(ImGuiW
 void NotificationManager::PopNotification::bbl_render_block_notif_left_sign(
 	ImGuiWrapper& imgui, const float win_size_x, const float win_size_y
 	, const float win_pos_x, const float win_pos_y)
-{	
-	ImTextureID img;
-	if (m_data.level == NotificationLevel::ErrorNotificationLevel || m_data.level == NotificationLevel::WarningNotificationLevel)
-		img = DispConfig().getTextureId(DispConfig::e_tt_warning);
-    else if (m_data.level == NotificationLevel::NormalNotificationLevel)
-        img = DispConfig().getTextureId(DispConfig::e_tt_normal);
-	else
-		img = DispConfig().getTextureId(DispConfig::e_tt_warning);
+{
+    const auto level = get_display_level();
+    const bool tip = level == NotificationLevel::NormalNotificationLevel;
+    const float scale = wxGetApp().plater()->get_current_canvas3D()->get_scale();
+    const float inset = block_alert_header_inset * scale;
+    const float center_y = inset + block_alert_close_size * scale * 0.5f;
+    const float icon_size = (tip ? 16.0f : 20.0f) * scale;
+    const auto icon = tip ? DispConfig::e_tt_normal : DispConfig::e_tt_warning;
+    ImGui::SetCursorPos(ImVec2(inset, center_y - icon_size * 0.5f));
+    ImGui::Image(DispConfig().getTextureId(icon), ImVec2(icon_size, icon_size));
+    ImGui::SetCursorPos(ImVec2(inset + icon_size + 5.0f * scale, center_y - m_line_height * 0.5f));
 
-    if (m_data.level == NotificationLevel::NormalNotificationLevel) {
-        ImGui::Image(img, {1.6f * 15.0f, 1.6f * 15.0f});
-        //ImGui::PushStyleColor(ImGuiCol_Text, DispConfig().getColor(DispConfig::e_ct_slider_hand));
-        ImGui::SameLine(0);
-        auto pos = ImGui::GetCursorPos();
-        pos.x -= 5;
-        pos.y += 5;
-        ImGui::SetCursorPos(pos);
+    if (tip) {
         ImGui::PushStyleColor(ImGuiCol_Text, DispConfig().getColor(DispConfig::e_ct_normalTip));
         imgui.text(_u8L("Tips:"));
-        ImGui::PopStyleColor(1);
+        ImGui::PopStyleColor();
     } else {
-        ImGui::Image(img, {1.6f * m_line_height, 1.6f * m_line_height});
-        //ImGui::PushStyleColor(ImGuiCol_Text, DispConfig().getColor(DispConfig::e_ct_errorText));
-        ImGui::SameLine(0);
-        auto pos = ImGui::GetCursorPos();
-        pos.x -= 5;
-        pos.y += 5;
-        ImGui::SetCursorPos(pos);
-
-		if (m_data.level == NotificationLevel::WarningNotificationLevel || m_data.level == NotificationLevel::SeriousWarningNotificationLevel) {
-            imgui.text(_u8L("Warning:"));
-        } else {
-            imgui.text(_u8L("Error:"));
-        }
-        
+        imgui.text(level == NotificationLevel::ErrorNotificationLevel ? _u8L("Error:") : _u8L("Warning:"));
     }
-	//ImGui::PopStyleColor(1);
 }
 
 void NotificationManager::PopNotification::bbl_render_left_sign(ImGuiWrapper &imgui, const float win_size_x, const float win_size_y, const float win_pos_x, const float win_pos_y)
@@ -971,11 +1364,17 @@ bool NotificationManager::PopNotification::on_text_click()
 }
 void NotificationManager::PopNotification::update(const NotificationData& n)
 {
+    m_native_text.reset();
+    m_native_first_row = std::string::npos;
+    m_data.diagnostic_context = n.diagnostic_context;
 	m_text1          = n.text1;
 	m_hypertext      = n.hypertext;
     m_text2          = n.text2;
-    const_cast<NotificationData&>(m_data).callback	 = n.callback;
-    const_cast<NotificationData&>(m_data).level      = n.level;
+    m_data.callback = n.callback;
+    m_data.level = n.level;
+    m_data.offer_ai = n.offer_ai;
+    m_data.ori_text = n.ori_text;
+    m_data.use_warn_color = n.use_warn_color;
 	init();
 }
 
@@ -1086,7 +1485,8 @@ void NotificationManager::ExportFinishedNotification::count_spaces()
 	//}
 	//TODO count this properly
 	m_window_width_offset = m_left_indentation + m_line_height * (m_to_removable ? 6.f : 3.f);
-	m_window_width = m_line_height * 25;
+    if (m_window_width < 0)
+        m_window_width = m_line_height * 25;
 }
 
 void NotificationManager::ExportFinishedNotification::render_text(ImGuiWrapper& imgui, const float win_size_x, const float win_size_y, const float win_pos_x, const float win_pos_y)
@@ -1104,14 +1504,15 @@ void NotificationManager::ExportFinishedNotification::render_text(ImGuiWrapper& 
 	float starting_y = m_line_height / 2;//10;
 	float shift_y = m_line_height;// -m_line_height / 20;
 	for (size_t i = 0; i < m_lines_count; i++) {
+        ImGui::SetCursorPos(ImVec2(x_offset, starting_y + i * shift_y));
+        if (draw_native_rows(i, last_end, shift_y, m_lines_count))
+            continue;
 		assert(m_text1.size() >= m_endlines[i]);
 		if (m_text1.size() >= m_endlines[i]) {
 			std::string line = m_text1.substr(last_end, m_endlines[i] - last_end);
 			last_end = m_endlines[i];
 			if (m_text1.size() > m_endlines[i])
 				last_end += (m_text1[m_endlines[i]] == '\n' || m_text1[m_endlines[i]] == ' ' ? 1 : 0);
-			ImGui::SetCursorPosX(x_offset);
-			ImGui::SetCursorPosY(starting_y + i * shift_y);
 			imgui.text(line.c_str());
 			//hyperlink text
 			if ( i == 0 && !m_eject_pending && !m_export_dir_path.empty())  {
@@ -1191,7 +1592,7 @@ bool NotificationManager::ExportFinishedNotification::on_text_click()
 }
 void NotificationManager::ExportFinishedNotification::on_eject_click()
 {
-	NotificationData data{ get_data().type, get_data().level , 0, _utf8("Ejecting.") };
+	NotificationData data{ get_data().type, get_data().level , 0, _u8L("Ejecting.") };
 	m_eject_pending = true;
 	m_multiline = false;
 	update(data);
@@ -1893,6 +2294,104 @@ void NotificationManager::push_notification(const std::string& text, int timesta
 	push_notification_data({ NotificationType::CustomNotification, NotificationLevel::RegularNotificationLevel, 10, text }, timestamp);
 }
 
+static bool prepare_paint_notice(NotificationType type)
+{
+    return type == NotificationType::GpuPaintEntryStatus || type == NotificationType::GpuPaintOperationStatus ||
+           type == NotificationType::GpuPaintFinishStatus || type == NotificationType::GpuPaintInputBusy ||
+           type == NotificationType::GpuPaintSceneStatus ||
+           type == NotificationType::GpuPaintPreviewIncomplete || type == NotificationType::GpuPaintVisibilityIssue;
+}
+
+void NotificationManager::clear_paint_operation_feedback()
+{
+    close_notification_of_type(NotificationType::GpuPaintInputBusy);
+    close_notification_of_type(NotificationType::GpuPaintOperationStatus);
+    close_notification_of_type(NotificationType::GpuPaintFinishStatus);
+}
+
+void NotificationManager::clear_paint_feedback()
+{
+    m_paint_display = {};
+    bool changed = false;
+    for (const auto& n : m_pop_notifications) {
+        if (!n->is_finished() && prepare_paint_notice(n->get_type())) {
+            n->close();
+            changed = true;
+        }
+    }
+    if (changed) schedule_notification_frames();
+}
+
+void NotificationManager::push_paint_issue(NotificationType type, const std::string& message)
+{
+    if (m_in_preview) return;
+    if (type != NotificationType::GpuPaintSceneStatus)
+        clear_paint_feedback();
+    auto* plater = wxGetApp().plater();
+    if (!plater) return;
+    // Never open a modal dialog inside the ImGui render loop. Keep the
+    // original document identity through both the event and the modal choice.
+    auto details = [weak = wxWeakRef<Plater>(plater), project = plater->model().id().id,
+                    message, type](wxEvtHandler*) {
+        wxGetApp().CallAfter([weak, project, message, type] {
+            const auto current = [&] {
+                return weak && !weak->IsBeingDeleted() && wxGetApp().plater() == weak.get() &&
+                       weak->model().id().id == project && weak->is_view3D_shown();
+            };
+            if (!current()) return;
+            const auto can_save = [&] {
+                return current() && !weak->gpu_paint_preparation_pending() && !weak->gpu_paint_project_save().busy() &&
+                       !weak->is_background_process_slicing() && !weak->is_export_gcode_scheduled() &&
+                       weak->get_view3D_canvas3D() &&
+                       weak->get_view3D_canvas3D()->get_gizmos_manager().get_current_type() == GLGizmosManager::Undefined;
+            };
+            const auto snapshot = weak->get_active_snapshot_time();
+            wxString body = wxString::FromUTF8(message.c_str()) + "\n\n" +
+                _L("Keep the project open until saving succeeds. Use Save As to create a separate project file.");
+            if ((type == NotificationType::GpuPaintEntryStatus || type == NotificationType::GpuPaintSceneStatus) && can_save()) {
+                StyledConfirmDialog dialog(weak.get(), _L("Painting"), body, wxYES_NO | wxNO_DEFAULT | wxICON_WARNING,
+                    false, _L("Save As..."), _L("Close"), StyledConfirmDialog::Presentation::NeutralChoice);
+                dialog.SetName("paint_issue_details");
+                if (dialog.ShowModal() == wxID_YES && can_save() && weak->get_active_snapshot_time() == snapshot)
+                    weak->save_project_nogcode(true);
+            } else {
+                MessageDialog(weak.get(), body, _L("Painting"), wxOK | wxICON_INFORMATION).ShowModal();
+            }
+        });
+        return false;
+    };
+    push_notification(type, NotificationLevel::WarningNotificationLevel, message, _u8L("Details"), std::move(details));
+}
+
+void NotificationManager::update_paint_display(GLCanvas3D& canvas, bool base_only, bool denied) try
+{
+    using State = PaintDisplayFeedback::State;
+    const auto previous = m_paint_display.state();
+    if (m_in_preview || (previous == State::Clear && !base_only && !denied)) return;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto* plater = wxGetApp().plater();
+    if (!plater || plater->IsBeingDeleted()) return;
+    const auto state = m_paint_display.present(plater->model().id().id, now, base_only, denied);
+    // A shorter render timer may have replaced our wake-up before the threshold.
+    if (const int wake = m_paint_display.wakeup_ms(now); wake > 0)
+        canvas.schedule_extra_frame(wake);
+    if (state == previous) return;
+    close_notification_of_type(NotificationType::GpuPaintSceneStatus);
+    if (state == State::Updating) {
+        push_notification(NotificationType::GpuPaintSceneStatus, NotificationLevel::RegularNotificationLevel,
+            _u8L("Updating model colors. Some areas may temporarily show the base color."));
+    } else if (state == State::Delayed || state == State::Limited) {
+        BOOST_LOG_TRIVIAL(warning) << "phase=paint_scene_display result=base_color cause="
+            << (state == State::Limited ? "display_budget" : "staging_delayed");
+        push_paint_issue(NotificationType::GpuPaintSceneStatus, state == State::Limited ?
+            _u8L("There are not enough resources to display all colors. Your painting is still in this project. Close other applications and try again.") :
+            _u8L("Model colors are still loading. The base color does not reflect all painting. Wait for the colors to appear before checking the result."));
+    }
+} catch (const std::bad_alloc&) {
+    // A notification must never interrupt the handoff of an already presented frame.
+}
+
 void NotificationManager::push_notification(NotificationType type,
                                             NotificationLevel level,
                                             const std::string& text,
@@ -1900,7 +2399,18 @@ void NotificationManager::push_notification(NotificationType type,
                                             std::function<bool(wxEvtHandler*)> callback,
                                             int timestamp)
 {
-	int duration = get_standard_duration(level);
+    // A deferred paint rollback can finish after the user switched pages.
+    if (m_in_preview && prepare_paint_notice(type)) return;
+    if (type == NotificationType::GpuPaintPreviewIncomplete || type == NotificationType::GpuPaintInputBusy ||
+        type == NotificationType::GpuPaintSceneStatus) {
+        for (const auto& n : m_pop_notifications)
+            if (!n->is_finished() && (n->get_type() == NotificationType::GpuPaintOperationStatus ||
+                                     n->get_type() == NotificationType::GpuPaintFinishStatus ||
+                                     n->get_type() == NotificationType::GpuPaintEntryStatus) &&
+                n->get_data().level == NotificationLevel::WarningNotificationLevel)
+                return;
+    }
+    const int duration = get_standard_duration(level);
     push_notification_data({ type, level, duration, text, hypertext, callback }, timestamp);
 }
 
@@ -1917,10 +2427,15 @@ void NotificationManager::push_validate_error_notification(StringObjectException
 {
     auto po = dynamic_cast<PrintObjectBase const *>(error.object);
     auto mo = po ? po->model_object() : dynamic_cast<ModelObject const *>(error.object);
+    const bool global_double_wall_error = mo == nullptr &&
+        ((error.opt_key == "wall_loops" &&
+          (error.string == kDoubleWallWallLoopsValidationMessage || error.string == _u8L(kDoubleWallWallLoopsValidationMessage))) ||
+         (error.opt_key == "wall_generator" &&
+          (error.string == kDoubleWallWallGeneratorValidationMessage || error.string == _u8L(kDoubleWallWallGeneratorValidationMessage))));
 	std::function<bool(wxEvtHandler*)> callback;
 	if (mo || !error.opt_key.empty()) {
 		callback =
-			[id = mo ? mo->id() : 0, opt = error.opt_key](wxEvtHandler*) {
+			[id = mo ? mo->id() : 0, opt = error.opt_key, global_double_wall_error](wxEvtHandler*) {
 			auto& objects = wxGetApp().model().objects;
 			auto iter = id.id ? std::find_if(objects.begin(), objects.end(), [id](auto o) { return o->id() == id; }) : objects.end();
 			if (iter != objects.end())
@@ -1928,6 +2443,8 @@ void NotificationManager::push_validate_error_notification(StringObjectException
 			if (!opt.empty()) {
 				if (iter != objects.end())
 					wxGetApp().params_panel()->switch_to_object();
+				else if (global_double_wall_error)
+					wxGetApp().params_panel()->switch_to_global();
 				wxGetApp().sidebar().jump_to_option(opt);
 			}
 			else {
@@ -1939,7 +2456,13 @@ void NotificationManager::push_validate_error_notification(StringObjectException
     auto link = (mo || !error.opt_key.empty()) ? _u8L("Jump to") : "";
     if (mo) link += std::string(" [") + mo->name + "]";
     if (!error.opt_key.empty()) link += std::string(" (") + error.opt_key + ")";
-    push_notification_data({NotificationType::ValidateError, NotificationLevel::ErrorNotificationLevel, 0, error.string, link, callback}, 0);
+    NotificationData data{NotificationType::ValidateError, NotificationLevel::ErrorNotificationLevel, 0, error.string, link, callback};
+    data.diagnostic_context["scenario"] = ai_diagnostic_validation_scenario(error.type);
+    data.offer_ai = !data.diagnostic_context["scenario"].get<std::string>().empty();
+    add_diagnostic_object(data.diagnostic_context, mo);
+    if (error.type == STRING_EXCEPT_SEQ_PRINT_TOO_TALL)
+        data.diagnostic_context["facts"]["reason"] = "sequential_height";
+    push_notification_data(data, 0);
 	set_slicing_progress_hidden();
 }
 
@@ -1973,14 +2496,18 @@ void NotificationManager::push_validate_warning_notification(StringObjectExcepti
     if (!warning.opt_key.empty())
         link += std::string(" (") + warning.opt_key + ")";
 
-    push_notification_data({NotificationType::ValidateWarning, NotificationLevel::WarningNotificationLevel, 0, warning.string, link,
-                            callback},
-                           0);
+    NotificationData data{NotificationType::ValidateWarning, NotificationLevel::WarningNotificationLevel, 0, warning.string, link, callback};
+    data.diagnostic_context["scenario"] = ai_diagnostic_validation_scenario(warning.type);
+    data.offer_ai = !data.diagnostic_context["scenario"].get<std::string>().empty();
+    add_diagnostic_object(data.diagnostic_context, mo);
+    if (warning.type == STRING_EXCEPT_SEQ_PRINT_TOO_TALL)
+        data.diagnostic_context["facts"]["reason"] = "sequential_height";
+    push_notification_data(data, 0);
 
     // set_slicing_progress_hidden();
 }
 
-void NotificationManager::push_slicing_error_notification(const std::string &text, std::vector<ModelObject const *> objs)
+void NotificationManager::push_slicing_error_notification(const std::string &text, std::vector<ModelObject const *> objs, const json& diagnostic_context)
 {
     std::vector<ObjectID> ids;
     for (auto optr : objs) {
@@ -2017,7 +2544,10 @@ void NotificationManager::push_slicing_error_notification(const std::string &tex
         link += "] ";
     }
     set_all_slicing_errors_gray(false);
-	push_notification_data({ NotificationType::SlicingError, NotificationLevel::ErrorNotificationLevel, 0,  _u8L("Error:") + "\n" + text, link, callback }, 0);
+    NotificationData data{ NotificationType::SlicingError, NotificationLevel::ErrorNotificationLevel, 0, _u8L("Error:") + "\n" + text, link, callback };
+    data.diagnostic_context = diagnostic_context;
+    if (objs.size() == 1) add_diagnostic_object(data.diagnostic_context, objs.front());
+    push_notification_data(data, 0);
 	set_slicing_progress_hidden();
 }
 void NotificationManager::push_slicing_warning_notification(const std::string& text, bool gray, ModelObject const * obj, ObjectID oid, int warning_step, int warning_msg_id, int current_plate_index, const std::string &opt_key, NotificationLevel level/* = NotificationLevel::WarningNotificationLevel*/)
@@ -2044,6 +2574,20 @@ void NotificationManager::push_slicing_warning_notification(const std::string& t
     if (!opt_key.empty()) link += std::string(" (") + opt_key + ")";
 	NotificationData data { NotificationType::SlicingWarning, level, 0,  /*_u8L("Warning:") + "\n" + */text, link, callback };
 
+    data.offer_ai = warning_msg_id == PrintStateBase::SlicingNeedSupportOn ||
+        warning_msg_id == PrintStateBase::SlicingReplaceInitEmptyLayers ||
+        warning_msg_id == PrintStateBase::SlicingEmptyGcodeLayers ||
+        warning_msg_id == PrintStateBase::SlicingGcodeOverlap ||
+        warning_msg_id == PrintStateBase::SlicingSupportGcodeExceedBed;
+    switch (warning_msg_id) {
+    case PrintStateBase::SlicingNeedSupportOn: data.diagnostic_context["scenario"] = "floating_regions"; break;
+    case PrintStateBase::SlicingReplaceInitEmptyLayers:
+    case PrintStateBase::SlicingEmptyGcodeLayers: data.diagnostic_context["scenario"] = "empty_layer"; break;
+    case PrintStateBase::SlicingGcodeOverlap: data.diagnostic_context["scenario"] = "gcode_conflict"; break;
+    case PrintStateBase::SlicingSupportGcodeExceedBed: data.diagnostic_context["scenario"] = "toolpath_outside"; break;
+    default: break;
+    }
+    add_diagnostic_object(data.diagnostic_context, obj);
 	data.sub_msg_id = warning_msg_id;
 	data.ori_text = text;
 
@@ -2061,9 +2605,12 @@ void NotificationManager::push_slicing_warning_notification(const std::string& t
 		m_pop_notifications.back()->set_gray(gray);
 	}
 }
-void NotificationManager::push_plater_error_notification(const std::string& text)
+void NotificationManager::push_plater_error_notification(const std::string& text, bool offer_ai, const json& diagnostic_context)
 {
-    push_notification_data({NotificationType::PlaterError, NotificationLevel::ErrorNotificationLevel, 0, text}, 0);
+    NotificationData data{NotificationType::PlaterError, NotificationLevel::ErrorNotificationLevel, 0, text};
+    data.offer_ai = offer_ai;
+    data.diagnostic_context = diagnostic_context;
+    push_notification_data(data, 0);
 }
 
 void NotificationManager::close_plater_error_notification(const std::string& text)
@@ -2075,7 +2622,16 @@ void NotificationManager::close_plater_error_notification(const std::string& tex
 	}
 }
 
-void NotificationManager::push_plater_warning_notification(const std::string& text)
+void NotificationManager::push_variable_section_warning_notification(std::function<bool(wxEvtHandler*)> ask_ai)
+{
+    // Recreate so the action cannot retain an obsolete plate's callback.
+    remove_notification_of_type(NotificationType::VariableSectionRisk);
+    NotificationData data{NotificationType::VariableSectionRisk, NotificationLevel::WarningNotificationLevel, 0,
+        _u8L("The model may be at risk of layer lines caused by changes in cross-section. Review the affected areas and adjust the relevant print settings."), "", std::move(ask_ai)};
+    push_notification_data(std::make_unique<VariableSectionNotification>(data, m_id_provider, m_evt_handler), 0);
+}
+
+void NotificationManager::push_plater_warning_notification(const std::string& text, bool offer_ai, const json& diagnostic_context)
 {
 	// Find if was not hidden
 	for (std::unique_ptr<PopNotification>& notification : m_pop_notifications) {
@@ -2088,6 +2644,8 @@ void NotificationManager::push_plater_warning_notification(const std::string& te
 	}
 
 	NotificationData data{ NotificationType::PlaterWarning, NotificationLevel::WarningNotificationLevel, 0,  /*_u8L("Warning:") + "\n" + */text };
+    data.offer_ai = offer_ai;
+    data.diagnostic_context = diagnostic_context;
 
 	auto notification = std::make_unique<NotificationManager::PlaterWarningNotification>(data, m_id_provider, m_evt_handler);
 	push_notification_data(std::move(notification), 0);
@@ -2132,7 +2690,8 @@ void NotificationManager::set_slicing_warning_gray(const std::string& text, bool
 void NotificationManager::close_slicing_errors_and_warnings()
 {
 	for (std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
-		if (notification->get_type() == NotificationType::SlicingError || notification->get_type() == NotificationType::SlicingWarning) {
+		if (notification->get_type() == NotificationType::SlicingError || notification->get_type() == NotificationType::SlicingWarning ||
+            notification->get_type() == NotificationType::VariableSectionRisk) {
 			notification->close();
 		}
 	}
@@ -2147,7 +2706,14 @@ void NotificationManager::close_slicing_error_notification(const std::string& te
 }
 void  NotificationManager::push_simplify_suggestion_notification(const std::string& text, ObjectID object_id, const std::string& hypertext/* = ""*/, std::function<bool(wxEvtHandler*)> callback/* = std::function<bool(wxEvtHandler*)>()*/)
 {
-	NotificationData data{ NotificationType::SimplifySuggestion, NotificationLevel::PrintInfoNotificationLevel, 0,  text, hypertext, callback };
+	NotificationData data{ NotificationType::SimplifySuggestion, NotificationLevel::PrintInfoNotificationLevel, 0, text, hypertext, callback };
+    for (const auto* object : wxGetApp().model().objects) {
+        if (object && object->id() == object_id) {
+            add_diagnostic_object(data.diagnostic_context, object);
+            data.diagnostic_context["facts"]["triangle_count"] = object->facets_count();
+            break;
+        }
+    }
 	auto notification = std::make_unique<NotificationManager::ObjectIDNotification>(data, m_id_provider, m_evt_handler);
 	notification->object_id = object_id;
 	push_notification_data(std::move(notification), 0);
@@ -2406,7 +2972,7 @@ void NotificationManager::upload_job_notification_show_error(int id, const std::
 	}
 }
 
-void NotificationManager::push_slicing_serious_warning_notification(const std::string &text, std::vector<ModelObject const *> objs) 
+void NotificationManager::push_slicing_serious_warning_notification(const std::string &text, std::vector<ModelObject const *> objs, bool offer_ai, const json& diagnostic_context)
 {
     std::vector<ObjectID> ids;
     for (auto optr : objs) {
@@ -2444,9 +3010,10 @@ void NotificationManager::push_slicing_serious_warning_notification(const std::s
         link += "] ";
     }
     set_all_slicing_warnings_gray(false);
-    push_notification_data({NotificationType::SlicingSeriousWarning, NotificationLevel::SeriousWarningNotificationLevel, 0, /*_u8L("Serious warning:") + "\n" + */text, link,
-                            callback},
-                           0);
+    NotificationData data{NotificationType::SlicingSeriousWarning, NotificationLevel::SeriousWarningNotificationLevel, 0, text, link, callback};
+    data.offer_ai = offer_ai;
+    data.diagnostic_context = diagnostic_context;
+    push_notification_data(data, 0);
     set_slicing_progress_hidden();
 }
 
@@ -2836,7 +3403,10 @@ bool NotificationManager::push_notification_data(std::unique_ptr<NotificationMan
     const bool reused = this->activate_existing(notification.get());
 	if (reused) {
 		if (m_initialized) { // ignore update action - it cant be initialized if canvas and imgui context is not ready
-			if (notification->get_type() == NotificationType::SlicingWarning) {
+			// A coverage report already summarizes every affected object and plate.
+			// Replace it on refresh instead of duplicating it and collapsing the text.
+			if (notification->get_type() == NotificationType::SlicingWarning &&
+				notification->get_data().sub_msg_id != PrintStateBase::SlicingDoubleWallCoverage) {
 				m_pop_notifications.back()->append(notification->get_data().ori_text);
 			} else {
                 m_pop_notifications.back()->update(notification->get_data());
@@ -2879,115 +3449,152 @@ void NotificationManager::stop_delayed_notifications_of_type(const NotificationT
 	}
 }
 
-void NotificationManager::render_notifications(GLCanvas3D &canvas, float overlay_width)
+void NotificationManager::render_object_info_cards(GLCanvas3D& canvas, float& bottom_offset, float overlay_width)
 {
-	if (m_pop_notifications.empty())
-		return;
-	sort_notifications();
-	float bottom_up_last_y = 5 * m_scale;
-	bool overflow = m_move_from_overlay && !m_in_preview;
-	
-	bool b_Arrange = false;
-	bool has_visible_content = false;
-	for (const auto& notification : m_pop_notifications) {
-        auto level = notification->get_data().level;
-        auto state = notification->get_state();
-        if (state == PopNotification::EState::Hidden || state == PopNotification::EState::Finished)
-            continue;
-
-        has_visible_content = true;
-        auto type = notification->get_type();
-        if (type == NotificationType::BBLObjectInfo && state != PopNotification::EState::Hidden && state != PopNotification::EState::Finished) {
-            notification->render(canvas, bottom_up_last_y, overflow, overlay_width * m_scale);
-        }
-        if (type == NotificationType::ArrangeOngoing) {
-            b_Arrange = true;
-        }
+    for (const auto& notification : m_pop_notifications) {
+        if (notification->is_visible() && notification->is_object_info_card())
+            notification->render(canvas, bottom_offset, m_move_from_overlay && !m_in_preview, overlay_width * m_scale);
     }
+}
 
-	ImVec2 pos = canvas.get_printer_objects_panel_pos();
-    ImVec2 size = canvas.get_printer_objects_panel_size();
+NotificationManager::PrepareNotificationLayout NotificationManager::layout_prepare_notifications(
+    GLCanvas3D& canvas, float overlay_width, float printer_panel_top)
+{
+    float bottom_offset = 5.0f * m_scale;
+    sort_notifications(true);
+    render_object_info_cards(canvas, bottom_offset, overlay_width);
 
+    ImGuiWrapper& imgui = *wxGetApp().imgui();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float scale = canvas.get_scale();
+    const float card_width = DispConfig().getWindowSize(DispConfig::e_wt_error, scale).x;
+    // A typical warning has two lines of text and a diagnostic action.
+    const float default_height = std::floor(8.5f * ImGui::CalcTextSize("A").y);
+    int measured_cards = 0;
+    float measured_height = 0.0f;
+    for (const auto& notification : m_pop_notifications) {
+        if (!notification->is_visible() || !is_block_alert(notification->get_display_level()))
+            continue;
+        measured_height += std::floor(notification->measure_card(imgui, card_width, true).y);
+        if (++measured_cards == max_visible_notification_cards)
+            break;
+    }
+    const int reserved_cards = std::max(1, measured_cards);
+    const float reserved_height = measured_height + (reserved_cards - measured_cards) * default_height +
+        2.0f * (style.WindowPadding.y + reserved_cards * style.ItemSpacing.y);
+
+    const float bottom = canvas.get_canvas_size().get_height() - canvas.get_easy_mode_overlay_safe_bottom_px() - bottom_offset;
+    const float panel_bottom = std::max(printer_panel_top, std::floor(bottom - std::ceil(reserved_height) - prepare_printer_warning_gap * scale));
+    return {bottom_offset, panel_bottom};
+}
+
+float NotificationManager::render_notifications(GLCanvas3D& canvas, float overlay_width, const PrepareNotificationLayout* prepare_layout)
+{
+    const bool preview = canvas.get_canvas_type() == GLCanvas3D::ECanvasType::CanvasPreview;
+    const float scale = canvas.get_scale();
+    const float canvas_height = float(canvas.get_canvas_size().get_height());
     const float safe_left = canvas.get_easy_mode_overlay_safe_left_px();
     const float safe_bottom = canvas.get_easy_mode_overlay_safe_bottom_px();
-    ImVec2 bias = ImVec2(safe_left + 5.0f * canvas.get_scale(), canvas.get_canvas_size().get_height() - bottom_up_last_y - safe_bottom);
+    float bottom_up_last_y = prepare_layout ? prepare_layout->bottom_offset : (preview ? 10.0f * scale : 5.0f * m_scale);
+    if (m_pop_notifications.empty())
+        return std::max(0.0f, canvas_height - safe_bottom - bottom_up_last_y);
 
-    float h0 = canvas.get_canvas_size().get_height() - safe_bottom - pos.y - size.y - bottom_up_last_y - 10.0f;
-    float h1 = canvas.get_canvas_size().get_height() * 0.5 - bottom_up_last_y - 10.0f;
-    static float scroll_content_height = -1.0f;
-    float h = std::min(h0, h1);
-    if (scroll_content_height > 0) {
-        h = std::min(h, scroll_content_height);
-    }
-    if (canvas.get_canvas_type() == GLCanvas3D::ECanvasType::CanvasPreview) {
-        h = std::min(h, 140 * canvas.get_scale());
-	}
-    
+    const bool prioritize_alerts = prepare_layout && !wxGetApp().obj_list()->get_left_panel_fold();
+    sort_notifications(prioritize_alerts);
+    if (!prepare_layout)
+        render_object_info_cards(canvas, bottom_up_last_y, overlay_width);
+    const bool overflow = m_move_from_overlay && !m_in_preview;
+    bool has_visible_content = false;
+    int measured_cards = 0;
+    float measured_height = 0.0f;
+    const float card_width = DispConfig().getWindowSize(DispConfig::e_wt_error, scale).x;
+    ImGuiWrapper& imgui = *wxGetApp().imgui();
+    for (const auto& notification : m_pop_notifications) {
+        if (!notification->is_visible() || notification->is_object_info_card())
+            continue;
 
-	//static int child_view_count = 1;
-
-    ImVec2 win_size = ImVec2(430.0 * canvas.get_scale(), h);
-    if (!has_visible_content)
-        win_size.y = 0.0f;
-    ImGui::SetNextWindowPos(bias, ImGuiCond_Always, ImVec2(0.0, 1.0));
-    ImGui::SetNextWindowSize(win_size);
-
-
-    int window_flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-                       ImGuiWindowFlags_NoBackground; // ImGuiWindowFlags_NoBackground
-    if (!has_visible_content)
-        window_flags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav;
-    
-	if (ImGui::Begin("##notification_window", nullptr, window_flags)) {
-        if (!has_visible_content) {
-            ImGui::End();
-            m_last_render = GLCanvas3D::timestamp_now();
-            return;
+        const auto type = notification->get_type();
+        const auto level = notification->get_display_level();
+        if (preview && type == NotificationType::SlicingProgress) {
+            notification->render(canvas, bottom_up_last_y, overflow, overlay_width * m_scale);
+            continue;
         }
-	
-		ImVec4 scroll_col = ImVec4(0.77f, 0.77f, 0.77f, 1.0f);
-        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg,ImVec4(0.f, 0.f, 0.f,0.f));
+
+        has_visible_content = true;
+        if (measured_cards < max_visible_notification_cards) {
+            const bool block = is_block_alert(level) || level == NotificationLevel::NormalNotificationLevel;
+            const float height = notification->measure_card(imgui, card_width, block).y;
+            measured_height += std::floor(height) + 2.0f * ImGui::GetStyle().ItemSpacing.y;
+            ++measured_cards;
+        }
+    }
+
+    m_last_render = GLCanvas3D::timestamp_now();
+    const float bottom = std::max(0.0f, canvas_height - safe_bottom - bottom_up_last_y);
+    if (!has_visible_content)
+        return bottom;
+
+    const float gap = 8.0f * scale;
+    const float vertical_padding = 2.0f * ImGui::GetStyle().WindowPadding.y;
+    // Fit one or two complete cards, including their actions and spacing.
+    // Additional cards remain in the child window and can be scrolled into view.
+    const float requested_height = std::ceil(measured_height + vertical_padding);
+    float height;
+    if (preview) {
+        // The legend keeps its own space; only the first two cards reserve height.
+        const float available = std::max(0.0f, bottom - canvas.get_preview_legend_top() - gap);
+        const float legend_min = wxGetApp().easy_mode() || !canvas.is_gcode_legend_enabled() ? 0.0f
+            : std::min(120.0f * scale, 0.35f * available);
+        const float stack_limit = std::min(bottom, std::max(60.0f * scale, available - legend_min));
+        height = std::min(stack_limit, requested_height);
+    } else {
+        const ImVec2 pos = canvas.get_printer_objects_panel_pos();
+        const ImVec2 size = canvas.get_printer_objects_panel_size();
+        const float panel_gap = prioritize_alerts ? prepare_printer_warning_gap * scale : 10.0f;
+        const float under_printer = bottom - pos.y - size.y - panel_gap;
+        height = std::min(under_printer, requested_height);
+    }
+
+    if (height < 1.0f)
+        return bottom;
+
+    const float left = preview ? std::max(safe_left, canvas.get_preview_plate_toolbar_right()) : safe_left;
+    ImGui::SetNextWindowPos(ImVec2(left + 5.0f * scale, bottom), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+    ImGui::SetNextWindowSize(ImVec2(430.0f * scale, height));
+    const ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoBackground |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    if (ImGui::Begin("##notification_window", nullptr, window_flags)) {
+        const ImVec4 scroll_col(0.77f, 0.77f, 0.77f, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4());
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, scroll_col);
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, scroll_col);
         ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, scroll_col);
         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 10.0f);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2());
-
-		//ImGui::BeginChild("##scroll_child", ImVec2(0, 0), true);
-        if (b_Arrange) {
-            ImGui::BeginChild("##scroll_child", ImVec2(0, 0), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-		}
-		else
-		{
-            ImGui::BeginChild("##scroll_child", ImVec2(0, 0), false); // | ImGuiWindowFlags_NoBackground
-		}
-		ImGui::PopStyleVar(2);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2());
+        ImGui::BeginChild("##scroll_child", ImVec2(0, 0), false);
+        ImGui::PopStyleVar(2);
         ImGui::PopStyleColor(4);
 
         for (const auto& notification : m_pop_notifications) {
-            auto level = notification->get_data().level;
-            auto state = notification->get_state();
-            auto type  = notification->get_type();
-            if (level == NotificationLevel::ErrorNotificationLevel || level == NotificationLevel::SeriousWarningNotificationLevel || level == NotificationLevel::NormalNotificationLevel || level == NotificationLevel::WarningNotificationLevel) {
+            if (!notification->is_visible())
+                continue;
+            const auto level = notification->get_display_level();
+            if (is_block_alert(level) || level == NotificationLevel::NormalNotificationLevel)
                 notification->bbl_render_block_notification(canvas, bottom_up_last_y, overflow, overlay_width * m_scale);
-                ImGui::Spacing();
-            } else {
-                if (type != NotificationType::BBLObjectInfo && state != PopNotification::EState::Hidden &&
-                    state != PopNotification::EState::Finished) {
-                    notification->render(canvas, bottom_up_last_y, overflow, overlay_width * m_scale);
-                    ImGui::Spacing();
-                }
-            }
+            else if (notification->get_type() != NotificationType::BBLObjectInfo &&
+                     !(preview && notification->get_type() == NotificationType::SlicingProgress))
+                notification->render(canvas, bottom_up_last_y, overflow, overlay_width * m_scale);
+            else
+                continue;
+            ImGui::Spacing();
         }
-		
-		scroll_content_height = ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y + 5.0f;
 
         ImGui::EndChild();
-		ImGui::End();
-	}
-    
-    
-	m_last_render = GLCanvas3D::timestamp_now();
+    }
+    ImGui::End();
+
+    return std::max(0.0f, bottom - height - gap);
 }
 
 bool NotificationManager::update_notifications(GLCanvas3D& canvas)
@@ -3075,10 +3682,16 @@ bool NotificationManager::update_notifications(GLCanvas3D& canvas)
 	return request_render;
 }
 
-void NotificationManager::sort_notifications()
+void NotificationManager::sort_notifications(bool prioritize_alerts)
 {
 	// Stable sorting, so that the order of equal ranges is stable.
-	std::stable_sort(m_pop_notifications.begin(), m_pop_notifications.end(), [](const std::unique_ptr<PopNotification> &n1, const std::unique_ptr<PopNotification> &n2) {
+	std::stable_sort(m_pop_notifications.begin(), m_pop_notifications.end(), [prioritize_alerts](const std::unique_ptr<PopNotification> &n1, const std::unique_ptr<PopNotification> &n2) {
+        if (prioritize_alerts) {
+            const bool alert1 = is_block_alert(n1->get_display_level());
+            const bool alert2 = is_block_alert(n2->get_display_level());
+            if (alert1 != alert2)
+                return alert1;
+        }
 		int n1l = (int)n1->get_data().level;
 		int n2l = (int)n2->get_data().level;
 		if (n1l == n2l && n1->is_gray() && !n2->is_gray())
@@ -3130,7 +3743,12 @@ bool NotificationManager::activate_existing(const NotificationManager::PopNotifi
 void NotificationManager::set_in_preview(bool preview)
 {
     m_in_preview = preview;
+    if (preview) m_paint_display = {};
     for (std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
+        // Entry warnings describe a Prepare action, not the sliced toolpaths.
+        // Retire them permanently so they cannot reappear on the return trip.
+        if (preview && prepare_paint_notice(notification->get_type()))
+            notification->close();
         if (notification->get_type() == NotificationType::PlaterWarning)
             notification->hide(preview);
         if (notification->get_type() == NotificationType::BBLPlateInfo)
@@ -3189,25 +3807,6 @@ size_t NotificationManager::get_notification_count() const
 	}
 	return ret;
 }
-
-size_t NotificationManager::get_warning_and_error_notification_count() const
-{
-	size_t ret = 0;
-	for (const std::unique_ptr<PopNotification>& notification : m_pop_notifications) 
-    {
-        auto level = notification->get_data().level;
-        if (level == NotificationLevel::WarningNotificationLevel || level == NotificationLevel::SeriousWarningNotificationLevel ||
-            level == NotificationLevel::ErrorNotificationLevel)
-        {
-            if (notification->get_state() != PopNotification::EState::Hidden)
-            {
-                ret++;
-            }
-        }
-	}
-	return ret;
-}
-
 
 void NotificationManager::bbl_show_plateinfo_notification(const std::string &text)
 {
@@ -3292,21 +3891,32 @@ void NotificationManager::bbl_close_preview_only_notification()
         }
 }
 
-void NotificationManager::bbl_show_objectsinfo_notification(const std::string &text, bool is_warning, bool is_hidden)
+void NotificationManager::bbl_show_objectsinfo_notification(const std::string &text, bool has_mesh_error, bool is_hidden, const json& facts)
 {
     std::string hyper_text;
     auto callback = std::function<bool(wxEvtHandler *)>();
-    if (is_warning) {
+    if (has_mesh_error && has_mesh_repair_backend()) {
         callback =[](wxEvtHandler *) {
             wxCommandEvent *evt = new wxCommandEvent(EVT_REPAIR_MODEL);
             wxQueueEvent(wxGetApp().plater(), evt);
             return false;
         };
-        hyper_text =  _u8L(" (Repair)");
+        hyper_text = _u8L("Fix model");
     }
-    NotificationData data{NotificationType::BBLObjectInfo, NotificationLevel::PrintInfoNotificationLevel, BBL_NOTICE_MAX_INTERVAL, text, hyper_text, callback};
-    if (is_warning)
-        data.use_warn_color = true;
+    // The warning card supplies its own color. Keep the object details without inline markers.
+    std::string message = text;
+    if (has_mesh_error) {
+        const auto start = text.find("<Error>");
+        const auto end = text.find("</Error>", start);
+        if (start != std::string::npos && end != std::string::npos) {
+            message.erase(end, 8);
+            message.erase(start, 7);
+        }
+    }
+    NotificationData data{NotificationType::BBLObjectInfo, NotificationLevel::PrintInfoNotificationLevel,
+        BBL_NOTICE_MAX_INTERVAL, message, hyper_text, callback};
+    data.use_warn_color = has_mesh_error;
+    if (has_mesh_error) data.diagnostic_context["facts"] = facts;
 
     for (auto it = m_pop_notifications.begin(); it != m_pop_notifications.end();) {
         std::unique_ptr<PopNotification>& notification = *it;
@@ -3573,24 +4183,16 @@ void NotificationManager::push_critical_slicing_notification_data(const Notifica
 //render as child window in a scroll window
 void NotificationManager::PopNotification::render(GLCanvas3D& canvas, float& initial_y, bool move_from_overlay, float overlay_width)
 {
-    float sc = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-    ImVec2 win_size = DispConfig().getWindowSize(DispConfig::e_wt_error, sc);
-	m_window_width = win_size.x;
-	if (m_state == EState::Unknown)
-		init();
-	if (m_state == EState::ClosePending )
-		m_state = EState::Finished;
+    if (m_state == EState::ClosePending)
+        m_state = EState::Finished;
     if (m_state == EState::Hidden || m_state == EState::Finished)
         return;
-    if (m_line_height != ImGui::CalcTextSize("A").y)
-        init();
 
-	Size cnv_size = canvas.get_canvas_size();
-	ImGuiWrapper& imgui = *wxGetApp().imgui();
-	set_next_window_size(imgui);
-    
-    win_size.x = m_window_width;
-    win_size.y = m_window_height;
+    const Size cnv_size = canvas.get_canvas_size();
+    ImGuiWrapper& imgui = *wxGetApp().imgui();
+    const float sc = canvas.get_scale();
+    const float width = DispConfig().getWindowSize(DispConfig::e_wt_error, sc).x;
+    const ImVec2 win_size = measure_card(imgui, width, false);
     ImVec2 bias = DispConfig().getWindowBias(DispConfig::e_wt_error,sc);
     ImVec2 win_pos(bias.x, cnv_size.get_height() - initial_y- m_window_height);
 
@@ -3633,11 +4235,16 @@ void NotificationManager::PopNotification::render(GLCanvas3D& canvas, float& ini
 	ImGui::PushStyleColor(ImGuiCol_Border, ImVec4()), ImGui::PushStyleColor(ImGuiCol_ChildBg, bg_color);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 5.0);
 
-    ImGui::BeginChild(name.c_str(), win_size, true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse); //
+    const auto flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    const bool use_glass = m_data.type == NotificationType::ProjectVersionNotice || m_data.type == NotificationType::WipeTowerBed;
+    const bool visible = use_glass
+        ? imgui.begin_glass_child(name.c_str(), win_size, true, flags, bg_color)
+        : ImGui::BeginChild(name.c_str(), win_size, true, flags);
 
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(2);
 
+    if (visible) {
         if (ImGui::IsMouseHoveringRect(win_pos, win_pos + win_size))
             set_hovered();
         bbl_render_left_sign(imgui, win_size.x, win_size.y, win_pos.x, win_pos.y);
@@ -3649,10 +4256,10 @@ void NotificationManager::PopNotification::render(GLCanvas3D& canvas, float& ini
         if (m_lines_count > 3)
             render_minimize_button(imgui, win_pos.x, win_pos.y);
         render_close_button(imgui, win_size.x, win_size.y, win_pos.x, win_pos.y);
-	
-	ImGui::EndChild();
-
+    }
+    ImGui::EndChild();
 }
+
 void NotificationManager::cleanup_arrange_notifications()
 {
     m_pop_notifications.erase(std::remove_if(m_pop_notifications.begin(), m_pop_notifications.end(),

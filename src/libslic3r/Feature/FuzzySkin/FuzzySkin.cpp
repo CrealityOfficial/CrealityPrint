@@ -21,6 +21,12 @@ using namespace Slic3r;
 
 namespace Slic3r::Feature::FuzzySkin {
 
+static bool has_effective_fuzzy_parameters(const FuzzySkinConfig& cfg)
+{
+    // Check internal coordinates: a positive configured distance may scale to zero.
+    return cfg.point_distance > 0 && cfg.thickness > 0;
+}
+
 // Produces a random value between 0 and 1. Thread-safe.
 static double random_value() {
     thread_local std::random_device rd;
@@ -67,17 +73,17 @@ static std::unique_ptr<noise::module::Module> get_noise_module(const FuzzySkinCo
 }
 
 // Thanks Cura developers for this function.
-void fuzzy_polyline(Points& poly, bool closed, coordf_t slice_z, const FuzzySkinConfig& cfg)
+static Points sample_fuzzy_polyline(const Points& poly, bool closed, coordf_t slice_z, const FuzzySkinConfig& cfg)
 {
     std::unique_ptr<noise::module::Module> noise = get_noise_module(cfg);
 
     const double min_dist_between_points = cfg.point_distance * 3. / 4.; // hardcoded: the point distance may vary between 3/4 and 5/4 the supplied value
     const double range_random_point_dist = cfg.point_distance / 2.;
     double dist_left_over = random_value() * (min_dist_between_points / 2.); // the distance to be traversed on the line before making the first new point
-    Point* p0 = &poly.back();
+    const Point* p0 = &poly.back();
     Points out;
     out.reserve(poly.size());
-    for (Point &p1 : poly)
+    for (const Point& p1 : poly)
     {
         if (!closed) {
             // Skip the first point for open path
@@ -99,6 +105,15 @@ void fuzzy_polyline(Points& poly, bool closed, coordf_t slice_z, const FuzzySkin
         dist_left_over = p0pa_dist - p0p1_size;
         p0 = &p1;
     }
+    return out;
+}
+
+void fuzzy_polyline(Points& poly, bool closed, coordf_t slice_z, const FuzzySkinConfig& cfg)
+{
+    if (!has_effective_fuzzy_parameters(cfg))
+        return;
+
+    Points out = sample_fuzzy_polyline(poly, closed, slice_z, cfg);
     while (out.size() < 3) {
         size_t point_idx = poly.size() - 2;
         out.emplace_back(poly[point_idx]);
@@ -117,6 +132,9 @@ void fuzzy_polyline(Points& poly, bool closed, coordf_t slice_z, const FuzzySkin
 // This guarantees zero outward penetration while keeping the ring glued to the wall.
 void fuzzy_polyline_wall_hug(Points& poly, bool closed, coordf_t slice_z, const FuzzySkinConfig& cfg)
 {
+    if (!has_effective_fuzzy_parameters(cfg))
+        return;
+
     std::unique_ptr<noise::module::Module> noise = get_noise_module(cfg);
 
     const double min_dist_between_points = cfg.point_distance * 3. / 4.;
@@ -161,7 +179,8 @@ void fuzzy_polyline_wall_hug(Points& poly, bool closed, coordf_t slice_z, const 
 }
 
 // Thanks Cura developers for this function.
-void fuzzy_extrusion_line(Arachne::ExtrusionJunctions& ext_lines, coordf_t slice_z, const FuzzySkinConfig& cfg)
+static size_t sample_fuzzy_extrusion_line(const Arachne::ExtrusionJunctions& ext_lines, coordf_t slice_z,
+                                          const FuzzySkinConfig& cfg, Arachne::ExtrusionJunctions& out)
 {
     std::unique_ptr<noise::module::Module> noise = get_noise_module(cfg);
 
@@ -171,11 +190,12 @@ void fuzzy_extrusion_line(Arachne::ExtrusionJunctions& ext_lines, coordf_t slice
     double dist_left_over = random_value() * (min_dist_between_points / 2.); // the distance to be traversed on the line before making the first new point
 
     auto* p0 = &ext_lines.front();
-    Arachne::ExtrusionJunctions out;
+    size_t copied_junctions = 0;
     out.reserve(ext_lines.size());
     for (auto& p1 : ext_lines) {
         if (p0->p == p1.p) { // Connect endpoints.
             out.emplace_back(p1.p, p1.w, p1.perimeter_index);
+            ++copied_junctions;
             continue;
         }
 
@@ -202,7 +222,16 @@ void fuzzy_extrusion_line(Arachne::ExtrusionJunctions& ext_lines, coordf_t slice
         dist_left_over = p0pa_dist - p0p1_size;
         p0 = &p1;
     }
+    return out.size() - copied_junctions;
+}
 
+void fuzzy_extrusion_line(Arachne::ExtrusionJunctions& ext_lines, coordf_t slice_z, const FuzzySkinConfig& cfg)
+{
+    if (!has_effective_fuzzy_parameters(cfg))
+        return;
+
+    Arachne::ExtrusionJunctions out;
+    sample_fuzzy_extrusion_line(ext_lines, slice_z, cfg, out);
     while (out.size() < 3) {
         size_t point_idx = ext_lines.size() - 2;
         out.emplace_back(ext_lines[point_idx].p, ext_lines[point_idx].w, ext_lines[point_idx].perimeter_index);
@@ -243,7 +272,7 @@ void group_region_by_fuzzify(PerimeterGenerator& g)
             surfaces.push_back(&surface);
         }
 
-        if (cfg.type != FuzzySkinType::None) {
+        if (cfg.type != FuzzySkinType::None && has_effective_fuzzy_parameters(cfg)) {
             g.has_fuzzy_skin = true;
             if (cfg.type != FuzzySkinType::External) {
                 g.has_fuzzy_hole = true;
@@ -265,7 +294,7 @@ bool should_fuzzify(const FuzzySkinConfig& config, const int layer_id, const siz
 {
     const auto fuzziy_type = config.type;
 
-    if (fuzziy_type == FuzzySkinType::None) {
+    if (fuzziy_type == FuzzySkinType::None || !has_effective_fuzzy_parameters(config)) {
         return false;
     }
     volatile bool it11 = layer_id <= 0;
@@ -281,6 +310,12 @@ bool should_fuzzify(const FuzzySkinConfig& config, const int layer_id, const siz
     return is_contour ? fuzzify_contours : fuzzify_holes;
 }
 
+static bool use_painted_segment_samples(size_t segment_size, size_t sample_count)
+{
+    // Keep intermediate corners and width changes when a short span has too few samples.
+    return sample_count >= 3 || (segment_size == 2 && sample_count > 0);
+}
+
 Polygon apply_fuzzy_skin(const Polygon& polygon, const PerimeterGenerator& perimeter_generator, const size_t loop_idx, const bool is_contour)
 {
     Polygon fuzzified;
@@ -289,7 +324,7 @@ Polygon apply_fuzzy_skin(const Polygon& polygon, const PerimeterGenerator& perim
     const auto& regions = perimeter_generator.regions_by_fuzzify;
     if (regions.size() == 1) { // optimization
         const auto& config  = regions.begin()->first;
-        const bool  fuzzify = should_fuzzify(config, perimeter_generator.layer_id, loop_idx, is_contour);
+        const bool  fuzzify = should_fuzzify(config, perimeter_generator.first_layer_parameter_id(), loop_idx, is_contour);
         if (!fuzzify) {
             return polygon;
         }
@@ -303,7 +338,7 @@ Polygon apply_fuzzy_skin(const Polygon& polygon, const PerimeterGenerator& perim
     std::vector<std::pair<const FuzzySkinConfig&, const ExPolygons&>> fuzzified_regions;
     fuzzified_regions.reserve(regions.size());
     for (const auto& region : regions) {
-        if (should_fuzzify(region.first, perimeter_generator.layer_id, loop_idx, is_contour)) {
+        if (should_fuzzify(region.first, perimeter_generator.first_layer_parameter_id(), loop_idx, is_contour)) {
             fuzzified_regions.emplace_back(region.first, region.second);
         }
     }
@@ -349,11 +384,14 @@ Polygon apply_fuzzy_skin(const Polygon& polygon, const PerimeterGenerator& perim
             fuzzified.points.clear();
 
             const auto fuzzy_current_segment = [&segment, &fuzzified, &r, slice_z]() {
-                fuzzified.points.push_back(segment.front());
-                const auto back = segment.back();
-                fuzzy_polyline(segment, false, slice_z, r.first);
-                fuzzified.points.insert(fuzzified.points.end(), segment.begin(), segment.end());
-                fuzzified.points.push_back(back);
+                const Points samples = sample_fuzzy_polyline(segment, false, slice_z, r.first);
+                if (!use_painted_segment_samples(segment.size(), samples.size())) {
+                    fuzzified.points.insert(fuzzified.points.end(), segment.begin(), segment.end());
+                } else {
+                    fuzzified.points.push_back(segment.front());
+                    fuzzified.points.insert(fuzzified.points.end(), samples.begin(), samples.end());
+                    fuzzified.points.push_back(segment.back());
+                }
                 segment.clear();
             };
 
@@ -386,7 +424,7 @@ void apply_fuzzy_skin(Arachne::ExtrusionLine* extrusion, const PerimeterGenerato
     const auto& regions = perimeter_generator.regions_by_fuzzify;
     if (regions.size() == 1) { // optimization
         const auto& config  = regions.begin()->first;
-        const bool  fuzzify = should_fuzzify(config, perimeter_generator.layer_id, extrusion->inset_idx, is_contour);
+        const bool  fuzzify = should_fuzzify(config, perimeter_generator.first_layer_parameter_id(), extrusion->inset_idx, is_contour);
         if (fuzzify)
             fuzzy_extrusion_line(extrusion->junctions, slice_z, config);
     } else {
@@ -394,7 +432,7 @@ void apply_fuzzy_skin(Arachne::ExtrusionLine* extrusion, const PerimeterGenerato
         std::vector<std::pair<const FuzzySkinConfig&, const ExPolygons&>> fuzzified_regions;
         fuzzified_regions.reserve(regions.size());
         for (const auto& region : regions) {
-            if (should_fuzzify(region.first, perimeter_generator.layer_id, extrusion->inset_idx, is_contour)) {
+            if (should_fuzzify(region.first, perimeter_generator.first_layer_parameter_id(), extrusion->inset_idx, is_contour)) {
                 fuzzified_regions.emplace_back(region.first, region.second);
             }
         }
@@ -418,11 +456,15 @@ void apply_fuzzy_skin(Arachne::ExtrusionLine* extrusion, const PerimeterGenerato
                     extrusion->junctions.clear();
 
                     const auto fuzzy_current_segment = [&segment, &extrusion, &r, slice_z]() {
-                        extrusion->junctions.push_back(segment.front());
-                        const auto back = segment.back();
-                        fuzzy_extrusion_line(segment, slice_z, r.first);
-                        extrusion->junctions.insert(extrusion->junctions.end(), segment.begin(), segment.end());
-                        extrusion->junctions.push_back(back);
+                        Arachne::ExtrusionJunctions samples;
+                        const size_t sample_count = sample_fuzzy_extrusion_line(segment, slice_z, r.first, samples);
+                        if (use_painted_segment_samples(segment.size(), sample_count)) {
+                            // The sampler includes the first junction. Keep the original end width as well.
+                            extrusion->junctions.insert(extrusion->junctions.end(), samples.begin(), samples.end());
+                            extrusion->junctions.push_back(segment.back());
+                        } else {
+                            extrusion->junctions.insert(extrusion->junctions.end(), segment.begin(), segment.end());
+                        }
                         segment.clear();
                     };
 

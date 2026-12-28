@@ -10,8 +10,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 
 namespace Slic3r { namespace GUI {
+
+const std::array<DecomposeDoubleWallBaseSpec, 4>& decompose_double_wall_base_specs(
+    ColorDecomposeRecipeMode mode)
+{
+    // Seed colours and TD values are owned by libslic3r (ColorDecomposeRecipe)
+    // so the same data drives prediction here and the mixed-filament display
+    // colour.
+    return double_wall_base_specs(mode);
+}
 
 std::string decompose_normalize_color_hex(std::string color)
 {
@@ -21,6 +31,15 @@ std::string decompose_normalize_color_hex(std::string color)
         return static_cast<char>(std::toupper(c));
     });
     return color;
+}
+
+std::string decompose_material_type(DecomposeMode mode)
+{
+    if (mode == DecomposeMode::MaterialList)
+        return {};
+    if (mode == DecomposeMode::TranslucentCMYW || mode == DecomposeMode::DoubleWallTranslucentCMYW)
+        return kDecomposeHyperPlaTranslucentType;
+    return kDecomposeHyperPlaType;
 }
 
 const char* decompose_base_color_en(DecomposeBaseColor color)
@@ -58,6 +77,8 @@ std::string decompose_basic_filament_id(const std::string& basic_type)
     // existing project filaments.
     if (basic_type == kDecomposePetgBasicType)
         return "PETG_BASIC";
+    if (basic_type == kDecomposeHyperPlaTranslucentType)
+        return "PLA_TRANSLUCENT";
     return "PLA_BASIC";
 }
 
@@ -71,19 +92,28 @@ DecomposeOfficialComponent lookup_decompose_official_component(
     result.base_color  = base_color;
     result.filament_id = decompose_basic_filament_id(basic_type);
 
-    // Prefer the official_hex shipped with base_color_spectra.json so the
+    // Prefer the spectral HEX from base_color_spectra.json so the
     // UI swatch matches what the K-M engine treats as "100% of this base".
     // The closed-source library returns "#000000" only on resource failure;
     // in that case fall back to the caller's hard-coded RGB.
     const char* en_name = decompose_base_color_en(base_color);
-    if (en_name && *en_name) {
-        const int abi_mode = (mode == DecomposeMode::RYBW)
+    if (en_name && *en_name &&
+        (mode == DecomposeMode::TranslucentCMYW || mode == DecomposeMode::DoubleWallTranslucentCMYW)) {
+        const auto base = lookup_standard_base(
+            ColorDecomposeRecipeMode::TranslucentCMYW, basic_type, en_name);
+        if (base.valid && !base.components.empty()) {
+            result.color_hex = decompose_normalize_color_hex(base.components.front().color_hex);
+            return result;
+        }
+    } else if (en_name && *en_name) {
+        const int abi_mode = (mode == DecomposeMode::RYBW || mode == DecomposeMode::DoubleWallRYBW)
             ? C3D_RECIPE_MODE_RYBW
             : C3D_RECIPE_MODE_CMYW;
         const char* official = cr_close_get_base_official_hex(
             abi_mode, basic_type.c_str(), en_name);
         if (official && *official && std::strcmp(official, "#000000") != 0) {
-            result.color_hex = decompose_normalize_color_hex(std::string(official));
+            result.color_hex = BaseColorSpectra::display_color_hex(
+                decompose_normalize_color_hex(std::string(official)), basic_type);
             return result;
         }
     }
@@ -96,6 +126,42 @@ std::string find_decompose_standard_preset_name(size_t /*source_config_idx*/, co
 {
     // C3D does not ship Bambu's official presets; this lookup is a no-op
     // until a custom preset naming convention is introduced.
+    return {};
+}
+
+std::string resolve_translucent_filament_preset_name()
+{
+    auto* bundle = wxGetApp().preset_bundle;
+    if (!bundle)
+        return {};
+    const auto active_printer = bundle->printers.get_edited_preset_with_vendor_profile();
+    const auto usable = [&](const Preset& preset) {
+        std::string family = preset.name.substr(0, preset.name.find('@'));
+        while (!family.empty() && std::isspace(static_cast<unsigned char>(family.back())))
+            family.pop_back();
+        return (family == kDecomposeHyperPlaTranslucentType || family == COLOR_DECOMPOSE_TRANSLUCENT_MATERIAL) &&
+               preset.is_visible && is_compatible_with_printer(
+                   bundle->filaments.get_preset_with_vendor_profile(preset), active_printer);
+    };
+    for (const std::string& name : bundle->filament_presets) {
+        const Preset* preset = bundle->filaments.find_preset(name, false);
+        if (preset && usable(*preset))
+            return name;
+    }
+    if (const auto* defaults = bundle->printers.get_edited_preset().config.option<ConfigOptionStrings>(
+            "default_filament_profile")) {
+        for (const std::string& name : defaults->values) {
+            const Preset* preset = bundle->filaments.find_preset(name, false);
+            if (preset && usable(*preset))
+                return name;
+        }
+    }
+    const auto& selected = bundle->filaments.get_selected_preset();
+    if (usable(selected))
+        return selected.name;
+    for (const Preset& preset : bundle->filaments.get_presets())
+        if (usable(preset))
+            return preset.name;
     return {};
 }
 
@@ -117,10 +183,19 @@ std::string filament_type_for_color_decompose(Preset* preset)
     std::string ft = preset->config.get_filament_type(display_type);
     const std::string basic = official_basic_type_from_preset_name(preset->name);
     if (!basic.empty())
-        ft = basic;
-    if (ft.empty())
-        ft = kDecomposePlaShortType;
-    return ft;
+        return basic;
+
+    // Creality presets store the generic polymer (e.g. PLA) in filament_type.
+    // Use the family before the printer suffix consistently when collecting
+    // candidates and when resolving newly created physical filaments.
+    if (!ft.empty() && !preset->name.empty()) {
+        std::string family = preset->name.substr(0, preset->name.find('@'));
+        while (!family.empty() && std::isspace(static_cast<unsigned char>(family.back())))
+            family.pop_back();
+        if (!family.empty())
+            return family;
+    }
+    return ft.empty() ? kDecomposePlaShortType : ft;
 }
 
 int find_existing_decompose_component(
@@ -146,8 +221,13 @@ int find_existing_decompose_component(
             if (i >= physical_types.size() || physical_types[i] != required_type)
                 continue;
         }
-        const std::string slot_color = decompose_normalize_color_hex(physical_colors[i]);
-        if (slot_color == component.color_hex)
+        const std::string material = !required_type.empty() ? required_type :
+            (i < physical_types.size() ? physical_types[i] : std::string());
+        const std::string slot_color = decompose_normalize_color_hex(
+            BaseColorSpectra::display_color_hex(physical_colors[i], material));
+        const std::string component_color = decompose_normalize_color_hex(
+            BaseColorSpectra::display_color_hex(component.color_hex, material));
+        if (slot_color == component_color)
             return static_cast<int>(i + 1);  // Return 1-based physical slot index, not config index
     }
     return -1;
@@ -168,15 +248,11 @@ bool prepare_decompose_mixed_result(
     if (result.components.empty())
         return false;
 
-    const bool standard_mode = result.mode == DecomposeMode::CMYW || result.mode == DecomposeMode::RYBW;
-    // Standard modes require Hyper PLA physicals; MaterialList accepts any type.
-    const std::string required_type = standard_mode ? kDecomposeHyperPlaType : std::string{};
+    const std::string required_type = decompose_material_type(result.mode);
+    const bool standard_mode = !required_type.empty();
 
-    // CMYW/RYBW 单色（目标色本身是某个标准 base color、100% 该 base）场景：
-    // try_build_single_base_result 会返回 1 个 component，base_color != None
-    // 但 filament_index == -1（该 base 还没有对应的物理耗材）。这里仍然走
-    // “缺耗材”流程：找到 missing、加到 missing 列表，但不创建 mixed filament
-    // （mixed_result.components 留空，调用方应跳过 Step 2 的 add_custom_filament）。
+    // A one-component result resolves to a physical slot. The caller skips
+    // mixed-filament creation when fewer than two components remain.
     for (size_t i = 0; i < result.components.size(); ++i) {
         const DecomposeComponent& comp = result.components[i];
         out_result.ratios.push_back(comp.ratio);
@@ -193,17 +269,13 @@ bool prepare_decompose_mixed_result(
         if (comp.base_color == DecomposeBaseColor::None)
             return false;
         DecomposeOfficialComponent official_component =
-            lookup_decompose_official_component(kDecomposeHyperPlaType, result.mode, comp.base_color, comp.colour);
+            lookup_decompose_official_component(required_type, result.mode, comp.base_color, comp.colour);
         int existing_idx = find_existing_decompose_component(official_component, physical_colors,
                                                              physical_types,
-                                                             physical_config_indices, 0,
+                                                             physical_config_indices, size_t(-1),
                                                              required_type);
         if (existing_idx > 0) {
-            // 单色且已存在：表明不需要创建 mixed filament，但可以可选地
-            // 仍然输出 components 以便调用方知道。现状是单色 + 已存在
-            // 场景下 mixed_result.components 也保持为空。
-            if (result.components.size() >= 2)
-                out_result.components.push_back(static_cast<unsigned int>(existing_idx));
+            out_result.components.push_back(static_cast<unsigned int>(existing_idx));
             continue;
         }
 
@@ -217,8 +289,7 @@ bool prepare_decompose_mixed_result(
         out_result.components.push_back(0);
     }
 
-    // 单色场景返回 true（以让调用方处理 missing），但 components 为空
-    // 表示不需要创建 mixed filament。
+    // Keep physical references and ratios aligned, including pure base colors.
     return out_result.components.size() == out_result.ratios.size();
 }
 
@@ -247,20 +318,25 @@ size_t count_decompose_new_physical_filaments(
     // 例如目标色本身是一个标准 base color (如纯 Cyan/Magenta/Yellow 等) 时
     // try_build_single_base_result 会返回 1 个 component (filament_index == -1)，
     // 如果该 base color 不在用户的 Hyper PLA 物理列表里，依然计入 missing。
-    const std::string required_type = kDecomposeHyperPlaType;
+    const std::string required_type = decompose_material_type(result.mode);
 
     size_t missing_count = 0;
-    for (const DecomposeComponent& comp : result.components) {
-        if (comp.base_color == DecomposeBaseColor::None)
-            continue;
-        DecomposeOfficialComponent official_component =
-            lookup_decompose_official_component(kDecomposeHyperPlaType, result.mode, comp.base_color, comp.colour);
-        int existing_idx = find_existing_decompose_component(official_component, physical_colors,
-                                                             physical_types, *indices, 0,
-                                                             required_type);
-        if (existing_idx <= 0)
-            ++missing_count;
-    }
+    std::set<std::string> counted_missing;
+    auto count_components = [&](const std::vector<DecomposeComponent>& components) {
+        for (const DecomposeComponent& comp : components) {
+            if (comp.base_color == DecomposeBaseColor::None)
+                continue;
+            DecomposeOfficialComponent official_component =
+                lookup_decompose_official_component(required_type, result.mode, comp.base_color, comp.colour);
+            int existing_idx = find_existing_decompose_component(official_component, physical_colors,
+                                                                 physical_types, *indices, size_t(-1),
+                                                                 required_type);
+            if (existing_idx <= 0 && counted_missing.insert(official_component.color_hex).second)
+                ++missing_count;
+        }
+    };
+    count_components(result.components);
+    count_components(result.inner_wall_components);
     return missing_count;
 }
 

@@ -13,6 +13,8 @@
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/GCode/SmoothSpeedAndAcc.hpp"
 #include "Widgets/CheckBox.hpp"
+#include "Widgets/ScrolledWindow.hpp"
+#include <wx/display.h>
 #include "MsgDialog.hpp"
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -45,14 +47,24 @@ void MyTextInput::OnEdit()
         m_funcTextEditedCb();
 }
 
+static void style_limit_icon(HoverBorderIcon& icon, const wxString& tooltip)
+{
+    const wxSize size = icon.FromDIP(wxSize(24, 24));
+    icon.SetMinSize(size);
+    icon.SetMaxSize(size);
+    icon.SetBackgroundColour(icon.GetParent()->GetBackgroundColour());
+    icon.SetBorderWidth(0);
+    icon.SetBackgroundColor(StateColor());
+    icon.UseToolbarButtonFeedback();
+    icon.SetToolTip_(tooltip);
+}
+
 WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxWindow* parent, int idx) : wxPanel(parent, wxID_ANY)
 {
     m_limitPanel = limitPanel;
     m_nIdx = idx;
-    wxString bgColor = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    wxString fgColor = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    this->SetMinSize(wxSize(FromDIP(728), FromDIP(144)));
-    this->SetMaxSize(wxSize(FromDIP(728), FromDIP(144)));
+    const wxColour bgColor = DialogStyle::Sidebar();
+    const wxColour fgColor = DialogStyle::Text();
     this->SetBackgroundColour(bgColor);
     this->Hide();
 
@@ -63,8 +75,8 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     wxPanel* panel = new wxPanel(this, wxID_ANY);
     panel->Hide();
     m_weightPanel = panel;
-    panel->SetMinSize(wxSize(FromDIP(728), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(728), FromDIP(48)));
+    panel->SetMinSize(wxSize(-1, FromDIP(44)));
+    panel->SetBackgroundColour(bgColor);
     wxBoxSizer* panelSizer = new wxBoxSizer(wxHORIZONTAL);
     panel->SetSizer(panelSizer);
 
@@ -75,18 +87,13 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     m_weightLabel->SetFont(Label::Body_13);
     m_weightLabel->SetBackgroundColour(bgColor);
     m_weightLabel->SetForegroundColour(fgColor);
-    panelSizer->Add(m_weightLabel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
+    panelSizer->Add(m_weightLabel, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(16));
     panelSizer->AddStretchSpacer();
     m_weightMin = new MyTextInput(panel, "0");
     m_weightMin->Hide();
     m_weightMin->SetLabel("kg");
-    m_weightMin->SetMinSize(wxSize(FromDIP(144), FromDIP(32)));
-    m_weightMin->SetMaxSize(wxSize(FromDIP(144), FromDIP(32)));
-    m_weightMin->SetBackgroundColour(bgColor);
-    m_weightMin->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_weightMin->GetTextCtrl()->SetBackgroundColour(bgColor);
+    m_weightMin->SetMinSize(wxSize(FromDIP(144), FromDIP(28)));
+    m_weightMin->SetMaxSize(wxSize(FromDIP(144), FromDIP(28)));
     m_weightMin->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     m_weightMin->SetCornerRadius(FromDIP(5));
     m_weightMin->setTextEditedCb([=]() {
@@ -112,23 +119,19 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_weightMin, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
-    m_lineBreak = new wxStaticText(panel, wxID_ANY, "--");
-    m_lineBreak->Hide();
-    m_lineBreak->SetMinSize(wxSize(FromDIP(15), FromDIP(21)));
-    m_lineBreak->SetMaxSize(wxSize(FromDIP(15), FromDIP(21)));
+    panelSizer->Add(m_weightMin, 0, wxALIGN_CENTER_VERTICAL);
+    m_lineBreak = new wxStaticText(panel, wxID_ANY, "-", wxDefaultPosition, wxDefaultSize, wxALIGN_CENTRE_HORIZONTAL);
     m_lineBreak->SetBackgroundColour(bgColor);
-    panelSizer->Add(m_lineBreak, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    m_lineBreak->SetForegroundColour(fgColor);
+    m_lineBreak->Hide();
+    m_lineBreak->SetMinSize(wxSize(FromDIP(16), FromDIP(21)));
+    m_lineBreak->SetMaxSize(wxSize(FromDIP(16), FromDIP(21)));
+    panelSizer->Add(m_lineBreak, 0, wxALIGN_CENTER_VERTICAL);
     m_weightMax = new MyTextInput(panel, "10");
     m_weightMax->Hide();
     m_weightMax->SetLabel("kg");
-    m_weightMax->SetMinSize(wxSize(FromDIP(144), FromDIP(32)));
-    m_weightMax->SetMaxSize(wxSize(FromDIP(144), FromDIP(32)));
-    m_weightMax->SetBackgroundColour(bgColor);
-    m_weightMax->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_weightMax->GetTextCtrl()->SetBackgroundColour(bgColor);
+    m_weightMax->SetMinSize(wxSize(FromDIP(144), FromDIP(28)));
+    m_weightMax->SetMaxSize(wxSize(FromDIP(144), FromDIP(28)));
     m_weightMax->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     m_weightMax->SetCornerRadius(FromDIP(5));
     m_weightMax->setTextEditedCb([this]() {
@@ -154,18 +157,12 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_weightMax, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    panelSizer->Add(m_weightMax, 0, wxALIGN_CENTER_VERTICAL);
     m_delBtn = new HoverBorderIcon(panel, wxEmptyString,
         wxGetApp().dark_mode() ? "cross" : "cross_light",
         wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
     m_delBtn->Hide();
-    m_delBtn->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_delBtn->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_delBtn->SetBackgroundColour(wxColour(bgColor));
-    m_delBtn->SetBorderColorNormal(wxColour(bgColor));
-    m_delBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                            std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                            std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
+    style_limit_icon(*m_delBtn, _L("Delete"));
     m_delBtn->Bind(wxEVT_LEFT_DOWN, [this](wxEvent&) {
         if (m_funcDelBtnClickedCb != nullptr)
             m_funcDelBtnClickedCb(m_nIdx);
@@ -173,7 +170,8 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_delBtn, 1, wxEXPAND | wxALIGN_CENTER_VERTICAL);
+    panelSizer->AddSpacer(FromDIP(6));
+    panelSizer->Add(m_delBtn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
     main_sizer->Add(panel, 1, wxEXPAND);
 
@@ -181,8 +179,8 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     panel = new wxPanel(this, wxID_ANY);
     m_speedPanel = panel;
     panel->Hide();
-    panel->SetMinSize(wxSize(FromDIP(728), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(728), FromDIP(48)));
+    panel->SetMinSize(wxSize(-1, FromDIP(44)));
+    panel->SetBackgroundColour(bgColor);
     panelSizer = new wxBoxSizer(wxHORIZONTAL);
     panel->SetSizer(panelSizer);
 
@@ -191,19 +189,15 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     m_speedLabel->SetFont(Label::Body_13);
     m_speedLabel->SetMinSize(wxSize(FromDIP(183), FromDIP(24)));
     m_speedLabel->SetMaxSize(wxSize(FromDIP(183), FromDIP(24)));
+    m_speedLabel->SetBackgroundColour(bgColor);
     m_speedLabel->SetForegroundColour(fgColor);
-    panelSizer->Add(m_speedLabel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
+    panelSizer->Add(m_speedLabel, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(16));
     panelSizer->AddStretchSpacer();
     m_speed = new MyTextInput(panel, "1000");
     m_speed->Hide();
     m_speed->SetLabel("mm/s");
-    m_speed->SetMinSize(wxSize(FromDIP(304), FromDIP(32)));
-    m_speed->SetMaxSize(wxSize(FromDIP(304), FromDIP(32)));
-    m_speed->SetBackgroundColour(bgColor);
-    m_speed->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_speed->GetTextCtrl()->SetBackgroundColour(bgColor);
+    m_speed->SetMinSize(wxSize(FromDIP(304), FromDIP(28)));
+    m_speed->SetMaxSize(wxSize(FromDIP(304), FromDIP(28)));
     m_speed->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     m_speed->SetCornerRadius(FromDIP(5));
     m_speed->setTextEditedCb([this]() {
@@ -221,11 +215,8 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_speed, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
-    auto tmp = new wxStaticText(panel, wxID_ANY, "");
-    tmp->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    tmp->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    panelSizer->Add(tmp, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    panelSizer->Add(m_speed, 0, wxALIGN_CENTER_VERTICAL);
+    panelSizer->AddSpacer(FromDIP(36));
     
     main_sizer->Add(panel, 1, wxEXPAND);
 
@@ -233,8 +224,8 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     panel           = new wxPanel(this, wxID_ANY);
     panel->Hide();
     m_AccelerationPanel = panel;
-    panel->SetMinSize(wxSize(FromDIP(728), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(728), FromDIP(48)));
+    panel->SetMinSize(wxSize(-1, FromDIP(44)));
+    panel->SetBackgroundColour(bgColor);
     panelSizer = new wxBoxSizer(wxHORIZONTAL);
     panel->SetSizer(panelSizer);
 
@@ -243,19 +234,15 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     m_AccelerationLabel->SetFont(Label::Body_13);
     m_AccelerationLabel->SetMinSize(wxSize(FromDIP(183), FromDIP(24)));
     m_AccelerationLabel->SetMaxSize(wxSize(FromDIP(183), FromDIP(24)));
+    m_AccelerationLabel->SetBackgroundColour(bgColor);
     m_AccelerationLabel->SetForegroundColour(fgColor);
-    panelSizer->Add(m_AccelerationLabel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
+    panelSizer->Add(m_AccelerationLabel, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(16));
     panelSizer->AddStretchSpacer();
     m_Acceleration = new MyTextInput(panel, "100000");
     m_Acceleration->Hide();
     m_Acceleration->SetLabel(_L("mm/s²"));
-    m_Acceleration->SetMinSize(wxSize(FromDIP(304), FromDIP(32)));
-    m_Acceleration->SetMaxSize(wxSize(FromDIP(304), FromDIP(32)));
-    m_Acceleration->SetBackgroundColour(bgColor);
-    m_Acceleration->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_Acceleration->GetTextCtrl()->SetBackgroundColour(bgColor);
+    m_Acceleration->SetMinSize(wxSize(FromDIP(304), FromDIP(28)));
+    m_Acceleration->SetMaxSize(wxSize(FromDIP(304), FromDIP(28)));
     m_Acceleration->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     m_Acceleration->SetCornerRadius(FromDIP(5));
     m_Acceleration->setTextEditedCb([this]() {
@@ -273,14 +260,10 @@ WeightLimitItem::WeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_Acceleration, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    panelSizer->Add(m_Acceleration, 0, wxALIGN_CENTER_VERTICAL);
     m_temp1 = new TextInput(panel, "0");
     m_temp1->Hide();
-    panelSizer->Add(m_temp1, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
-    tmp = new wxStaticText(panel, wxID_ANY, "");
-    tmp->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    tmp->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    panelSizer->Add(tmp, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    panelSizer->AddSpacer(FromDIP(36));
 
     main_sizer->Add(panel, 1, wxEXPAND);
     
@@ -330,45 +313,9 @@ const WeightLimitItem::LimitData& WeightLimitItem::getEditLimitData()
 
 void WeightLimitItem::showSubCtrl()
 {
-    wxString bgColor = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
-    this->SetBackgroundColour(bgColor);
-
-    m_weightLabel->SetBackgroundColour(bgColor);
-    //m_weightLabel->SetForegroundColour(fgColor);
     updateWeightLabelColor();
-    m_weightMin->SetBackgroundColour(bgColor);
-    m_weightMin->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_weightMin->GetTextCtrl()->SetBackgroundColour(bgColor);
-    m_lineBreak->SetBackgroundColour(bgColor);
-    m_weightMax->SetBackgroundColour(bgColor);
-    m_weightMax->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_weightMax->GetTextCtrl()->SetBackgroundColour(bgColor);
-    m_delBtn->SetBackgroundColour(wxColour(bgColor));
-    m_delBtn->SetBorderColorNormal(wxColour(bgColor));
-    m_delBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                            std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                            std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-
-    //m_speedLabel->SetForegroundColour(fgColor);
     updateSpeedLabelColor();
-    m_speed->SetBackgroundColour(bgColor);
-    m_speed->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_speed->GetTextCtrl()->SetBackgroundColour(bgColor);
-
-    //m_AccelerationLabel->SetForegroundColour(fgColor);
     updateAccLabelColor();
-    m_Acceleration->SetBackgroundColour(bgColor);
-    m_Acceleration->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                                  std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                                  std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_Acceleration->GetTextCtrl()->SetBackgroundColour(bgColor);
 
     m_weightPanel->Show();
     m_weightLabel->Show();
@@ -386,7 +333,7 @@ void WeightLimitItem::showSubCtrl()
 
 void WeightLimitItem::updateWeightLabelColor() {
     if (m_defaultLimitData != nullptr) {
-        wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+        const wxColour fgColor = DialogStyle::Text();
         if (m_weightMin->GetTextCtrl()->GetValue().ToStdString() == m_defaultLimitData->value1 &&
             m_weightMax->GetTextCtrl()->GetValue().ToStdString() == m_defaultLimitData->value2) {
             m_weightLabel->SetForegroundColour(fgColor);
@@ -401,7 +348,7 @@ void WeightLimitItem::updateWeightLabelColor() {
 
 void WeightLimitItem::updateSpeedLabelColor() {
     if (m_defaultLimitData != nullptr) {
-        wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+        const wxColour fgColor = DialogStyle::Text();
         if (m_speed->GetTextCtrl()->GetValue().ToStdString() == m_defaultLimitData->speed1) {
             m_speedLabel->SetForegroundColour(fgColor);
         } else {
@@ -415,7 +362,7 @@ void WeightLimitItem::updateSpeedLabelColor() {
 
 void WeightLimitItem::updateAccLabelColor() {
     if (m_defaultLimitData != nullptr) {
-        wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+        const wxColour fgColor = DialogStyle::Text();
         if (m_Acceleration->GetTextCtrl()->GetValue().ToStdString() == m_defaultLimitData->Acc1) {
             m_AccelerationLabel->SetForegroundColour(fgColor);
         } else {
@@ -431,10 +378,8 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
 {
     m_limitPanel = limitPanel;
     m_nIdx = idx;
-    wxString bgColor = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    wxString fgColor = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    this->SetMinSize(wxSize(FromDIP(728), FromDIP(144)));
-    this->SetMaxSize(wxSize(FromDIP(728), FromDIP(144)));
+    const wxColour bgColor = DialogStyle::Sidebar();
+    const wxColour fgColor = DialogStyle::Text();
     this->SetBackgroundColour(bgColor);
     this->Hide();
 
@@ -445,8 +390,8 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     wxPanel* panel = new wxPanel(this, wxID_ANY);
     panel->Hide();
     m_heightPanel = panel;
-    panel->SetMinSize(wxSize(FromDIP(728), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(728), FromDIP(48)));
+    panel->SetMinSize(wxSize(-1, FromDIP(44)));
+    panel->SetBackgroundColour(bgColor);
     wxBoxSizer* panelSizer = new wxBoxSizer(wxHORIZONTAL);
     panel->SetSizer(panelSizer);
 
@@ -457,18 +402,13 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     m_heightLabel->SetFont(Label::Body_13);
     m_heightLabel->SetBackgroundColour(bgColor);
     m_heightLabel->SetForegroundColour(fgColor);
-    panelSizer->Add(m_heightLabel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
+    panelSizer->Add(m_heightLabel, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(16));
     panelSizer->AddStretchSpacer();
     m_heightMin = new MyTextInput(panel, "0");
     m_heightMin->Hide();
     m_heightMin->SetLabel("mm");
-    m_heightMin->SetMinSize(wxSize(FromDIP(144), FromDIP(32)));
-    m_heightMin->SetMaxSize(wxSize(FromDIP(144), FromDIP(32)));
-    m_heightMin->SetBackgroundColour(bgColor);
-    m_heightMin->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_heightMin->GetTextCtrl()->SetBackgroundColour(bgColor);
+    m_heightMin->SetMinSize(wxSize(FromDIP(144), FromDIP(28)));
+    m_heightMin->SetMaxSize(wxSize(FromDIP(144), FromDIP(28)));
     m_heightMin->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     m_heightMin->SetCornerRadius(FromDIP(5));
     m_heightMin->setTextEditedCb([this]() {
@@ -486,22 +426,19 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_heightMin, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
-    m_lineBreak = new wxStaticText(panel, wxID_ANY, "--");
+    panelSizer->Add(m_heightMin, 0, wxALIGN_CENTER_VERTICAL);
+    m_lineBreak = new wxStaticText(panel, wxID_ANY, "-", wxDefaultPosition, wxDefaultSize, wxALIGN_CENTRE_HORIZONTAL);
+    m_lineBreak->SetBackgroundColour(bgColor);
+    m_lineBreak->SetForegroundColour(fgColor);
     m_lineBreak->Hide();
-    m_lineBreak->SetMinSize(wxSize(FromDIP(15), FromDIP(21)));
-    m_lineBreak->SetMaxSize(wxSize(FromDIP(15), FromDIP(21)));
-    panelSizer->Add(m_lineBreak, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    m_lineBreak->SetMinSize(wxSize(FromDIP(16), FromDIP(21)));
+    m_lineBreak->SetMaxSize(wxSize(FromDIP(16), FromDIP(21)));
+    panelSizer->Add(m_lineBreak, 0, wxALIGN_CENTER_VERTICAL);
     m_heightMax = new MyTextInput(panel, "1000");
     m_heightMax->Hide();
     m_heightMax->SetLabel("mm");
-    m_heightMax->SetMinSize(wxSize(FromDIP(144), FromDIP(32)));
-    m_heightMax->SetMaxSize(wxSize(FromDIP(144), FromDIP(32)));
-    m_heightMax->SetBackgroundColour(bgColor);
-    m_heightMax->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_heightMax->GetTextCtrl()->SetBackgroundColour(bgColor);
+    m_heightMax->SetMinSize(wxSize(FromDIP(144), FromDIP(28)));
+    m_heightMax->SetMaxSize(wxSize(FromDIP(144), FromDIP(28)));
     m_heightMax->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     m_heightMax->SetCornerRadius(FromDIP(5));
     m_heightMax->setTextEditedCb([this]() {
@@ -519,18 +456,12 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_heightMax, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    panelSizer->Add(m_heightMax, 0, wxALIGN_CENTER_VERTICAL);
     m_delBtn = new HoverBorderIcon(panel, wxEmptyString,
         wxGetApp().dark_mode() ? "cross" : "cross_light",
         wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
     m_delBtn->Hide();
-    m_delBtn->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_delBtn->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_delBtn->SetBackgroundColour(wxColour(bgColor));
-    m_delBtn->SetBorderColorNormal(wxColour(bgColor));
-    m_delBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                            std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                            std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
+    style_limit_icon(*m_delBtn, _L("Delete"));
     m_delBtn->Bind(wxEVT_LEFT_DOWN, [this](wxEvent&) {
         if (m_funcDelBtnClickedCb != nullptr)
             m_funcDelBtnClickedCb(m_nIdx);
@@ -538,7 +469,8 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_delBtn, 1, wxEXPAND | wxALIGN_CENTER_VERTICAL);
+    panelSizer->AddSpacer(FromDIP(6));
+    panelSizer->Add(m_delBtn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
     main_sizer->Add(panel, 1, wxEXPAND);
 
@@ -546,8 +478,8 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     panel = new wxPanel(this, wxID_ANY);
     m_speedPanel = panel;
     panel->Hide();
-    panel->SetMinSize(wxSize(FromDIP(728), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(728), FromDIP(48)));
+    panel->SetMinSize(wxSize(-1, FromDIP(44)));
+    panel->SetBackgroundColour(bgColor);
     panelSizer = new wxBoxSizer(wxHORIZONTAL);
     panel->SetSizer(panelSizer);
 
@@ -556,19 +488,15 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     m_speedLabel->SetFont(Label::Body_13);
     m_speedLabel->SetMinSize(wxSize(FromDIP(183), FromDIP(24)));
     m_speedLabel->SetMaxSize(wxSize(FromDIP(183), FromDIP(24)));
+    m_speedLabel->SetBackgroundColour(bgColor);
     m_speedLabel->SetForegroundColour(fgColor);
-    panelSizer->Add(m_speedLabel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
+    panelSizer->Add(m_speedLabel, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(16));
     panelSizer->AddStretchSpacer();
     m_speed = new MyTextInput(panel, "1000");
     m_speed->Hide();
     m_speed->SetLabel("mm/s");
-    m_speed->SetMinSize(wxSize(FromDIP(304), FromDIP(32)));
-    m_speed->SetMaxSize(wxSize(FromDIP(304), FromDIP(32)));
-    m_speed->SetBackgroundColour(bgColor);
-    m_speed->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_speed->GetTextCtrl()->SetBackgroundColour(bgColor);
+    m_speed->SetMinSize(wxSize(FromDIP(304), FromDIP(28)));
+    m_speed->SetMaxSize(wxSize(FromDIP(304), FromDIP(28)));
     m_speed->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     m_speed->SetCornerRadius(FromDIP(5));
     m_speed->setTextEditedCb([this]() {
@@ -586,11 +514,8 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_speed, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
-    auto tmp = new wxStaticText(panel, wxID_ANY, "");
-    tmp->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    tmp->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    panelSizer->Add(tmp, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    panelSizer->Add(m_speed, 0, wxALIGN_CENTER_VERTICAL);
+    panelSizer->AddSpacer(FromDIP(36));
 
     main_sizer->Add(panel, 1, wxEXPAND);
 
@@ -598,8 +523,8 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     panel = new wxPanel(this, wxID_ANY);
     panel->Hide();
     m_AccelerationPanel = panel;
-    panel->SetMinSize(wxSize(FromDIP(728), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(728), FromDIP(48)));
+    panel->SetMinSize(wxSize(-1, FromDIP(44)));
+    panel->SetBackgroundColour(bgColor);
     panelSizer = new wxBoxSizer(wxHORIZONTAL);
     panel->SetSizer(panelSizer);
 
@@ -608,19 +533,15 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
     m_AccelerationLabel->SetFont(Label::Body_13);
     m_AccelerationLabel->SetMinSize(wxSize(FromDIP(183), FromDIP(24)));
     m_AccelerationLabel->SetMaxSize(wxSize(FromDIP(183), FromDIP(24)));
+    m_AccelerationLabel->SetBackgroundColour(bgColor);
     m_AccelerationLabel->SetForegroundColour(fgColor);
-    panelSizer->Add(m_AccelerationLabel, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
+    panelSizer->Add(m_AccelerationLabel, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(16));
     panelSizer->AddStretchSpacer();
     m_Acceleration = new MyTextInput(panel, "100000");
     m_Acceleration->Hide();
     m_Acceleration->SetLabel(_L("mm/s²"));
-    m_Acceleration->SetMinSize(wxSize(FromDIP(304), FromDIP(32)));
-    m_Acceleration->SetMaxSize(wxSize(FromDIP(304), FromDIP(32)));
-    m_Acceleration->SetBackgroundColour(bgColor);
-    m_Acceleration->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                                  std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                                  std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_Acceleration->GetTextCtrl()->SetBackgroundColour(bgColor);
+    m_Acceleration->SetMinSize(wxSize(FromDIP(304), FromDIP(28)));
+    m_Acceleration->SetMaxSize(wxSize(FromDIP(304), FromDIP(28)));
     m_Acceleration->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
     m_Acceleration->SetCornerRadius(FromDIP(5));
     m_Acceleration->setTextEditedCb([this]() {
@@ -638,14 +559,10 @@ HeightLimitItem::HeightLimitItem(AccelerationAndSpeedLimitPanel* limitPanel, wxW
             m_limitPanel->checkIsShowResetBtn();
         }
     });
-    panelSizer->Add(m_Acceleration, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    panelSizer->Add(m_Acceleration, 0, wxALIGN_CENTER_VERTICAL);
     m_temp1 = new TextInput(panel, "0");
     m_temp1->Hide();
-    panelSizer->Add(m_temp1, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
-    tmp = new wxStaticText(panel, wxID_ANY, "");
-    tmp->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    tmp->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    panelSizer->Add(tmp, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL);
+    panelSizer->AddSpacer(FromDIP(36));
 
     main_sizer->Add(panel, 1, wxEXPAND);
 }
@@ -691,45 +608,9 @@ const WeightLimitItem::LimitData& HeightLimitItem::getEditLimitData()
 
 void HeightLimitItem::showSubCtrl()
 {
-    wxString bgColor = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
-    this->SetBackgroundColour(bgColor);
-
-    m_heightLabel->SetBackgroundColour(bgColor);
-    //m_heightLabel->SetForegroundColour(fgColor);
     updateHeightLabelColor();
-    m_heightMin->SetBackgroundColour(bgColor);
-    m_heightMin->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_heightMin->GetTextCtrl()->SetBackgroundColour(bgColor);
-    m_lineBreak->SetBackgroundColour(bgColor);
-    m_heightMax->SetBackgroundColour(bgColor);
-    m_heightMax->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                               std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_heightMax->GetTextCtrl()->SetBackgroundColour(bgColor);
-    m_delBtn->SetBackgroundColour(wxColour(bgColor));
-    m_delBtn->SetBorderColorNormal(wxColour(bgColor));
-    m_delBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                            std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                            std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-
-    //m_speedLabel->SetForegroundColour(fgColor);
     updateSpeedLabelColor();
-    m_speed->SetBackgroundColour(bgColor);
-    m_speed->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                           std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_speed->GetTextCtrl()->SetBackgroundColour(bgColor);
-
-    //m_AccelerationLabel->SetForegroundColour(fgColor);
     updateAccLabelColor();
-    m_Acceleration->SetBackgroundColour(bgColor);
-    m_Acceleration->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                                  std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                                  std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
-    m_Acceleration->GetTextCtrl()->SetBackgroundColour(bgColor);
 
     m_heightPanel->Show();
     m_heightLabel->Show();
@@ -748,7 +629,7 @@ void HeightLimitItem::showSubCtrl()
 void HeightLimitItem::updateHeightLabelColor()
 {
     if (m_defaultLimitData != nullptr) {
-        wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+        const wxColour fgColor = DialogStyle::Text();
         if (m_heightMin->GetTextCtrl()->GetValue().ToStdString() == m_defaultLimitData->value1 &&
             m_heightMax->GetTextCtrl()->GetValue().ToStdString() == m_defaultLimitData->value2) {
             m_heightLabel->SetForegroundColour(fgColor);
@@ -764,7 +645,7 @@ void HeightLimitItem::updateHeightLabelColor()
 void HeightLimitItem::updateSpeedLabelColor()
 {
     if (m_defaultLimitData != nullptr) {
-        wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+        const wxColour fgColor = DialogStyle::Text();
         if (m_speed->GetTextCtrl()->GetValue().ToStdString() == m_defaultLimitData->speed1) {
             m_speedLabel->SetForegroundColour(fgColor);
         } else {
@@ -779,7 +660,7 @@ void HeightLimitItem::updateSpeedLabelColor()
 void HeightLimitItem::updateAccLabelColor()
 {
     if (m_defaultLimitData != nullptr) {
-        wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+        const wxColour fgColor = DialogStyle::Text();
         if (m_Acceleration->GetTextCtrl()->GetValue().ToStdString() == m_defaultLimitData->Acc1) {
             m_AccelerationLabel->SetForegroundColour(fgColor);
         } else {
@@ -791,28 +672,40 @@ void HeightLimitItem::updateAccLabelColor()
     m_AccelerationLabel->Refresh();
 }
 
-AccelerationAndSpeedLimitPanel::AccelerationAndSpeedLimitPanel(const std::string& type, wxWindow* parent) : 
-    wxPanel(parent, wxID_ANY)
+namespace {
+class LimitViewport final : public SettingsScrolledWindow
 {
-    m_type = type;
-    this->SetMinSize(wxSize(FromDIP(760), FromDIP(736)));
-    this->SetMaxSize(wxSize(FromDIP(760), FromDIP(736)));
-    //wxGetApp().UpdateDarkUI(this);
-    wxString bgColor = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+public:
+    LimitViewport(wxWindow* parent, wxWindow* bar)
+        : SettingsScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxCLIP_CHILDREN)
+    {
+        SetBackgroundColour(DialogStyle::Surface());
+        SetScrollRate(0, 1);
+        AttachScrollbar(bar, 1, true, ScrollBackground::Solid);
+        const auto wheel = [this](wxMouseEvent& event) {
+            if (!HandlePixelScrollWheel(event))
+                event.Skip();
+        };
+        Bind(wxEVT_MOUSEWHEEL, wheel);
+        bar->Bind(wxEVT_MOUSEWHEEL, wheel);
+    }
+};
+} // namespace
 
-    auto main_sizer = new wxBoxSizer(wxVERTICAL);
-    m_scrolled_window = new wxScrolledWindow(this);
-    m_scrolled_window->SetBackgroundColour(wxGetApp().dark_mode() ?"#2B2B2B":"#EFF0F6");
-    m_scrolled_window->SetScrollbars(1, 20, 1, 2);
-    m_scrolled_window->SetWindowStyle(wxBORDER_NONE);
-
+AccelerationAndSpeedLimitPanel::AccelerationAndSpeedLimitPanel(const std::string& type, wxWindow* parent)
+    : wxPanel(parent, wxID_ANY), m_type(type)
+{
+    SetBackgroundColour(DialogStyle::Surface());
+    const auto bgColor = DialogStyle::Sidebar();
+    auto* main_sizer = new wxBoxSizer(wxHORIZONTAL);
+    auto* bar = new wxWindow(this, wxID_ANY);
+    bar->SetBackgroundColour(DialogStyle::Surface());
+    bar->SetMinSize(wxSize(FromDIP(8), -1));
+    m_scrolled_window = new LimitViewport(this, bar);
     m_scrolled_window_sizer = new wxBoxSizer(wxVERTICAL);
 
-    //  列表头
-    auto panel = new wxPanel(m_scrolled_window, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(728), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(728), FromDIP(48)));
+    auto* panel = new wxPanel(m_scrolled_window, wxID_ANY);
+    panel->SetMinSize(wxSize(-1, FromDIP(44)));
     panel->SetBackgroundColour(bgColor);
     m_headPanelSizer = new wxBoxSizer(wxHORIZONTAL);
     panel->SetSizer(m_headPanelSizer);
@@ -821,56 +714,36 @@ AccelerationAndSpeedLimitPanel::AccelerationAndSpeedLimitPanel(const std::string
     if (m_type == "speed_limit_to_height_enable") {
         label->SetLabelText(_L("Height limit speed and acceleration Enable"));
     }
-    label->SetFont(Label::Body_13);
-    label->SetMinSize(wxSize(FromDIP(175), FromDIP(20)));
-    label->SetMaxSize(wxSize(FromDIP(175), FromDIP(20)));
-    wxSize size = GetTextExtent(label->GetLabel());
-    if (size.GetWidth() > FromDIP(180)) {
-        label->SetMinSize(wxSize(FromDIP(175), FromDIP(30)));
-        label->SetMaxSize(wxSize(FromDIP(175), FromDIP(30)));
-    }
-    label->SetForegroundColour(fgColor);
-    m_headPanelSizer->Add(label, 1, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(15));
+    label->SetFont(Label::Body_14);
+    label->SetBackgroundColour(bgColor);
+    label->SetForegroundColour(DialogStyle::Text());
+    label->Wrap(FromDIP(470));
+    m_headPanelSizer->Add(label, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(16));
     m_checkbox = new ::CheckBox(panel);
-    m_checkbox->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_checkbox->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_checkbox->setItemClickedCb([this]() { 
-            checkIsShowResetBtn();
-        });
-    m_headPanelSizer->Add(m_checkbox, 1, wxLEFT | wxALIGN_CENTER_VERTICAL);
+    m_checkbox->SetMinSize(FromDIP(wxSize(20, 20)));
+    m_checkbox->setItemClickedCb([this]() { checkIsShowResetBtn(); });
+    m_headPanelSizer->Add(m_checkbox, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(12));
 
-    m_resetBtn = new HoverBorderIcon(panel, _L("Add"),
-        wxGetApp().dark_mode() ? "undo" : "undo", 
-        wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
-    m_resetBtn->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_resetBtn->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_resetBtn->SetBorderColorNormal(wxColour(bgColor));
-    m_resetBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                          std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                          std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
+    m_resetBtn = new HoverBorderIcon(panel, wxEmptyString, "undo", wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+    style_limit_icon(*m_resetBtn, _L("Reset"));
     m_resetBtn->Hide();
     m_resetBtn->Bind(wxEVT_LEFT_DOWN, &AccelerationAndSpeedLimitPanel::on_reset_btn_clicked, this);
-    m_headPanelSizer->Add(m_resetBtn, 1, wxLEFT | wxALIGN_CENTER_VERTICAL);
+    m_headPanelSizer->Add(m_resetBtn, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(8));
     m_headPanelSizer->AddStretchSpacer();
 
     m_addBtn = new HoverBorderIcon(panel, wxEmptyString,
         wxGetApp().dark_mode() ? "addMaterial_dark_default" : "addMaterial_light_default", 
         wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
     m_addBtn->setDisableIcon(wxGetApp().dark_mode() ? "addMaterial_dark_default_disable" : "addMaterial_light_default_disable", 13);
-    m_addBtn->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_addBtn->SetMaxSize(wxSize(FromDIP(24), FromDIP(24)));
-    m_addBtn->SetBorderColorNormal(wxColour(bgColor));
-    m_addBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor), StateColor::Pressed),
-                                             std::pair<wxColour, int>(wxColour(bgColor), StateColor::Hovered),
-                                             std::pair<wxColour, int>(wxColour(bgColor), StateColor::Normal)));
+    style_limit_icon(*m_addBtn, _L("Add"));
     m_addBtn->Bind(wxEVT_LEFT_DOWN, &AccelerationAndSpeedLimitPanel::on_add_btn_clicked, this);
-    m_headPanelSizer->Add(m_addBtn, 1, wxRight | wxALIGN_CENTER_VERTICAL, FromDIP(8));
+    m_headPanelSizer->Add(m_addBtn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(6));
 
-    m_scrolled_window_sizer->Add(panel, 1, wxEXPAND | wxALIGN_CENTER_HORIZONTAL);
+    m_scrolled_window_sizer->Add(panel, 0, wxEXPAND);
     m_scrolled_window->SetSizer(m_scrolled_window_sizer);
     main_sizer->Add(m_scrolled_window, 1, wxEXPAND);
+    main_sizer->Add(bar, 0, wxEXPAND);
     SetSizer(main_sizer);
-
 }
 
 void AccelerationAndSpeedLimitPanel::build_panel(bool bDefaultCheckbox, const ConfigOptionString& defaultData,
@@ -890,6 +763,7 @@ void AccelerationAndSpeedLimitPanel::build_panel(bool bDefaultCheckbox, const Co
         i++;
     }
     checkIsShowResetBtn();
+    refresh_list();
 }
 
 bool AccelerationAndSpeedLimitPanel::getCheckbox() {
@@ -897,36 +771,26 @@ bool AccelerationAndSpeedLimitPanel::getCheckbox() {
 }
 
 std::string AccelerationAndSpeedLimitPanel::serialize() { 
-    bool isEqualDefaultValue = true;
     std::string data = "["; 
-    int size = m_scrolled_window_sizer->GetItemCount();
-    if (size <= m_vtDefaultLimitData.size()) {
-        isEqualDefaultValue = false;
-    }
+    const size_t size = m_scrolled_window_sizer->GetItemCount();
+    // The first sizer item is the header. Added ranges may have no matching default.
+    bool isEqualDefaultValue = size == m_vtDefaultLimitData.size() + 1;
 
-    for (int i = 1; i < size; ++i) {
+    for (size_t i = 1; i < size; ++i) {
         if (i != 1) {
             data += ",";
         }
-        if (m_type == "acceleration_limit_mess_enable") {
-            void * item = getLimitItem(i);
-            if (item != nullptr) {
-
-                WeightLimitItem* limitItem = static_cast<WeightLimitItem*>(item);
-                data += limitItem->serialize();
-                if (!(limitItem->getEditLimitData()==m_vtDefaultLimitData[i - 1])) {
-                    isEqualDefaultValue = false;
-                }
-            }
-        } else if (m_type == "speed_limit_to_height_enable") {
-            void* item = getLimitItem(i);
-            if (item != nullptr) {
-                HeightLimitItem* limitItem = static_cast<HeightLimitItem*>(item);
-                data += limitItem->serialize();
-                if (!(limitItem->getEditLimitData()==m_vtDefaultLimitData[i - 1])) {
-                    isEqualDefaultValue = false;
-                }
-            }
+        const auto append = [&](auto* item) {
+            data += item->serialize();
+            const auto& edited = item->getEditLimitData();
+            if (isEqualDefaultValue && !(edited == m_vtDefaultLimitData[i - 1]))
+                isEqualDefaultValue = false;
+        };
+        if (auto* item = getLimitItem(i)) {
+            if (m_type == "acceleration_limit_mess_enable")
+                append(static_cast<WeightLimitItem*>(item));
+            else if (m_type == "speed_limit_to_height_enable")
+                append(static_cast<HeightLimitItem*>(item));
         }
     }
     data += "]";
@@ -942,39 +806,32 @@ std::string AccelerationAndSpeedLimitPanel::serialize() {
 
 void AccelerationAndSpeedLimitPanel::create_limit_item(WeightLimitItem::LimitData* limitData/* = nullptr*/, const WeightLimitItem::LimitData* defaultLimitData/* = nullptr*/)
 {
-    if (m_type == "acceleration_limit_mess_enable") {
-        auto item = new WeightLimitItem(this, m_scrolled_window, m_scrolled_window_sizer->GetItemCount());
-        if (limitData) {
+    const auto append = [this, limitData, defaultLimitData](auto* item) {
+        if (limitData)
             item->updateItemData(limitData, defaultLimitData);
-        }
         item->setDelBtnClickedCb([this](int idx) {
-            if (idx <= 0 || static_cast<size_t>(idx) >= m_scrolled_window_sizer->GetItemCount())
-                return;
-            delLimitItem(idx);
-            m_scrolled_window_sizer->Layout();
-            this->GetSizer()->Layout();
+            if (idx > 0)
+                delLimitItem(idx);
         });
-        m_scrolled_window_sizer->Add(item, 1, wxEXPAND | wxALIGN_CENTER_HORIZONTAL|wxTOP, FromDIP(8));
+        m_scrolled_window_sizer->Add(item, 0, wxEXPAND | wxTOP, FromDIP(8));
         item->showSubCtrl();
         item->Show();
-        m_scrolled_window_sizer->Layout();
-    } else if (m_type == "speed_limit_to_height_enable") {
-        auto item = new HeightLimitItem(this, m_scrolled_window, m_scrolled_window_sizer->GetItemCount());
-        if (limitData) {
-            item->updateItemData(limitData, defaultLimitData);
-        }
-        item->setDelBtnClickedCb([this](int idx) {
-            if (idx <= 0 || static_cast<size_t>(idx) >= m_scrolled_window_sizer->GetItemCount())
-                return;
-            delLimitItem(idx);
-            m_scrolled_window_sizer->Layout();
-            this->GetSizer()->Layout();
-        });
-        m_scrolled_window_sizer->Add(item, 1, wxEXPAND | wxALIGN_CENTER_HORIZONTAL | wxTOP, FromDIP(8));
-        item->showSubCtrl();
-        item->Show();
-        m_scrolled_window_sizer->Layout();
-    }
+    };
+    const int index = static_cast<int>(m_scrolled_window_sizer->GetItemCount());
+    if (m_type == "acceleration_limit_mess_enable")
+        append(new WeightLimitItem(this, m_scrolled_window, index));
+    else if (m_type == "speed_limit_to_height_enable")
+        append(new HeightLimitItem(this, m_scrolled_window, index));
+}
+
+void AccelerationAndSpeedLimitPanel::refresh_list()
+{
+    const bool can_add = m_scrolled_window_sizer->GetItemCount() < 7;
+    m_addBtn->setEnable(can_add);
+    m_addBtn->Enable(can_add);
+    m_scrolled_window->FitInside();
+    m_scrolled_window->Layout();
+    m_scrolled_window->Refresh();
 }
 
 void AccelerationAndSpeedLimitPanel::parseLimitStr(std::string str,std::vector<WeightLimitItem::LimitData>& outData)
@@ -1051,38 +908,23 @@ void AccelerationAndSpeedLimitPanel::on_reset_btn_clicked(wxEvent&)
             child->Destroy();
     }
 
-    m_scrolled_window_sizer->Layout();
-    this->GetSizer()->Layout();
-
     m_checkbox->SetValue(m_bDefaultCheckbox);
     for (auto& limitData : m_vtDefaultLimitData) {
         create_limit_item(&limitData, &limitData);
     }
     m_resetBtn->Hide();
 
-    if (m_scrolled_window_sizer->GetItemCount() < 7 && !m_addBtn->IsEnabled()) {
-        m_addBtn->setEnable(true);
-        m_addBtn->Enable(true);
-    }
-
-    m_scrolled_window_sizer->Layout();
-    this->GetSizer()->Layout();
+    refresh_list();
 }
 
-void AccelerationAndSpeedLimitPanel::on_add_btn_clicked(wxEvent&) 
+void AccelerationAndSpeedLimitPanel::on_add_btn_clicked(wxEvent&)
 {
-    if (m_scrolled_window_sizer->GetItemCount() >= 7) {
+    if (m_scrolled_window_sizer->GetItemCount() >= 7)
         return;
-    }
     create_limit_item();
-    m_scrolled_window_sizer->Layout();
-    this->GetSizer()->Layout();
-
     checkIsShowResetBtn();
-    if (m_scrolled_window_sizer->GetItemCount() >= 7) {
-        m_addBtn->setEnable(false);
-        m_addBtn->Enable(false);
-    }
+    refresh_list();
+    m_scrolled_window->Scroll(0, m_scrolled_window->GetVirtualSize().y);
 }
 
 void* AccelerationAndSpeedLimitPanel::getLimitItem(size_t idx)
@@ -1095,8 +937,10 @@ void* AccelerationAndSpeedLimitPanel::getLimitItem(size_t idx)
 }
 
 void AccelerationAndSpeedLimitPanel::delLimitItem(size_t idx) {
+    if (idx == 0 || idx >= m_scrolled_window_sizer->GetItemCount())
+        return;
     wxSizerItem* item = m_scrolled_window_sizer->GetItem(idx);
-    if (idx == 0 || item == nullptr || !item->IsWindow())
+    if (item == nullptr || !item->IsWindow())
         return;
 
     wxWindow* child = item->GetWindow();
@@ -1115,43 +959,19 @@ void AccelerationAndSpeedLimitPanel::delLimitItem(size_t idx) {
             return;
         }
     }
-    if (m_scrolled_window_sizer->GetItemCount() < 7) {
-        m_addBtn->setEnable(true);
-        m_addBtn->Enable(true);
-    }
+    refresh_list();
 }
 
 void AccelerationAndSpeedLimitPanel::checkIsShowResetBtn()
 {
-    std::string data             = serialize();
     m_vtLimitData.clear();
-    parseLimitStr(data, m_vtLimitData);
-
-    if (m_bDefaultCheckbox != m_checkbox->GetValue()) {
-        m_resetBtn->Show();
-    } else {
-        if (m_vtDefaultLimitData.size() != m_vtLimitData.size()) {
-            m_resetBtn->Show();
-        } else {
-            for (int i = 0; i < m_vtDefaultLimitData.size(); ++i) {
-                if (m_vtDefaultLimitData[i].value1 != m_vtLimitData[i].value1 || 
-                    m_vtDefaultLimitData[i].value2 != m_vtLimitData[i].value2 ||
-                    m_vtDefaultLimitData[i].Acc1 != m_vtLimitData[i].Acc1 ||
-                    m_vtDefaultLimitData[i].speed1 != m_vtLimitData[i].speed1
-                    ) {
-                    m_resetBtn->Show();
-                        break;
-                } else {
-                    m_resetBtn->Hide();
-                }
-            }
-        }
-    }
+    parseLimitStr(serialize(), m_vtLimitData);
+    m_resetBtn->Show(m_bDefaultCheckbox != m_checkbox->GetValue() || m_vtLimitData != m_vtDefaultLimitData);
     m_headPanelSizer->Layout();
 }
 
 AccelerationAndSpeedLimitDialog::AccelerationAndSpeedLimitDialog(const std::string& type, const wxString& title, wxWindow* parent)
-    : DPIDialog(parent, wxID_ANY, title.ToStdString(), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
+    : StyledDialog(parent, wxID_ANY, title, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
 {
     m_type = type;
 }
@@ -1162,53 +982,12 @@ void AccelerationAndSpeedLimitDialog::build_dialog(bool bDefaultCheckbox, const 
     BOOST_LOG_TRIVIAL(warning) << "AccelerationAndSpeedLimitDialog::build_dialog type=" << m_type
                                << ",bDefaultCheckbox=" << bDefaultCheckbox << ",defaultData=" << defaultData.serialize()
                                << ",bCheckbox=" << bCheckbox << ",data=" << data.serialize();
-    wxString bgColor = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString bgColor2 = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
-    wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
-    SetFont(wxGetApp().normal_font());
-    wxGetApp().UpdateDlgDarkUI(this);
-    this->SetBackgroundColour(bgColor2);
-
-    //SetBackgroundColour(*wxWHITE);
-
-    // paraseLimitStr(data.serialize(), )
-
-    auto main_sizer = new wxBoxSizer(wxVERTICAL);
-
-    
+    auto* main_sizer = new wxBoxSizer(wxVERTICAL);
     m_panel = new AccelerationAndSpeedLimitPanel(m_type, this);
     m_panel->build_panel(bDefaultCheckbox, defaultData, bCheckbox, data);
+    main_sizer->Add(m_panel, 1, wxEXPAND | wxALL, FromDIP(12));
 
-    main_sizer->Add(m_panel, 1, wxEXPAND);
-    auto panel = new wxPanel(this, wxID_ANY);
-    panel->SetMinSize(wxSize(FromDIP(760), FromDIP(48)));
-    panel->SetMaxSize(wxSize(FromDIP(760), FromDIP(48)));
-    panel->SetBackgroundColour(bgColor);
-    wxBoxSizer* panelSizer = new wxBoxSizer(wxHORIZONTAL);
-    panel->SetSizer(panelSizer);
-
-    Button* cancelBtn = new Button(panel, _L("Cancel"));
-    cancelBtn->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
-    cancelBtn->SetMaxSize(wxSize(FromDIP(104), FromDIP(32)));
-    cancelBtn->SetFont(Label::Body_13);
-    cancelBtn->SetBorderColor(wxColour(wxGetApp().dark_mode() ? "#6C6E71" : "#A6ACB4"));
-    cancelBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(bgColor2), StateColor::Pressed),
-                                             std::pair<wxColour, int>(wxColour(bgColor2), StateColor::Hovered),
-                                             std::pair<wxColour, int>(wxColour(bgColor2), StateColor::Normal)));
-    cancelBtn->Bind(wxEVT_BUTTON, [this](wxEvent&) {
-        EndModal(wxID_CANCEL);
-    });
-    panelSizer->AddStretchSpacer();
-    panelSizer->Add(cancelBtn, 1, wxALIGN_CENTER_VERTICAL);
-
-    Button* okBtn = new Button(panel, _L("Ok"));
-    okBtn->SetMinSize(wxSize(FromDIP(104), FromDIP(32)));
-    okBtn->SetMaxSize(wxSize(FromDIP(104), FromDIP(32)));
-    okBtn->SetFont(Label::Body_13);
-    okBtn->SetBorderColor(wxColour(wxGetApp().dark_mode() ? "#6C6E71" : "#A6ACB4"));
-    okBtn->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Pressed),
-                                         std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Hovered),
-                                         std::pair<wxColour, int>(wxColour("#1FCA63"), StateColor::Normal)));
+    auto* okBtn = AddConfirmFooter(*main_sizer, _L("Ok"));
     okBtn->Bind(wxEVT_BUTTON, [this](wxEvent&) {
         if (s_hasShowErrorDlg) {
             return;
@@ -1216,15 +995,9 @@ void AccelerationAndSpeedLimitDialog::build_dialog(bool bDefaultCheckbox, const 
         m_bCheckbox = m_panel->getCheckbox();
         m_outData = m_panel->serialize();
         EndModal(wxID_OK);
-        });
-    panelSizer->Add(okBtn, 1, wxLEFT|wxALIGN_CENTER_VERTICAL, FromDIP(8));
-    panelSizer->AddStretchSpacer();
-    
-    main_sizer->Add(panel, 0, wxALIGN_CENTER_HORIZONTAL | wxBOTTOM);
-
-    SetSizer(main_sizer);
-    SetMinSize(GetSize());
-    main_sizer->SetSizeHints(this);
+    });
+    SetDialogContentSizer(main_sizer, true);
+    on_dpi_changed(wxRect());
 
     this->Bind(wxEVT_CLOSE_WINDOW, ([this](wxCloseEvent& evt) { 
         EndModal(wxID_CANCEL); 
@@ -1242,22 +1015,22 @@ const std::string& AccelerationAndSpeedLimitDialog::getData()
     return m_outData; 
 }
 
-void AccelerationAndSpeedLimitDialog::on_dpi_changed(const wxRect& suggested_rect)
+void AccelerationAndSpeedLimitDialog::on_dpi_changed(const wxRect&)
 {
-    //const int& em = em_unit();
-    //m_panel->m_shape_options_book->SetMinSize(wxSize(25 * em, -1));
+    if (!m_panel)
+        return;
 
-    //for (auto og : m_panel->m_optgroups)
-    //    og->msw_rescale();
-
-    //const wxSize& size = wxSize(50 * em, -1);
-
-    //SetMinSize(size);
-    //SetSize(size);
-
-    //Refresh();
+    const int display = wxDisplay::GetFromWindow(this);
+    const wxSize work = wxDisplay(display == wxNOT_FOUND ? 0 : display).GetClientArea().GetSize();
+    const wxSize content = m_panel->m_scrolled_window_sizer->CalcMin();
+    const int height = std::clamp(content.y, FromDIP(200), FromDIP(520));
+    m_panel->SetMinSize(wxSize(std::min(FromDIP(632), work.x - FromDIP(48)),
+                               std::min(height, work.y - FromDIP(168))));
+    Fit();
+    Layout();
+    m_panel->m_scrolled_window->FitInside();
+    RefreshDialogChrome();
 }
-
 
 } // GUI
 } // Slic3r

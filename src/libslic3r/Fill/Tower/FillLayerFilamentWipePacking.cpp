@@ -6,22 +6,31 @@
 #include "../../ExtrusionEntity.hpp"
 #include "../../ExtrusionEntityCollection.hpp"
 #include "../../Print.hpp"
+#include "../../I18N.hpp"
 #include "../../FDM/NoWipeTowerMaterialChange.hpp"
+#include "../../FDM/FlushReceiver/Plan.hpp"
 #include "../../GCode/ToolOrdering.hpp"
 #include "../../Layer.hpp"
 #include "../../PrintConfig.hpp"
 #include "../../Surface.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
+#include <iterator>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <utility>
+#include <tuple>
 #include <vector>
 
 #include <boost/log/trivial.hpp>
+#include <boost/format.hpp>
+
+#define L(s) Slic3r::I18N::translate(s)
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -145,7 +154,7 @@ struct PackingBin
 unsigned int bin_host_extruder(const PackingBin& bin)
 {
     if (bin.layer_region != nullptr) {
-        const int wall_filament = bin.layer_region->region().config().wall_filament.value;
+        const int wall_filament = no_wipe_tower_host_wall_filament(*bin.layer_region);
         if (wall_filament > 0)
             return static_cast<unsigned int>(wall_filament - 1);
     }
@@ -176,7 +185,7 @@ float wipe_protection_skin_depth_mm(const PackingBin& bin)
         return 0.f;
 
     if (has_fixed_protection_skin(bin))
-        return no_wipe_tower_skin_infill_depth(bin.object->print()->config(), bin.layer_region->region().config());
+        return no_wipe_tower_skin_infill_depth(bin.object->print()->config(), *bin.layer_region);
     // A configured zero means no protective skin, not an automatic nozzle-based depth.
     return std::max(0.f, static_cast<float>(bin.layer_region->region().config().skin_infill_depth));
 }
@@ -961,7 +970,7 @@ LayerFilamentWipePackingPlan plan_layer_filament_wipe_packing(
                     continue;
 
                 const unsigned int extruder = region_config.sparse_infill_filament.value == 0 ?
-                    0u : layer_tools.sparse_infill_filament(layer_region->region());
+                    0u : layer_tools.sparse_infill_filament(*layer_region);
                 if (!layer_tools.has_extruder(extruder))
                     continue;
 
@@ -1601,6 +1610,671 @@ LayerFilamentWipePackingPlan plan_layer_filament_wipe_packing(
                                << " region_volumes=" << plan.transition_region_volumes.size()
                                << " densities=" << plan.sparse_infill_densities.size();
     return plan;
+}
+
+// A single idle-purge export owns these geometry trials. They contain no
+// reservations, executable paths, support snapshots or tool-change budgets.
+struct IdlePurgeDensityCache::LayerTrials
+{
+    using Metrics = std::vector<LockedZagSkeletonMetrics>;
+    std::vector<std::pair<const LayerRegion*, std::size_t>> prepared_regions;
+    std::map<std::pair<const LayerRegion*, float>, Metrics> groups;
+    std::size_t bytes = 0;
+};
+
+IdlePurgeDensityCache::IdlePurgeDensityCache() = default;
+IdlePurgeDensityCache::~IdlePurgeDensityCache() = default;
+
+void IdlePurgeDensityCache::clear() { layers.clear(); }
+
+namespace {
+
+using JointSimulations = std::map<const Layer*, std::unique_ptr<LockedZagSkeletonSimulation>>;
+
+// Search evidence only. This never changes the formal ledger's floor or credit.
+constexpr double k_joint_density_target_tolerance_mm3 = 1e-6;
+using JointDensityTarget = FlushReceiver::DensityEventKey;
+
+struct JointDensityWork
+{
+    std::vector<const LayerRegion*> model_regions;
+    std::vector<JointDensityTarget> targets;
+    FlushReceiver::DensityModelCreditGuard planning_guard = FlushReceiver::DensityModelCreditGuard::FormalOnly;
+    FlushReceiver::LocalDensityChoice density;
+};
+
+bool joint_transition_covered(const FlushReceiver::TransitionPlan& transition)
+{
+    // Full coverage is a zero external-remainder contract. A positive search
+    // tolerance here would predict a full route that export cannot authorize.
+    return transition.remaining_credit_mm3() == 0.;
+}
+
+bool joint_targets_satisfied(const FlushReceiver::LayerPlan& plan,
+                             const std::vector<JointDensityTarget>& targets)
+{
+    for (const JointDensityTarget& target : targets) {
+        const auto* transition = plan.find(target.old_extruder, target.new_extruder, target.occurrence);
+        if (transition == nullptr ||
+            !(FlushReceiver::make_density_event_key(transition->print_z, transition->old_filament_id,
+                transition->new_filament_id, transition->occurrence) == target) ||
+            !joint_transition_covered(*transition))
+            return false;
+    }
+    return true;
+}
+
+struct JointRegionDensityChoice
+{
+    std::map<const LayerRegion*, float> densities;
+    LockedZagSkeletonGroupsByRegion groups;
+    FlushReceiver::LayerPlan plan;
+    bool feasible = false;
+};
+
+double joint_target_remainder(const FlushReceiver::LayerPlan& plan,
+                              const std::vector<JointDensityTarget>& targets)
+{
+    double remainder = 0.;
+    for (const auto& target : targets) {
+        const auto* transition = plan.find(target.old_extruder, target.new_extruder, target.occurrence);
+        if (transition == nullptr)
+            return std::numeric_limits<double>::infinity();
+        remainder += transition->remaining_credit_mm3();
+    }
+    return remainder;
+}
+
+float joint_density_floor(const LayerRegion& region)
+{
+    const auto& config = region.region().config();
+    return std::max(float(config.sparse_infill_density.value),
+                    float(config.minimum_skeleton_infill_density.value));
+}
+
+template<class Geometry>
+JointRegionDensityChoice choose_joint_region_densities(
+    const FlushReceiver::DensityPlanningLayer& context, const JointDensityWork& work,
+    Geometry&& geometry)
+{
+    JointRegionDensityChoice selected;
+    for (const LayerRegion* region : work.model_regions) {
+        const float floor = joint_density_floor(*region);
+        selected.densities.emplace(region, floor);
+        selected.groups.emplace(region, geometry(region, floor));
+    }
+    selected.plan = context.evaluate(selected.groups, work.planning_guard);
+
+    // Both passes use the same sampling and refinement policy.
+    const auto max_steps = work.model_regions.size();
+    for (std::size_t step = 0; step < max_steps &&
+         !joint_targets_satisfied(selected.plan, work.targets); ++step) {
+        const double remainder = joint_target_remainder(selected.plan, work.targets);
+        const double volume = context.simulated_model_volume_mm3(selected.groups);
+        const LayerRegion* chosen = nullptr;
+        float chosen_density = 0.f;
+        double best_gain = 0., best_added = 0.;
+        bool chosen_completes = false;
+        FlushReceiver::LayerPlan chosen_plan;
+        for (const LayerRegion* region : work.model_regions) {
+            const float current_density = selected.densities.at(region);
+            if (current_density >= k_max_packing_density)
+                continue;
+            auto candidate = selected.groups;
+            auto evaluate = [&](float density) {
+                candidate[region] = geometry(region, std::max(current_density, density));
+                return context.evaluate(candidate, work.planning_guard);
+            };
+            float density = k_max_packing_density;
+            auto plan = evaluate(density);
+            if (joint_targets_satisfied(plan, work.targets) &&
+                work.planning_guard == FlushReceiver::DensityModelCreditGuard::OneAdditionalSerializationBound) {
+                const auto choice = FlushReceiver::choose_local_receiver_density(false,
+                    [&](float request) { return joint_targets_satisfied(evaluate(request), work.targets); },
+                    k_max_packing_density);
+                if (!choice.feasible)
+                    continue;
+                density = std::max(current_density, choice.requested_density);
+                plan = evaluate(density);
+            }
+            const bool completes = joint_targets_satisfied(plan, work.targets);
+            const double gain = remainder - joint_target_remainder(plan, work.targets);
+            const double added = context.simulated_model_volume_mm3(candidate) - volume;
+            if (!completes && gain <= k_joint_density_target_tolerance_mm3)
+                continue;
+            // Prefer closing the deficit, then least material; otherwise take
+            // the greatest verified reduction, using material to break ties.
+            const bool better = chosen == nullptr || (completes && !chosen_completes) ||
+                (completes == chosen_completes &&
+                 (completes ? added < best_added - k_joint_density_target_tolerance_mm3 :
+                  gain > best_gain + k_joint_density_target_tolerance_mm3 ||
+                  (std::abs(gain - best_gain) <= k_joint_density_target_tolerance_mm3 &&
+                   added < best_added - k_joint_density_target_tolerance_mm3)));
+            if (better) {
+                chosen = region;
+                chosen_density = density;
+                best_gain = gain;
+                best_added = added;
+                chosen_completes = completes;
+                chosen_plan = std::move(plan);
+            }
+        }
+        if (chosen == nullptr)
+            break;
+        selected.densities[chosen] = chosen_density;
+        selected.groups[chosen] = geometry(chosen, chosen_density);
+        selected.plan = std::move(chosen_plan);
+    }
+    if (!joint_targets_satisfied(selected.plan, work.targets)) {
+        // Whole-group allocation is nonmonotone: several regions may need to
+        // grow together even when no single maximum-density trial helps.
+        // Recover a verified combination, then remove its most costly growth.
+        for (const LayerRegion* region : work.model_regions) {
+            const float density = std::max(selected.densities.at(region), k_max_packing_density);
+            selected.densities[region] = density;
+            selected.groups[region] = geometry(region, density);
+        }
+        selected.plan = context.evaluate(selected.groups, work.planning_guard);
+        if (!joint_targets_satisfied(selected.plan, work.targets))
+            return selected;
+
+        std::set<const LayerRegion*> remaining(work.model_regions.begin(), work.model_regions.end());
+        while (!remaining.empty()) {
+            const double volume = context.simulated_model_volume_mm3(selected.groups);
+            const LayerRegion* chosen = nullptr;
+            float chosen_density = 0.f;
+            double best_saved = 0.;
+            FlushReceiver::LayerPlan chosen_plan;
+            for (const LayerRegion* region : work.model_regions) {
+                if (remaining.count(region) == 0)
+                    continue;
+                const float floor = joint_density_floor(*region);
+                const float current_density = selected.densities.at(region);
+                if (current_density <= floor)
+                    continue;
+                auto candidate = selected.groups;
+                auto evaluate = [&](float density) {
+                    candidate[region] = geometry(region, std::max(floor, density));
+                    return context.evaluate(candidate, work.planning_guard);
+                };
+                float density = floor;
+                auto plan = evaluate(density);
+                if (!joint_targets_satisfied(plan, work.targets) &&
+                    work.planning_guard == FlushReceiver::DensityModelCreditGuard::OneAdditionalSerializationBound) {
+                    const auto choice = FlushReceiver::choose_local_receiver_density(false,
+                        [&](float request) { return joint_targets_satisfied(evaluate(request), work.targets); },
+                        current_density);
+                    if (!choice.feasible)
+                        continue;
+                    density = std::max(floor, choice.requested_density);
+                    plan = evaluate(density);
+                }
+                const double saved = volume - context.simulated_model_volume_mm3(candidate);
+                if (joint_targets_satisfied(plan, work.targets) && saved >= 0. &&
+                    (chosen == nullptr || saved > best_saved + k_joint_density_target_tolerance_mm3)) {
+                    chosen = region;
+                    chosen_density = density;
+                    chosen_plan = std::move(plan);
+                    best_saved = saved;
+                }
+            }
+            if (chosen == nullptr)
+                break;
+            remaining.erase(chosen); // At most N refinements, retaining a feasible point throughout.
+            selected.densities[chosen] = chosen_density;
+            selected.groups[chosen] = geometry(chosen, chosen_density);
+            selected.plan = std::move(chosen_plan);
+        }
+    }
+    // Neither the greedy path nor recovery may publish an unproved combination.
+    selected.plan = context.evaluate(selected.groups, work.planning_guard);
+    selected.feasible = joint_targets_satisfied(selected.plan, work.targets);
+    return selected;
+}
+
+
+// Interpolate only between real probes. The ledger still needs a complete group
+// list, so a change in group count uses the upper probe's distribution for the
+// estimate. No interpolated group may be published as executable capacity.
+using JointGroups = std::vector<LockedZagSkeletonMetrics>;
+
+JointGroups interpolate_joint_density(const JointGroups& lower, float low,
+                                      const JointGroups& upper, float high, float density)
+{
+    if (density <= low)
+        return lower;
+    if (density >= high || upper.empty())
+        return upper;
+    const double t = (double(density) - low) / (double(high) - low);
+    JointGroups groups = upper;
+    if (lower.size() == upper.size()) {
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            auto& group = groups[i];
+            group.trajectory_length_mm = (1. - t) * lower[i].trajectory_length_mm + t * upper[i].trajectory_length_mm;
+            group.extrusion_volume_mm3 = (1. - t) * lower[i].extrusion_volume_mm3 + t * upper[i].extrusion_volume_mm3;
+            group.e_quantization_steps = std::max(lower[i].e_quantization_steps, upper[i].e_quantization_steps);
+        }
+    } else {
+        const auto volume = [](const JointGroups& gs) {
+            return std::accumulate(gs.begin(), gs.end(), 0., [](double sum, const auto& group) {
+                return sum + group.extrusion_volume_mm3;
+            });
+        };
+        const double scale = t + (1. - t) * volume(lower) / volume(upper);
+        for (auto& group : groups) {
+            group.trajectory_length_mm *= scale;
+            group.extrusion_volume_mm3 *= scale;
+        }
+    }
+    return groups;
+}
+
+bool joint_forecast_covers_layer(const FlushReceiver::LayerPlan& plan)
+{
+    return std::all_of(plan.transitions.begin(), plan.transitions.end(), [](const auto& transition) {
+        return transition.required_mm3 - transition.external_min_mm3 <= k_joint_density_target_tolerance_mm3 ||
+            joint_transition_covered(transition);
+    });
+}
+
+std::vector<JointDensityTarget> collect_joint_density_targets(const FlushReceiver::LayerPlan& maximum,
+                                                              const FlushReceiver::LayerPlan& native)
+{
+    std::vector<JointDensityTarget> targets;
+    for (const auto* plan : {&maximum, &native})
+        for (const auto& transition : plan->transitions)
+            if (transition.required_mm3 - transition.external_min_mm3 > k_joint_density_target_tolerance_mm3 &&
+                joint_transition_covered(transition)) {
+                const auto key = FlushReceiver::make_density_event_key(transition.print_z,
+                    transition.old_filament_id, transition.new_filament_id, transition.occurrence);
+                if (std::find(targets.begin(), targets.end(), key) == targets.end())
+                    targets.push_back(key);
+            }
+    return targets;
+}
+
+void add_joint_credit_statistics(const FlushReceiver::LayerPlan& plan, ModelDensityPlan& result)
+{
+    for (const auto& transition : plan.transitions) {
+        if (transition.support_credit_mm3() > k_joint_density_target_tolerance_mm3)
+            ++result.support_credited_transitions;
+        if (transition.skeleton_credit_mm3() > k_joint_density_target_tolerance_mm3)
+            ++result.model_credited_transitions;
+    }
+}
+
+bool positive_joint_model_density(const PrintRegionConfig& config)
+{
+    return std::isfinite(config.sparse_infill_density.value) && config.sparse_infill_density.value > 0. &&
+        std::isfinite(config.minimum_skeleton_infill_density.value) && config.minimum_skeleton_infill_density.value >= 0. &&
+        std::isfinite(config.skin_infill_depth.value) && config.skin_infill_depth.value >= 0. &&
+        std::isfinite(config.print_flow_ratio.value) && config.print_flow_ratio.value > 0.;
+}
+
+void add_joint_prediction_audit(const FlushReceiver::LayerPlan& native,
+                                const FlushReceiver::LayerPlan& predicted,
+                                const JointDensityWork& work,
+                                ModelDensityPlan& result)
+{
+    for (const auto& transition : predicted.transitions) {
+        FlushReceiver::EventDensityTarget audit;
+        audit.key = FlushReceiver::make_density_event_key(transition.print_z, transition.old_filament_id,
+                                                         transition.new_filament_id, transition.occurrence);
+        audit.requested_density = work.density.requested_density;
+        audit.expected_required_mm3 = transition.required_mm3;
+        audit.expected_floor_mm3 = transition.external_min_mm3;
+        audit.predicted_support_credit_mm3 = transition.support_credit_mm3();
+        audit.predicted_model_credit_mm3 = transition.skeleton_credit_mm3();
+        audit.predicted_credit_mm3 = transition.internal_credit_mm3;
+        audit.selected_target = std::find(work.targets.begin(), work.targets.end(), audit.key) != work.targets.end();
+        audit.targeted_for_growth = audit.selected_target && work.density.override_required;
+        audit.maximum_density_fallback = work.density.maximum_fallback;
+        if (const auto* baseline = native.find(transition.old_filament_id, transition.new_filament_id,
+                                               transition.occurrence)) {
+            audit.native_credit_mm3 = baseline->internal_credit_mm3;
+            audit.native_covered = joint_transition_covered(*baseline);
+        }
+        // actual_* remain unobserved. Print can match the final, real-path ledger
+        // by value key without holding any speculative entity across a rebuild.
+        result.event_targets.emplace_back(std::move(audit));
+    }
+}
+
+} // namespace
+
+bool model_density_mode_enabled(const Print& print)
+{
+    if (!automatic_no_wipe_tower_mode_enabled(print) || !FlushReceiver::allocation_eligibility(print))
+        return false;
+
+    // Only selected model regions may grow to satisfy the permitted support's remainder.
+    for (const PrintObject* object : print.objects()) {
+        if (object == nullptr || object->zaa_slice_decision().is_supported() ||
+            !no_tower_receiver_selection(print.config(), object->config()).model_enabled())
+            continue;
+        for (std::size_t region_index = 0; region_index < object->num_printing_regions(); ++region_index)
+            if (positive_joint_model_density(object->printing_region(region_index).config()))
+                return true;
+    }
+    return false;
+}
+
+namespace {
+
+// Only the ordered merge publishes densities. Simulators and forecasts are
+// task-local. The optional per-export cache retains measured metrics only.
+struct JointDensityLayerResult
+{
+    JointDensityWork work;
+    coord_t layer_key = 0;
+    std::size_t baseline_index = 0;
+    std::size_t geometry_hits = 0, geometry_misses = 0;
+    FlushReceiver::LayerPlan native;
+    FlushReceiver::LayerPlan predicted;
+    std::map<const LayerRegion*, float> densities;
+    double added_geometry_mm3 = 0.;
+    double forecast_ms = 0., verified_ms = 0., maximum_ms = 0., fallback_ms = 0.;
+    bool forecast = false, verified = false, retry = false, fallback = false;
+};
+
+// Native support is fixed. The bounded model search fills only its actual
+// event remainder through the same whole-group ledger.
+ModelDensityPlan plan_model_remainder_density(
+    const Print& print, const std::vector<FlushReceiver::DensityPlanningLayer>& contexts,
+    IdlePurgeDensityCache* cache)
+{
+    std::vector<JointDensityLayerResult> layers(contexts.size());
+    std::map<coord_t, std::size_t> first_at_z;
+    for (std::size_t i = 0; i < contexts.size(); ++i) {
+        if (print.canceled()) throw CanceledException();
+        auto& layer = layers[i];
+        layer.layer_key = coord_t(FlushReceiver::make_density_event_key(contexts[i].print_z(), 0, 0, 0).print_z);
+        // Retain the first native baseline at a shared Z, but evaluate each
+        // context's own native sources only once.
+        layer.baseline_index = first_at_z.emplace(layer.layer_key, i).first->second;
+        layer.native = contexts[i].evaluate_current_model();
+    }
+
+    using Clock = std::chrono::steady_clock;
+    const auto timed = [](double& elapsed_ms, auto&& run) {
+        const auto begin = Clock::now();
+        auto value = run();
+        elapsed_ms += std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        return value;
+    };
+    const JointGroups empty_groups;
+    auto solve_layer = [&](std::size_t index) {
+        if (print.canceled()) throw CanceledException();
+        const auto& context = contexts[index];
+        auto& output = layers[index];
+        auto& layer_work = output.work;
+        layer_work.model_regions = context.model_regions();
+        const auto& native = output.native;
+        const auto& baseline = layers[output.baseline_index].native;
+
+        JointSimulations simulations;
+        auto simulation_for = [&](const Layer* layer) -> const LockedZagSkeletonSimulation& {
+            if (print.canceled()) throw CanceledException();
+            auto& simulation = simulations[layer];
+            if (!simulation)
+                simulation = std::make_unique<LockedZagSkeletonSimulation>(*layer, false);
+            return *simulation;
+        };
+
+        const bool needs_forecast = !layer_work.model_regions.empty() && !joint_forecast_covers_layer(native);
+        // Only unmodified native paths can calibrate the structural density floor.
+        const bool native_floors = needs_forecast && !print.has_prime_volume_solid_skeleton() &&
+            std::all_of(layer_work.model_regions.begin(), layer_work.model_regions.end(), [&](const LayerRegion* region) {
+                const float floor = joint_density_floor(*region);
+                return std::isfinite(floor) && floor > 0.f && floor <= k_max_packing_density &&
+                    std::none_of(region->fill_surfaces.surfaces.begin(), region->fill_surfaces.surfaces.end(),
+                        [&](const Surface& surface) {
+                            const float* density = print.layer_filament_wipe_packing_sparse_infill_density(*region, surface);
+                            return density != nullptr && *density > floor;
+                        });
+            });
+        LockedZagSkeletonGroupsByRegion native_groups;
+        if (native_floors)
+            native_groups = timed(output.forecast_ms, [&] { return context.current_model_groups(); });
+
+        auto reference = [&](const LayerRegion* region) -> const JointGroups& {
+            const auto found = native_groups.find(region);
+            return found == native_groups.end() ? empty_groups : found->second;
+        };
+        // Context indices change when a replan selects only some tool heights.
+        // Each worker has exclusive access to its original ToolOrdering slot.
+        IdlePurgeDensityCache::LayerTrials local;
+        auto& trials = cache ? cache->layers[context.tool_layer_index()] : local;
+        bool reusable = cache != nullptr;
+        if (cache) {
+            decltype(trials.prepared_regions) regions;
+            for (const LayerRegion* region : layer_work.model_regions) {
+                const auto state = region->layer()->object()->step_state_with_timestamp(posPrepareInfill);
+                reusable = reusable && state.state == PrintStateBase::DONE;
+                regions.emplace_back(region, state.timestamp);
+            }
+            if (!reusable || regions != trials.prepared_regions) {
+                trials = {};
+                trials.prepared_regions = std::move(regions);
+            }
+        }
+
+        // Neither the forecast nor the event ledger is invariant under a new
+        // thermal budget. Only exact group measurements enter this map.
+        auto geometry = [&](const LayerRegion* region, float density) -> const std::vector<LockedZagSkeletonMetrics>& {
+            if (print.canceled()) throw CanceledException();
+            const auto key = std::make_pair(region, density);
+            auto found = trials.groups.find(key);
+            if (found == trials.groups.end()) {
+                auto groups = simulation_for(region->layer()).simulate_groups(density, region);
+                found = trials.groups.emplace(key, std::move(groups[region])).first;
+                trials.bytes += sizeof(*found) + 4 * sizeof(void*) +
+                    found->second.capacity() * sizeof(LockedZagSkeletonMetrics);
+                ++output.geometry_misses;
+            } else
+                ++output.geometry_hits;
+            return found->second;
+        };
+
+        LockedZagSkeletonGroupsByRegion maximum_groups;
+        bool maximum_measured = false;
+        auto exact_maximum = [&] {
+            return timed(output.maximum_ms, [&] {
+                if (!maximum_measured) {
+                    for (const LayerRegion* region : layer_work.model_regions)
+                        maximum_groups.emplace(region, geometry(region, k_max_packing_density));
+                    maximum_measured = true;
+                }
+                // The same geometry is evaluated with different credit guards.
+                return context.evaluate(maximum_groups, layer_work.planning_guard);
+            });
+        };
+        if (needs_forecast)
+            layer_work.targets = collect_joint_density_targets(exact_maximum(), baseline);
+        else
+            layer_work.targets = collect_joint_density_targets(native, baseline);
+
+        JointRegionDensityChoice regions;
+        if (!layer_work.targets.empty() && !layer_work.model_regions.empty()) {
+            if (joint_targets_satisfied(native, layer_work.targets)) {
+                layer_work.density.feasible = true;
+            } else {
+                layer_work.planning_guard = FlushReceiver::DensityModelCreditGuard::OneAdditionalSerializationBound;
+                if (!native_groups.empty()) {
+                    output.forecast = true;
+                    // On a miss, split the interpolation interval at the measured
+                    // candidate. Never extrapolate past the actual maximum.
+                    for (int attempt = 0; attempt < 2; ++attempt) {
+                        const auto forecast_geometry = [&](const LayerRegion* region, float density) {
+                            const float floor = joint_density_floor(*region);
+                            const auto& upper = geometry(region, k_max_packing_density);
+                            if (attempt != 0) {
+                                const float pivot = regions.densities.at(region);
+                                if (pivot > floor && pivot < k_max_packing_density) {
+                                    const auto& middle = regions.groups.at(region);
+                                    if (density <= pivot)
+                                        return interpolate_joint_density(reference(region), floor, middle, pivot, density);
+                                    return interpolate_joint_density(middle, pivot, upper, k_max_packing_density, density);
+                                }
+                            }
+                            return interpolate_joint_density(reference(region), floor, upper, k_max_packing_density, density);
+                        };
+                        auto proposed = timed(output.forecast_ms, [&] {
+                            return choose_joint_region_densities(context, layer_work, forecast_geometry);
+                        });
+                        if (!proposed.feasible || (attempt != 0 && proposed.densities == regions.densities) ||
+                            std::none_of(proposed.densities.begin(), proposed.densities.end(), [](const auto& entry) {
+                                return entry.second > joint_density_floor(*entry.first);
+                            }))
+                            break;
+                        if (attempt != 0)
+                            output.retry = true;
+                        proposed.plan = timed(output.verified_ms, [&] {
+                            for (auto& entry : proposed.groups) {
+                                const float density = proposed.densities.at(entry.first);
+                                entry.second = density == joint_density_floor(*entry.first) ?
+                                    reference(entry.first) : geometry(entry.first, density);
+                            }
+                            return context.evaluate(proposed.groups, layer_work.planning_guard);
+                        });
+                        proposed.feasible = joint_targets_satisfied(proposed.plan, layer_work.targets);
+                        regions = std::move(proposed);
+                        if (regions.feasible) {
+                            output.verified = true;
+                            break;
+                        }
+                    }
+                    if (!regions.feasible)
+                        output.fallback = true;
+                }
+                if (!regions.feasible) {
+                    if (!joint_targets_satisfied(exact_maximum(), layer_work.targets)) {
+                        // Keep the proved formal maximum if the extra search reserve does not fit.
+                        layer_work.planning_guard = FlushReceiver::DensityModelCreditGuard::FormalOnly;
+                        layer_work.density.maximum_fallback = true;
+                    }
+                    regions = timed(output.fallback_ms, [&] {
+                        return choose_joint_region_densities(context, layer_work, geometry);
+                    });
+                }
+                if (regions.feasible) {
+                    output.predicted = std::move(regions.plan);
+                    layer_work.density.feasible = true;
+                    layer_work.density.override_required = true;
+                    for (const auto& entry : regions.densities)
+                        layer_work.density.requested_density =
+                            std::max(layer_work.density.requested_density, entry.second);
+                }
+            }
+        }
+        if (layer_work.density.override_required) {
+            output.added_geometry_mm3 = std::max(0.,
+                context.simulated_model_volume_mm3(regions.groups) - context.current_model_volume_mm3());
+            output.densities = std::move(regions.densities);
+        }
+        constexpr std::size_t max_trial_bytes = 64 * 1024 * 1024;
+        if (cache && (!reusable || trials.bytes > max_trial_bytes / cache->layers.size()))
+            trials = {};
+    };
+
+    // Tool order and previous-tool transitions were frozen by density_planning_layers.
+    // Each task owns one output slot and all its trial paths.
+    tbb::parallel_for(std::size_t(0), layers.size(), solve_layer);
+    if (print.canceled()) throw CanceledException();
+
+    // Preserve serial event order, surface overwrite order and floating-point sums.
+    ModelDensityPlan result;
+    double forecast_ms = 0., verified_ms = 0., maximum_ms = 0., fallback_ms = 0.;
+    std::size_t growing_layers = 0;
+    std::size_t guarded_growth_layers = 0;
+    std::size_t formal_maximum_fallback_layers = 0;
+    std::size_t forecast_layers = 0, verified_layers = 0, retry_layers = 0, fallback_layers = 0;
+    std::size_t geometry_hits = 0, geometry_misses = 0;
+    for (const auto& output : layers) {
+        const auto& layer_work = output.work;
+        const auto& baseline = layers[output.baseline_index].native;
+        const auto& predicted = layer_work.density.override_required ? output.predicted : output.native;
+        forecast_ms += output.forecast_ms;
+        verified_ms += output.verified_ms;
+        maximum_ms += output.maximum_ms;
+        fallback_ms += output.fallback_ms;
+        forecast_layers += output.forecast;
+        verified_layers += output.verified;
+        retry_layers += output.retry;
+        fallback_layers += output.fallback;
+        geometry_hits += output.geometry_hits;
+        geometry_misses += output.geometry_misses;
+        result.target_transitions += layer_work.targets.size();
+        add_joint_credit_statistics(predicted, result);
+        add_joint_prediction_audit(baseline, predicted, layer_work, result);
+        if (!layer_work.density.override_required)
+            continue;
+
+        ++growing_layers;
+        if (layer_work.planning_guard == FlushReceiver::DensityModelCreditGuard::OneAdditionalSerializationBound)
+            ++guarded_growth_layers;
+        else if (layer_work.density.maximum_fallback)
+            ++formal_maximum_fallback_layers;
+        result.added_geometry_mm3 += output.added_geometry_mm3;
+        result.requested_densities_by_layer[output.layer_key] = layer_work.density.requested_density;
+        result.max_requested_density = std::max(result.max_requested_density, layer_work.density.requested_density);
+        for (const LayerRegion* region : layer_work.model_regions) {
+            if (region == nullptr || !positive_joint_model_density(region->region().config()))
+                continue;
+            const float floor = joint_density_floor(*region);
+            const float density = std::max(output.densities.at(region), floor);
+            // A forecast verified the unchanged regions against their native groups.
+            if (output.verified && density == floor)
+                continue;
+            // Publish only this layer's verified request above its structural
+            // floor. Other model layers and all support keep native paths.
+            for (const Surface& surface : region->fill_surfaces.surfaces)
+                if (surface.surface_type == stInternal && !surface.expolygon.empty())
+                    result.sparse_infill_densities[&surface] = density;
+            result.density_increased = result.density_increased || density > floor + float(EPSILON);
+        }
+    }
+
+    BOOST_LOG_TRIVIAL(warning) << "[PERF][FLUSH_DENSITY] timing=worker_sum forecast_ms=" << forecast_ms
+                              << " exact_maximum_ms=" << maximum_ms
+                              << " verification_ms=" << verified_ms
+                              << " exact_search_ms=" << fallback_ms
+                              << " forecast_layers=" << forecast_layers
+                              << " verified_layers=" << verified_layers
+                              << " retry_layers=" << retry_layers
+                              << " fallback_layers=" << fallback_layers
+                              << " geometry_hits=" << geometry_hits
+                              << " geometry_misses=" << geometry_misses;
+
+    BOOST_LOG_TRIVIAL(info) << "[AUTO_FLUSH_DENSITY] max_requested_density=" << result.max_requested_density
+                            << " growing_layers=" << growing_layers
+                            << " guarded_growth_layers=" << guarded_growth_layers
+                            << " formal_maximum_fallback_layers=" << formal_maximum_fallback_layers
+                            << " extra_model_e5_bounds=1"
+                            << " target_transitions=" << result.target_transitions
+                            << " support_credited_transitions=" << result.support_credited_transitions
+                            << " model_credited_transitions=" << result.model_credited_transitions
+                            << " overridden_surfaces=" << result.sparse_infill_densities.size()
+                            << " event_audit_rows=" << result.event_targets.size()
+                            << " density_increased=" << result.density_increased;
+    return result;
+}
+
+} // namespace
+
+ModelDensityPlan plan_model_density(const Print& print, const ToolOrdering& tool_ordering,
+                                    IdlePurgeDensityCache* cache, const std::set<double>* heights)
+{
+    if (!model_density_mode_enabled(print) || tool_ordering.empty())
+        return {};
+    print.set_status(75, L("Planning flushing into infill and support"));
+    if (print.canceled()) throw CanceledException();
+
+    const auto contexts = FlushReceiver::density_planning_layers(print, tool_ordering, heights);
+    if (contexts.empty()) return {};
+    if (cache)
+        cache->layers.resize(std::size_t(tool_ordering.end() - tool_ordering.begin()));
+    return plan_model_remainder_density(print, contexts, cache);
 }
 
 } // namespace FillTower

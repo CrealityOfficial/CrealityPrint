@@ -1,4 +1,5 @@
 #include "Config.hpp"
+#include "NozzleProfileMigration.hpp"
 #include "format.hpp"
 #include "Utils.hpp"
 #include "LocalesUtils.hpp"
@@ -6,9 +7,12 @@
 
 #include <assert.h>
 #include <fstream>
+#include <boost/iostreams/device/array.hpp>
+#include <boost/iostreams/stream.hpp>
 #include <iostream>
 #include <iomanip>
 #include <list>
+#include <limits>
 #include <regex>
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/classification.hpp>
@@ -217,19 +221,22 @@ bool unescape_strings_cstyle(const std::string &str, std::vector<std::string> &o
     }
 }
 
+const ConfigOptionDef *ConfigDef::get_with_alias(const t_config_option_key &key) const
+{
+    if (const auto *def = get(key))
+        return def;
+    for (const auto &entry : options) {
+        const auto &aliases = entry.second.aliases;
+        if (std::find(aliases.begin(), aliases.end(), key) != aliases.end())
+            return &entry.second;
+    }
+    return nullptr;
+}
+
 // Match the array representation accepted by set_deserialize/load_string_map.
 std::string ConfigDef::serialize_array(const t_config_option_key& key, const std::vector<std::string>& values) const
 {
-    const ConfigOptionDef* optdef = get(key);
-    if (optdef == nullptr) {
-        for (const auto& entry : options) {
-            const auto& aliases = entry.second.aliases;
-            if (std::find(aliases.begin(), aliases.end(), key) != aliases.end()) {
-                optdef = &entry.second;
-                break;
-            }
-        }
-    }
+    const ConfigOptionDef *optdef = get_with_alias(key);
     if (optdef != nullptr && optdef->type == coStrings)
         return escape_strings_cstyle(values);
 
@@ -343,14 +350,19 @@ ConfigOption* ConfigOptionDef::create_default_option() const
 }
 
 // Assignment of the serialization IDs is not thread safe. The Defs shall be initialized from the main thread!
+void ConfigDef::register_serialization_key(ConfigOptionDef &option)
+{
+    static size_t serialization_key_ordinal_last = 0;
+    option.serialization_key_ordinal = ++serialization_key_ordinal_last;
+    this->by_serialization_key_ordinal[option.serialization_key_ordinal] = &option;
+}
+
 ConfigOptionDef* ConfigDef::add(const t_config_option_key &opt_key, ConfigOptionType type)
 {
-	static size_t serialization_key_ordinal_last = 0;
     ConfigOptionDef *opt = &this->options[opt_key];
     opt->opt_key = opt_key;
     opt->type = type;
-    opt->serialization_key_ordinal = ++ serialization_key_ordinal_last;
-    this->by_serialization_key_ordinal[opt->serialization_key_ordinal] = opt;
+    register_serialization_key(*opt);
     return opt;
 }
 
@@ -559,22 +571,39 @@ void ConfigBase::set(const std::string &opt_key, double value, bool create)
     }
 }
 
+t_config_option_key ConfigBase::resolve_legacy_option(const t_config_option_key &source, std::string &value,
+                                                      ConfigSubstitutionContext *substitutions) const
+{
+    auto key = source;
+    this->handle_legacy(key, value);
+    // The retired standalone inner-wall selector is intentionally discarded without a warning.
+    if (key.empty() && substitutions && source != "inner_wall_filament") {
+        auto &unknown = substitutions->unrecogized_keys;
+        if (std::find(unknown.begin(), unknown.end(), source) == unknown.end())
+            unknown.push_back(source);
+    }
+    return key;
+}
+
 bool ConfigBase::set_deserialize_nothrow(const t_config_option_key &opt_key_src, const std::string &value_src, ConfigSubstitutionContext& substitutions_ctxt, bool append)
 {
-    t_config_option_key opt_key = opt_key_src;
-    std::string         value   = value_src;
-    // Both opt_key and value may be modified by handle_legacy().
-    // If the opt_key is no more valid in this version of Slic3r, opt_key is cleared by handle_legacy().
-    this->handle_legacy(opt_key, value);
-    if (opt_key.empty()) {
-        // Ignore the option.
-        //BBS: record these options, keep only one repeated opt_key
-        auto iter = std::find(substitutions_ctxt.unrecogized_keys.begin(), substitutions_ctxt.unrecogized_keys.end(), opt_key_src);
-        if (iter == substitutions_ctxt.unrecogized_keys.end())
-            substitutions_ctxt.unrecogized_keys.push_back(opt_key_src);
+    std::string value = value_src;
+    const auto key = resolve_legacy_option(opt_key_src, value, &substitutions_ctxt);
+    return key.empty() || set_deserialize_raw(key, value, substitutions_ctxt, append);
+}
+
+bool ConfigBase::read_option(const t_config_option_key &source, const std::string &input,
+                             ConfigSubstitutionContext &substitutions, const OptionReader &reader)
+{
+    std::string value = input;
+    const auto key = resolve_legacy_option(source, value, &substitutions);
+    if (key.empty())
         return true;
-    }
-    return this->set_deserialize_raw(opt_key, value, substitutions_ctxt, append);
+    if (reader.read && reader.accepts && reader.accepts(key))
+        return reader.read(key, value);
+    if (!set_deserialize_raw(key, value, substitutions, false))
+        throw BadOptionValueException(format("Invalid value provided for parameter %1%: %2%", source, input));
+    return true;
 }
 
 void ConfigBase::set_deserialize(const t_config_option_key &opt_key_src, const std::string &value_src, ConfigSubstitutionContext& substitutions_ctxt, bool append)
@@ -591,28 +620,13 @@ void ConfigBase::set_deserialize(std::initializer_list<SetDeserializeItem> items
 
 bool ConfigBase::set_deserialize_raw(const t_config_option_key &opt_key_src, const std::string &value, ConfigSubstitutionContext& substitutions_ctxt, bool append)
 {
-    t_config_option_key    opt_key = opt_key_src;
-    // Try to deserialize the option by its name.
-    const ConfigDef       *def     = this->def();
+    const ConfigDef *def = this->def();
     if (def == nullptr)
-        throw NoDefinitionException(opt_key);
-    const ConfigOptionDef *optdef  = def->get(opt_key);
-    if (optdef == nullptr) {
-        // If we didn't find an option, look for any other option having this as an alias.
-        for (const auto &opt : def->options) {
-            for (const t_config_option_key &opt_key2 : opt.second.aliases) {
-                if (opt_key2 == opt_key) {
-                    opt_key = opt.first;
-                    optdef = &opt.second;
-                    break;
-                }
-            }
-            if (optdef != nullptr)
-                break;
-        }
-        if (optdef == nullptr)
-            throw UnknownOptionException(opt_key);
-    }
+        throw NoDefinitionException(opt_key_src);
+    const ConfigOptionDef *optdef = def->get_with_alias(opt_key_src);
+    if (optdef == nullptr)
+        throw UnknownOptionException(opt_key_src);
+    const auto &opt_key = optdef->opt_key;
 
     if (! optdef->shortcut.empty()) {
         // Aliasing for example "solid_layers" to "top_shell_layers" and "bottom_shell_layers".
@@ -621,6 +635,49 @@ bool ConfigBase::set_deserialize_raw(const t_config_option_key &opt_key_src, con
             if (! this->set_deserialize_raw(shortcut, value, substitutions_ctxt, append))
                 return false;
         return true;
+    }
+
+
+    // Project nozzle selections must retain their meaning even when substitution is enabled.
+    if (opt_key == "multi_nozzle_diameter_mode") {
+        const std::string mode = boost::trim_copy(value);
+        if (mode != "0" && mode != "1")
+            throw ConfigurationError("Invalid nozzle parameter schema: multi_nozzle_diameter_mode must be 0 or 1");
+    } else if (opt_key == "printer_nozzle_diameter_mode") {
+        if (!value.empty() && value != "single" && value != "multi")
+            throw ConfigurationError("Invalid nozzle parameter schema: printer_nozzle_diameter_mode must be empty, single or multi");
+    } else if (opt_key == "multi_diameter_base_variant") {
+        DynamicPrintConfig state;
+        state.set_key_value(opt_key, new ConfigOptionString(value));
+        validate_nozzle_type_parameter_state(state);
+    } else if (opt_key == "filament_diameter_map") {
+        auto selected = std::make_unique<ConfigOptionStrings>();
+        if (!selected->deserialize(value))
+            throw ConfigurationError("Invalid nozzle parameter schema: malformed filament_diameter_map");
+        DynamicPrintConfig state;
+        state.set_key_value(opt_key, selected.release());
+        validate_nozzle_type_parameter_state(state);
+    }
+
+    // These fields must not silently turn malformed input into an unrestricted default.
+    if (opt_key == "filament_extruder_compatibility") {
+        std::vector<std::string> entries;
+        boost::split(entries, value, boost::is_any_of(","));
+        for (std::string entry : entries) {
+            boost::trim(entry);
+            int parsed = 0;
+            if (entry.empty())
+                throw BadOptionValueException("Invalid filament constraint: " + opt_key + " requires non-negative integers");
+            for (char ch : entry) {
+                if (ch < '0' || ch > '9' || parsed > (std::numeric_limits<int>::max() - (ch - '0')) / 10)
+                    throw BadOptionValueException("Invalid filament constraint: " + opt_key + " requires non-negative integers");
+                parsed = parsed * 10 + (ch - '0');
+            }
+        }
+    } else if (opt_key == "filament_allowed_nozzle_variants") {
+        ConfigOptionStrings parsed;
+        if (!parsed.deserialize(value) || parsed.values.empty())
+            throw BadOptionValueException("Invalid filament constraint: " + opt_key + " requires a non-empty string array");
     }
 
     ConfigOption *opt = this->option(opt_key, true);
@@ -857,6 +914,12 @@ ConfigSubstitutions ConfigBase::load_from_json(const std::string &file, ForwardC
 
 int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContext& substitution_context, bool load_inherits_to_config, std::map<std::string, std::string>& key_values, std::string& reason)
 {
+    return load_from_json(file, substitution_context, load_inherits_to_config, key_values, reason, {});
+}
+
+int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContext &substitution_context, bool load_inherits_to_config,
+                               std::map<std::string, std::string> &key_values, std::string &reason, const OptionReader &reader)
+{
     json j;
     std::list<std::string> different_settings_append;
     std::string new_support_style;
@@ -870,6 +933,7 @@ int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContex
         boost::nowide::ifstream ifs(file);
         ifs >> j;
         ifs.close();
+        normalize_nozzle_type_keys(j);
 
         const ConfigDef* config_def = this->def();
         if (config_def == nullptr) {
@@ -960,8 +1024,71 @@ int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContex
                 t_config_option_key opt_key = it.key();
                 std::string value_str;
 
+
+                if (opt_key == "multi_nozzle_diameter_mode") {
+                    const auto &input = it.value();
+                    if (!input.is_boolean() && !input.is_string() && !input.is_number_integer())
+                        throw ConfigurationError("Invalid nozzle parameter schema: multi_nozzle_diameter_mode requires a boolean");
+                    const std::string mode = input.is_boolean() ? (input.get<bool>() ? "1" : "0") :
+                        (input.is_string() ? input.get<std::string>() : input.dump());
+                    this->set_deserialize(opt_key, mode, substitution_context);
+                    continue;
+                }
+                if ((opt_key == "printer_nozzle_diameter_mode" || opt_key == "multi_diameter_base_variant") && !it.value().is_string())
+                    throw ConfigurationError("Invalid nozzle parameter schema: " + opt_key + " requires a string");
+                if (opt_key == "filament_diameter_map") {
+                    const auto &input = it.value();
+                    if (input.is_string()) {
+                        this->set_deserialize(opt_key, input.get<std::string>(), substitution_context);
+                    } else if (input.is_array() && std::all_of(input.begin(), input.end(),
+                                   [](const json &item) { return item.is_string(); })) {
+                        ConfigOptionStrings selected(input.get<std::vector<std::string>>());
+                        this->set_deserialize(opt_key, selected.serialize(), substitution_context);
+                    } else {
+                        throw ConfigurationError("Invalid nozzle parameter schema: filament_diameter_map requires nozzle diameter strings");
+                    }
+                    continue;
+                }
+
+                if (opt_key == "filament_extruder_compatibility" || opt_key == "filament_allowed_nozzle_variants") {
+                    const auto &input = it.value();
+                    if (!input.is_string() && (!input.is_array() || input.empty() ||
+                        !std::all_of(input.begin(), input.end(), [](const json &item) { return item.is_string(); })))
+                        throw BadOptionValueException("Invalid filament constraint: " + opt_key + " requires a non-empty string array");
+                    if (opt_key == "filament_extruder_compatibility") {
+                        const auto valid_element = [](const json &item) {
+                            const std::string text = boost::trim_copy(item.get<std::string>());
+                            return !text.empty() && text.find(',') == std::string::npos;
+                        };
+                        if ((input.is_array() && !std::all_of(input.begin(), input.end(), valid_element)) ||
+                            (input.is_string() && boost::trim_copy(input.get<std::string>()).empty()))
+                            throw BadOptionValueException("Invalid filament constraint: " + opt_key + " requires one integer per array element");
+                    }
+                }
+
+                // Only probe missing definitions for JSON type lookup. Apply value
+                // migrations to the original key once the full value is available.
+                auto schema_key = opt_key;
+                if (!it.value().is_string() && (it.value().is_array() || reader.accepts) && !config_def->has(opt_key)) {
+                    std::string unused;
+                    schema_key = resolve_legacy_option(opt_key, unused, it.value().is_array() ? &substitution_context : nullptr);
+                    if (schema_key.empty() && it.value().is_array())
+                        continue;
+                }
+                // Old projects can mix primitives and strings. Keep missing slots in place.
+                const bool recoverable = reader.accepts && !it.value().is_string() && reader.accepts(schema_key);
+                if (recoverable && (it.value().is_null() || it.value().is_object())) {
+                    if (reader.skipped) reader.skipped(schema_key);
+                    continue;
+                }
+                if (recoverable && (it.value().is_number() || it.value().is_boolean())) {
+                    read_option(opt_key, it.value().dump(), substitution_context, reader);
+                    continue;
+                }
                 if (it.value().is_string()) {
                     std::string opt_value = it.value();
+                    if (opt_key == "filament_allowed_nozzle_variants" && opt_value.empty())
+                        opt_value = ConfigOptionStrings{std::string()}.serialize();
                     if(is_creality && opt_value.empty())
                     {
                         const ConfigOptionDef* optdef = config_def->get(opt_key);
@@ -970,29 +1097,6 @@ int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContex
                             continue;
                         }
                     }
-                    if (opt_key == "gcode_flavor_test") {
-
-                        opt_key = "prime_tower_position_type";
-                        if (opt_value == "left_upper")
-                            opt_value = "Left Upper";
-                        else if (opt_value == "middle_upper")
-                            opt_value = "Middle Upper";
-                        else if (opt_value == "right_upper")
-                            opt_value = "Right Upper";
-                        else if (opt_value == "left_center")
-                            opt_value = "Left Center";
-                        else if (opt_value == "middle_center")
-                            opt_value = "Middle Center";
-                        else if (opt_value == "right_center")
-                            opt_value = "Right Center";
-                        else if (opt_value == "left_below")
-                            opt_value = "Left Below";
-                        else if (opt_value == "middle_below")
-                            opt_value = "Middle Below";
-                        else if (opt_value == "right_below")
-                            opt_value = "Right Below";
-                    }
-
                     if (opt_key == "compatible_printers") {
                         if (opt_value.find(",") != std::string::npos) {
                             std::replace(opt_value.begin(), opt_value.end(), ',', ';');
@@ -1012,7 +1116,8 @@ int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContex
                         opt_value = option_strings.serialize();
                     }
 
-                    this->set_deserialize(opt_key, opt_value, substitution_context);
+                    if (!read_option(opt_key, opt_value, substitution_context, reader))
+                        continue;
                     //some logic for special values
                     if (opt_key == "support_type") {
                         //std::string new_value = dynamic_cast<ConfigOptionString*>(this->option(opt_key))->value;
@@ -1068,35 +1173,18 @@ int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContex
                         }
                         continue;
                     }
-                    t_config_option_key opt_key_src = opt_key;
-                    this->handle_legacy(opt_key, value_str);
-                    if (opt_key.empty()) {
-                        //BBS: record these options
-                        substitution_context.unrecogized_keys.push_back(opt_key_src);
-                        continue;
-                    }
-                    bool valid = true, first = true, use_comma = true;
-                    //bool test2 = (it.key() == std::string("filament_end_gcode"));
-                    const ConfigOptionDef* optdef = config_def->get(opt_key);
-                    if (optdef == nullptr) {
-                        // If we didn't find an option, look for any other option having this as an alias.
-                        for (const auto& opt : config_def->options) {
-                            for (const t_config_option_key& opt_key2 : opt.second.aliases) {
-                                if (opt_key2 == opt_key) {
-                                    opt_key = opt.first;
-                                    optdef = &opt.second;
-                                    break;
-                                }
-                            }
-                            if (optdef != nullptr)
-                                break;
-                        }
-                    }
-
-                    if (optdef && optdef->type == coStrings) {
-                        use_comma = false;
-                    }
+                    const auto *optdef = config_def->get_with_alias(schema_key);
+                    const bool use_comma = !optdef || optdef->type != coStrings;
+                    bool valid = true, first = true;
                     for (auto iter = it.value().begin(); iter != it.value().end(); iter++) {
+                        if (recoverable && use_comma && !iter.value().is_string()) {
+                            if (!first)
+                                value_str += ",";
+                            first = false;
+                            if (iter.value().is_number() || iter.value().is_boolean())
+                                value_str += iter.value().dump();
+                            continue;
+                        }
                         if (iter.value().is_string()) {
                             if (!first) {
                                 if (use_comma)
@@ -1111,7 +1199,7 @@ int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContex
                             {
                                 //非字符串类型的值不能有空字符串
                                 std::string tvalue = iter.value();
-                                if(tvalue.empty())
+                                if (tvalue.empty() && !recoverable)
                                 {
                                     valid = false;
                                     break;
@@ -1133,22 +1221,25 @@ int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContex
                         }
                     }
                     if (valid) {
-                        if (opt_key == "different_settings_to_system") {
-                            boost::replace_all(value_str, "gcode_flavor_test", "prime_tower_position_type");
-                        }
                         if (opt_key == "small_area_infill_flow_compensation_model") {
                             ConfigOptionStrings option_strings;
                             std::string error;
                             SmallAreaInfillFlowCompensationModel model;
-                            if (!option_strings.deserialize(value_str) ||
-                                !parse_small_area_infill_flow_compensation_model(option_strings.values, model, &error)) {
+                            // Some legacy packages double-escaped the newline before each point.
+                            auto points = it.value().get<std::vector<std::string>>();
+                            for (auto &point : points)
+                                if (point.compare(0, 2, "\\n") == 0)
+                                    point.erase(0, 2);
+                            if (!parse_small_area_infill_flow_compensation_model(points, model, &error)) {
                                 BOOST_LOG_TRIVIAL(warning) << "Ignore invalid small_area_infill_flow_compensation_model from " << file << ": " << error;
                                 continue;
                             }
                             option_strings.values = model.normalized_values;
                             value_str = option_strings.serialize();
                         }
-                        this->set_deserialize(opt_key, value_str, substitution_context);
+                        read_option(opt_key, value_str, substitution_context, reader);
+                    } else if (recoverable && reader.skipped) {
+                        reader.skipped(schema_key);
                     }
                         
                 }else if (it.value().is_object()) 
@@ -1551,8 +1642,19 @@ private:
 // Load the config keys from the tail of a G-code file.
 ConfigSubstitutions ConfigBase::load_from_gcode_file(const std::string &file, ForwardCompatibilitySubstitutionRule compatibility_rule)
 {
-    // Read a 64k block from the end of the G-code.
-	boost::nowide::ifstream ifs(file);
+    boost::nowide::ifstream ifs(file);
+    return load_from_gcode_stream(ifs, file, compatibility_rule);
+}
+
+ConfigSubstitutions ConfigBase::load_from_gcode_text(const std::string &text, ForwardCompatibilitySubstitutionRule compatibility_rule)
+{
+    // array_source borrows the string; no second whole-file allocation is made.
+    boost::iostreams::stream<boost::iostreams::array_source> input(text.data(), text.size());
+    return load_from_gcode_stream(input, "in-memory GCode export", compatibility_rule);
+}
+
+ConfigSubstitutions ConfigBase::load_from_gcode_stream(std::istream &ifs, const std::string &file, ForwardCompatibilitySubstitutionRule compatibility_rule)
+{
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(":  before parse_file %1%") % file.c_str();
     // Look for Slic3r or CrealityPrint header.
     // Look for the header across the whole file as the G-code may have been extended at the start by a post-processing script or the user.
@@ -1661,7 +1763,6 @@ ConfigSubstitutions ConfigBase::load_from_gcode_file(const std::string &file, Fo
     	ifs.seekg(file_length - data_length, ifs.beg);
         std::vector<char> data(size_t(data_length) + 1, 0);
         ifs.read(data.data(), data_length);
-        ifs.close();
         key_value_pairs = load_from_gcode_string_legacy(*this, data.data(), substitutions_ctxt);
     }
 

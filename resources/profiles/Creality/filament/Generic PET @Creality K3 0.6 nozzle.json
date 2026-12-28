@@ -1,0 +1,13 @@
+{
+    "alias": "Generic PET",
+    "compatible_printers": [
+        "Creality K3 0.6 nozzle"
+    ],
+    "filament_id": "00020",
+    "from": "system",
+    "inherits": "fdm_filament_pet_k3",
+    "instantiation": "true",
+    "name": "Generic PET @Creality K3 0.6 nozzle",
+    "setting_id": "CPF-179aee4670557c9d464739949996d477",
+    "type": "filament"
+}

@@ -8,9 +8,13 @@
 #include "MainFrame.hpp"
 #include "format.hpp"
 #include "Widgets/Button.hpp"
+#include "Widgets/Label.hpp"
 
+#include <algorithm>
 #include <string>
+#include <wx/arrstr.h>
 #include <wx/clipbrd.h>
+#include <wx/dcclient.h>
 #include <wx/gdicmn.h>
 #include <wx/string.h>
 #include "libslic3r/common_header/common_header.h"
@@ -213,18 +217,18 @@ void CopyrightsDialog::onCloseDialog(wxEvent &)
 }
 
 AboutDialog::AboutDialog()
-    : DPIDialog(static_cast<wxWindow *>(wxGetApp().mainframe),wxID_ANY,_L("About Us"),wxDefaultPosition,
+    : StyledDialog(static_cast<wxWindow *>(wxGetApp().mainframe),wxID_ANY,_L("About Us"),wxDefaultPosition,
         wxDefaultSize, /*wxCAPTION*/wxDEFAULT_DIALOG_STYLE)
 {
     SetFont(wxGetApp().normal_font());
-    const wxColour font_bg = wxGetApp().dark_mode() ? wxColour("#4B4B4D") : wxColour("#FFFFFF");
+    const wxColour font_bg = DialogStyle::Surface();
     SetBackgroundColour(font_bg);
 
     std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
 
     // wxPanel *m_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(560), FromDIP(237)), wxTAB_TRAVERSAL);
-    wxPanel *m_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(800), FromDIP(220)), wxTAB_TRAVERSAL);
+    wxPanel *m_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
     m_panel->SetBackgroundColour(font_bg);
 
     wxBoxSizer *panel_versizer = new wxBoxSizer(wxVERTICAL);
@@ -262,16 +266,13 @@ AboutDialog::AboutDialog()
     panel_versizer->AddSpacer(FromDIP(18));
     panel_versizer->Add(top_sizer, 0, wxALL | wxEXPAND, 0);
 
-    panel_versizer->AddStretchSpacer(is_zh ? FromDIP(35) : FromDIP(15));
+    panel_versizer->AddSpacer(FromDIP(14));
 
-    //official_introduction
-    {
-        wxString   official_introduction     = _L("official_introduction");
-        wxStaticText* official_introduction_text = new wxStaticText(m_panel, wxID_ANY, official_introduction, wxDefaultPosition, wxDefaultSize);
-        official_introduction_text->SetFont(Label::Body_12);
-        official_introduction_text->SetBackgroundColour(font_bg);
-        panel_versizer->Add(official_introduction_text, 0, wxALL | wxALIGN_LEFT, is_zh ? FromDIP(10) : FromDIP(10));
-    }
+    m_official_introduction = new wxStaticText(m_panel, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                               wxDefaultSize, wxST_NO_AUTORESIZE);
+    m_official_introduction->SetFont(Label::Body_14);
+    m_official_introduction->SetBackgroundColour(font_bg);
+    panel_versizer->Add(m_official_introduction, 0, wxEXPAND | wxALL, FromDIP(12));
 
     panel_versizer->AddStretchSpacer();
 
@@ -279,55 +280,33 @@ AboutDialog::AboutDialog()
     {
         auto version_string = _L("Creality Print ") + " V" + std::string(CREALITYPRINT_VERSION) + " " + get_vertion_type();
         wxStaticText* version_text = new wxStaticText(m_panel, wxID_ANY, version_string.c_str(), wxDefaultPosition, wxDefaultSize);
-        version_text->SetFont(Label::Body_12);
+        version_text->SetFont(Label::Body_14);
         version_text->SetBackgroundColour(font_bg);
         version_text->SetLabel(version_string);
 
-        panel_versizer->Add(version_text, -1, wxLEFT, FromDIP(10));
+        panel_versizer->Add(version_text, 0, wxLEFT, FromDIP(10));
     }
 
-    wxBoxSizer *text_sizer_horiz = new wxBoxSizer(wxHORIZONTAL);
-    wxBoxSizer *text_sizer = new wxBoxSizer(wxVERTICAL);
-    text_sizer_horiz->Add( 0, 0, 0, wxLEFT, FromDIP(0));
-
-    auto version_string = _L("Creality Print ") + " V" + std::string(CREALITYPRINT_VERSION);
-    std::vector<wxString> text_list;
-    wxString pre_empty_space = "    ";
-    text_list.push_back(pre_empty_space + version_string + " " + _L("engine_copyright1"));
-    text_list.push_back(pre_empty_space + _L("engine_copyright2"));
-    text_list.push_back(pre_empty_space + _L("engine_copyright3"));
-    text_list.push_back(pre_empty_space + _L("engine_copyright4"));
-
-    text_sizer->Add( 0, 0, 0, wxTOP, FromDIP(33));
-    
-    for (int i = 0; i < text_list.size(); i++)
-    {
-        auto staticText = new wxStaticText( this, wxID_ANY, wxEmptyString,wxDefaultPosition,wxSize(FromDIP(650), -1), wxALIGN_LEFT );
-        staticText->SetBackgroundColour(font_bg);
-        staticText->SetMinSize(wxSize(FromDIP(640), -1));
-        staticText->SetFont(Label::Body_12);
-        if (is_zh) {
-            wxString find_txt = "";
-            wxString count_txt = "";
-            for (auto  o = 0; o < text_list[i].length(); o++) {
-                auto size = staticText->GetTextExtent(count_txt);
-                if (size.x < FromDIP(640)) {
-                    find_txt += text_list[i][o];
-                    count_txt += text_list[i][o];
-                } else {
-                    find_txt += "\n";
-                    find_txt += text_list[i].Mid(o, 1);
-                    count_txt = text_list[i].Mid(o, 1);
-                }
-            }
-            staticText->SetLabel(find_txt);
-        } else {
-            staticText->SetLabel(text_list[i]);
-            staticText->Wrap(FromDIP(580));
-        }
-
-        text_sizer->Add( staticText, 0, wxUP | wxDOWN, FromDIP(3));
+    auto* text_sizer = new wxBoxSizer(wxVERTICAL);
+    text_sizer->AddSpacer(FromDIP(33));
+    const int inset = FromDIP(15);
+    const int text_width = FromDIP(760) - 2 * inset;
+    const wxString credits[] = {
+        _L("Creality Print ") + " V" + std::string(CREALITYPRINT_VERSION) + " " + _L("engine_copyright1"),
+        _L("engine_copyright2"), _L("engine_copyright3"), _L("engine_copyright4")
+    };
+    for (const wxString& credit : credits) {
+        auto* text = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        text->SetBackgroundColour(font_bg);
+        text->SetFont(Label::Body_13);
+        wxClientDC dc(text);
+        dc.SetFont(text->GetFont());
+        wxString wrapped;
+        Label::split_lines(dc, text_width, credit, wrapped);
+        text->SetLabelText(wrapped);
+        text_sizer->Add(text, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(3));
     }
+    ver_sizer->Add(text_sizer, 0, wxEXPAND | wxLEFT | wxRIGHT, inset);
 
     wxBoxSizer *info_sizer  = new wxBoxSizer(wxHORIZONTAL);
 
@@ -390,8 +369,6 @@ AboutDialog::AboutDialog()
 
     info_sizer->AddSpacer(is_zh ? FromDIP(200) : FromDIP(130));
 
-    text_sizer_horiz->Add(text_sizer, 1, wxALL,0);
-    ver_sizer->Add(text_sizer_horiz, 0, wxALL,0);
     ver_sizer->Add( 0, 0, 0, wxTOP, FromDIP(43));
 
     ver_sizer->Add(info_sizer, 0, wxALL | wxEXPAND, FromDIP(0));
@@ -408,16 +385,7 @@ AboutDialog::AboutDialog()
 
     //Add "Portions copyright" button
     Button* button_portions = new Button(this,_L("Portions copyright"));
-    StateColor report_bg(std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Disabled), std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed),
-                         std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered), std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Enabled),
-                         std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal));
-    button_portions->SetBackgroundColor(report_bg);
-    StateColor report_bd(std::pair<wxColour, int>(wxColour(144, 144, 144), StateColor::Disabled), std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Enabled));
-    button_portions->SetBorderColor(report_bd);
-    StateColor report_text(std::pair<wxColour, int>(wxColour(144, 144, 144), StateColor::Disabled), std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Enabled));
-    button_portions->SetTextColor(report_text);
-    button_portions->SetFont(Label::Body_12);
-    button_portions->SetCornerRadius(FromDIP(12));
+    DialogStyle::StyleAction(*button_portions);
     button_portions->SetMinSize(wxSize(FromDIP(120), FromDIP(24)));
 
     wxBoxSizer *copyright_button_ver = new wxBoxSizer(wxVERTICAL);
@@ -432,10 +400,44 @@ AboutDialog::AboutDialog()
     button_portions->Bind(wxEVT_BUTTON, &AboutDialog::onCopyrightBtn, this);
 
     wxGetApp().UpdateDlgDarkUI(this);
-	SetSizer(main_sizer);
+    layout_official_introduction();
+    SetDialogContentSizer(main_sizer);
     Layout();
     Fit();
     CenterOnParent();
+}
+
+void AboutDialog::layout_official_introduction()
+{
+    auto* text = m_official_introduction;
+    auto* panel = text->GetParent();
+    const int margin = FromDIP(12);
+    panel->SetMinSize(wxSize(FromDIP(760), -1));
+    panel->GetSizer()->GetItem(text)->SetBorder(margin);
+    // Let the rest of the dialog determine the width before measuring the paragraph.
+    text->SetMinSize(wxSize(0, -1));
+    const int text_width = panel->GetContainingSizer()->GetMinSize().x - 2 * margin;
+
+    // The catalog's single line breaks were inserted for the old dialog width.
+    const std::string language = wxGetApp().app_config->get("language");
+    const bool separate_words = language != "zh_CN" && language != "zh_TW" && language != "ja";
+    wxString paragraph;
+    for (wxString line : wxSplit(wxControl::GetLabelText(_L("official_introduction")), '\n', '\0')) {
+        line.Trim().Trim(false);
+        if (line.empty())
+            continue;
+        if (separate_words && !paragraph.empty())
+            paragraph += ' ';
+        paragraph += line;
+    }
+
+    wxClientDC dc(text);
+    dc.SetFont(text->GetFont());
+    wxString wrapped;
+    const wxSize extent = Label::split_lines(dc, text_width, paragraph, wrapped);
+    text->SetLabelText(wrapped);
+    text->SetMinSize(wxSize(0, std::max(extent.y, text->GetBestSize().y)));
+    panel->InvalidateBestSize();
 }
 
 void AboutDialog::on_dpi_changed(const wxRect &suggested_rect)
@@ -443,27 +445,12 @@ void AboutDialog::on_dpi_changed(const wxRect &suggested_rect)
     m_logo_bitmap.msw_rescale();
     m_logo->SetBitmap(m_logo_bitmap.bmp());
 
-    const wxFont& font = GetFont();
-    const int fs = font.GetPointSize() - 1;
-    int font_size[] = { fs, fs, fs, fs, fs, fs, fs };
-    //m_website_html->SetFonts(font.GetFaceName(), font.GetFaceName(), font_size);
-    //m_email_html->SetFonts(font.GetFaceName(), font.GetFaceName(), font_size);
-
-    const int& em = em_unit();
-
+    const int em = em_unit();
     msw_buttons_rescale(this, em, { wxID_CLOSE, m_copy_rights_btn_id });
-
-    m_website_html->SetMinSize(wxSize(-1, 16 * em));
-    m_website_html->Refresh();
-
-    m_email_html->SetMinSize(wxSize(-1, 16 * em));
-    m_email_html->Refresh();
-
-    const wxSize& size = wxSize(65 * em, 30 * em);
-
-    SetMinSize(size);
+    layout_official_introduction();
+    SetMinSize(wxSize(65 * em, 30 * em));
     Fit();
-    Refresh();
+    RefreshDialogChrome();
 }
 
 void AboutDialog::onLinkClicked(wxHtmlLinkEvent &event)

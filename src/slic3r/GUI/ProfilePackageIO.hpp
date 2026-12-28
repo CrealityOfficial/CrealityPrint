@@ -1,17 +1,77 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
+#include <vector>
 #include <nlohmann/json.hpp>
 
 namespace Slic3r::GUI::ProfilePackageIO {
+
+inline std::set<std::string> multi_config_required_models(const std::filesystem::path& directory)
+{
+    std::set<std::string> models;
+    for (const auto& file : std::filesystem::directory_iterator(directory)) {
+        if (!file.is_regular_file() || file.path().extension() != ".json") continue;
+        std::ifstream input(file.path(), std::ios::binary);
+        if (nlohmann::json::parse(input).at("requireMultiConfigInOne").get<bool>())
+            models.insert(file.path().stem().u8string());
+    }
+    return models;
+}
+
+inline std::set<std::string> type_nozzle_models(const std::filesystem::path& profiles_root)
+{
+    std::ifstream input(profiles_root / "Creality.json", std::ios::binary);
+    if (!input) return {};
+    const auto vendor = nlohmann::json::parse(input);
+    std::map<std::string, nlohmann::json> profiles;
+    for (const auto& entry : vendor.at("machine_list")) {
+        std::ifstream file(profiles_root / "Creality" /
+                           std::filesystem::u8path(entry.at("sub_path").get<std::string>()), std::ios::binary);
+        if (file) profiles.emplace(entry.at("name").get<std::string>(), nlohmann::json::parse(file));
+    }
+    std::set<std::string> result;
+    for (const auto& entry : profiles) {
+        auto current = profiles.find(entry.first);
+        std::set<std::string> visited;
+        std::string model;
+        bool type_schema = false;
+        while (current != profiles.end() && visited.insert(current->first).second) {
+            const auto& profile = current->second;
+            if (model.empty()) model = profile.value("printer_model", std::string());
+            const auto types = profile.find("printer_nozzle_types");
+            type_schema |= types != profile.end() && types->is_array() && !types->empty();
+            current = profiles.find(profile.value("inherits", std::string()));
+        }
+        if (type_schema && !model.empty()) result.insert(model);
+    }
+    return result;
+}
+
 
 inline bool matches(const std::filesystem::path& path, const nlohmann::json& content)
 {
     std::ifstream input(path, std::ios::binary);
     return input && nlohmann::json::parse(input, nullptr, false) == content;
+}
+
+// Legacy packages store the model's default in the nozzle-specific machine.
+inline void apply_package_bed_type(nlohmann::json& model, nlohmann::json& machine,
+                                   const std::vector<std::string>& supported)
+{
+    const auto bed = machine.find("curr_bed_type");
+    if (bed == machine.end())
+        return;
+    if (bed->is_string()) {
+        const auto& value = bed->get_ref<const std::string&>();
+        if (std::find(supported.begin(), supported.end(), value) != supported.end())
+            model["default_bed_type"] = value;
+    }
+    machine.erase(bed);
 }
 
 inline bool migrate_machine_model(const std::filesystem::path& legacy,

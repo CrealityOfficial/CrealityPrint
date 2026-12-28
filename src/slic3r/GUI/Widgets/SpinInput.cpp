@@ -1,9 +1,101 @@
 #include "SpinInput.hpp"
+#include "ControlAppearance.hpp"
+#include "InputMetrics.hpp"
+#include "../GUI_App.hpp"
+#include "../SidebarLayout.hpp"
 #include "Label.hpp"
 #include "Button.hpp"
 #include "TextCtrl.h"
 
-#include <wx/dcgraph.h>
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <wx/graphics.h>
+#include <wx/utils.h>
+
+namespace {
+
+class SpinArrowButton final : public Button
+{
+public:
+    SpinArrowButton(wxWindow* parent, const wxTextCtrl& editor, bool increment)
+        : Button(parent, wxEmptyString, wxEmptyString, wxBORDER_NONE), m_editor(editor), m_increment(increment)
+    {
+        SetCornerRadius(0);
+        SetPaddingSize(wxSize(0, 0));
+        DisableFocusFromKeyboard();
+        trackInputStates();
+        Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent& event) {
+            state_handler.set_state(0, StateColor::Pressed);
+            Refresh(false);
+            event.Skip();
+        });
+    }
+
+protected:
+    void doRender(wxDC& dc) override
+    {
+        const bool dark = Slic3r::GUI::wxGetApp().dark_mode();
+        const bool enabled = Slic3r::GUI::enabled_for_paint(*this);
+        const bool hovered = enabled && (GetState() & StateColor::Hovered);
+        const bool pressed = enabled && HasCapture() && wxGetMouseState().LeftIsDown();
+
+        const wxColour arrow = enabled ? wxColour(dark ? "#B8C1CD" : "#526173")
+                                       : wxColour(dark ? "#7C8794" : "#9199A6");
+        dc.SetBackground(wxBrush(m_editor.GetBackgroundColour()));
+        dc.Clear();
+
+        const wxSize size = GetClientSize();
+        const double u = FromDIP(100) / 100.0;
+        if (size.x <= 2.0 * u || size.y <= 2.0 * u)
+            return;
+
+        const double cx = size.x * 0.5;
+        const double cy = size.y * 0.5;
+        const double half_width = 3.5 * u;
+        const double rise = 1.5 * u * (m_increment ? 1 : -1);
+        if (std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::CreateFromUnknownDC(dc)}) {
+            gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
+            gc->SetPen(*wxTRANSPARENT_PEN);
+
+            // Each button paints its half of the same soft, rounded background.
+            const wxRect editor_rect = m_editor.GetRect();
+            const double top = editor_rect.y - GetPosition().y;
+            gc->SetBrush(wxBrush(dark ? wxColour(255, 255, 255, 9) : wxColour(82, 97, 115, 8)));
+            gc->DrawRoundedRectangle(0, top, size.x, editor_rect.height, 4.0 * u);
+
+            if (hovered || pressed) {
+                const wxColour feedback = pressed ? wxColour(31, 202, 99, dark ? 46 : 35)
+                    : (dark ? wxColour(255, 255, 255, 22) : wxColour(82, 97, 115, 17));
+                gc->SetBrush(wxBrush(feedback));
+                const double inset = 0.75 * u;
+                gc->DrawRoundedRectangle(inset, inset, size.x - 2.0 * inset, size.y - 2.0 * inset, 2.5 * u);
+            }
+
+            wxGraphicsPenInfo pen(arrow, 1.25 * u);
+            pen.Cap(wxCAP_ROUND).Join(wxJOIN_ROUND);
+            gc->SetPen(gc->CreatePen(pen));
+            const wxPoint2DDouble points[] = {
+                {cx - half_width, cy + rise}, {cx, cy - rise}, {cx + half_width, cy + rise}
+            };
+            gc->StrokeLines(3, points);
+        } else {
+            const wxPoint points[] = {
+                {int(std::lround(cx - half_width)), int(std::lround(cy + rise))},
+                {int(std::lround(cx)), int(std::lround(cy - rise))},
+                {int(std::lround(cx + half_width)), int(std::lround(cy + rise))}
+            };
+            dc.SetPen(wxPen(arrow, std::max(1, FromDIP(1))));
+            dc.DrawLines(3, points);
+        }
+    }
+
+private:
+    const wxTextCtrl& m_editor;
+    const bool m_increment;
+};
+
+} // namespace
 
 wxDEFINE_EVENT(EVT_SPINCTRL_TEXT, wxCommandEvent);
 
@@ -61,11 +153,18 @@ void SpinInput::Create(wxWindow *parent,
     state_handler.attach({&label_color, &text_color});
     state_handler.update_binds();
     text_ctrl = new TextCtrl(this, wxID_ANY, text, {20, 4}, wxDefaultSize, style | wxBORDER_NONE | wxTE_PROCESS_ENTER, wxTextValidator(wxFILTER_DIGITS));
+#ifdef __WXMSW__
+    // A single-line EDIT paints its own background. Keep its value visible
+    // between the owner's WM_ERASEBKGND and the deferred WM_PAINT.
+    if (Slic3r::GUI::in_process_parameter_list(this))
+        text_ctrl->SetBackgroundStyle(wxBG_STYLE_PAINT);
+#endif
     text_ctrl->SetFont(Label::Body_13);
-    text_ctrl->SetBackgroundColour(background_color.colorForStates(state_handler.states()));
+    text_ctrl->SetBackgroundColour(Slic3r::GUI::settings_panel_background(this, background_color.colorForStates(state_handler.states())));
     text_ctrl->SetForegroundColour(text_color.colorForStates(state_handler.states()));
     text_ctrl->SetInitialSize(text_ctrl->GetBestSize());
     state_handler.attach_child(text_ctrl);
+    trackInputStates();
     text_ctrl->Bind(wxEVT_TEXT, &SpinInput::onTextChanged, this);
     text_ctrl->Bind(wxEVT_KILL_FOCUS, &SpinInput::onTextLostFocus, this);
     text_ctrl->Bind(wxEVT_TEXT_ENTER, &SpinInput::onTextEnter, this);
@@ -189,7 +288,7 @@ bool SpinInput::Enable(bool enable)
         wxCommandEvent e(EVT_ENABLE_CHANGED);
         e.SetEventObject(this);
         GetEventHandler()->ProcessEvent(e);
-        text_ctrl->SetBackgroundColour(background_color.colorForStates(state_handler.states()));
+        text_ctrl->SetBackgroundColour(Slic3r::GUI::settings_panel_background(this, background_color.colorForStates(state_handler.states())));
         text_ctrl->SetForegroundColour(text_color.colorForStates(state_handler.states()));
         button_inc->Enable(enable);
         button_dec->Enable(enable);
@@ -199,9 +298,8 @@ bool SpinInput::Enable(bool enable)
 
 void SpinInput::paintEvent(wxPaintEvent& evt)
 {
-    // depending on your system you may need to look at double-buffered dcs
     wxPaintDC dc(this);
-    render(dc);
+    Slic3r::GUI::paint_parameter_control(*this, dc, [this](wxDC& target) { render(target); });
 }
 
 /*
@@ -211,21 +309,20 @@ void SpinInput::paintEvent(wxPaintEvent& evt)
  */
 void SpinInput::render(wxDC& dc)
 {
-    StaticBox::render(dc);
+    const wxColour previous_background = text_ctrl->GetBackgroundColour();
+    renderInput(dc, text_ctrl, text_color.colorForStates(state_handler.states()));
+    if (text_ctrl->GetBackgroundColour() != previous_background) {
+        button_inc->Refresh(false);
+        button_dec->Refresh(false);
+    }
     int    states = state_handler.states();
     wxSize size = GetSize();
-    // draw seperator of buttons
-    wxPoint pt = button_inc->GetPosition();
-    pt.y = size.y / 2;
-    dc.SetPen(wxPen(border_color.defaultColor()));
-    dc.DrawLine(pt, pt + wxSize{button_inc->GetSize().x - 2, 0});
-    // draw label
     auto label = GetLabel();
     if (!label.IsEmpty()) {
-        pt.x = size.x - labelSize.x - 5;
-        pt.y = (size.y - labelSize.y) / 2;
+        const int inset = Slic3r::GUI::in_process_parameter_list(this) ? FromDIP(Slic3r::GUI::process_input_unit_inset) : 5;
+        const wxPoint pt(size.x - labelSize.x - inset, (size.y - labelSize.y) / 2);
         dc.SetFont(GetFont());
-        dc.SetTextForeground(label_color.colorForStates(states));
+        dc.SetTextForeground(inputTextColour(label_color.colorForStates(states)));
         dc.DrawText(label, pt);
     }
 }
@@ -238,29 +335,27 @@ void SpinInput::messureSize()
 
     // Derive height from the current font instead of retaining the previous
     // monitor's physical height, so repeated DPI transitions stay idempotent.
-    size.y = std::max(1, text_ctrl->GetBestSize().y + FromDIP(8));
+    size.y = Slic3r::GUI::single_line_input_height(*this, textSize.y);
     StaticBox::SetSize(size);
     SetMinSize(wxSize(GetMinWidth(), size.y));
 
-    wxSize btnSize = {FromDIP(14), (size.y - FromDIP(4)) / 2};
-    btnSize.x = btnSize.x * btnSize.y / std::max(1, FromDIP(10));
+    const int button_x = FromDIP(3);
+    const int button_width = FromDIP(15);
+    const int editor_y = (size.y - textSize.y) / 2;
+    const int upper_height = textSize.y / 2;
     wxClientDC dc(this);
     dc.SetFont(GetFont());
     labelSize  = dc.GetMultiLineTextExtent(GetLabel());
-    textSize.x = size.x - labelSize.x - btnSize.x - FromDIP(16);
+    textSize.x = size.x - labelSize.x - button_width - FromDIP(16);
     text_ctrl->SetSize(textSize);
-    text_ctrl->SetPosition({FromDIP(6) + btnSize.x, (size.y - textSize.y) / 2});
-    button_inc->SetSize(btnSize);
-    button_dec->SetSize(btnSize);
-    button_inc->SetPosition({FromDIP(3), size.y / 2 - btnSize.y - FromDIP(1)});
-    button_dec->SetPosition({FromDIP(3), size.y / 2 + FromDIP(1)});
+    text_ctrl->SetPosition({FromDIP(6) + button_width, editor_y});
+    button_inc->SetSize(button_x, editor_y, button_width, upper_height);
+    button_dec->SetSize(button_x, editor_y + upper_height, button_width, textSize.y - upper_height);
 }
 
 Button *SpinInput::createButton(bool inc)
 {
-    auto btn = new Button(this, "", inc ? "spin_inc" : "spin_dec", wxBORDER_NONE, 6);
-    btn->SetCornerRadius(0);
-    btn->DisableFocusFromKeyboard();
+    auto* btn = new SpinArrowButton(this, *text_ctrl, inc);
     btn->Bind(wxEVT_LEFT_DOWN, [=](auto &e) {
         delta = inc ? 1 : -1;
         SetValue(val + delta);
@@ -275,6 +370,7 @@ Button *SpinInput::createButton(bool inc)
         delta = inc ? 1 : -1;
         if (!btn->HasCapture())
             btn->CaptureMouse();
+        btn->Refresh(false);
         SetValue(val + delta);
         sendSpinEvent();
     });

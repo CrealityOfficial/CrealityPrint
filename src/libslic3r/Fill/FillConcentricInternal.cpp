@@ -9,6 +9,23 @@
 
 namespace Slic3r {
 
+ExtrusionPaths FillConcentricInternal::narrow_gap_lines(const Surface &surface, const ExPolygons &available,
+                                                       const Flow &flow, const PrintObjectConfig &object_config,
+                                                       const PrintRegionConfig &region_config)
+{
+    print_object_config = &object_config;
+    no_overlap_expolygons = available;
+    FillParams params;
+    params.flow = flow;
+    params.config = &region_config;
+    params.extrusion_role = erSolidInfill;
+    params.density = 1.f;
+    ExtrusionEntityCollection gaps;
+    _create_gap_fill(&surface, params, &gaps);
+    // Only an open native path can supply the single missing bead.
+    return static_cast<ExtrusionPaths>(gaps);
+}
+
 void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, const FillParams& params, ExtrusionEntitiesPtr& out)
 {
     assert(this->print_config != nullptr && this->print_object_config != nullptr);
@@ -25,11 +42,12 @@ void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, cons
         coord_t                loops_count = std::max(bbox_size.x(), bbox_size.y()) / min_spacing + 1;
         Polygons               polygons = to_polygons(expolygon);
 
-        double min_nozzle_diameter = params.flow.nozzle_diameter();
+        double min_nozzle_diameter = params.nozzle_diameter_override > 0. ?
+            params.nozzle_diameter_override : params.flow.nozzle_diameter();
         if (min_nozzle_diameter <= EPSILON)
             min_nozzle_diameter = *std::min_element(print_config->nozzle_diameter.values.begin(), print_config->nozzle_diameter.values.end());
         Arachne::WallToolPathsParams input_params;
-        input_params.min_bead_width = 0.85 * min_nozzle_diameter;
+        input_params.min_bead_width = minimum_bead_width(min_nozzle_diameter);
         input_params.min_feature_size = 0.25 * min_nozzle_diameter;
         input_params.wall_transition_length = min_nozzle_diameter;
         input_params.wall_transition_angle = 10;

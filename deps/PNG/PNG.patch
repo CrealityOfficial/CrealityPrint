@@ -24,3 +24,12 @@ Common subdirectories: ../libpng-1.6.35-orig/powerpc and ./powerpc
 Common subdirectories: ../libpng-1.6.35-orig/projects and ./projects
 Common subdirectories: ../libpng-1.6.35-orig/scripts and ./scripts
 Common subdirectories: ../libpng-1.6.35-orig/tests and ./tests
+diff -u ../libpng-1.6.35-orig/pngpriv.h ./pngpriv.h
+--- ../libpng-1.6.35-orig/pngpriv.h	2018-07-15 20:58:00.000000000 +0200
++++ ./pngpriv.h	2026-12-19 13:24:00.000000000 +0800
+@@ -517,4 +517,4 @@
+ #  if (defined(__MWERKS__) && defined(macintosh)) || defined(applec) || \
+-    defined(THINK_C) || defined(__SC__) || defined(TARGET_OS_MAC)
++    defined(THINK_C) || defined(__SC__) || (defined(TARGET_OS_MAC) && !defined(__APPLE__))
+    /* We need to check that <math.h> hasn't already been included earlier
+     * as it seems it doesn't agree with <fp.h>, yet we should really use

@@ -1,0 +1,442 @@
+{
+  "schema_version": 1,
+  "baselines": [
+    {
+      "schema_version": 1,
+      "kind": "gpu_paint_camera_performance_baseline",
+      "status": "approved",
+      "baseline_id": "bootstrap-hx-full-a5",
+      "created_utc": "2026-10-21T19:46:37.405623+00:00",
+      "scenario_id": "source_camera_8m_gui_three_pose_v1",
+      "manifest_sha256": "f68c527e7157ad08894d7705ba6455d4b8d91e4ada1706865efd98d189a8ec1f",
+      "asset_sha256": "6f819b1200318243d3ddaa954a954cdf32a0cd33bf617159a01c05bee5e02229",
+      "fixture_sha256": "6dd515cf93098d5bab5ea677c34a97d1245ee3b32b8f651ca166eb85da1689aa",
+      "environment": {
+        "configuration": "Release",
+        "debugger_attached": 0,
+        "camera_trace": 0,
+        "page_draw_trace": 1,
+        "no_debug_heap": "1",
+        "vendor": "ATI Technologies Inc.",
+        "renderer": "AMD Radeon(TM) Graphics",
+        "gl_version": "4.6.0 Compatibility Profile Context 25.9.1.250822",
+        "width": 1478,
+        "height": 977,
+        "requested_samples": 4,
+        "actual_gl_samples": 4,
+        "flat_requested": false,
+        "actual_blend": true,
+        "blend_src_rgb": 770,
+        "blend_dst_rgb": 771,
+        "blend_src_alpha": 1,
+        "blend_dst_alpha": 771,
+        "blend_equation_rgb": 32774,
+        "blend_equation_alpha": 32774,
+        "single_inflight": true,
+        "submission_mode": "per_frame_end_timestamp_ready"
+      },
+      "process_count": 3,
+      "pose_statistics": {
+        "380": {
+          "samples": 120,
+          "gpu_p50_us": 73410.46,
+          "gpu_p95_us": 79219.92,
+          "cpu_submit_p50_us": 1415.3,
+          "cpu_submit_p95_us": 1870.2,
+          "wait_p50_us": 77571.6,
+          "wait_p95_us": 92943.6,
+          "wall_p50_us": 78945.3,
+          "wall_p95_us": 94747.4
+        },
+        "1025": {
+          "samples": 120,
+          "gpu_p50_us": 68859.32,
+          "gpu_p95_us": 70843.5,
+          "cpu_submit_p50_us": 1423.1,
+          "cpu_submit_p95_us": 1817.9,
+          "wait_p50_us": 76871.5,
+          "wait_p95_us": 78458.1,
+          "wall_p50_us": 78283.6,
+          "wall_p95_us": 79981.1
+        },
+        "683": {
+          "samples": 120,
+          "gpu_p50_us": 74906.41,
+          "gpu_p95_us": 76398.71,
+          "cpu_submit_p50_us": 1478.9,
+          "cpu_submit_p95_us": 1923.0,
+          "wait_p50_us": 88477.6,
+          "wait_p95_us": 92143.8,
+          "wall_p50_us": 90110.5,
+          "wall_p95_us": 93608.9
+        }
+      },
+      "snapshots": {
+        "1025": {
+          "rgba_sha256": "4f88c9b1875dba6c32bf893f3e92079c753745b8a9085c6307c59fb15a56c19f",
+          "depth_sha256": "f5265fb3b51efb0d0115bdf204500b3ab3d9181330974757bf8f5456a1d82ba2",
+          "covered_pixels": 34848
+        },
+        "683": {
+          "rgba_sha256": "da6c775789fde263a5758daa5a185341418e1af7d6e7b73dbb0bcd6c10172c38",
+          "depth_sha256": "dc76028eacde23545e7b1d57c8c579e36da69ba23c8f713cd21fa97f514eb319",
+          "covered_pixels": 124545
+        },
+        "380": {
+          "rgba_sha256": "9f9c596fb9a9bf3aa5b43074a067c2a9a375ea9aed97df7c7efde49f93460261",
+          "depth_sha256": "a81370a248a9f75628347492a803958c96ee3339ffebbf93890452bee36ae2d7",
+          "covered_pixels": 115113
+        }
+      },
+      "aggregation": "Median of independent process quantiles, per pose; samples are total audited CSV rows",
+      "measured_frames_per_process": 120,
+      "thresholds": {
+        "gpu_p50_us": {
+          "relative": 0.15,
+          "absolute_us": 2000
+        },
+        "gpu_p95_us": {
+          "relative": 0.2,
+          "absolute_us": 2000
+        }
+      },
+      "approval": {
+        "approved_by": "Codex",
+        "approved_utc": "2026-10-21T19:50:52.326960Z",
+        "review_note": "Explicit first bootstrap approval after full A5 functional success (56 native tests, 177 metric cases, 7 actual GUI flows, 4 original dense Height cases), exact raw memory-fence and Scene/history/thumbnail audits, three actual camera process CSV and pixel/depth/route/environment provenance review. All six retained historical camera checks meet the unchanged AND thresholds. Scope is native empty-source camera timing, not complete GUI FPS or post-paint draw timing. Independent formal review: out/gpu-height-exit-20261021/a5-capture-independent-review.json SHA256 11221e463bb20fe96afc7d15d1697dd8a5bae04438271ddba218e858e5c611f7; independent peer review: out/gpu-height-exit-20261021/a5-capture-peer-review.json SHA256 95382cc8d266dd09c5f1f57a5ae527685ed1253a90aeebc9b432ca8663b97aa3. Registry changes source: a fresh full B and separate cold straight Height diagnostics remain required.",
+        "functional_evidence_sha256": "d00d0a280c26dd261f0e43ed83c36539e60024e697044134db08b072e543ee0d"
+      },
+      "runs": [
+        {
+          "run_id": "performance-process-01",
+          "native_pid": 53212,
+          "started_utc": "2026-10-21T19:45:05.5291875+00:00",
+          "finished_utc": "2026-10-21T19:45:34.5928229+00:00",
+          "environment": {
+            "configuration": "Release",
+            "debugger_attached": 0,
+            "camera_trace": 0,
+            "page_draw_trace": 1,
+            "no_debug_heap": "1",
+            "vendor": "ATI Technologies Inc.",
+            "renderer": "AMD Radeon(TM) Graphics",
+            "gl_version": "4.6.0 Compatibility Profile Context 25.9.1.250822",
+            "width": 1478,
+            "height": 977,
+            "requested_samples": 4,
+            "actual_gl_samples": 4,
+            "flat_requested": false,
+            "actual_blend": true,
+            "blend_src_rgb": 770,
+            "blend_dst_rgb": 771,
+            "blend_src_alpha": 1,
+            "blend_dst_alpha": 771,
+            "blend_equation_rgb": 32774,
+            "blend_equation_alpha": 32774,
+            "single_inflight": true,
+            "submission_mode": "per_frame_end_timestamp_ready"
+          },
+          "provenance": {
+            "revision": "e531c78d03eb76e79d6ca23171c5b9aa9826f8d5",
+            "source_manifest_sha256": "74f7c843d200f6730860dabc34c2fbdbf3d2d5e8b4103a40ef30dcfa9307ee96",
+            "executable_sha256": "4c84ac8b412a277c854fab8d320ef5cbdbe687292f634c492ffb6663b39af69a",
+            "shader_manifest_sha256": "fcfc5ebb4c49f153b457e93e84e8ced761e9d0d56e460561f5c5710c5e25ce72"
+          },
+          "run_evidence_sha256": "78bac6dedbf3f529e6f4b0755989939cec0a2494d10690b16f4624afea1b3536",
+          "artifacts": {
+            "metrics": "e2a7ee99e0d20d3de4ad1b5f8645ecb345ed505aa689b867b089e38a619da932",
+            "camera": "1bb231eb0505473d46d21d6976ae219d365fcaa23193e12a75705292568aed8d",
+            "frames": "ec67e834ea475fc69770623822e342b16c0fb649035b03ff809d3f259900666f",
+            "profile": "fbc3c8e69aa2fd3036680aed94328287d283d1c973ebe48cf00b910741382ee4",
+            "console": "ac35c8a57a6aa67b87b9a57ff10e7b541a339cdc7b597a3e90a1dbe6919d0ee4"
+          },
+          "pose_statistics": {
+            "1025": {
+              "samples": 40,
+              "gpu_p50_us": 68859.32,
+              "gpu_p95_us": 70843.5,
+              "cpu_submit_p50_us": 1472.4,
+              "cpu_submit_p95_us": 1721.5,
+              "wait_p50_us": 76611.1,
+              "wait_p95_us": 78458.1,
+              "wall_p50_us": 78110.6,
+              "wall_p95_us": 79981.1
+            },
+            "683": {
+              "samples": 40,
+              "gpu_p50_us": 74906.41,
+              "gpu_p95_us": 76398.71,
+              "cpu_submit_p50_us": 1503.5,
+              "cpu_submit_p95_us": 1937.5,
+              "wait_p50_us": 88477.6,
+              "wait_p95_us": 92143.8,
+              "wall_p50_us": 90110.5,
+              "wall_p95_us": 93608.9
+            },
+            "380": {
+              "samples": 40,
+              "gpu_p50_us": 73410.46,
+              "gpu_p95_us": 79219.92,
+              "cpu_submit_p50_us": 1415.3,
+              "cpu_submit_p95_us": 2159.9,
+              "wait_p50_us": 77571.6,
+              "wait_p95_us": 92943.6,
+              "wall_p50_us": 78945.3,
+              "wall_p95_us": 94747.4
+            }
+          },
+          "overall_statistics": {
+            "samples": 120,
+            "gpu_p50_us": 73410.46,
+            "gpu_p95_us": 76398.71,
+            "cpu_submit_p50_us": 1467.0,
+            "cpu_submit_p95_us": 1828.9,
+            "wait_p50_us": 77238.0,
+            "wait_p95_us": 91695.3,
+            "wall_p50_us": 78741.4,
+            "wall_p95_us": 93213.9
+          },
+          "snapshots": {
+            "1025": {
+              "rgba_sha256": "4f88c9b1875dba6c32bf893f3e92079c753745b8a9085c6307c59fb15a56c19f",
+              "depth_sha256": "f5265fb3b51efb0d0115bdf204500b3ab3d9181330974757bf8f5456a1d82ba2",
+              "covered_pixels": 34848
+            },
+            "683": {
+              "rgba_sha256": "da6c775789fde263a5758daa5a185341418e1af7d6e7b73dbb0bcd6c10172c38",
+              "depth_sha256": "dc76028eacde23545e7b1d57c8c579e36da69ba23c8f713cd21fa97f514eb319",
+              "covered_pixels": 124545
+            },
+            "380": {
+              "rgba_sha256": "9f9c596fb9a9bf3aa5b43074a067c2a9a375ea9aed97df7c7efde49f93460261",
+              "depth_sha256": "a81370a248a9f75628347492a803958c96ee3339ffebbf93890452bee36ae2d7",
+              "covered_pixels": 115113
+            }
+          },
+          "sampled_peak_resident_bytes": 2634993664,
+          "memory_scope": "CPU process checkpoint samples; not GPU VRAM or complete transient peak"
+        },
+        {
+          "run_id": "performance-process-02",
+          "native_pid": 45028,
+          "started_utc": "2026-10-21T19:45:35.3393399+00:00",
+          "finished_utc": "2026-10-21T19:46:05.9486810+00:00",
+          "environment": {
+            "configuration": "Release",
+            "debugger_attached": 0,
+            "camera_trace": 0,
+            "page_draw_trace": 1,
+            "no_debug_heap": "1",
+            "vendor": "ATI Technologies Inc.",
+            "renderer": "AMD Radeon(TM) Graphics",
+            "gl_version": "4.6.0 Compatibility Profile Context 25.9.1.250822",
+            "width": 1478,
+            "height": 977,
+            "requested_samples": 4,
+            "actual_gl_samples": 4,
+            "flat_requested": false,
+            "actual_blend": true,
+            "blend_src_rgb": 770,
+            "blend_dst_rgb": 771,
+            "blend_src_alpha": 1,
+            "blend_dst_alpha": 771,
+            "blend_equation_rgb": 32774,
+            "blend_equation_alpha": 32774,
+            "single_inflight": true,
+            "submission_mode": "per_frame_end_timestamp_ready"
+          },
+          "provenance": {
+            "revision": "e531c78d03eb76e79d6ca23171c5b9aa9826f8d5",
+            "source_manifest_sha256": "74f7c843d200f6730860dabc34c2fbdbf3d2d5e8b4103a40ef30dcfa9307ee96",
+            "executable_sha256": "4c84ac8b412a277c854fab8d320ef5cbdbe687292f634c492ffb6663b39af69a",
+            "shader_manifest_sha256": "fcfc5ebb4c49f153b457e93e84e8ced761e9d0d56e460561f5c5710c5e25ce72"
+          },
+          "run_evidence_sha256": "b8228093533da53e98df2d4ef9026395e1138040357c5ef786228d0331e39b5b",
+          "artifacts": {
+            "metrics": "b5c85f3f74d4ffec450a63f4657109d9e6221b4a462b06b966b18588f79c8c62",
+            "camera": "0be845a26c6ff7dbc726c8e196b303b7a41531d090fe9558cd6dcf79a795d22d",
+            "frames": "151ab132aa45b39213b4698c9c71d4b939766fbb6193a09a9f641c7eecc85edf",
+            "profile": "ea66d28e440f7494b5a9856be17dcbd2006fef4f32b14e890bc04efa1fe98ba8",
+            "console": "526eb0da4f1f37a5f66a6f967d58049797ecadf9d29ebd3ff21cd0043165127a"
+          },
+          "pose_statistics": {
+            "1025": {
+              "samples": 40,
+              "gpu_p50_us": 70913.43,
+              "gpu_p95_us": 79136.75,
+              "cpu_submit_p50_us": 1402.4,
+              "cpu_submit_p95_us": 1817.9,
+              "wait_p50_us": 77546.1,
+              "wait_p95_us": 93029.3,
+              "wall_p50_us": 78965.9,
+              "wall_p95_us": 94807.9
+            },
+            "683": {
+              "samples": 40,
+              "gpu_p50_us": 76795.28,
+              "gpu_p95_us": 86005.22,
+              "cpu_submit_p50_us": 1359.7,
+              "cpu_submit_p95_us": 1923.0,
+              "wait_p50_us": 92172.6,
+              "wait_p95_us": 93828.7,
+              "wall_p50_us": 93581.5,
+              "wall_p95_us": 95012.8
+            },
+            "380": {
+              "samples": 40,
+              "gpu_p50_us": 76017.36,
+              "gpu_p95_us": 84666.92,
+              "cpu_submit_p50_us": 1378.7,
+              "cpu_submit_p95_us": 1700.7,
+              "wait_p50_us": 90364.5,
+              "wait_p95_us": 93773.4,
+              "wall_p50_us": 91973.4,
+              "wall_p95_us": 95013.1
+            }
+          },
+          "overall_statistics": {
+            "samples": 120,
+            "gpu_p50_us": 75823.35,
+            "gpu_p95_us": 81751.45,
+            "cpu_submit_p50_us": 1367.4,
+            "cpu_submit_p95_us": 1778.3,
+            "wait_p50_us": 89794.7,
+            "wait_p95_us": 93725.2,
+            "wall_p50_us": 91047.6,
+            "wall_p95_us": 95009.5
+          },
+          "snapshots": {
+            "1025": {
+              "rgba_sha256": "4f88c9b1875dba6c32bf893f3e92079c753745b8a9085c6307c59fb15a56c19f",
+              "depth_sha256": "f5265fb3b51efb0d0115bdf204500b3ab3d9181330974757bf8f5456a1d82ba2",
+              "covered_pixels": 34848
+            },
+            "683": {
+              "rgba_sha256": "da6c775789fde263a5758daa5a185341418e1af7d6e7b73dbb0bcd6c10172c38",
+              "depth_sha256": "dc76028eacde23545e7b1d57c8c579e36da69ba23c8f713cd21fa97f514eb319",
+              "covered_pixels": 124545
+            },
+            "380": {
+              "rgba_sha256": "9f9c596fb9a9bf3aa5b43074a067c2a9a375ea9aed97df7c7efde49f93460261",
+              "depth_sha256": "a81370a248a9f75628347492a803958c96ee3339ffebbf93890452bee36ae2d7",
+              "covered_pixels": 115113
+            }
+          },
+          "sampled_peak_resident_bytes": 2565390336,
+          "memory_scope": "CPU process checkpoint samples; not GPU VRAM or complete transient peak"
+        },
+        {
+          "run_id": "performance-process-03",
+          "native_pid": 54044,
+          "started_utc": "2026-10-21T19:46:06.7516807+00:00",
+          "finished_utc": "2026-10-21T19:46:35.5886382+00:00",
+          "environment": {
+            "configuration": "Release",
+            "debugger_attached": 0,
+            "camera_trace": 0,
+            "page_draw_trace": 1,
+            "no_debug_heap": "1",
+            "vendor": "ATI Technologies Inc.",
+            "renderer": "AMD Radeon(TM) Graphics",
+            "gl_version": "4.6.0 Compatibility Profile Context 25.9.1.250822",
+            "width": 1478,
+            "height": 977,
+            "requested_samples": 4,
+            "actual_gl_samples": 4,
+            "flat_requested": false,
+            "actual_blend": true,
+            "blend_src_rgb": 770,
+            "blend_dst_rgb": 771,
+            "blend_src_alpha": 1,
+            "blend_dst_alpha": 771,
+            "blend_equation_rgb": 32774,
+            "blend_equation_alpha": 32774,
+            "single_inflight": true,
+            "submission_mode": "per_frame_end_timestamp_ready"
+          },
+          "provenance": {
+            "revision": "e531c78d03eb76e79d6ca23171c5b9aa9826f8d5",
+            "source_manifest_sha256": "74f7c843d200f6730860dabc34c2fbdbf3d2d5e8b4103a40ef30dcfa9307ee96",
+            "executable_sha256": "4c84ac8b412a277c854fab8d320ef5cbdbe687292f634c492ffb6663b39af69a",
+            "shader_manifest_sha256": "fcfc5ebb4c49f153b457e93e84e8ced761e9d0d56e460561f5c5710c5e25ce72"
+          },
+          "run_evidence_sha256": "54bc1c5271c418e43ffd87d6e91e12f1ffaa243abcb1597201505bce4437588a",
+          "artifacts": {
+            "metrics": "5a2a850a44e5b6a7fbe8c7bae0c571602c39a20d62dc77290768bb6ddae88e5a",
+            "camera": "eb6187c87b5eaecf85a7421263bb899359b4c32751c8a33a105be29701ec7c75",
+            "frames": "3995a9698c1451d47e6735127a8cadca43497413d10906e663ffdf791da3ba6d",
+            "profile": "80b7d8a8ed2a971634cccfde2f30028b9d3152b8328808975bcd08c1c6d0f54e",
+            "console": "b4abb1fda0be5361a127375c64167cdfe4100be4fc7772d82b789c4c7b9985d1"
+          },
+          "pose_statistics": {
+            "1025": {
+              "samples": 40,
+              "gpu_p50_us": 68647.05,
+              "gpu_p95_us": 69818.71,
+              "cpu_submit_p50_us": 1423.1,
+              "cpu_submit_p95_us": 1847.2,
+              "wait_p50_us": 76871.5,
+              "wait_p95_us": 78104.0,
+              "wall_p50_us": 78283.6,
+              "wall_p95_us": 79492.0
+            },
+            "683": {
+              "samples": 40,
+              "gpu_p50_us": 74331.31,
+              "gpu_p95_us": 75356.45,
+              "cpu_submit_p50_us": 1478.9,
+              "cpu_submit_p95_us": 1761.0,
+              "wait_p50_us": 77152.3,
+              "wait_p95_us": 91525.7,
+              "wall_p50_us": 78560.0,
+              "wall_p95_us": 93054.0
+            },
+            "380": {
+              "samples": 40,
+              "gpu_p50_us": 73270.18,
+              "gpu_p95_us": 73954.19,
+              "cpu_submit_p50_us": 1435.9,
+              "cpu_submit_p95_us": 1870.2,
+              "wait_p50_us": 76684.6,
+              "wait_p95_us": 91052.7,
+              "wall_p50_us": 77958.8,
+              "wall_p95_us": 92352.8
+            }
+          },
+          "overall_statistics": {
+            "samples": 120,
+            "gpu_p50_us": 73264.91,
+            "gpu_p95_us": 74898.87,
+            "cpu_submit_p50_us": 1429.9,
+            "cpu_submit_p95_us": 1761.0,
+            "wait_p50_us": 76859.1,
+            "wait_p95_us": 90508.3,
+            "wall_p50_us": 78325.2,
+            "wall_p95_us": 92106.3
+          },
+          "snapshots": {
+            "1025": {
+              "rgba_sha256": "4f88c9b1875dba6c32bf893f3e92079c753745b8a9085c6307c59fb15a56c19f",
+              "depth_sha256": "f5265fb3b51efb0d0115bdf204500b3ab3d9181330974757bf8f5456a1d82ba2",
+              "covered_pixels": 34848
+            },
+            "683": {
+              "rgba_sha256": "da6c775789fde263a5758daa5a185341418e1af7d6e7b73dbb0bcd6c10172c38",
+              "depth_sha256": "dc76028eacde23545e7b1d57c8c579e36da69ba23c8f713cd21fa97f514eb319",
+              "covered_pixels": 124545
+            },
+            "380": {
+              "rgba_sha256": "9f9c596fb9a9bf3aa5b43074a067c2a9a375ea9aed97df7c7efde49f93460261",
+              "depth_sha256": "a81370a248a9f75628347492a803958c96ee3339ffebbf93890452bee36ae2d7",
+              "covered_pixels": 115113
+            }
+          },
+          "sampled_peak_resident_bytes": 2634518528,
+          "memory_scope": "CPU process checkpoint samples; not GPU VRAM or complete transient peak"
+        }
+      ],
+      "review_requirement": "Explicitly approve after independent functional, route, pixel and environment review; never auto-accept a regression"
+    }
+  ],
+  "policy": "No implicit bootstrap. Capture an audited candidate and explicitly approve after independent full functional, route, pixel, environment and provenance review. Codex review is permitted; no new user approval flow is required. Hardware/driver baselines are separate; later changes never auto-bless regressions."
+}

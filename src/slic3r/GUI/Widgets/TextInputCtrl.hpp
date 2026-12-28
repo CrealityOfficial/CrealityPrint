@@ -22,6 +22,11 @@ public:
     void paintEvent(wxPaintEvent& evt);
     void Rescale();
     void OnSize(wxSizeEvent& event);
+    int GetContentHeight() const;
+    bool ShouldScrollText(const wxWindow& source) const;
+
+private:
+    wxWindow* m_scrollbar = nullptr;
 
     DECLARE_EVENT_TABLE()
 };

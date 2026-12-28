@@ -5,8 +5,12 @@
 
 
 #include <cfloat>
+#include <cstdint>
+#include <functional>
+#include <memory>
 #include "Point.hpp"
 #include "TriangleMesh.hpp"
+#include "SurfacePaint/SurfacePaintHierarchy.hpp"
 
 namespace Slic3r {
 
@@ -41,9 +45,30 @@ enum class EnforcerBlockerType : int16_t {
 // to recursively subdivide the triangles and make the selection finer.
 class TriangleSelector
 {
+public:
+    enum class SourceGeometryMode { Eager, DeferredGpuEntry };
 protected:
     class Triangle;
     struct Vertex;
+    // Immutable source geometry can be shared by an isolated worker snapshot.
+    // Owners must be non-null and describe this exact mesh; this constructor
+    // leaves the mutable triangle/vertex arrays empty for bounded copying.
+    struct ImmutableGeometryTag {};
+    TriangleSelector(const TriangleMesh& mesh,
+        std::shared_ptr<const std::vector<Vec3i32>> neighbors,
+        std::shared_ptr<const std::vector<Vec3f>> normals,
+        float edge_limit, ImmutableGeometryTag);
+    TriangleSelector(const TriangleSelector& source, SourceGeometryMode source_geometry, ImmutableGeometryTag);
+    std::unique_ptr<TriangleSelector> make_isolated_geometry_selector() const;
+    static std::unique_ptr<TriangleSelector> make_isolated_geometry_selector(const TriangleSelector& source);
+    static void reserve_isolated_geometry_storage(TriangleSelector& selector,
+        size_t triangles, size_t vertices);
+    // Owner-thread capture; the worker receives only this independently owned copy.
+    std::unique_ptr<TriangleSelector> make_isolated_state_only_selector() const;
+    bool copy_isolated_state_only_snapshot_step(TriangleSelector& snapshot,
+        size_t byte_budget, bool& complete) const;
+    bool isolated_state_only_snapshot_current(const TriangleSelector& snapshot) const noexcept;
+    static uint64_t isolated_state_only_storage_bytes(const TriangleSelector& snapshot) noexcept;
 
 public:
     enum CursorType {
@@ -260,6 +285,27 @@ public:
         std::vector<bool> used_states{std::vector<bool>(static_cast<size_t>(EnforcerBlockerType::ExtruderMax) + 1, false)};
 
         TriangleSplittingData() = default;
+        TriangleSplittingData(const TriangleSplittingData&) = default;
+        TriangleSplittingData& operator=(const TriangleSplittingData&) = default;
+
+        // Make the publication transfer explicitly allocation-free on MSVC 2019.
+        TriangleSplittingData(TriangleSplittingData&& other) noexcept
+            : used_states()
+        {
+            triangles_to_split.swap(other.triangles_to_split);
+            bitstream.swap(other.bitstream);
+            used_states.swap(other.used_states);
+        }
+
+        TriangleSplittingData& operator=(TriangleSplittingData&& other) noexcept
+        {
+            if (this != &other) {
+                triangles_to_split.swap(other.triangles_to_split);
+                bitstream.swap(other.bitstream);
+                used_states.swap(other.used_states);
+            }
+            return *this;
+        }
 
         friend bool operator==(const TriangleSplittingData &lhs, const TriangleSplittingData &rhs) {
             return lhs.triangles_to_split == rhs.triangles_to_split
@@ -282,9 +328,116 @@ public:
         friend class cereal::access;
         template<class Archive> void serialize(Archive &ar) { ar(triangles_to_split, bitstream, used_states); }
     };
+    // BEGIN GPU Paint integration: atomic selector import and change tracking.
+    struct PaintOpStats { enum class Operation : uint8_t { None, SelectPatch, SeedFill, BucketFill }; Operation operation = Operation::None; uint64_t elapsed_us = 0; uint64_t neighbors_precompute_us = 0; uint64_t recursive_calls = 0; uint64_t split_calls = 0; uint64_t perform_split_calls = 0; uint64_t midpoint_allocations = 0; uint64_t midpoint_reuses = 0; uint64_t remove_useless_children_calls = 0; uint64_t garbage_collect_calls = 0; uint64_t visited_facets = 0; uint64_t queue_pushes = 0; };
+    struct SourceFacetStateSummary { uint32_t state = 0; bool mixed = false; };
+    struct SourceFacetMicroCellState { Vec3f barycentric_center = Vec3f::Zero(); EnforcerBlockerType state = EnforcerBlockerType::NONE; };
+    enum class SourceFacetMicroCellImportError : uint8_t { None, InvalidFacet, InvalidSubdivision, CellCountMismatch, InvalidState, InvalidBarycentric, LeafCountMismatch, LeafLookupFailed, DuplicateLeaf };
+    struct SourceFacetMicroCellImportResult { bool success = false; SourceFacetMicroCellImportError error = SourceFacetMicroCellImportError::None; size_t first_failed_cell = size_t(-1); size_t expected_leaf_count = 0; size_t actual_leaf_count = 0; int failed_leaf_idx = -1; int duplicate_leaf_idx = -1; Vec3f first_failed_barycentric = Vec3f::Zero(); };
+    struct SourceFacetMicroCellImport { int facet_idx = -1; uint32_t subdivision_level = 0; std::vector<SourceFacetMicroCellState> cell_states; };
+    struct SourceFacetMicroCellBatchImportResult { bool success = false; SourceFacetMicroCellImportError error = SourceFacetMicroCellImportError::None; size_t first_failed_import = size_t(-1); int first_failed_facet = -1; size_t first_failed_cell = size_t(-1); SourceFacetMicroCellImportResult facet_result; };
+    static const char* source_facet_micro_cell_import_error_name(SourceFacetMicroCellImportError error)
+    {
+        switch (error) {
+        case SourceFacetMicroCellImportError::InvalidFacet:       return "invalid_facet";
+        case SourceFacetMicroCellImportError::InvalidSubdivision: return "invalid_subdivision";
+        case SourceFacetMicroCellImportError::CellCountMismatch:  return "cell_count_mismatch";
+        case SourceFacetMicroCellImportError::InvalidState:       return "invalid_state";
+        case SourceFacetMicroCellImportError::InvalidBarycentric: return "invalid_barycentric";
+        case SourceFacetMicroCellImportError::LeafCountMismatch:  return "leaf_count_mismatch";
+        case SourceFacetMicroCellImportError::LeafLookupFailed:   return "leaf_lookup_failed";
+        case SourceFacetMicroCellImportError::DuplicateLeaf:      return "duplicate_leaf";
+        case SourceFacetMicroCellImportError::None:
+        default:                                                   return "none";
+        }
+    }
+    // END GPU Paint integration.
 
     std::pair<std::vector<Vec3i32>, std::vector<Vec3i32>> precompute_all_neighbors() const;
     void precompute_all_neighbors_recursive(int facet_idx, const Vec3i32 &neighbors, const Vec3i32 &neighbors_propagated, std::vector<Vec3i32> &neighbors_out, std::vector<Vec3i32> &neighbors_normal_out) const;
+
+    // Exact leaf graph for optional GUI compute acceleration. No GL dependency,
+    // state mutation, quantization or source-facet color approximation.
+    struct FillRegionGraph {
+        uint64_t revision = 0;
+        uint64_t topology_revision = 0;
+        // Independent lifetime identity for validated geometry CSR uploads.
+        // Copies/state refreshes share it; every successful rebuild gets a new one.
+        std::shared_ptr<const uint8_t> topology_owner;
+        std::vector<int> facets; // Sorted selector leaf indices -> compact nodes.
+        std::vector<uint32_t> offsets, neighbors; // Symmetric, sorted geometry CSR.
+        std::vector<uint32_t> states; // Same-state barriers are evaluated by compute.
+        std::vector<uint32_t> neighbor_states; // Minimum DIFFERENT adjacent state.
+        std::vector<double> areas; // Local-space areas, only for gap analysis.
+        bool validated_symmetric = false;
+    };
+    uint64_t fill_region_revision() const noexcept { return m_fill_region_revision; }
+    uint64_t fill_region_topology_revision() const noexcept { return m_fill_region_topology_revision; }
+    // Selection-only changes invalidate hover/contour caches, not paint graphs.
+    uint64_t seed_fill_selection_revision() const noexcept { return m_seed_fill_selection_revision; }
+    void notify_seed_fill_selection_changed() noexcept { ++m_seed_fill_selection_revision; }
+    // Clipping remains on the original CPU traversal (its seed exception makes
+    // reachability directed). Failure leaves out unchanged.
+    bool build_fill_region_graph(float angle, bool gap_analysis, uint64_t byte_budget,
+                                 FillRegionGraph& out, bool topology_only = false) const;
+    // Refresh accepts only validated topology graphs. Failure clears their
+    // revision, states and upload identity; geometry is never partially updated.
+    bool refresh_fill_region_graph_states(FillRegionGraph& graph) const;
+    // Maps each selected native leaf to its ordinal key in this selector revision.
+    bool fill_region_cell_keys(const FillRegionGraph& graph, uint64_t byte_budget,
+                               std::vector<SurfacePaintCellKey>& out) const;
+
+    struct FillRegionSeed {
+        Vec3f hit = Vec3f::Zero();
+        int source_facet = -1;
+    };
+    struct FillRegionCellsReport {
+        const char* reason = "not_started";
+        uint64_t peak_workspace_bytes = 0u;
+        uint64_t required_workspace_bytes = 0u;
+        uint64_t neighbor_bytes = 0u;
+        uint64_t bitmap_bytes = 0u;
+        uint64_t frontier_peak_bytes = 0u;
+        uint64_t frontier_peak_nodes = 0u;
+        uint64_t output_capacity_bytes = 0u;
+        uint64_t previous_output_bytes = 0u;
+        uint64_t selected_leaves = 0u;
+        uint64_t visited_leaves = 0u;
+        // Rejected adjacency attempts, not a unique count of clipped leaves.
+        uint64_t clipped_neighbor_rejections = 0u;
+        uint64_t output_cells = 0u;
+        uint64_t validation_us = 0u;
+        uint64_t neighbor_build_us = 0u;
+        uint64_t selection_us = 0u;
+        uint64_t compaction_us = 0u;
+        uint64_t total_us = 0u;
+        uint64_t seed_leaf_bytes = 0u;
+        uint64_t seed_resolution_us = 0u;
+        uint64_t failed_seed_index = UINT64_MAX;
+        int failed_seed_source_facet = -1;
+        const char* seed_failure_stage = "none";
+    };
+    // Resolve only the hit path of an exact, materialized native selector.
+    // No topology/paint/selection mutation or forest-sized allocation. The key
+    // addresses the current leaf (not the entire original source facet).
+    // Invalid/deferred/unsupported input leaves both output values unchanged.
+    bool query_surface_paint_cell_at_hit(const FillRegionSeed& seed,
+        SurfacePaintCellKey& out_key, EnforcerBlockerType& out_state,
+        const char*& failure_stage) const;
+
+    // Read-only connected-color selection. Adaptive trees use positive-length
+    // edge contact across selector siblings and adjacent source facets. A seed
+    // leaf remains eligible; propagation rejects neighbors with any clipped
+    // vertex, exactly as bucket_fill_select_triangles. No selector snapshot,
+    // complete leaf CSR/key table, live selection flags or paint state changes.
+    // Workspace includes the retained output and admitted private capacities;
+    // the source selector is borrowed. Success atomically replaces out with
+    // maximal fully selected dyadic subtrees; failure leaves out unchanged.
+    // A deferred selector must be materialized before it can supply these logical keys.
+    bool build_fill_region_cells(const std::vector<FillRegionSeed>& seeds,
+        uint32_t target, float angle, uint64_t host_byte_budget, size_t max_cells,
+        std::vector<SurfacePaintCellKey>& out, FillRegionCellsReport& report,
+        const ClippingPlane& clipping = ClippingPlane{}) const;
 
     // Set a limit to the edge length, below which the edge will not be split by select_patch().
     // Called by select_patch() internally. Made public for debugging purposes, see TriangleSelectorGUI::render_debug().
@@ -292,11 +445,20 @@ public:
 
     // Create new object on a TriangleMesh. The referenced mesh must
     // stay valid, a ptr to it is saved and used.
-    explicit TriangleSelector(const TriangleMesh& mesh, float edge_limit = 0.6f);
+    // Only an admitted GPU painted-entry candidate may opt out of mutable
+    // source geometry. The ordinary CPU selector retains its eager behavior.
+    explicit TriangleSelector(const TriangleMesh& mesh, float edge_limit = 0.6f,
+        SourceGeometryMode source_geometry = SourceGeometryMode::Eager);
+    // A deferred source has no queryable mutable triangles/vertices. Exact
+    // serialization and transient-selection retirement remain available;
+    // CPU consumers must prepare an admitted detached eager selector and swap.
+    bool source_geometry_deferred() const noexcept { return m_source_geometry_deferred; }
+    // CPU geometry views obey the same admitted-materialization boundary.
     int get_orig_size_vertices() const { return m_orig_size_vertices; }
-    const std::vector<Triangle>& get_triangles() const { return m_triangles; }
-    const std::vector<Vertex>& get_vertices() const { return m_vertices; }
+    const std::vector<Triangle>& get_triangles() const { ensure_state_materialized(); return m_triangles; }
+    const std::vector<Vertex>& get_vertices() const { ensure_state_materialized(); return m_vertices; }
     const std::vector<Vec3i32>& get_neighbors() const { return m_neighbors; }
+    std::shared_ptr<const std::vector<Vec3i32>> source_neighbors_owner() const noexcept { return m_neighbors_owner; }
 
     // Returns the facet_idx of the unsplit triangle containing the "hit". Returns -1 if the triangle isn't found.
     [[nodiscard]] int select_unsplit_triangle(const Vec3f &hit, int facet_idx) const;
@@ -308,7 +470,9 @@ public:
                       EnforcerBlockerType       new_state,                     // enforcer or blocker?
                       const Transform3d        &trafo_no_translate,            // matrix to get from mesh to world without translation
                       bool                      triangle_splitting,            // If triangles will be split base on the cursor or not
-                      float                     highlight_by_angle_deg = 0.f); // The maximal angle of overhang. If it is set to a non-zero value, it is possible to paint only the triangles of overhang defined by this angle in degrees.
+                      float                     highlight_by_angle_deg = 0.f, // The maximal angle of overhang. If it is set to a non-zero value, it is possible to paint only the triangles of overhang defined by this angle in degrees.
+
+                      bool                      red_refinement = false);     // Force four-child midpoint topology for explicit reference callers.
 
     void seed_fill_select_triangles(const Vec3f        &hit,                          // point where to start
                                     int                 facet_start,                  // facet of the original mesh (unsplit) that the hit point belongs to
@@ -334,6 +498,8 @@ public:
     indexed_triangle_set get_facets_strict(EnforcerBlockerType state) const;
     // Get edges around the selected area by seed fill.
     std::vector<Vec2i32> get_seed_fill_contour() const;
+    void get_seed_fill_contour_for_facet(int facet_idx, std::vector<Vec2i32>& edges_out) const;
+    void get_leaf_triangles_for_source_facet(int facet_idx, std::vector<int>& out_leaf_triangles) const;
 
     // BBS
     void get_facets(std::vector<indexed_triangle_set>& facets_per_type) const;
@@ -375,6 +541,10 @@ public:
     using RegionCoverageEvaluator =
         std::function<RegionCoverage(const std::array<Vec3f, 3> &)>;
 
+    // Only new splits follow this policy. Existing colored subtrees are never
+    // re-partitioned to make their topology GPU-admissible.
+    enum class RegionRefinementPolicy { Adaptive, FullRed };
+
     struct RegionPaintResult {
         size_t nodes_created { 0 };
         size_t facets_touched { 0 };
@@ -392,15 +562,47 @@ public:
                                    const std::vector<char>        *paintable_facets = nullptr,
                                    const Transform3f              *trafo = nullptr);
 
+    // Explicit new-split policy; retain the original adaptive entry point ABI.
+    RegionPaintResult paint_region(const std::vector<int>         &start_facets,
+                                   const RegionCoverageEvaluator  &coverage,
+                                   EnforcerBlockerType             new_state,
+                                   float                           edge_limit,
+                                   size_t                          node_budget,
+                                   int                             max_depth,
+                                   const FacetSubdivisionCancelCallback &cancel,
+                                   const std::vector<char>        *paintable_facets,
+                                   const Transform3f              *trafo,
+                                   RegionRefinementPolicy          refinement);
+
     // Clear everything and make the tree empty.
     void reset();
 
     // Remove all unnecessary data.
     void garbage_collect();
+    const PaintOpStats& last_paint_op_stats() const noexcept { return m_paint_op_stats; }
+    void reset_last_paint_op_stats();
+    void consume_pending_paint_changed_source_facets(std::vector<int>& out_source_facets);
+    void consume_pending_render_changed_source_facets(std::vector<int>& out_source_facets);
+    void build_source_facet_state_summary(std::vector<SourceFacetStateSummary>& out_states) const;
+    bool query_source_facet_state_summary(int facet_idx, SourceFacetStateSummary& out_state) const;
+    bool query_source_facet_state_at_barycentric(int facet_idx, const Vec3f& barycentric, EnforcerBlockerType& out_state) const;
+    SourceFacetMicroCellBatchImportResult import_source_facet_micro_cells_atomic(const std::vector<SourceFacetMicroCellImport>& imports);
 
     // Store the division trees in compact form (a long stream of bits for each triangle of the original mesh).
     // First vector contains pairs of (triangle index, first bit in the second vector).
     TriangleSplittingData serialize() const;
+
+    // Retain canonical serialized paint without allocating its subdivision tree.
+    // Validates the stream and state limit; rejection leaves this selector intact.
+    // Geometry/paint consumers materialize on demand. Serialization stays exact
+    // without materializing; reset and replacement discard/transfer the payload.
+    bool defer_deserialize(const TriangleSplittingData& data,
+        EnforcerBlockerType max_ebt = EnforcerBlockerType::ExtruderMax);
+    bool has_deferred_state() const noexcept { return m_deferred_data != nullptr; }
+    // The historical eager selector may materialize its deferred paint here.
+    // DeferredGpuEntry rejects implicit materialization before any mutation;
+    // the GUI's bounded exact-selector job owns CPU admission/publication.
+    void ensure_state_materialized() const;
 
     // Load serialized data. Assumes that correct mesh is loaded.
     //void deserialize(const TriangleSplittingData& data,
@@ -412,6 +614,42 @@ public:
         EnforcerBlockerType                                                   max_ebt = EnforcerBlockerType::ExtruderMax,
         EnforcerBlockerType                                                   to_delete_filament = EnforcerBlockerType::NONE,
         EnforcerBlockerType                                                   replace_filament = EnforcerBlockerType::NONE);
+
+    // A validated recolor can keep every existing geometry/leaf index and its
+    // topology revision. Preparation proves the complete canonical tree and
+    // prepares dirty queues; apply is allocation-free and rejects stale plans.
+    enum class StateOnlySyncFailure {
+        None, TopologyMismatch, UnavailableGeometry, InvalidGeometryOrInput, HostBudget, HostAllocation
+    };
+    class StateOnlySyncPlan {
+    public:
+        bool ready() const noexcept { return m_owner != nullptr; }
+        size_t changed_leaf_count() const noexcept { return m_changes.size(); }
+        size_t verified_leaf_count() const noexcept { return m_verified_leaves; }
+        size_t verified_node_count() const noexcept { return m_verified_nodes; }
+        uint64_t owned_bytes() const noexcept;
+    private:
+        friend class TriangleSelector;
+        struct LeafStateChange { int facet; EnforcerBlockerType state; };
+        const TriangleSelector* m_owner = nullptr;
+        uint64_t m_revision = 0, m_topology_revision = 0, m_dirty_revision = 0;
+        uint64_t m_selection_revision = 0;
+        size_t m_verified_leaves = 0, m_verified_nodes = 0;
+        std::vector<LeafStateChange> m_changes;
+        std::vector<int> m_selected;
+        std::vector<int> m_paint_pending, m_render_pending;
+        std::vector<uint8_t> m_paint_mask, m_render_mask;
+    };
+    // Failure preserves both this selector and the caller's previous plan.
+    // Deferred/changed topology uses the ordinary full-selector fallback.
+    bool prepare_state_only_deserialize(const TriangleSplittingData& data,
+        StateOnlySyncPlan& out, uint64_t byte_budget = uint64_t(-1),
+        StateOnlySyncFailure* failure = nullptr) const;
+    bool state_only_sync_plan_current(const StateOnlySyncPlan& plan) const noexcept;
+    bool apply_state_only_deserialize(StateOnlySyncPlan& plan) noexcept;
+
+    bool can_replace_mutable_state_from(const TriangleSelector& prepared) const noexcept;
+    bool replace_mutable_state_from(TriangleSelector& prepared) noexcept;
 
     // Extract all used facet states from the given TriangleSplittingData.
     static std::vector<EnforcerBlockerType> extract_used_facet_states(const TriangleSplittingData &data);
@@ -428,6 +666,8 @@ public:
     void seed_fill_apply_on_triangles(EnforcerBlockerType new_state);
 
 protected:
+    // Derived GUI tools also mutate leaf colors and must notify both mirrors.
+    void mark_paint_source_facet_changed(int facet_idx);
     // Triangle and info about how it's split.
     class Triangle {
     public:
@@ -439,6 +679,8 @@ protected:
               state{init_state}
         {
             // Initialize bit fields. Default member initializers are not supported by C++17.
+            number_of_splits = 0;
+            special_side_idx = 0;
             m_selected_by_seed_fill = false;
             m_valid = true;
         }
@@ -474,17 +716,20 @@ protected:
     private:
         friend TriangleSelector;
 
-        // Packing the rest of member variables into 4 bytes, aligned to 4 bytes boundary.
-        char number_of_splits { 0 };
+        // Keep flags in one allocation unit, followed by the full int16 state.
+        // The old two chars + state + bool flags required 8 bytes after padding.
+        // Never serialize this layout: the wire format uses explicit bit fields.
+        unsigned char number_of_splits : 2;
         // Index of a vertex opposite to the split edge (for number_of_splits == 1)
         // or index of a vertex shared by the two split edges (for number_of_splits == 2).
         // For number_of_splits == 3, special_side_idx is always zero.
-        char special_side_idx { 0 };
-        EnforcerBlockerType state;
-        bool m_selected_by_seed_fill : 1;
+        unsigned char special_side_idx : 2;
+        unsigned char m_selected_by_seed_fill : 1;
         // Is this triangle valid or marked to be removed?
-        bool m_valid : 1;
+        unsigned char m_valid : 1;
+        EnforcerBlockerType state;
     };
+    static_assert(sizeof(Triangle) == 9u * sizeof(int), "Triangle flags must fit in the final 4 bytes");
 
     struct Vertex {
         explicit Vertex(const stl_vertex& vert)
@@ -496,6 +741,10 @@ protected:
     };
 
     void append_touching_subtriangles(int itriangle, int vertexi, int vertexj, std::vector<int>& touching_subtriangles_out) const;
+    bool append_touching_subtriangles_bounded(int itriangle, int vertexi, int vertexj,
+        std::vector<int>& touching_subtriangles_out, size_t max_triangles) const;
+    bool append_adaptive_edge_contacts(int facet, int edge, const std::vector<int>& parents,
+        std::vector<int>& touching, size_t max_triangles) const;
     bool verify_triangle_neighbors(const Triangle& tr, const Vec3i32& neighbors) const;
 
 
@@ -503,8 +752,10 @@ protected:
     std::vector<Vertex> m_vertices;
     std::vector<Triangle> m_triangles;
     const TriangleMesh &m_mesh;
-    const std::vector<Vec3i32> m_neighbors;
-    const std::vector<Vec3f> m_face_normals;
+    std::shared_ptr<const std::vector<Vec3i32>> m_neighbors_owner;
+    std::shared_ptr<const std::vector<Vec3f>> m_face_normals_owner;
+    const std::vector<Vec3i32>& m_neighbors;
+    const std::vector<Vec3f>& m_face_normals;
 
     // BBS
     float m_edge_limit = 0.6f;
@@ -520,13 +771,49 @@ protected:
     int m_orig_size_indices = 0;
 
     std::unique_ptr<Cursor> m_cursor;
+    mutable PaintOpStats    m_paint_op_stats;
+    uint64_t m_fill_region_revision = 1;
+    uint64_t m_fill_region_topology_revision = 1;
+    uint64_t m_seed_fill_selection_revision = 1;
     // Zero indicates an uninitialized state.
     float m_old_cursor_radius_sqr = 0;
+    std::vector<int> m_pending_paint_changed_source_facets;
+    std::vector<uint8_t> m_pending_paint_changed_source_facet_mask;
+    std::vector<int> m_pending_render_changed_source_facets;
+    std::vector<uint8_t> m_pending_render_changed_source_facet_mask;
+    uint64_t m_pending_changed_source_facets_revision = 0;
 
     // Private functions:
 private:
-    bool select_triangle(int facet_idx, EnforcerBlockerType type, bool triangle_splitting);
-    bool select_triangle_recursive(int facet_idx, const Vec3i32 &neighbors, EnforcerBlockerType type, bool triangle_splitting);
+    // Owner-thread only, just like the mutable selector arrays. This is an
+    // owned snapshot, never a reference into Model or an Undo/Redo annotation.
+    std::unique_ptr<const TriangleSplittingData> m_deferred_data;
+    // Representation state travels with mutable arrays/payload on an exact
+    // no-throw swap. It is not a persistent tool policy or a paint revision.
+    bool m_source_geometry_deferred = false;
+    // Identity only: an isolated worker never dereferences its source selector.
+    const TriangleSelector* m_state_only_snapshot_source = nullptr;
+    bool m_state_only_snapshot_complete = false;
+    void clear_pending_changed_source_facets();
+    void mark_render_source_facet_changed(int facet_idx);
+    void mark_pending_source_facet_changed(int facet_idx, std::vector<int>& pending_facets, std::vector<uint8_t>& pending_mask);
+    void consume_pending_source_facets(std::vector<int>& pending_facets, std::vector<uint8_t>& pending_mask, std::vector<int>& out_source_facets);
+    bool select_triangle(int facet_idx, EnforcerBlockerType type, bool triangle_splitting, bool red_refinement);
+    bool select_triangle_recursive(int facet_idx, const Vec3i32 &neighbors, EnforcerBlockerType type, bool triangle_splitting, bool red_refinement);
+    void undivide_triangle(int facet_idx);
+    // Refinement grammar and world-space edge measurement are independent.
+    void split_triangle(int facet_idx, const Vec3i32 &neighbors, bool red_refinement,
+        const Transform3f *trafo);
+    void split_triangle_to_uniform_depth(int facet_idx, const Vec3i32& neighbors, uint32_t remaining_depth);
+    // Shared exact region hit lookup. Connected Fill additionally validates
+    // its whole forest; a single-leaf edit only needs the bounded source path.
+    int select_region_seed_leaf(const FillRegionSeed& seed, const char*& failure_stage,
+        SurfacePaintCellKey* out_key = nullptr) const;
+    int select_unsplit_triangle_at_barycentric(const Vec3f& barycentric, int facet_idx) const;
+    int select_unsplit_triangle_at_barycentric_recursive(int facet_idx, const Vec3d& source_barycentric, const std::array<Vec3d, 3>& triangle_source_barycentric) const;
+    bool import_source_facet_micro_cells(int facet_idx, uint32_t subdivision_level, const std::vector<SourceFacetMicroCellState>& cell_states);
+    SourceFacetMicroCellImportResult import_source_facet_micro_cells_detailed(int facet_idx, uint32_t subdivision_level, const std::vector<SourceFacetMicroCellState>& cell_states);
+    SourceFacetMicroCellImportResult diagnose_source_facet_micro_cells(int facet_idx, uint32_t subdivision_level, const std::vector<SourceFacetMicroCellState>& cell_states) const;
     struct RegionPaintContext
     {
         const RegionCoverageEvaluator        &coverage;
@@ -535,6 +822,7 @@ private:
         EnforcerBlockerType                   new_state;
         int                                   max_depth;
         size_t                                node_budget;
+        RegionRefinementPolicy                refinement;
         size_t                                steps_since_cancel_check { 0 };
         RegionPaintResult                     result;
     };
@@ -544,8 +832,6 @@ private:
                                 int                  depth,
                                 RegionPaintContext  &ctx);
     std::array<Vec3f, 3> facet_vertices(int facet_idx) const;
-    void undivide_triangle(int facet_idx);
-    void split_triangle(int facet_idx, const Vec3i32 &neighbors, const Transform3f *trafo = nullptr);
     void remove_useless_children(int facet_idx); // No hidden meaning. Triangles are meant.
     bool is_facet_clipped(int facet_idx, const ClippingPlane &clp) const;
     int  push_triangle(int a, int b, int c, int source_triangle, EnforcerBlockerType state = EnforcerBlockerType{0});
@@ -583,6 +869,7 @@ private:
     void get_facets_split_by_tjoints(const Vec3i32 &vertices, const Vec3i32 &neighbors, std::vector<stl_triangle_vertex_indices> &out_triangles) const;
 
     void get_seed_fill_contour_recursive(int facet_idx, const Vec3i32 &neighbors, const Vec3i32 &neighbors_propagated, std::vector<Vec2i32> &edges_out) const;
+    void collect_leaf_triangles_recursive(int facet_idx, std::vector<int>& out_leaf_triangles) const;
 
     int m_free_triangles_head { -1 };
     int m_free_vertices_head { -1 };

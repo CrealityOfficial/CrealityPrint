@@ -19,7 +19,8 @@ AuxiliaryDialog::AuxiliaryDialog(wxWindow * parent)
 {
 	m_aux_list = new AuxiliaryList(this);
 
-	SetSizerAndFit(m_aux_list->get_top_sizer());
+	SetDialogContentSizer(m_aux_list->get_top_sizer(), true, HeaderSize::Compact);
+	SetMinClientSize(GetSizer()->GetMinSize());
 	SetSize({80 * em_unit(), 50 * em_unit()});
 
 	Layout();

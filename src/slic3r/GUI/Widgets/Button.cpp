@@ -77,6 +77,7 @@ bool Button::SetFont(const wxFont& font)
 
 void Button::SetIcon(const wxString& icon)
 {
+    custom_bitmap = wxNullBitmap;
     if (!icon.IsEmpty()) {
         //BBS set button icon default size to 20
         this->active_icon = ScalableBitmap(this, icon.ToStdString(), this->active_icon.px_cnt());
@@ -85,6 +86,38 @@ void Button::SetIcon(const wxString& icon)
     {
         this->active_icon = ScalableBitmap();
     }
+    Refresh();
+}
+
+void Button::SetBitmap(const wxBitmap& bitmap)
+{
+    custom_bitmap = bitmap;
+    messureSize();
+    Refresh();
+}
+
+void Button::SetTrailingIcon(const wxString& icon, int iconSize)
+{
+    trailing_icon = icon.IsEmpty() ? ScalableBitmap() : ScalableBitmap(this, icon.ToStdString(), iconSize);
+    messureSize();
+    Refresh();
+}
+
+void Button::SetContentLayout(int leftMargin, int iconTextGap, int trailingRightMargin)
+{
+    useCustomContentLayout = true;
+    contentLeftMarginDIP = leftMargin;
+    iconTextGapDIP = iconTextGap;
+    trailingRightMarginDIP = trailingRightMargin;
+    messureSize();
+    Refresh();
+}
+
+void Button::SetSubtitle(const wxString& text, const wxColour& color)
+{
+    subtitle = text;
+    subtitle_color = color;
+    messureSize();
     Refresh();
 }
 
@@ -181,6 +214,9 @@ void Button::Rescale()
     if (this->inactive_icon.bmp().IsOk())
         this->inactive_icon.msw_rescale();
 
+    if (this->trailing_icon.bmp().IsOk())
+        this->trailing_icon.msw_rescale();
+
     messureSize();
 }
 
@@ -204,26 +240,80 @@ void Button::paintEvent(wxPaintEvent& evt)
 void Button::render(wxDC& dc)
 {
     StaticBox::render(dc);
+    renderToolbarButtonFeedback(dc);
 
     int states = state_handler.states();
     wxSize size = GetSize();
     dc.SetBrush(*wxTRANSPARENT_BRUSH);
-    // calc content size
-    wxSize szIcon;
-    wxSize szContent = textSize.GetSize();
 
     ScalableBitmap icon;
-    if (m_selected || ((states & (int)StateColor::State::Hovered) != 0))
+    if ((!usesToolbarButtonFeedback() || (states & StateColor::Enabled)) &&
+        (m_selected || ((states & StateColor::Hovered) != 0)))
         icon = active_icon;
     else
         icon = inactive_icon;
+    const wxBitmap& bitmap = custom_bitmap.IsOk() ? custom_bitmap : icon.bmp();
+
+    if (useCustomContentLayout) {
+        dc.SetFont(GetFont());
+        const int left_margin = FromDIP(contentLeftMarginDIP);
+        const int icon_text_gap = FromDIP(iconTextGapDIP);
+        const int trailing_margin = FromDIP(trailingRightMarginDIP);
+        int text_x = left_margin;
+
+        if (bitmap.IsOk()) {
+            const wxSize icon_size = bitmap.GetLogicalSize();
+            dc.DrawBitmap(bitmap, wxPoint(left_margin, (size.y - icon_size.y) / 2), true);
+            text_x += icon_size.x + icon_text_gap;
+        }
+
+        const wxBitmap& trailing_bitmap = trailing_icon.bmp();
+        int text_right = size.x - trailing_margin;
+        if (trailing_bitmap.IsOk()) {
+            const wxSize trailing_size = trailing_bitmap.GetLogicalSize();
+            const int trailing_x = size.x - trailing_margin - trailing_size.x;
+            dc.DrawBitmap(trailing_bitmap, wxPoint(trailing_x, (size.y - trailing_size.y) / 2), true);
+            text_right = trailing_x - icon_text_gap;
+        }
+
+        wxFont main_font = dc.GetFont();
+        if (isFtBold)
+            main_font.SetWeight(wxFONTWEIGHT_BOLD);
+        dc.SetFont(main_font);
+        wxString main_text = GetLabel();
+        wxSize main_size = dc.GetTextExtent(main_text);
+        const int available_width = std::max(0, text_right - text_x);
+        if (main_size.x > available_width) {
+            main_text = wxControl::Ellipsize(main_text, dc, wxELLIPSIZE_END, available_width);
+            main_size = dc.GetTextExtent(main_text);
+        }
+
+        wxSize subtitle_size;
+        if (!subtitle.IsEmpty())
+            subtitle_size = dc.GetTextExtent(subtitle);
+        const int line_gap = subtitle.IsEmpty() ? 0 : FromDIP(1);
+        const int text_height = main_size.y + line_gap + subtitle_size.y;
+        int text_y = (size.y - text_height) / 2;
+
+        dc.SetTextForeground(text_color.colorForStates(states));
+        dc.DrawText(main_text, text_x, text_y);
+        if (!subtitle.IsEmpty()) {
+            dc.SetTextForeground(subtitle_color.IsOk() ? subtitle_color : text_color.colorForStates(states));
+            dc.DrawText(subtitle, text_x, text_y + main_size.y + line_gap);
+        }
+        return;
+    }
+
+    // calc content size
+    wxSize szIcon;
+    wxSize szContent = textSize.GetSize();
     int padding = iconAtTextTopRight ? FromDIP(2) : 5;
-    if (icon.bmp().IsOk()) {
-        if (szContent.y > 0) {
+    if (bitmap.IsOk()) {
+        if (!GetLabel().IsEmpty()) {
             //BBS norrow size between text and icon
             szContent.x += padding;
         }
-        szIcon = icon.GetBmpSize();
+        szIcon = bitmap.GetLogicalSize();
         szContent.x += szIcon.x;
         // Reserve equal space on both sides to keep the label centered.
         if (iconAtTextTopRight)
@@ -245,14 +335,14 @@ void Button::render(wxDC& dc)
     }
     // start draw
     wxPoint pt = rcContent.GetLeftTop();
-    if (icon.bmp().IsOk() && iconAtTextTopRight) {
+    if (bitmap.IsOk() && iconAtTextTopRight) {
         pt.x += szIcon.x + padding;
         const int text_y = rcContent.y + (rcContent.height - textSize.height) / 2;
         const int icon_y = std::max(FromDIP(2), text_y + textSize.height / 2 - szIcon.y);
-        dc.DrawBitmap(icon.bmp(), wxPoint(pt.x + textSize.width + padding, icon_y));
-    } else if (icon.bmp().IsOk()) {
+        dc.DrawBitmap(bitmap, wxPoint(pt.x + textSize.width + padding, icon_y), true);
+    } else if (bitmap.IsOk()) {
         pt.y += (rcContent.height - szIcon.y) / 2;
-        dc.DrawBitmap(icon.bmp(), pt);
+        dc.DrawBitmap(bitmap, pt, true);
         //BBS norrow size between text and icon
         pt.x += szIcon.x + padding;
         pt.y = rcContent.y;
@@ -281,15 +371,21 @@ void Button::render(wxDC& dc)
 
 void Button::messureSize()
 {
+    if (useCustomContentLayout && minSize.GetWidth() > 0 && minSize.GetHeight() > 0) {
+        wxWindow::SetMinSize(minSize);
+        return;
+    }
+
     wxClientDC dc(this);
     dc.GetTextExtent(GetLabel(), &textSize.width, &textSize.height, &textSize.x, &textSize.y);
     wxSize szContent = textSize.GetSize();
-    if (this->active_icon.bmp().IsOk()) {
-        if (szContent.y > 0) {
+    const wxBitmap& bitmap = custom_bitmap.IsOk() ? custom_bitmap : active_icon.bmp();
+    if (bitmap.IsOk()) {
+        if (!GetLabel().IsEmpty()) {
             //BBS norrow size between text and icon
             szContent.x += iconAtTextTopRight ? FromDIP(2) : 5;
         }
-        wxSize szIcon = this->active_icon.GetBmpSize();
+        wxSize szIcon = bitmap.GetLogicalSize();
         szContent.x += szIcon.x;
         // Reserve equal space on both sides to keep the label centered.
         if (iconAtTextTopRight)
@@ -331,6 +427,10 @@ void Button::mouseReleased(wxMouseEvent& event)
 
 void Button::mouseCaptureLost(wxMouseCaptureLostEvent &event)
 {
+    if (usesToolbarButtonFeedback()) {
+        pressedDown = false;
+        return;
+    }
     wxMouseEvent evt;
     mouseReleased(evt);
 }

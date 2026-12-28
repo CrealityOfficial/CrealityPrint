@@ -1,11 +1,23 @@
 #include "DropDown.hpp"
-#include "Label.hpp"
+#include "TextInput.hpp"
+#include "PopupListStyle.hpp"
+#include "../GUI.hpp"
+#include "../GUI_App.hpp"
+#ifdef __WXOSX__
+#include "slic3r/Utils/MacDarkMode.hpp"
+#endif
 
 #include <wx/display.h>
 #include <wx/dcbuffer.h>
 #include <wx/dcgraph.h>
+#include <wx/graphics.h>
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
 
 #include <algorithm>
+#include <cmath>
+#include <vector>
 
 #ifdef __WXGTK__
 #include <gtk/gtk.h>
@@ -13,14 +25,467 @@
 
 wxDEFINE_EVENT(EVT_DISMISS, wxCommandEvent);
 
+#ifdef __WXMSW__
 namespace {
-// Scrollbar geometry, in DIP.
-constexpr int SCROLLBAR_WIDTH_DIP     = 6;
-constexpr int SCROLLBAR_MARGIN_DIP    = 2;
-constexpr int SCROLLBAR_MIN_THUMB_DIP = 24;
-// Extra hit area on each side of the bar so it is easy to grab.
-constexpr int SCROLLBAR_GRAB_PAD_DIP  = 4;
+
+class LayeredPopupBitmap
+{
+public:
+    explicit LayeredPopupBitmap(const wxSize& size) : m_size{size.x, size.y}
+    {
+        m_dc = ::CreateCompatibleDC(nullptr);
+        if (!m_dc)
+            return;
+
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = size.x;
+        info.bmiHeader.biHeight = -size.y;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        m_bitmap = ::CreateDIBSection(m_dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!m_bitmap || !bits)
+            return;
+
+        const HGDIOBJ previous = ::SelectObject(m_dc, m_bitmap);
+        if (previous && previous != HGDI_ERROR) {
+            m_previous = previous;
+            m_pixels = static_cast<RGBQUAD*>(bits);
+        }
+    }
+
+    ~LayeredPopupBitmap()
+    {
+        if (m_previous)
+            ::SelectObject(m_dc, m_previous);
+        if (m_dc)
+            ::DeleteDC(m_dc);
+        if (m_bitmap)
+            ::DeleteObject(m_bitmap);
+    }
+
+    LayeredPopupBitmap(const LayeredPopupBitmap&) = delete;
+    LayeredPopupBitmap& operator=(const LayeredPopupBitmap&) = delete;
+
+    RGBQUAD* pixels() const { return m_pixels; }
+
+    bool copy_from(HDC source) const
+    {
+        if (!::BitBlt(m_dc, 0, 0, m_size.cx, m_size.cy, source, 0, 0, SRCCOPY))
+            return false;
+        // Complete pending GDI writes before editing the DIB through its pointer.
+        return ::GdiFlush() != FALSE;
+    }
+
+    bool present(HWND window, POINT* target = nullptr)
+    {
+        POINT source{};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        return ::UpdateLayeredWindow(window, nullptr, target, &m_size, m_dc, &source, 0, &blend, ULW_ALPHA) != FALSE;
+    }
+
+private:
+    HDC m_dc = nullptr;
+    HBITMAP m_bitmap = nullptr;
+    HGDIOBJ m_previous = nullptr;
+    RGBQUAD* m_pixels = nullptr;
+    SIZE m_size;
+};
+
 } // namespace
+#endif
+
+namespace Slic3r::GUI::PopupListStyle {
+
+wxRect Viewport(const wxWindow& dpi, wxSize size, int header_height)
+{
+    const int inset = dpi.FromDIP(outer_inset);
+    return wxRect(0, inset + header_height, size.x, std::max(0, size.y - 2 * inset - header_height));
+}
+
+Scrollbar ScrollbarRects(const wxWindow& dpi, const wxRect& viewport, int content_height, int scroll)
+{
+    if (viewport.height <= 0 || content_height <= viewport.height)
+        return {};
+
+    const int width = dpi.FromDIP(scrollbar_width);
+    const int x = viewport.GetRight() + 1 - dpi.FromDIP(outer_inset) - width;
+    if (width <= 0 || x < viewport.x)
+        return {};
+    const int thumb_height = std::clamp(int(double(viewport.height) * viewport.height / content_height),
+                                       std::min(dpi.FromDIP(24), viewport.height), viewport.height);
+    const int travel = viewport.height - thumb_height;
+    const int maximum = content_height - viewport.height;
+    const int y = viewport.y + int(std::lround(double(std::clamp(scroll, 0, maximum)) * travel / maximum));
+    return {wxRect(x, viewport.y, width, viewport.height), wxRect(x, y, width, thumb_height)};
+}
+
+wxRect RowBounds(const wxWindow& dpi, const wxRect& viewport, const Scrollbar& scrollbar)
+{
+    const int inset = dpi.FromDIP(outer_inset);
+    const int x = viewport.x + inset;
+    const int right = scrollbar.track.IsEmpty() ? viewport.GetRight() + 1 - inset
+                                                 : scrollbar.track.x - dpi.FromDIP(scrollbar_gap);
+    return wxRect(x, viewport.y, std::max(0, right - x), viewport.height);
+}
+
+int ScrollForThumb(const Scrollbar& scrollbar, int content_height, int thumb_top)
+{
+    const int travel = scrollbar.track.height - scrollbar.thumb.height;
+    if (travel <= 0)
+        return 0;
+    const int y = std::clamp(thumb_top - scrollbar.track.y, 0, travel);
+    return int(std::lround(double(y) * (content_height - scrollbar.track.height) / travel));
+}
+
+wxFont ListFont(const wxWindow& dpi, wxFont font)
+{
+#ifdef __WXMSW__
+    font.WXAdjustToPPI(dpi.GetDPI());
+#else
+    wxUnusedVar(dpi);
+#endif
+    return font;
+}
+
+wxColour TextColour() { return wxColour(wxGetApp().dark_mode() ? "#DBDBDB" : "#20232D"); }
+
+wxColour HoverColour(bool pressed)
+{
+    return wxGetApp().dark_mode() && !pressed ? wxColour(255, 255, 255, 15)
+                                               : wxColour(0, 0, 0, pressed ? 26 : 10);
+}
+
+wxColour SelectionColour()
+{
+    return wxColour(31, 202, 99, wxGetApp().dark_mode() ? 36 : 31);
+}
+
+void Shape(wxWindow& window, double radius)
+{
+#ifdef __WXMSW__
+    const wxSize size = window.GetClientSize();
+    if (size.x <= 0 || size.y <= 0 || !window.GetHandle())
+        return;
+    const int diameter = std::min({int(std::lround(2 * radius)), size.x, size.y});
+    HRGN region = diameter > 0 ? ::CreateRoundRectRgn(0, 0, size.x + 1, size.y + 1, diameter, diameter) : nullptr;
+    if (!::SetWindowRgn(window.GetHandle(), region, window.IsShownOnScreen()) && region)
+        ::DeleteObject(region);
+#elif defined(__WXOSX__)
+    set_rounded_dialog_window(window.GetHandle(), radius);
+#endif
+}
+
+void PaintFrame(wxDC& dc, const wxWindow& window, const wxWindow& dpi, double radius,
+                const wxColour& fill, const wxColour& border, bool composite_corners)
+{
+    const bool dark = wxGetApp().dark_mode();
+    const wxColour top = fill.IsOk() ? fill : wxColour(dark ? "#2D323A" : "#FBFBFD");
+    const wxColour bottom = fill.IsOk() ? fill : wxColour(dark ? "#20242A" : "#F4F5F9");
+    const wxColour rim_top = border.IsOk() ? border : wxColour(dark ? "#4F5966" : "#C5D1DC");
+    const wxColour rim_bottom = border.IsOk() ? border : wxColour(dark ? "#343D49" : "#E4EBF2");
+    const wxSize size = window.GetClientSize();
+    if (size.x <= 0 || size.y <= 0)
+        return;
+#ifdef __WXOSX__
+    // The layer installed by Shape clips the outer edge. Extend the rim under
+    // that mask so the parent's colour can't bleed into antialiased corners.
+    composite_corners = true;
+#endif
+    const int stroke = std::max(1, dpi.FromDIP(1));
+    const auto backdrop = window.GetParent() ? window.GetParent()->GetBackgroundColour() : bottom;
+    dc.SetBackground(wxBrush(composite_corners ? rim_top : backdrop));
+    dc.Clear();
+    const double inner_radius = std::max(0.0, radius - stroke);
+    const wxRect interior(stroke, stroke, size.x - 2 * stroke, size.y - 2 * stroke);
+
+    wxBitmap gradient;
+    if (!fill.IsOk() && !interior.IsEmpty()) {
+        // Keep the dither fixed to the frame and reuse it while the list scrolls.
+        struct CachedGradient {
+            wxBitmap bitmap;
+            double radius = 0.0;
+            double scale = 1.0;
+        };
+        static CachedGradient gradients[2];
+        auto& cached = gradients[dark];
+        // MSW client coordinates already count physical pixels.
+#ifdef __WXMSW__
+        constexpr double scale = 1.0;
+#else
+        const double scale = dc.GetContentScaleFactor();
+#endif
+        const wxSize raster_size = interior.GetSize() * scale;
+        const double raster_radius = inner_radius * scale;
+        if (!cached.bitmap.IsOk() || cached.bitmap.GetSize() != raster_size ||
+            cached.radius != raster_radius || cached.scale != scale) {
+            cached.bitmap = make_settings_gradient_bitmap(raster_size, top, bottom, raster_radius);
+            if (cached.bitmap.IsOk())
+                cached.bitmap.SetScaleFactor(scale);
+            cached.radius = raster_radius;
+            cached.scale = scale;
+        }
+        gradient = cached.bitmap;
+    }
+
+    if (std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::CreateFromUnknownDC(dc)}) {
+        gc->SetPen(*wxTRANSPARENT_PEN);
+        gc->SetBrush(gc->CreateLinearGradientBrush(0, 0, 0, size.y, rim_top, rim_bottom));
+        // The alpha mask supplies the outer curve. Paint the rim into the
+        // corner pixels first so it blends with the surface behind the popup.
+        if (composite_corners)
+            gc->DrawRectangle(0, 0, size.x, size.y);
+        else
+            gc->DrawRoundedRectangle(0, 0, size.x, size.y, radius);
+        if (interior.IsEmpty())
+            return;
+        if (gradient.IsOk()) {
+            gc->SetInterpolationQuality(wxINTERPOLATION_NONE);
+            gc->DrawBitmap(gradient, interior.x, interior.y, interior.width, interior.height);
+        } else {
+            gc->SetBrush(gc->CreateLinearGradientBrush(0, 0, 0, size.y, top, bottom));
+            gc->DrawRoundedRectangle(interior.x, interior.y, interior.width, interior.height, inner_radius);
+        }
+        if (!fill.IsOk()) {
+            gc->Clip(interior.x, interior.y, interior.width, stroke);
+            gc->SetBrush(wxBrush(wxColour(255, 255, 255, dark ? 10 : 217)));
+            gc->DrawRoundedRectangle(interior.x, interior.y, interior.width, interior.height, inner_radius);
+        }
+    } else if (composite_corners) {
+        dc.GradientFillLinear(window.GetClientRect(), rim_top, rim_bottom, wxSOUTH);
+        if (gradient.IsOk()) {
+            dc.DrawBitmap(gradient, interior.GetPosition(), true);
+        } else if (!interior.IsEmpty()) {
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.SetBrush(wxBrush(bottom));
+            dc.DrawRoundedRectangle(interior, inner_radius);
+        }
+    } else {
+        dc.SetPen(wxPen(rim_top, stroke));
+        dc.SetBrush(wxBrush(bottom));
+        dc.DrawRoundedRectangle(window.GetClientRect(), radius);
+        if (gradient.IsOk())
+            dc.DrawBitmap(gradient, interior.GetPosition(), true);
+    }
+}
+
+static void paint_capsule(wxDC& dc, const wxRect& rect, double radius,
+                          const wxColour& colour, const wxColour& border)
+{
+    if (rect.IsEmpty())
+        return;
+    if (std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::CreateFromUnknownDC(dc)}) {
+        gc->SetPen(border.IsOk() ? wxPen(border) : *wxTRANSPARENT_PEN);
+        gc->SetBrush(wxBrush(colour));
+        gc->DrawRoundedRectangle(rect.x, rect.y, rect.width, rect.height, radius);
+    } else {
+        dc.SetPen(border.IsOk() ? wxPen(border) : *wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(colour));
+        dc.DrawRoundedRectangle(rect, radius);
+    }
+}
+
+void PaintRow(wxDC& dc, const wxWindow& dpi, const wxRect& row, const wxColour& colour, const wxColour& border)
+{
+    paint_capsule(dc, row, dpi.FromDIP(4), colour, border);
+}
+
+void PaintThumb(wxDC& dc, const wxRect& thumb)
+{
+    if (thumb.IsEmpty())
+        return;
+    const double radius = std::min(thumb.width, thumb.height) / 2.0;
+    if (wxGetApp().dark_mode()) {
+        paint_capsule(dc, thumb, radius, wxColour("#B2BAC6"), wxNullColour);
+    } else if (std::unique_ptr<wxGraphicsContext> gc{wxGraphicsContext::CreateFromUnknownDC(dc)}) {
+        gc->SetPen(*wxTRANSPARENT_PEN);
+        gc->SetBrush(gc->CreateLinearGradientBrush(0, thumb.y, 0, thumb.y + thumb.height,
+            wxColour("#E1E3EA"), wxColour("#D4D7E1")));
+        gc->DrawRoundedRectangle(thumb.x, thumb.y, thumb.width, thumb.height, radius);
+    } else {
+        paint_capsule(dc, thumb, radius, wxColour("#D4D7E1"), wxNullColour);
+    }
+}
+
+#ifdef __WXMSW__
+bool EnableRoundedPopup(wxWindow& window, bool enabled)
+{
+    const HWND hwnd = window.GetHandle();
+    if (!hwnd)
+        return false;
+    const LONG_PTR ex_style = ::GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+    const LONG_PTR layered = WS_EX_LAYERED;
+    ::SetWindowLongPtr(hwnd, GWL_EXSTYLE, enabled ? ex_style | layered : ex_style & ~layered);
+    return ((::GetWindowLongPtr(hwnd, GWL_EXSTYLE) & layered) != 0) == enabled;
+}
+
+bool PresentRoundedPopup(wxWindow& window, double radius, const std::function<void(wxDC&)>& draw)
+{
+    const wxSize size = window.GetClientSize();
+    if (size.x <= 0 || size.y <= 0)
+        return false;
+
+    LayeredPopupBitmap output(size);
+    auto* pixel = output.pixels();
+    if (!pixel)
+        return false;
+
+    // wxGraphicsContext can replace the bitmap selected into a wxMemoryDC.
+    // Keep its drawing target separate from the native DIB used for alpha.
+    wxBitmap content(size.x, size.y, 24);
+    if (!content.IsOk())
+        return false;
+    // wxMemoryDC derives its font DPI from the bitmap. The client size is
+    // already in physical pixels, so only set the scale metadata.
+    content.SetScaleFactor(window.GetDPIScaleFactor());
+    wxMemoryDC dc(content);
+    if (!dc.IsOk())
+        return false;
+    dc.SetFont(window.GetFont());
+    draw(dc);
+    if (!output.copy_from(reinterpret_cast<HDC>(dc.GetHDC())))
+        return false;
+
+    // The rim and rows are already opaque in RGB. Premultiply the colour
+    // only where the circular edge covers a fraction of a pixel.
+    const double corner = std::min(radius, std::min(size.x, size.y) / 2.0);
+    for (int y = 0; y < size.y; ++y) {
+        const double dy = corner - (std::min(y, size.y - 1 - y) + 0.5);
+        for (int x = 0; x < size.x; ++x, ++pixel) {
+            pixel->rgbReserved = 255;
+            const double dx = corner - (std::min(x, size.x - 1 - x) + 0.5);
+            if (dx > 0 && dy > 0) {
+                const double coverage = std::clamp(corner + 0.5 - std::hypot(dx, dy), 0.0, 1.0);
+                const auto alpha = static_cast<BYTE>(std::lround(255 * coverage));
+                pixel->rgbRed = (pixel->rgbRed * alpha + 127) / 255;
+                pixel->rgbGreen = (pixel->rgbGreen * alpha + 127) / 255;
+                pixel->rgbBlue = (pixel->rgbBlue * alpha + 127) / 255;
+                pixel->rgbReserved = alpha;
+            }
+        }
+    }
+    return output.present(window.GetHandle());
+}
+
+LightPopupShadow::~LightPopupShadow()
+{
+    if (m_layer)
+        ::DestroyWindow(reinterpret_cast<HWND>(m_layer));
+}
+
+void LightPopupShadow::Hide()
+{
+    const auto layer = reinterpret_cast<HWND>(m_layer);
+    if (layer && ::IsWindowVisible(layer))
+        ::ShowWindow(layer, SW_HIDE);
+}
+
+void LightPopupShadow::Sync(const wxWindow& window, double radius, bool attention)
+{
+    const bool dark = wxGetApp().dark_mode();
+    const HWND popup = window.GetHandle();
+    RECT bounds{};
+    if ((dark && !attention) || !window.IsShown() || !popup || !::IsWindowVisible(popup) ||
+        !::GetWindowRect(popup, &bounds)) {
+        Hide();
+        return;
+    }
+
+    const wxSize size(bounds.right - bounds.left, bounds.bottom - bounds.top);
+    if (size.x <= 0 || size.y <= 0) {
+        Hide();
+        return;
+    }
+    radius = std::clamp(radius, 0.0, std::min(size.x, size.y) / 2.0);
+    const int blur = std::max(1, window.FromDIP(40));
+    const int offset = window.FromDIP(16);
+    const int padding = (3 * blur + 1) / 2;
+    const wxSize extent(size.x + 2 * padding, size.y + 2 * padding);
+    const wxPoint origin(bounds.left - padding, bounds.top - padding + offset);
+
+    if (!m_layer) {
+        // The popup owns the click-through layer, which paints only its exterior.
+        m_layer = ::CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, popup, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+        if (!m_layer)
+            return;
+    }
+    const auto layer = reinterpret_cast<HWND>(m_layer);
+    if (m_size == size && m_blur == blur && m_offset == offset && m_radius == radius &&
+        m_dark == dark && m_attention == attention) {
+        if (origin != m_origin || !::IsWindowVisible(layer)) {
+            if (::SetWindowPos(layer, nullptr, origin.x, origin.y, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW))
+                m_origin = origin;
+        }
+        return;
+    }
+
+    LayeredPopupBitmap shadow(extent);
+    auto* pixel = shadow.pixels();
+    if (!pixel) {
+        Hide();
+        return;
+    }
+
+    // Integrate the Gaussian on each axis to get soft edges in one pass.
+    const double sigma = blur / 2.0;
+    const auto blurred_span = [sigma, padding](int length, int count) {
+        std::vector<double> weights(count);
+        const double inv = 1.0 / (std::sqrt(2.0) * sigma);
+        for (int i = 0; i < count; ++i) {
+            const double p = i - padding + 0.5;
+            weights[i] = 0.5 * (std::erf(p * inv) - std::erf((p - length) * inv));
+        }
+        return weights;
+    };
+    const auto horizontal = blurred_span(size.x, extent.x);
+    const auto vertical = blurred_span(size.y, extent.y);
+    const wxColour tint(dark ? "#000000" : "#30364B");
+    const double opacity = attention ? (dark ? 0.40 : 0.22) : 0.12;
+    for (int y = 0; y < extent.y; ++y) {
+        const double py = y - padding + offset + 0.5;
+        const double edge_y = std::min(py, size.y - py);
+        for (int x = 0; x < extent.x; ++x, ++pixel) {
+            const double px = x - padding + 0.5;
+            const double edge_x = std::min(px, size.x - px);
+            const double dx = radius - edge_x;
+            const double dy = radius - edge_y;
+            const double inside = dx > 0 && dy > 0 ? radius - std::hypot(dx, dy) : std::min(edge_x, edge_y);
+            if (inside >= 0.5) {
+                *pixel = {};
+            } else {
+                const double alpha = opacity * horizontal[x] * vertical[y] * std::min(0.5 - inside, 1.0);
+                *pixel = {BYTE(std::lround(tint.Blue() * alpha)), BYTE(std::lround(tint.Green() * alpha)),
+                    BYTE(std::lround(tint.Red() * alpha)), BYTE(std::lround(255 * alpha))};
+            }
+        }
+    }
+    POINT target{origin.x, origin.y};
+    if (!shadow.present(layer, &target)) {
+        Hide();
+        return;
+    }
+    m_size = size;
+    m_origin = origin;
+    m_blur = blur;
+    m_offset = offset;
+    m_radius = radius;
+    m_dark = dark;
+    m_attention = attention;
+    ::ShowWindow(layer, SW_SHOWNOACTIVATE);
+}
+#endif
+
+} // namespace Slic3r::GUI::PopupListStyle
+
+namespace style = Slic3r::GUI::PopupListStyle;
+
+namespace {
+constexpr int scrollbar_grab_padding = 4;
+}
 
 BEGIN_EVENT_TABLE(DropDown, PopupWindow)
 
@@ -79,16 +544,22 @@ DropDown::DropDown(wxWindow *             parent,
 void DropDown::Create(wxWindow* parent, long style, int flags)
 {
     PopupWindow::Create(parent, flags);
+#ifdef __WXMSW__
+    layered = style::EnableRoundedPopup(*this, true);
+    Bind(wxEVT_SHOW, [this](wxShowEvent& event) {
+        if (!event.IsShown())
+            m_light_shadow.Hide();
+        event.Skip();
+    });
+#endif
     SetBackgroundStyle(wxBG_STYLE_PAINT);
-    SetBackgroundColour(*wxWHITE);
+    wxWindow::SetBackgroundColour(*wxWHITE);
     state_handler.attach({&border_color, &text_color, &selector_border_color, &selector_background_color});
     state_handler.update_binds();
 //     if ((style & DD_NO_CHECK_ICON) == 0)//
 //         check_bitmap = ScalableBitmap(this, "checked", 16);
     text_off = style & DD_NO_TEXT;
 
-    // BBS set default font
-    SetFont(Label::Body_13);
 #ifdef __WXOSX__
     // PopupWindow releases mouse on idle, which may cause various problems,
     //  such as losting mouse move, and dismissing soon on first LEFT_DOWN event.
@@ -132,6 +603,12 @@ void DropDown::SetValue(const wxString &value)
 }
 void DropDown::setDrapDownGap(int drapDownGap) { 
     m_drapDownGap = drapDownGap; 
+}
+
+bool DropDown::item_is_enabled(int index) const
+{
+    return index >= 0 && index < int(texts.size()) &&
+        (item_enabled == nullptr || index >= int(item_enabled->size()) || (*item_enabled)[index]);
 }
 
 bool DropDown::IsGroupHeader(int index) const
@@ -178,10 +655,16 @@ bool DropDown::isBold(size_t i) const
     return bolds != nullptr && i < bolds->size() && (*bolds)[i] != 0;
 }
 
-int DropDown::dip(int value) const
+const wxWindow& DropDown::dpi_window() const
 {
-    return wxWindow::FromDIP(value, m_dpi_reference ? m_dpi_reference : this);
+    if (m_dpi_reference)
+        return *m_dpi_reference;
+    return *this;
 }
+
+int DropDown::dip(int value) const { return dpi_window().FromDIP(value); }
+
+wxRect DropDown::viewport() const { return style::Viewport(dpi_window(), GetClientSize()); }
 
 int DropDown::contentHeight() const
 {
@@ -190,43 +673,15 @@ int DropDown::contentHeight() const
 
 bool DropDown::scrollbarRects(wxRect &track, wxRect &thumb) const
 {
-    const wxSize size   = GetSize();
-    const int    height = contentHeight();
-    if (height <= size.y || height <= 0 || size.y <= 0)
-        return false;
-
-    const int margin = dip(SCROLLBAR_MARGIN_DIP);
-    // Clamp the width so the bar always lands inside the window: the strip is
-    // only reserved in messureSize() when the item count exceeds the visible
-    // limit, but a scrollbar also appears when autoPosition() clips the height
-    // near a screen edge, and with an explicit anchor width nothing is added.
-    const int bar_w = std::min(dip(SCROLLBAR_WIDTH_DIP), std::max(1, size.x - 2 * margin));
-    track = wxRect(size.x - bar_w - margin, margin, bar_w, size.y - 2 * margin);
-    if (track.height <= 0 || track.width <= 0 || track.x < 0)
-        return false;
-
-    int thumb_h = std::max(dip(SCROLLBAR_MIN_THUMB_DIP), track.height * size.y / height);
-    thumb_h     = std::min(thumb_h, track.height);
-
-    // offset.y is <= 0; map the scrolled range onto the free travel of the thumb.
-    const int max_scroll = height - size.y;
-    const int travel     = track.height - thumb_h;
-    const int thumb_y    = max_scroll > 0 ? track.y + (-offset.y) * travel / max_scroll : track.y;
-
-    thumb = wxRect(track.x, thumb_y, track.width, thumb_h);
-    return true;
+    const auto bar = style::ScrollbarRects(dpi_window(), viewport(), contentHeight(), -offset.y);
+    track = bar.track;
+    thumb = bar.thumb;
+    return !track.IsEmpty();
 }
 
 bool DropDown::setScrollOffset(int y)
 {
-    const wxSize size   = GetSize();
-    const int    height = contentHeight();
-    if (y > 0)
-        y = 0;
-    else if (y + height < size.y)
-        y = size.y - height;
-    if (height <= size.y)
-        y = 0;
+    y = std::clamp(y, std::min(0, viewport().height - contentHeight()), 0);
     if (y == offset.y)
         return false;
     offset.y = y;
@@ -235,19 +690,28 @@ bool DropDown::setScrollOffset(int y)
 
 void DropDown::scrollToThumbTop(int thumb_top)
 {
-    wxRect track, thumb;
-    if (!scrollbarRects(track, thumb))
-        return;
-
-    const int travel = track.height - thumb.height;
-    if (travel <= 0)
-        return;
-
-    const int max_scroll = contentHeight() - GetSize().y;
-    int rel = thumb_top - track.y;
-    rel     = std::max(0, std::min(rel, travel));
-    if (setScrollOffset(-(rel * max_scroll / travel)))
+    const int height = contentHeight();
+    const auto bar = style::ScrollbarRects(dpi_window(), viewport(), height, -offset.y);
+    if (!bar.track.IsEmpty() && setScrollOffset(-style::ScrollForThumb(bar, height, thumb_top)))
         paintNow();
+}
+
+void DropDown::revealSelection()
+{
+    const int height = viewport().height;
+    if (selection >= 0 && rowSize.y > 0) {
+        if (offset.y + GetItemY(selection + 1) > height)
+            setScrollOffset(height - GetItemY(selection + 1));
+        else if (offset.y + GetItemY(selection) < 0)
+            setScrollOffset(-GetItemY(selection));
+    }
+    setScrollOffset(offset.y);
+}
+
+void DropDown::SetPopupFillColour(const wxColour& colour)
+{
+    popup_fill = colour;
+    paintNow();
 }
 
 void DropDown::SetCornerRadius(double radius)
@@ -258,6 +722,7 @@ void DropDown::SetCornerRadius(double radius)
 
 void DropDown::SetBorderColor(StateColor const &color)
 {
+    custom_border = true;
     border_color = color;
     state_handler.update_binds();
     paintNow();
@@ -265,6 +730,7 @@ void DropDown::SetBorderColor(StateColor const &color)
 
 void DropDown::SetSelectorBorderColor(StateColor const &color)
 {
+    custom_row_border = true;
     selector_border_color = color;
     state_handler.update_binds();
     paintNow();
@@ -272,6 +738,7 @@ void DropDown::SetSelectorBorderColor(StateColor const &color)
 
 void DropDown::SetTextColor(StateColor const &color)
 {
+    custom_text = true;
     text_color = color;
     state_handler.update_binds();
     paintNow();
@@ -279,6 +746,7 @@ void DropDown::SetTextColor(StateColor const &color)
 
 void DropDown::SetSelectorBackgroundColor(StateColor const &color)
 {
+    custom_row_fill = true;
     selector_background_color = color;
     state_handler.update_binds();
     paintNow();
@@ -286,7 +754,7 @@ void DropDown::SetSelectorBackgroundColor(StateColor const &color)
 
 void DropDown::SetUseContentWidth(bool use, bool limit_max_content_width)
 {
-    if (use_content_width == use)
+    if (use_content_width == use && this->limit_max_content_width == limit_max_content_width)
         return;
     use_content_width = use;
     this->limit_max_content_width = limit_max_content_width;
@@ -324,6 +792,9 @@ bool DropDown::HasDismissLongTime()
 
 void DropDown::Popup(wxWindow *focus)
 {
+#ifdef __WXOSX__
+    style::Shape(*this, corner_radius());
+#endif
 #ifdef __WXGTK__
     if (m_widget) {
         GtkWindow *transient_parent = nullptr;
@@ -351,7 +822,6 @@ void DropDown::Popup(wxWindow *focus)
     // A hidden popup keeps the DPI metrics from the display where it was last
     // shown. Rebuild its font and geometry after it becomes visible on the target
     // display, otherwise the first open after a monitor switch uses stale sizes.
-    SetFont(Label::Body_13);
     Rescale();
     autoPosition();
 
@@ -368,17 +838,70 @@ void DropDown::Popup(wxWindow *focus)
         }
 #endif
     }
+    revealSelection();
     Layout();
+#ifdef __WXMSW__
+    if (layered) {
+        present_layered();
+        return;
+    }
+    style::Shape(*this, corner_radius());
+    m_light_shadow.Sync(*this, corner_radius());
+#endif
     Refresh();
     Update();
 }
 
-void DropDown::paintEvent(wxPaintEvent& evt)
+void DropDown::paintEvent(wxPaintEvent&)
 {
-    // depending on your system you may need to look at double-buffered dcs
+#ifdef __WXMSW__
+    if (layered) {
+        wxPaintDC dc(this);
+        return;
+    }
+#endif
     wxBufferedPaintDC dc(this);
     render(dc);
 }
+
+#ifdef __WXMSW__
+void DropDown::Refresh(bool erase_background, const wxRect* rect)
+{
+    if (!layered) {
+        PopupWindow::Refresh(erase_background, rect);
+        return;
+    }
+    // A layered window can retain its image without sending WM_PAINT.
+    if (IsShown() && !repaint_pending) {
+        repaint_pending = true;
+        CallAfter([this] {
+            repaint_pending = false;
+            if (layered && IsShown() && !IsBeingDeleted())
+                present_layered();
+        });
+    }
+}
+
+void DropDown::present_layered()
+{
+    if (draw_layered()) {
+        m_light_shadow.Sync(*this, corner_radius());
+        return;
+    }
+
+    style::EnableRoundedPopup(*this, false);
+    layered = false;
+    style::Shape(*this, corner_radius());
+    m_light_shadow.Sync(*this, corner_radius());
+    Refresh();
+    Update();
+}
+
+bool DropDown::draw_layered()
+{
+    return style::PresentRoundedPopup(*this, corner_radius(), [this](wxDC& dc) { render(dc, true); });
+}
+#endif
 
 /*
  * Alternatively, you can use a clientDC to paint on the panel
@@ -428,133 +951,88 @@ int DropDown::GetContentHeight() const
  * method so that it can work no matter what type of DC
  * (e.g. wxPaintDC or wxClientDC) is used.
  */
-void DropDown::render(wxDC &dc)
+double DropDown::corner_radius() const
 {
-    if (texts.size() == 0) return;
-    int states = state_handler.states();
-    dc.SetPen(wxPen(border_color.colorForStates(states)));
-    dc.SetBrush(wxBrush(StateColor::darkModeColorFor(GetBackgroundColour())));
-    // if (GetWindowStyle() & wxBORDER_NONE)
-    //    dc.SetPen(wxNullPen);
+    return radius < 0 ? dip(style::frame_radius) : radius;
+}
 
-    // draw background
-    wxSize size = GetSize();
-    if (radius == 0)
-        dc.DrawRectangle(0, 0, size.x, size.y);
-    else
-        dc.DrawRoundedRectangle(0, 0, size.x, size.y, radius);
+void DropDown::render(wxDC& dc, bool composite_corners)
+{
+    const int states = state_handler.states();
+    const wxColour fill = popup_fill.IsOk() ? StateColor::darkModeColorFor(popup_fill) : wxNullColour;
+    const wxColour border = custom_border ? border_color.colorForStates(states) : wxNullColour;
+    style::PaintFrame(dc, *this, dpi_window(), corner_radius(), fill, border, composite_corners);
 
-    // Reserve the scrollbar strip up front, so the hover / checked rectangles
-    // drawn below stop short of it instead of being covered by it.
-    wxRect scroll_track, scroll_thumb;
-    const bool has_scrollbar = scrollbarRects(scroll_track, scroll_thumb);
-    const int  scroll_reserved = has_scrollbar ? scroll_track.width + 2 * dip(SCROLLBAR_MARGIN_DIP) : 0;
+    const wxRect view = viewport();
+    const auto bar = style::ScrollbarRects(dpi_window(), view, contentHeight(), -offset.y);
+    const wxRect rows = style::RowBounds(dpi_window(), view, bar);
+    style::PaintThumb(dc, bar.thumb);
+    if (rows.IsEmpty())
+        return;
+    wxDCClipper clip(dc, rows);
+    const int first_y = rows.y + offset.y;
+    const auto paint_row = [&](int index, bool hovered, bool selected) {
+        if (index < 0 || index >= int(texts.size()) || IsGroupHeader(index))
+            return;
+        const wxRect rect(rows.x, first_y + GetItemY(index), rows.width, rowSize.y);
+        if (!rows.Intersects(rect))
+            return;
+        const auto ink = selected ? (custom_row_fill ? selector_background_color.colorForStates(states | StateColor::Checked)
+                                                      : style::SelectionColour())
+                                  : style::HoverColour(pressedDown && hovered);
+        style::PaintRow(dc, dpi_window(), rect, ink,
+                        hovered && custom_row_border ? selector_border_color.colorForStates(states) : wxNullColour);
+    };
+    const bool hovered = (states & StateColor::Hovered) != 0;
+    if (hovered && hover_item != selection)
+        paint_row(hover_item, true, false);
+    paint_row(selection, hovered && hover_item == selection, true);
 
-    // draw hover rectangle
-    wxRect rcContent = {{0, offset.y}, rowSize};
-    rcContent.width -= scroll_reserved;
-    if (hover_item >= 0 && (states & StateColor::Hovered) && !IsGroupHeader(hover_item)) {
-        rcContent.y += GetItemY(hover_item);
-        if (rcContent.GetBottom() > 0 && rcContent.y < size.y) {
-            if (selection == hover_item)
-                dc.SetBrush(wxBrush(selector_background_color.colorForStates(states | StateColor::Checked)));
-            dc.SetPen(wxPen(selector_border_color.colorForStates(states)));
-            rcContent.Deflate(4, 1);
-            dc.DrawRectangle(rcContent);
-            rcContent.Inflate(4, 1);
-        }
-        rcContent.y = offset.y;
-    }
-    // draw checked rectangle
-    if (selection >= 0 && (selection != hover_item || (states & StateColor::Hovered) == 0) && !IsGroupHeader(selection)) {
-        rcContent.y += GetItemY(selection);
-        if (rcContent.GetBottom() > 0 && rcContent.y < size.y) {
-            dc.SetBrush(wxBrush(selector_background_color.colorForStates(states | StateColor::Checked)));
-            dc.SetPen(wxPen(selector_background_color.colorForStates(states)));
-            rcContent.Deflate(4, 1);
-            dc.DrawRectangle(rcContent);
-            rcContent.Inflate(4, 1);
-        }
-        rcContent.y = offset.y;
-    }
-    dc.SetBrush(*wxTRANSPARENT_BRUSH);
-    {
-        wxSize offset = (rowSize - textSize) / 2;
-        rcContent.Deflate(0, offset.y);
-    }
+    dc.SetBackgroundMode(wxTRANSPARENT);
+    wxRect rcContent(rows.x, first_y, rows.width, rowSize.y);
+    rcContent.Deflate(dip(style::text_inset), 0);
+    if (rcContent.IsEmpty())
+        return;
 
-    // draw scrollbar
-    if (has_scrollbar) {
-        const double r = scroll_thumb.width / 2.0;
-        const wxColour track_colour(0xF0, 0xF0, 0xF0);
-        const wxColour thumb_colour = dragging_scrollbar ? wxColour(0x60, 0x60, 0x60) : wxColour(0x9A, 0x9A, 0x9A);
-
-        auto draw_bar = [&](wxDC &target) {
-            target.SetPen(*wxTRANSPARENT_PEN);
-            target.SetBrush(wxBrush(track_colour));
-            target.DrawRoundedRectangle(scroll_track, r);
-            target.SetBrush(wxBrush(thumb_colour));
-            target.DrawRoundedRectangle(scroll_thumb, r);
-        };
-
-        // Prefer a wxGCDC: the plain (buffered) DC has no anti-aliasing, which
-        // makes the rounded caps look chipped. wxGCDC has no generic wxDC
-        // constructor, so go through the concrete type when possible.
-        if (auto *mem_dc = dynamic_cast<wxMemoryDC *>(&dc)) {
-            wxGCDC gdc(*mem_dc);
-            draw_bar(gdc);
-        } else if (auto *win_dc = dynamic_cast<wxWindowDC *>(&dc)) {
-            wxGCDC gdc(*win_dc);
-            draw_bar(gdc);
-        } else {
-            draw_bar(dc);
-        }
-    }
-
-    // draw check icon
-    rcContent.x += 5;
-    rcContent.width -= 5;
     if (check_bitmap.bmp().IsOk()) {
         auto szBmp = check_bitmap.GetBmpSize();
         if (selection >= 0) {
             wxPoint pt = rcContent.GetLeftTop();
             pt.y += (rcContent.height - szBmp.y) / 2;
             pt.y += GetItemY(selection);
-            if (pt.y + szBmp.y > 0 && pt.y < size.y)
+            if (pt.y + szBmp.y > rows.y && pt.y < rows.GetBottom() + 1)
                 dc.DrawBitmap(check_bitmap.bmp(), pt);
         }
-        rcContent.x += szBmp.x + 5;
-        rcContent.width -= szBmp.x + 5;
+        rcContent.x += szBmp.x + dip(5);
+        rcContent.width -= szBmp.x + dip(5);
     }
     // draw texts & icons
-    dc.SetTextForeground(text_color.colorForStates(states));
-    for (int i = 0; i < texts.size(); ++i) {
-        int item_y = offset.y + GetItemY(i);
-        if (item_y + rowSize.y < 0) continue;
-        if (item_y > size.y) break;
+    dc.SetTextForeground(custom_text ? text_color.colorForStates(states) : style::TextColour());
+    int next_y = first_y;
+    for (int i = 0; i < int(texts.size()); ++i) {
+        const int item_y = next_y;
+        next_y += rowSize.y + (IsGroupHeader(i) ? dip(2) : 0);
+        if (next_y <= rows.y) continue;
+        if (item_y > rows.GetBottom()) break;
 
         // Group header: draw as separator line with text
         if (IsGroupHeader(i) && !isBold(i)) {
-            if (item_y + rowSize.y > 0 && item_y < size.y) {
+            if (item_y + rowSize.y > rows.y && item_y <= rows.GetBottom()) {
                 auto pre_clr = dc.GetTextForeground();
                 auto pre_pen = dc.GetPen();
                 auto pre_font = dc.GetFont();
                 dc.SetTextForeground(StateColor::darkModeColorFor(wxColour(190, 190, 190)));
                 dc.SetPen(wxPen(StateColor::darkModeColorFor(wxColour(166, 169, 170)), 1));
-                auto font = GetFont();
-                font.SetPointSize(font.GetPointSize() - 2);
-                dc.SetFont(font);
+                dc.SetFont(GetFont());
 
                 int spacing = dip(8);
-                int text_y = item_y + (rowSize.y - GetFont().GetPixelSize().y) / 2;
-                wxPoint pt(rcContent.x, text_y);
-
                 if (!texts[i].IsEmpty()) {
                     wxSize tSize = dc.GetMultiLineTextExtent(texts[i]);
+                    wxPoint pt(rcContent.x, item_y + (rowSize.y - tSize.y) / 2);
                     dc.DrawText(texts[i], pt);
                     int line_y = pt.y + tSize.y / 2;
                     int line_start = pt.x + tSize.x + spacing;
-                    int line_end = size.x - spacing;
+                    int line_end = rcContent.GetRight();
                     if (line_end > line_start)
                         dc.DrawLine(line_start, line_y, line_end, line_y);
                 }
@@ -575,14 +1053,28 @@ void DropDown::render(wxDC &dc)
                 pt.y += (rowSize.y - size2.y) / 2;
                 dc.DrawBitmap(icon, pt);
             }
-            pt.x += iconSize.x + 5;
+            pt.x += iconSize.x + dip(5);
         } else if (icon.IsOk()) {
             pt.y += (rowSize.y - size2.y) / 2;
             dc.DrawBitmap(icon, pt);
-            pt.x += size2.x + 5;
+            pt.x += size2.x + dip(5);
+        }
+        dc.SetTextForeground(item_is_enabled(i) ? text_color.colorForStates(states)
+            : StateColor::darkModeColorFor(wxColour(160, 160, 160)));
+        // RowBounds already excludes the scrollbar; rcContent also includes the text inset.
+        int text_right = rcContent.GetRight() + 1;
+        if (suffixes != nullptr && i < int(suffixes->size()) && !(*suffixes)[i].empty()) {
+            const wxString& suffix = (*suffixes)[i];
+            dc.SetFont(GetFont());
+            const wxSize extent = dc.GetTextExtent(suffix);
+            const wxColour foreground = dc.GetTextForeground();
+            dc.SetTextForeground(StateColor::darkModeColorFor(wxColour(150, 150, 150)));
+            dc.DrawText(suffix, text_right - extent.x, item_y + (rowSize.y - extent.y) / 2);
+            dc.SetTextForeground(foreground);
+            text_right -= extent.x + dip(12);
         }
         auto text = texts[i];
-        if (!text_off && !text.IsEmpty()) {
+        if (!text_off && !text.IsEmpty() && pt.x <= rcContent.GetRight()) {
             // Set the font before measuring, so ellipsizing matches what is drawn.
             wxFont font = GetFont();
             if (isBold(i))
@@ -590,11 +1082,11 @@ void DropDown::render(wxDC &dc)
             dc.SetFont(font);
 
             wxSize tSize = dc.GetMultiLineTextExtent(text);
-            if (pt.x + tSize.x > rcContent.GetRight()) {
+            if (pt.x + tSize.x > text_right) {
                 if (i == hover_item && tips[i].IsEmpty())
                     SetToolTip(text);
                 text = wxControl::Ellipsize(text, dc, wxELLIPSIZE_END,
-                                            rcContent.GetRight() - pt.x);
+                                            std::max(0, text_right - pt.x));
             }
             // Center text from the row origin, independently of the icon offset.
             pt.y = item_y + (rowSize.y - tSize.y) / 2;
@@ -608,8 +1100,18 @@ void DropDown::messureSize()
     if (!need_sync) return;
     textSize = wxSize();
     iconSize = wxSize();
-    wxClientDC dc(m_dpi_reference ? m_dpi_reference : (GetParent() ? GetParent() : this));
-    const wxFont base_font = GetFont();
+    // Read-only combos paint their own label. Editable combos paint the value
+    // in a child control whose font may change independently of its parent.
+    const wxWindow* entry = GetParent() ? GetParent() : this;
+    if (const auto* input = dynamic_cast<const TextInput*>(entry)) {
+        const auto* editor = input->GetTextCtrl();
+        if (editor && editor->IsShown())
+            entry = editor;
+    }
+    wxWindow* reference = m_dpi_reference ? m_dpi_reference : (GetParent() ? GetParent() : this);
+    const wxFont base_font = style::ListFont(*reference, entry->GetFont());
+    SetFont(base_font);
+    wxClientDC dc(reference);
     wxFont bold_font = base_font;
     bold_font.MakeBold();
     for (size_t i = 0; i < texts.size(); ++i) {
@@ -620,27 +1122,32 @@ void DropDown::messureSize()
             wxSize size2 = GetBmpSize(icons[i]);
             if (size2.x > iconSize.x) iconSize = size2;
             if (!align_icon) {
-                size1.x += size2.x + (text_off ? 0 : 5);
+                size1.x += size2.x + (text_off ? 0 : dip(5));
             }
         }
+        if (suffixes != nullptr && i < suffixes->size() && !(*suffixes)[i].empty()) {
+            dc.SetFont(base_font);
+            size1.x += dc.GetTextExtent((*suffixes)[i]).x + dip(12);
+        }
         size1.x += indentFor(i);
-        if (size1.x > textSize.x) textSize = size1;
+        textSize.x = std::max(textSize.x, size1.x);
+        textSize.y = std::max(textSize.y, size1.y);
     }
     if (!align_icon) iconSize.x = 0;
     wxSize szContent = textSize;
-    szContent.x += 10;
+    szContent.x += 2 * (dip(style::outer_inset) + dip(style::text_inset));
     if (check_bitmap.bmp().IsOk()) {
         auto szBmp = check_bitmap.GetBmpSize();
-        szContent.x += szBmp.x + 5;
+        szContent.x += szBmp.x + dip(5);
     }
-    if (iconSize.x > 0) szContent.x += iconSize.x + (text_off ? 0 : 5);
+    if (iconSize.x > 0) szContent.x += iconSize.x + (text_off ? 0 : dip(5));
     if (iconSize.y > szContent.y) szContent.y = iconSize.y;
-    szContent.y += 10;
+    szContent.y = std::max(dip(style::minimum_row_height), szContent.y + dip(8));
     // Reserve room for the scrollbar so it never overlaps the longest label. A
     // scrollbar can also appear when autoPosition() has to clip the height near a
     // screen edge, so reserve the strip whenever the list may scroll at all.
     if (texts.size() > m_max_visible_items)
-        szContent.x += dip(SCROLLBAR_WIDTH_DIP) + 2 * dip(SCROLLBAR_MARGIN_DIP);
+        szContent.x += dip(style::scrollbar_width) + dip(style::scrollbar_gap);
     if (m_anchor_width > 0) {
         // Explicit width wins over both the content width and the parent width.
         szContent.x = m_anchor_width;
@@ -648,7 +1155,7 @@ void DropDown::messureSize()
     } else {
         if (GetParent()) {
             auto x = GetParent()->GetSize().x;
-            if (!use_content_width || x > szContent.x)
+            if ((!use_content_width && !text_off) || x > szContent.x)
                 szContent.x = x;
         }
         rowSize = szContent;
@@ -668,8 +1175,7 @@ void DropDown::messureSize()
         if (IsGroupHeader(i))
             total_row_height += dip(2);
     }
-    szContent.y = total_row_height;
-    szContent.y += texts.size() > m_max_visible_items ? rowSize.y / 2 : 0;
+    szContent.y = total_row_height + 2 * dip(style::outer_inset);
     if (m_anchor_max_height > 0 && szContent.y > m_anchor_max_height)
         szContent.y = m_anchor_max_height;
     wxWindow::SetSize(szContent);
@@ -683,167 +1189,61 @@ void DropDown::messureSize()
 
 void DropDown::autoPosition()
 {
-    // Always decide from the unclipped height, so calling this repeatedly (which
-    // the first open does, see ComboBox::ForceDropdownOpen) is idempotent and
-    // cannot flip the open-up decision on the second pass.
     m_anchor_max_height = 0;
     need_sync = true;
     messureSize();
 
-    if (!m_anchor_rect.IsEmpty()) {
-        // Explicit anchor: position relative to the given screen rect. Used when
-        // the owning combobox is not the visible trigger, so its own screen
-        // position must not be consulted.
-        wxSize size = GetSize();
-        int display_idx = wxDisplay::GetFromPoint(m_anchor_rect.GetTopLeft());
-        if (display_idx == wxNOT_FOUND)
-            display_idx = 0;
-        wxRect boundary = wxDisplay(static_cast<unsigned>(display_idx)).GetClientArea();
-
-        // Always open downwards, never flip above the anchor: when there is not
-        // enough room below, clip the height and let the user scroll instead.
-        const int margin = 2;
-        const int y = m_anchor_rect.GetBottom() + 1 + m_drapDownGap;
-        const int available_height = boundary.GetBottom() - y - margin + 1;
-
-        // Remember the cap so a later messureSize() does not restore the full
-        // height; that would push the bottom of the list off-screen.
-        m_anchor_max_height = std::max(0, available_height);
-        if (available_height > 0 && available_height < size.y)
-            size.y = available_height;
-        if (size != GetSize()) {
-            wxWindow::SetSize(size);
-#ifdef __WXGTK__
-            if (m_widget && size.x > 0 && size.y > 0)
-                gtk_window_resize(GTK_WINDOW(m_widget), size.x, size.y);
-#endif
-        }
-
-        int x = m_anchor_rect.GetLeft();
-        if (x + size.x > boundary.GetRight())
-            x = boundary.GetRight() - size.x + 1;
-        x = std::max(x, boundary.GetLeft());
-
-        // Remember the target rect: autoPosition() runs while the window is still
-        // hidden, where SetSize()/SetPosition() are unreliable on a
-        // wxPopupTransientWindow, so Popup() re-applies it once shown.
-        m_anchor_target = wxRect(wxPoint(x, y), size);
-        SetSize(m_anchor_target);
-
-        if (selection >= 0 && rowSize.y > 0 && GetContentHeight() > size.y) {
-            if (offset.y + GetItemY(selection + 1) > size.y)
-                offset.y = size.y - GetItemY(selection + 1);
-            else if (offset.y + GetItemY(selection) < 0)
-                offset.y = -GetItemY(selection);
-        }
+    auto* parent = GetParent();
+    const bool explicit_anchor = !m_anchor_rect.IsEmpty();
+    if (!explicit_anchor && !parent)
         return;
-    }
-
-    if (m_popup_direction == PopupDirection::Down) {
-        wxPoint pos = GetParent()->ClientToScreen(wxPoint(0, -6));
-        wxPoint old = GetPosition();
-        wxSize size = GetSize();
-        Position(pos, {0, GetParent()->GetSize().y + 12 - 6 + m_drapDownGap});
-        if (old != GetPosition()) {
-            size = rowSize;
-            size.y = 0;
-            size_t count = std::min(m_max_visible_items, texts.size());
-            for (size_t i = 0; i < count; ++i) {
-                size.y += rowSize.y;
-                if (IsGroupHeader(i))
-                    size.y += dip(2);
-            }
-            size.y += texts.size() > m_max_visible_items ? rowSize.y / 2 : 0;
-            if (size != GetSize()) {
-                wxWindow::SetSize(size);
-                offset = wxPoint();
-                Position(pos, {0, GetParent()->GetSize().y + 12 - 6 + m_drapDownGap});
-            }
-        }
-        if (GetPosition().y > pos.y) {
-            // may exceed
-            auto drect = wxDisplay(GetParent()).GetGeometry();
-            if (GetPosition().y + size.y + 10 > drect.GetBottom()) {
-                int available_height = drect.GetBottom() - GetPosition().y - 10;
-                if (available_height < rowSize.y * 2)
-                    return;
-                if (use_content_width && texts.size() <= m_max_visible_items)
-                    size.x += dip(SCROLLBAR_WIDTH_DIP) + 2 * dip(SCROLLBAR_MARGIN_DIP);
-                size.y = available_height;
-                wxWindow::SetSize(size);
-                if (selection >= 0) {
-                    if (offset.y + GetItemY(selection + 1) > size.y)
-                        offset.y = size.y - GetItemY(selection + 1);
-                    else if (offset.y + GetItemY(selection) < 0)
-                        offset.y = -GetItemY(selection);
-                }
-            }
-        }
-        return;
-    }
-
-    wxWindow *parent = GetParent();
-    if (!parent)
-        return;
-
+    const wxRect anchor = explicit_anchor ? m_anchor_rect : parent->GetScreenRect();
+    const int display = wxDisplay::GetFromPoint(anchor.GetTopLeft());
+    const wxRect screen = wxDisplay(display == wxNOT_FOUND ? 0u : static_cast<unsigned>(display)).GetClientArea();
+    const int gap = m_drapDownGap >= 0 ? m_drapDownGap : dip(style::anchor_gap);
+    const int below_y = anchor.GetBottom() + 1 + gap;
+    const int below = screen.GetBottom() + 1 - below_y;
+    const int above = anchor.y - gap - screen.y;
     wxSize size = GetSize();
-    const wxPoint parent_pos = parent->ClientToScreen(wxPoint(0, 0));
-    const wxSize  parent_size = parent->GetSize();
-    wxRect boundary = wxDisplay(parent).GetClientArea();
-
-    if (wxWindow *top_window = wxGetTopLevelParent(parent)) {
-        const wxRect top_rect(top_window->ClientToScreen(wxPoint(0, 0)), top_window->GetClientSize());
-        const int left   = std::max(boundary.GetLeft(), top_rect.GetLeft());
-        const int top    = std::max(boundary.GetTop(), top_rect.GetTop());
-        const int right  = std::min(boundary.GetRight(), top_rect.GetRight());
-        const int bottom = std::min(boundary.GetBottom(), top_rect.GetBottom());
-        if (right >= left && bottom >= top)
-            boundary = wxRect(wxPoint(left, top), wxSize(right - left + 1, bottom - top + 1));
+    const bool open_up = below <= 0 || (!explicit_anchor &&
+        (m_popup_direction == PopupDirection::Up ||
+         (m_popup_direction == PopupDirection::Auto && below < size.y && above > below)));
+    const int available = open_up ? above : below;
+    if (available > 0 && available < size.y) {
+        m_anchor_max_height = available;
+        if (!explicit_anchor && use_content_width && texts.size() <= m_max_visible_items)
+            size.x += dip(style::scrollbar_width) + dip(style::scrollbar_gap);
+        size.y = available;
     }
 
-    const int margin = 10;
-    const int below_y = parent_pos.y + parent_size.y + m_drapDownGap;
-    const int available_below = boundary.GetBottom() - below_y - margin + 1;
-    const int available_above = parent_pos.y - boundary.GetTop() - m_drapDownGap - margin;
-    const bool open_up = m_popup_direction == PopupDirection::Up ||
-        (m_popup_direction == PopupDirection::Auto && available_below < size.y && available_above > available_below);
-    const int available_height = open_up ? available_above : available_below;
-    const bool height_limited = available_height > 0 && available_height < size.y;
+    size.x = std::clamp(size.x, 1, std::max(1, screen.width));
+    size.y = std::clamp(size.y, 1, std::max(1, screen.height));
+    const int x = std::clamp(anchor.x, screen.x, screen.x + std::max(0, screen.width - size.x));
+    const int preferred_y = open_up ? anchor.y - gap - size.y : below_y;
+    const int y = std::clamp(preferred_y, screen.y, screen.y + std::max(0, screen.height - size.y));
+    const wxRect target(wxPoint(x, y), size);
+    if (explicit_anchor)
+        m_anchor_target = target;
+    SetSize(target);
+    revealSelection();
+}
 
-    if (height_limited) {
-        if (use_content_width && texts.size() <= m_max_visible_items)
-            size.x += dip(SCROLLBAR_WIDTH_DIP) + 2 * dip(SCROLLBAR_MARGIN_DIP);
-        size.y = available_height;
+int DropDown::itemAt(const wxPoint& point) const
+{
+    const wxRect view = viewport();
+    const auto bar = style::ScrollbarRects(dpi_window(), view, contentHeight(), -offset.y);
+    if (!style::RowBounds(dpi_window(), view, bar).Contains(point) || rowSize.y <= 0)
+        return -1;
+
+    const int y = point.y - view.y - offset.y;
+    int bottom = 0;
+    for (int i = 0; i < int(texts.size()); ++i) {
+        const bool header = IsGroupHeader(i);
+        bottom += rowSize.y + (header ? dip(2) : 0);
+        if (y < bottom)
+            return header || !item_is_enabled(i) ? -1 : i;
     }
-
-    if (size != GetSize()) {
-        wxWindow::SetSize(size);
-#ifdef __WXGTK__
-        if (m_widget && size.x > 0 && size.y > 0)
-            gtk_window_resize(GTK_WINDOW(m_widget), size.x, size.y);
-#endif
-    }
-
-    int x = parent_pos.x;
-    if (x + size.x + margin > boundary.GetRight())
-        x = boundary.GetRight() - size.x - margin + 1;
-    if (x < boundary.GetLeft() + margin)
-        x = boundary.GetLeft() + margin;
-
-    int y = open_up ? parent_pos.y - m_drapDownGap - size.y : below_y;
-    if (y < boundary.GetTop() + margin)
-        y = boundary.GetTop() + margin;
-    else if (y + size.y + margin > boundary.GetBottom())
-        y = boundary.GetBottom() - size.y - margin + 1;
-
-    SetPosition(wxPoint(x, y));
-
-    if (selection >= 0 && rowSize.y > 0 && GetContentHeight() > size.y) {
-        if (offset.y + GetItemY(selection + 1) > size.y)
-            offset.y = size.y - GetItemY(selection + 1);
-        else if (offset.y + GetItemY(selection) < 0)
-            offset.y = -GetItemY(selection);
-    }
+    return -1;
 }
 
 void DropDown::mouseDown(wxMouseEvent& event)
@@ -856,7 +1256,7 @@ void DropDown::mouseDown(wxMouseEvent& event)
     wxRect track, thumb;
     if (scrollbarRects(track, thumb)) {
         wxRect hit = track;
-        hit.Inflate(dip(SCROLLBAR_GRAB_PAD_DIP), 0);
+        hit.Inflate(dip(scrollbar_grab_padding), 0);
         const wxPoint pt = event.GetPosition();
         if (hit.Contains(pt)) {
             if (thumb.Contains(wxPoint(thumb.x, pt.y))) {
@@ -879,36 +1279,43 @@ void DropDown::mouseDown(wxMouseEvent& event)
     // force calc hover item again
     mouseMove(event);
     pressedDown = true;
-    CaptureMouse();
-    dragStart   = event.GetPosition();
+    if (!HasCapture())
+        CaptureMouse();
+    dragStart = event.GetPosition();
+    paintNow();
 }
 
 void DropDown::mouseReleased(wxMouseEvent& event)
 {
-    if (dragging_scrollbar) {
-        dragging_scrollbar = false;
-        scrollbar_grab_dy  = 0;
-        if (HasCapture())
-            ReleaseMouse();
-        paintNow();
+    if (!dragging_scrollbar && !pressedDown)
         return;
-    }
-    if (pressedDown) {
-        dragStart = wxPoint();
-        pressedDown = false;
-        if (HasCapture())
-            ReleaseMouse();
-        if (hover_item >= 0 && !IsGroupHeader(hover_item)) { // not moved and not a group header
-            sendDropDownEvent();
-            DismissAndNotify();
-        }
+
+    const bool select = !dragging_scrollbar && item_is_enabled(hover_item) && hover_item == itemAt(event.GetPosition());
+    dragging_scrollbar = pressedDown = false;
+    scrollbar_grab_dy = 0;
+    dragStart = wxPoint();
+
+#ifdef __WXOSX__
+    // The transient popup owns capture until dismissal. Dropping it after a
+    // drag would route subsequent moves and outside clicks back to the owner.
+    if (select && HasCapture())
+#else
+    if (HasCapture())
+#endif
+        ReleaseMouse();
+    if (select) {
+        sendDropDownEvent();
+        DismissAndNotify();
+    } else {
+        paintNow();
     }
 }
 
 void DropDown::mouseCaptureLost(wxMouseCaptureLostEvent &event)
 {
-    wxMouseEvent evt;
-    mouseReleased(evt);
+    pressedDown = dragging_scrollbar = false;
+    hover_item = -1;
+    paintNow();
 }
 
 void DropDown::mouseMove(wxMouseEvent &event)
@@ -930,21 +1337,11 @@ void DropDown::mouseMove(wxMouseEvent &event)
     if (rowSize.y <= 0)
         return;
     if (!pressedDown || hover_item >= 0) {
-        // Find which item contains the mouse position, accounting for group header extra spacing
-        int hover = -1;
-        int rel_y = pt.y - offset.y;
-        for (int i = 0; i < (int) texts.size(); ++i) {
-            int item_top = GetItemY(i);
-            int item_h = rowSize.y + (IsGroupHeader(i) ? dip(2) : 0);
-            if (rel_y >= item_top && rel_y < item_top + item_h) {
-                hover = i;
-                break;
-            }
-        }
-        if (hover >= 0 && IsGroupHeader(hover)) hover = -1;
-        if (hover == hover_item) return;
+        const int hover = itemAt(pt);
+        if (hover == hover_item)
+            return;
         hover_item = hover;
-        if (hover >= 0) SetToolTip(tips[hover]);
+        SetToolTip(hover >= 0 ? tips[hover] : wxString());
     }
     paintNow();
 }
@@ -955,21 +1352,10 @@ void DropDown::mouseWheelMoved(wxMouseEvent &event)
         return;
     if (!setScrollOffset(offset.y + event.GetWheelRotation()))
         return;
-    // Find which item contains the mouse position, accounting for group header extra spacing
-    int hover = -1;
-    int rel_y = event.GetPosition().y - offset.y;
-    for (int i = 0; i < (int) texts.size(); ++i) {
-        int item_top = GetItemY(i);
-        int item_h = rowSize.y + (IsGroupHeader(i) ? FromDIP(2) : 0);
-        if (rel_y >= item_top && rel_y < item_top + item_h) {
-            hover = i;
-            break;
-        }
-    }
-    if (hover >= 0 && IsGroupHeader(hover)) hover = -1;
+    const int hover = itemAt(event.GetPosition());
     if (hover != hover_item) {
         hover_item = hover;
-        if (hover >= 0) SetToolTip(tips[hover]);
+        SetToolTip(hover >= 0 ? tips[hover] : wxString());
     }
     paintNow();
 }

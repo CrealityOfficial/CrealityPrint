@@ -265,11 +265,18 @@ void rename_with_retry(const fs::path& from, const fs::path& to)
         throw fs::filesystem_error("Cannot rename migration directory", from, to, error);
     }
 }
+std::vector<std::string> source_versions(const std::string& target_version)
+{
+    if (target_version == "8.0") return {"7.3", "7.0", "6.0"};
+    if (target_version == "7.3") return {"7.0", "6.0"};
+    return {};
+}
 void preserve_user_directory(const Options& o, fs::path source)
 {
     const auto target = fs::absolute(o.target).lexically_normal();
     const std::string suffix = o.alpha ? " Alpha" : "";
-    if (o.data_version != "7.3" || target.filename().u8string() != o.data_version + suffix) return;
+    const auto versions = source_versions(o.data_version);
+    if (versions.empty() || target.filename().u8string() != o.data_version + suffix) return;
     const auto parent = target.parent_path();
     check_path(parent); check_path(target);
     fs::create_directories(parent);
@@ -280,8 +287,8 @@ void preserve_user_directory(const Options& o, fs::path source)
     try { retryable = runtime_only(target); } catch (const std::exception&) {}
     if (fs::exists(target / "migration" / "user-fallback.json") && !retryable) return;
     if (source.empty()) {
-        for (const auto& version : {"7.0", "6.0"}) {
-            const auto candidate = parent / fs::u8path(std::string(version) + suffix);
+        for (const auto& version : versions) {
+            const auto candidate = parent / fs::u8path(version + suffix);
             check_path(candidate);
             std::error_code probe_error;
             bool has_data = fs::is_directory(candidate / "user", probe_error);
@@ -498,6 +505,8 @@ static Result initialize_impl(const Options& o, fs::path& fallback_source)
         throw Error("Invalid data directory version");
     const auto suffix = o.alpha ? " Alpha" : "";
     if (target.filename().u8string() != o.data_version + suffix) throw Error("Unexpected target directory");
+    const auto versions = source_versions(o.data_version);
+    if (versions.empty()) throw Error("No migration rules registered for data version " + o.data_version);
     check_path(parent); check_path(target);
     fs::create_directories(parent);
     Lock lock(parent / fs::u8path(".migration-" + target.filename().u8string() + ".lock"));
@@ -525,11 +534,10 @@ static Result initialize_impl(const Options& o, fs::path& fallback_source)
             throw Error("Existing target configuration needs recovery; refusing to overwrite it");
         }
         if (!runtime_only(target)) throw Error("Target contains existing user data; refusing to overwrite it");
-        if (o.data_version != "7.3") throw Error("No migration rules registered for data version " + o.data_version);
         Json report = {{"warnings", Json::array()}, {"quarantined", Json::array()}, {"skipped_sources", Json::array()}, {"copied_files", Json::array()}};
         fs::path source, config_file; Json config;
-        for (const auto& version : {"7.0", "6.0"}) {
-            const auto candidate = parent / fs::u8path(std::string(version) + suffix);
+        for (const auto& version : versions) {
+            const auto candidate = parent / fs::u8path(version + suffix);
             if (!fs::exists(candidate)) continue;
             check_path(candidate);
             Json attempts = Json::array();

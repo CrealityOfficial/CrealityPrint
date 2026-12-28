@@ -52,13 +52,20 @@ public:
      * Generates the Toolpaths
      * \return A reference to the newly create  ToolPaths
      */
-    const std::vector<VariableWidthLines> &generate();
+    // Invocation-local preparation shared only by passes over the same immutable
+    // outline and outer bead width. Wall-count-dependent skeletons are not shared.
+    struct PreparedOutline {
+        const Polygons* source = nullptr;
+        coord_t outer_bead_width = 0;
+        Polygons geometry;
+    };
+    const std::vector<VariableWidthLines> &generate(PreparedOutline* preparation = nullptr);
 
     /*!
      * Gets the toolpaths, if this called before \p generate() it will first generate the Toolpaths
      * \return a reference to the toolpaths
      */
-    const std::vector<VariableWidthLines> &getToolPaths();
+    const std::vector<VariableWidthLines> &getToolPaths(PreparedOutline* preparation = nullptr);
 
     /*!
      * Compute the inner contour of the walls. This contour indicates where the walled area ends and its infill begins.

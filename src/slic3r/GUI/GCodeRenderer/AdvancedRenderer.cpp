@@ -1,4 +1,6 @@
 #include "AdvancedRenderer.hpp"
+#include "ColorBandLOD.hpp"
+#include <set>
 #include "slic3r/GUI/Widgets/ProgressDialog.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/I18N.hpp"
@@ -9,14 +11,51 @@
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/Utils/TestHelper.hpp"
-#include "libslic3r/ClipperUtils.hpp"
-#include "libslic3r/Geometry/ConvexHull.hpp"
 #include <glad/gl.h>
 #include <boost/nowide/cstdio.hpp>
+#include <mutex>
 #include <wx/numformatter.h>
+#include <array>
 namespace
 {
+    // Texture coordinates are the original layer indices. Fill only missing,
+    // currently referenced texels, coalescing adjacent writes into one transfer.
+    template<size_t Channels, class MakeTexel>
+    bool upload_visible_texels(Slic3r::GUI::GLTexture& texture, const std::vector<bool>& visible,
+                               std::vector<bool>& uploaded, size_t count, bool incremental, MakeTexel make_texel)
+    {
+        if (!incremental) {
+            std::vector<float> data;
+            data.reserve(Channels * count);
+            for (size_t i = 0; i < count; ++i) {
+                const std::array<float, Channels> texel = make_texel(i);
+                data.insert(data.end(), texel.begin(), texel.end());
+            }
+            return texture.set_buffer(data);
+        }
+        uploaded.resize(visible.size(), false);
+        std::vector<float> data;
+        for (size_t i = 0; i < visible.size();) {
+            if (!visible[i] || uploaded[i]) {
+                ++i;
+                continue;
+            }
+            const size_t first = i;
+            data.clear();
+            do {
+                const std::array<float, Channels> texel = make_texel(i);
+                data.insert(data.end(), texel.begin(), texel.end());
+                ++i;
+            } while (i < visible.size() && visible[i] && !uploaded[i]);
+            if (!texture.set_buffer_range(Channels * visible.size(), Channels * first, data))
+                return false;
+            std::fill(uploaded.begin() + first, uploaded.begin() + i, true);
+        }
+        return true;
+    }
+
     float get_move_data_from_view_type(const Slic3r::GUI::EViewType type, const Slic3r::GCodeProcessorResult::MoveVertex& t_move)
     {
         switch (type)
@@ -56,6 +95,10 @@ namespace
         case Slic3r::GUI::EViewType::VolumetricRate:
         {
             return t_move.volumetric_rate();
+        }
+        case Slic3r::GUI::EViewType::FlushPurpose:
+        {
+            return float(t_move.flush_receiver_kind <= 2 ? t_move.flush_receiver_kind : 0);
         }
         case Slic3r::GUI::EViewType::FeatureType:
         {
@@ -109,10 +152,11 @@ namespace
         }
     }
 
-    void add_segment(const Slic3r::GUI::Segment& t_seg, const std::vector<Slic3r::GUI::SegmentVertex>& segment_vertex, std::vector<float>& segment_index_list, uint32_t& prev_seg_index, bool flag = false) {
+    // Pre-5c7e5c2f4 segment connectivity, used only by the original preview.
+    void add_legacy_segment(const Slic3r::GUI::Segment& t_seg, const std::vector<Slic3r::GUI::SegmentVertex>& segment_vertex, std::vector<float>& segment_index_list, uint32_t& prev_seg_index, bool flag = false) {
         const auto& t_seg_vertex_first = segment_vertex.at(t_seg.m_first_mid);
         const auto& t_seg_vertex_second = segment_vertex.at(t_seg.m_second_mid);
-        const auto first_pos_index = t_seg_vertex_first.m_indices[t_seg_vertex_first.m_indices.size() - 1];
+        const auto first_pos_index = t_seg_vertex_first.m_position_begin + t_seg_vertex_first.m_position_count - 1;
         uint32_t prev_first_pos_index = 0;
         bool has_prev = false;
         if (flag) {
@@ -125,15 +169,15 @@ namespace
             }
         }
         segment_index_list.emplace_back(first_pos_index);
-        segment_index_list.emplace_back(t_seg_vertex_second.m_indices[0]);
+        segment_index_list.emplace_back(t_seg_vertex_second.m_position_begin);
         segment_index_list.emplace_back(float(has_prev));
         segment_index_list.emplace_back(float(prev_first_pos_index));
         if (flag) {
             prev_seg_index = segment_index_list.size() / 4 - 1;
         }
-        for (size_t k_index = 1; k_index < t_seg_vertex_second.m_indices.size(); ++k_index) {
-            segment_index_list.emplace_back(t_seg_vertex_second.m_indices[k_index - 1]);
-            segment_index_list.emplace_back(t_seg_vertex_second.m_indices[k_index]);
+        for (uint32_t k_index = 1; k_index < t_seg_vertex_second.m_position_count; ++k_index) {
+            segment_index_list.emplace_back(t_seg_vertex_second.m_position_begin + k_index - 1);
+            segment_index_list.emplace_back(t_seg_vertex_second.m_position_begin + k_index);
             segment_index_list.emplace_back(float(has_prev));
             if (flag) {
                 segment_index_list.emplace_back(segment_index_list[prev_seg_index * 4 + 0]);
@@ -143,7 +187,24 @@ namespace
             }
             ++prev_seg_index;
         }
-        };
+    }
+
+    void add_segment(const Slic3r::GUI::Segment& segment, const std::vector<Slic3r::GUI::SegmentVertex>& vertices,
+                     std::vector<float>& records, std::array<uint32_t, 2>* previous = nullptr)
+    {
+        const auto& first_vertex = vertices[segment.m_first_mid];
+        const auto& second_vertex = vertices[segment.m_second_mid];
+        uint32_t first = first_vertex.m_position_begin + first_vertex.m_position_count - 1;
+        const bool joined = previous && (*previous)[1] == first;
+        for (uint32_t offset = 0; offset < second_vertex.m_position_count; ++offset) {
+            const uint32_t second = second_vertex.m_position_begin + offset;
+            records.insert(records.end(), {float(first), float(second), float(joined),
+                                           joined ? float((*previous)[0]) : 0.f});
+            if (previous)
+                *previous = {first, second};
+            first = second;
+        }
+    }
 }
 namespace Slic3r
 {
@@ -220,10 +281,12 @@ namespace Slic3r
             {
                 BaseRenderer::refresh(gcode_result, str_tool_colors);
                 m_b_tool_colors_dirty = true;
+                m_color_bands_dirty = true;
             }
 
             void AdvancedRenderer::refresh_render_paths()
             {
+                m_color_bands_dirty = true;
             }
 
             bool AdvancedRenderer::can_export_toolpaths() const
@@ -274,6 +337,13 @@ namespace Slic3r
                 {
                     fprintf(fp, "map_Kd range_color.png\n");
                     export_image(m_p_color_range_texture, parent_path.string() + "/range_color.png");
+                    break;
+                }
+                case EViewType::FlushPurpose:
+                {
+                    bind_flush_purpose_colors_texture(0);
+                    fprintf(fp, "map_Kd Flush_Purpose_Colors.png\n");
+                    export_image(m_p_flush_purpose_colors_texture, parent_path.string() + "/Flush_Purpose_Colors.png");
                     break;
                 }
                 case EViewType::FeatureType:
@@ -651,11 +721,17 @@ namespace Slic3r
                 // Keep shells visible without accessing invalid or loading G-code data.
                 if (empty_roles || !is_gcode_result_valid())
                     return;
-                if (!m_p_layer_manager || m_p_layer_manager->empty()) {
+                if (!m_gcode_result || !m_p_layer_manager || m_p_layer_manager->empty()) {
                     return;
                 }
 
+                // Slicing can reset the result while the old preview is still visible.
+                std::unique_lock<std::mutex> result_lock(m_gcode_result->result_mutex, std::try_to_lock);
+                if (!result_lock.owns_lock() || m_gcode_result->id != m_last_result_id || m_gcode_result->moves.empty())
+                    return;
+
                 m_p_layer_manager->set_view_type(m_view_type);
+                m_p_layer_manager->set_wall_lod_roles(color_band_lod_roles());
 
                 bool b_needs_to_update_move_slider = m_p_layer_manager->update_visibile_segment_list(false, m_tools.m_tool_visibles);
 
@@ -668,9 +744,11 @@ namespace Slic3r
                     update_moves_slider(true);
                 }
 
+                // Evaluate after slider updates. Surface filtering affects drawing
+                // only, so reaching the last step cannot change the step count.
+                if (remove_moire_enabled())
+                    m_p_layer_manager->update_surface_visibility(show_gcode_surface(), m_tools.m_tool_visibles);
                 m_p_layer_manager->update_transient_segment_list(b_needs_to_update_move_slider);
-
-                m_p_layer_manager->update_per_move_data(m_view_type, *m_gcode_result);
 
                 if (m_user_mode != wxGetApp().get_mode()) {
                     update_by_mode(wxGetApp().get_mode());
@@ -684,13 +762,13 @@ namespace Slic3r
 					if (!is_capture_mode)
 					{
                         const auto t_current_mid = m_p_layer_manager->get_current_move_id();
-                        if (m_gcode_result) {
+                        if (t_current_mid < m_gcode_result->moves.size()) {
                             const auto& t_move_vertex = m_gcode_result->moves[t_current_mid];
                             m_p_sequential_view->current_position = t_move_vertex.position;
                             m_p_sequential_view->current.last = t_current_mid;
                             marker.update_curr_move(t_move_vertex);
+                            render_marker_sequential_view(canvas_width, canvas_height);
                         }
-                        render_marker_sequential_view(canvas_width, canvas_height);						
                     }
                 }
 
@@ -710,6 +788,9 @@ namespace Slic3r
             void AdvancedRenderer::reset()
             {
                 m_b_tool_colors_dirty = true;
+                m_color_bands_dirty = true;
+                std::vector<int>().swap(m_move_color_band_ids);
+                m_color_band_texture.reset();
 
                 if (m_p_layer_manager) {
                     m_p_layer_manager->reset();
@@ -769,7 +850,7 @@ namespace Slic3r
             {
             }
 
-            bool AdvancedRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, const BuildVolume& build_volume, const std::vector<BoundingBoxf3>& exclude_bounding_box)
+            bool AdvancedRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, const BuildVolume&, const std::vector<BoundingBoxf3>&)
             {
                 const auto t_move_count = gcode_result.moves.size();
                 if (0 == t_move_count)
@@ -786,7 +867,7 @@ namespace Slic3r
 
                 m_b_loading = true;
                 m_extruders_count = gcode_result.extruders_count;
-                load_layer_info(gcode_result, build_volume, exclude_bounding_box);
+                load_layer_info(gcode_result);
                 m_b_loading = false;
 
                 if (!m_p_layer_manager || !m_p_layer_manager->size()) {
@@ -863,6 +944,16 @@ namespace Slic3r
                 return rt;
             }
 
+            void AdvancedRenderer::on_feedrate_travel_toggled()
+            {
+                // render() already holds result_mutex throughout the legend callback.
+                // Recalculate the ranges without resetting the filament visibility.
+                refresh_ranges_locked(*m_gcode_result);
+                refresh_render_paths();
+                update_moves_slider();
+                wxGetApp().plater()->get_current_canvas3D()->set_as_dirty();
+            }
+
             void AdvancedRenderer::on_visibility_changed()
             {
                 const auto& p_layer_manager = get_layer_manager();
@@ -872,23 +963,31 @@ namespace Slic3r
                 p_layer_manager->on_filament_visible_changed();
             }
 
-            void AdvancedRenderer::load_layer_info(const GCodeProcessorResult& gcode_result, const BuildVolume& build_volume, const std::vector<BoundingBoxf3>& exclude_bounding_box)
+            void AdvancedRenderer::load_layer_info(const GCodeProcessorResult& gcode_result)
             {
                 const auto& p_layer_manager = get_layer_manager();
                 if (!p_layer_manager) {
                     return;
                 }
+
+                // PartPlate checks the toolpaths before preview loading, as for LegacyRenderer.
+                PartPlate* current_plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+                m_contained_in_bed = !gcode_result.toolpath_outside;
+                m_paths_bounding_box = current_plate->get_gcode_path_bounding_box();
+
                 //const auto& p_sequential_view = get_sequential_view();
                 // layers zs / roles / extruder ids -> extract from result
                 size_t last_travel_s_id = 0;
                 m_extruder_ids.clear();
                 m_sequential_view.gcode_ids.clear();
                 size_t seams_count = 0;
+                std::array<bool, 256> seen_roles{}, seen_extruder_ids{}; // Both fields are 8-bit values.
                 std::vector<std::vector<size_t>> t_sid_to_seamMoveIds;
                 std::vector<size_t> biased_seams_ids;
 				std::vector<size_t> move_ids_mapper;
                 const auto t_move_count = gcode_result.moves.size();
                 p_layer_manager->reset();
+                p_layer_manager->set_remove_moire(remove_moire_enabled());
                 t_sid_to_seamMoveIds.resize(t_move_count);
 				if (t_move_count > 0)
                     move_ids_mapper.resize(t_move_count, -1);
@@ -896,8 +995,6 @@ namespace Slic3r
                 std::unique_ptr<ProgressDialog> progress_dialog;
 
                 int last_progress = 0;
-                //BBS: use convex_hull for toolpath outside check
-                Points pts;
                 for (size_t i = 0; i < t_move_count; ++i) {
                     const GCodeProcessorResult::MoveVertex& move = gcode_result.moves[i];
                     if (move.type == EMoveType::Seam) {
@@ -912,22 +1009,6 @@ namespace Slic3r
                         move_ids_mapper[move_id] = i;
 
                     if (move.type == EMoveType::Extrude || move.type == EMoveType::Extrude_Alter) {
-
-                        if (move.width > 1e-6f && move.height > 1e-6f) {
-                            if (move.extrusion_role != erCustom) {
-                                m_paths_bounding_box.merge(move.position.cast<double>());
-                                //BBS: use convex_hull for toolpath outside check
-                                pts.emplace_back(Point(scale_(move.position.x()), scale_(move.position.y())));
-                            }
-                            if (move.is_arc_move_with_interpolation_points()) {
-                                for (int i = 0; i < move.interpolation_points.size(); i++) {
-                                    m_paths_bounding_box.merge(move.interpolation_points[i].cast<double>());
-                                    //BBS: use convex_hull for toolpath outside check
-                                    pts.emplace_back(Point(scale_(move.interpolation_points[i].x()), scale_(move.interpolation_points[i].y())));
-                                }
-                            }
-                        }
-
                         // layers zs
                         const double z = static_cast<double>(move.position.z());
                         bool needs_new_layer = p_layer_manager->empty();
@@ -950,10 +1031,10 @@ namespace Slic3r
                             last_layer.set_end(move_id);
                         }
                         // extruder ids
-                        m_extruder_ids.emplace_back(move.extruder_id);
+                        seen_extruder_ids[move.extruder_id] = true;
                         // roles
                         if (i > 0)
-                            m_roles.emplace_back(move.extrusion_role);
+                            seen_roles[move.extrusion_role] = true;
                     }
                     else if (move.type == EMoveType::Travel) {
                         if (move_id - last_travel_s_id > 1 && !p_layer_manager->empty()) {
@@ -988,31 +1069,6 @@ namespace Slic3r
                 }
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(",m_paths_bounding_box {%1%, %2%}-{%3%, %4%}\n")
                     % m_paths_bounding_box.min.x() % m_paths_bounding_box.min.y() % m_paths_bounding_box.max.x() % m_paths_bounding_box.max.y();
-                //if (wxGetApp().is_editor())
-                {
-                    //BBS: use convex_hull for toolpath outside check
-                    m_contained_in_bed = build_volume.all_paths_inside(gcode_result, m_paths_bounding_box);
-                    if (m_contained_in_bed) {
-                        //PartPlateList& partplate_list = wxGetApp().plater()->get_partplate_list();
-                        //PartPlate* plate = partplate_list.get_curr_plate();
-                        //const std::vector<BoundingBoxf3>& exclude_bounding_box = plate->get_exclude_areas();
-                        if (exclude_bounding_box.size() > 0)
-                        {
-                            int index;
-                            Slic3r::Polygon convex_hull_2d = Slic3r::Geometry::convex_hull(std::move(pts));
-                            for (index = 0; index < exclude_bounding_box.size(); index++)
-                            {
-                                Slic3r::Polygon p = exclude_bounding_box[index].polygon(true);  // instance convex hull is scaled, so we need to scale here
-                                if (intersection({ p }, { convex_hull_2d }).empty() == false)
-                                {
-                                    m_contained_in_bed = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    (const_cast<GCodeProcessorResult&>(gcode_result)).toolpath_outside = !m_contained_in_bed;
-                }
 
                 auto extract_move_id = [&biased_seams_ids](size_t id) {
                     size_t new_id = size_t(-1);
@@ -1064,12 +1120,14 @@ namespace Slic3r
 				move_ids_mapper.clear();
                 move_ids_mapper.shrink_to_fit();
 
-                // roles -> remove duplicates
-                sort_remove_duplicates(m_roles);
+                // Emit unique values in ascending order; reset() cleared both containers before loading.
+                for (size_t id = 0; id < seen_roles.size(); ++id) {
+                    if (seen_roles[id])
+                        m_roles.emplace_back(static_cast<ExtrusionRole>(id));
+                    if (seen_extruder_ids[id])
+                        m_extruder_ids.emplace_back(static_cast<unsigned char>(id));
+                }
                 m_roles.shrink_to_fit();
-
-                // extruder ids -> remove duplicates
-                sort_remove_duplicates(m_extruder_ids);
                 m_extruder_ids.shrink_to_fit();
 
                 std::vector<int> plater_extruder;
@@ -1133,7 +1191,11 @@ namespace Slic3r
 
                 m_ssid_to_moveid_map.clear();
 
-				m_p_layer_manager->update_visibile_segment_list(true, m_tools.m_tool_visibles);
+                // BaseRenderer::load selects ColorPrint for a multi-tool result.
+                // Build the initial layout for that view so the first frame does
+                // not rebuild every layer again after loading.
+                m_p_layer_manager->set_view_type(m_extruder_ids.size() > 1 ? EViewType::ColorPrint : m_view_type);
+                m_p_layer_manager->update_visibile_segment_list(true, m_tools.m_tool_visibles);
 
                 set_layers_z_range({ 0, static_cast<unsigned int>(p_layer_manager->size()) - 1 });
             }
@@ -1141,7 +1203,7 @@ namespace Slic3r
             const std::shared_ptr<LayerManager>& AdvancedRenderer::get_layer_manager() const
             {
                 if (!m_p_layer_manager) {
-                    m_p_layer_manager = std::make_shared<LayerManager>();
+                    m_p_layer_manager = std::make_shared<LayerManager>(remove_moire_enabled());
                 }
                 return m_p_layer_manager;
             }
@@ -1190,6 +1252,153 @@ namespace Slic3r
                 //do_render_transparency(t_transparency_list);
             }
 
+            bool AdvancedRenderer::update_color_band_lod()
+            {
+                const uint32_t feature_lod_roles = color_band_lod_roles();
+                if (!m_gcode_result || feature_lod_roles == 0)
+                    return false;
+                if (!m_color_bands_dirty && m_color_band_view_type == m_view_type &&
+                    m_color_band_feature_roles == feature_lod_roles)
+                    return bool(m_color_band_texture);
+
+                if (!supports_color_band_recolor(m_view_type)) {
+                    // Feature/numeric views share one pattern and select roles with a shader uniform.
+                    const bool replace_pattern = !m_color_band_texture || supports_color_band_recolor(m_color_band_view_type);
+                    if (!m_color_band_texture) {
+                        m_color_band_texture = std::make_shared<GLTexture>();
+                        m_color_band_texture->set_width(1).set_height(1)
+                            .set_internal_format(ETextureFormat::RGBA32F).set_sampler(ESamplerType::SamplerBuffer)
+                            .set_pixel_data_format(EPixelFormat::RGBA).set_pixel_data_type(EPixelDataType::Float).build();
+                    }
+                    if (replace_pattern) {
+                        if (!m_color_band_texture->set_buffer(std::vector<float>(16, 0.f)))
+                            return false;
+                        ++m_color_band_generation;
+                    }
+                    m_color_band_view_type = m_view_type;
+                    m_color_band_feature_roles = feature_lod_roles;
+                    m_color_bands_dirty = false;
+                    return true;
+                }
+
+                const auto& result = *m_gcode_result;
+                m_move_color_band_ids.assign(result.moves.size(), -1);
+                std::vector<ColorBandLOD::Sample> samples;
+                std::vector<std::pair<size_t, size_t>> owners;
+                std::set<std::pair<int, ExtrusionRole>> nonplanar_objects;
+                for (size_t id = 1; id < result.moves.size(); ++id) {
+                    const auto& move = result.moves[id];
+                    const auto role = move.extrusion_role;
+                    if (preview_move_type(move, m_is_lite_mode) != EMoveType::Extrude ||
+                        !supports_wall_lod_role(m_view_type, role, feature_lod_roles))
+                        continue;
+                    const int object = role == erWipeTower ? -1 : color_band_object_id(id);
+                    const float z = move.position.z();
+                    const bool planar = std::isfinite(z) && std::isfinite(move.height) &&
+                        move.height > ColorBandLOD::epsilon &&
+                        std::abs(result.moves[id - 1].position.z() - z) <= ColorBandLOD::epsilon &&
+                        ColorBandLOD::arc_points_are_planar(move, z);
+                    if (!planar)
+                        nonplanar_objects.emplace(object, color_band_planarity_group(role));
+                    else
+                        m_move_color_band_ids[id] = 0;
+                    if (!supports_color_band_recolor(m_view_type) || object == ColorBandLOD::unresolved_object_id)
+                        continue;
+                    const size_t color_id = m_view_type == EViewType::Tool ? move.extruder_id : move.cp_color_id;
+                    const ColorRGBA color = color_id < m_tools.m_tool_colors.size()
+                        ? m_tools.m_tool_colors[color_id] : ColorRGBA::GRAY();
+                    const ColorBandLOD::Sample sample{z, move.height, color.get_data(), object, int(role)};
+                    if (!samples.empty() && owners.back().second + 1 == id &&
+                        samples.back().z == sample.z && samples.back().height == sample.height &&
+                        samples.back().color == sample.color && samples.back().object_id == sample.object_id &&
+                        samples.back().role == sample.role) {
+                        owners.back().second = id;
+                    } else {
+                        samples.push_back(sample);
+                        owners.emplace_back(id, id);
+                    }
+                }
+                for (auto& sample : samples)
+                    if (nonplanar_objects.count({sample.object_id, color_band_planarity_group(ExtrusionRole(sample.role))}))
+                        sample.height = 0.f;
+                const auto cache = ColorBandLOD::recognize(samples, result.mixed_color_sublayer);
+                for (size_t i = 0; i < owners.size(); ++i)
+                    for (size_t id = owners[i].first; id <= owners[i].second; ++id)
+                        if (m_move_color_band_ids[id] >= 0)
+                            m_move_color_band_ids[id] = int(cache.ids[i]);
+                std::vector<float> data;
+                data.reserve(cache.patterns.size() * 16);
+                for (const auto& pattern : cache.patterns) {
+                    data.insert(data.end(), pattern.band.begin(), pattern.band.end());
+                    data.insert(data.end(), pattern.first.begin(), pattern.first.end());
+                    data.insert(data.end(), pattern.second.begin(), pattern.second.end());
+                    data.insert(data.end(), pattern.gradient.begin(), pattern.gradient.end());
+                }
+                if (!m_color_band_texture) {
+                    m_color_band_texture = std::make_shared<GLTexture>();
+                    m_color_band_texture->set_width(1).set_height(1)
+                        .set_internal_format(ETextureFormat::RGBA32F).set_sampler(ESamplerType::SamplerBuffer)
+                        .set_pixel_data_format(EPixelFormat::RGBA).set_pixel_data_type(EPixelDataType::Float).build();
+                }
+                if (!m_color_band_texture->set_buffer(data))
+                    return false;
+                ++m_color_band_generation;
+                m_color_band_view_type = m_view_type;
+                m_color_band_feature_roles = feature_lod_roles;
+                m_color_bands_dirty = false;
+                return true;
+            }
+
+            bool Layer::bind_color_band_data(uint8_t stage, size_t generation,
+                                             const std::vector<int>& ids, const GCodeProcessorResult& result,
+                                             const std::vector<bool>& mixed_model_paths, EViewType view, bool lite_mode,
+                                             const IroningPlanes& ironing_planes)
+            {
+                if (!m_color_band_texture) {
+                    m_color_band_texture = std::make_shared<GLTexture>();
+                    m_color_band_texture->set_width(1).set_height(1)
+                        .set_internal_format(ETextureFormat::RGBA32F).set_sampler(ESamplerType::SamplerBuffer)
+                        .set_pixel_data_format(EPixelFormat::RGBA).set_pixel_data_type(EPixelDataType::Float).build();
+                }
+                if (m_color_band_generation != generation) {
+                    m_uploaded_color_bands.clear();
+                    m_color_band_generation = generation;
+                    m_color_band_data_dirty = true;
+                }
+                if (m_color_band_data_dirty) {
+                    const bool ready = upload_visible_texels<4>(*m_color_band_texture, m_visible_vertices,
+                        m_uploaded_color_bands, m_segment_vertices.size(), true, [&](size_t index) {
+                        const auto& vertex = m_segment_vertices[index];
+                        const size_t id = vertex.m_move_id;
+                        bool valid = id < ids.size() && ids[id] >= 0 && id < result.moves.size();
+                        float pattern_or_role = valid ? float(ids[id]) : 0.f;
+                        if (!supports_color_band_recolor(view)) {
+                            valid = false;
+                            if (id > 0 && id < result.moves.size()) {
+                                const auto& move = result.moves[id];
+                                // Negative values distinguish role IDs from physical color pattern indices.
+                                pattern_or_role = -1.f - float(move.extrusion_role);
+                                const float z = move.position.z();
+                                valid = preview_move_type(move, lite_mode) == EMoveType::Extrude &&
+                                    std::isfinite(z) && std::isfinite(move.height) && move.height > ColorBandLOD::epsilon &&
+                                    std::abs(result.moves[id - 1].position.z() - z) <= ColorBandLOD::epsilon &&
+                                    ColorBandLOD::arc_points_are_planar(move, z);
+                            }
+                        }
+                        const bool preserve = valid && preserve_preview_path_boundary(view, result.moves[id].extrusion_role,
+                            id < mixed_model_paths.size() && mixed_model_paths[id]);
+                        return std::array<float, 4>{pattern_or_role,
+                                                    valid ? ironing_planes.wall_lod_height(result, id, result.moves[id].height) : 0.f,
+                                                    preserve ? 1.f : 0.f, 0.f};
+                    });
+                    if (!ready)
+                        return false;
+                    m_color_band_data_dirty = false;
+                }
+                m_color_band_texture->bind(stage);
+                return true;
+            }
+
             void AdvancedRenderer::do_render_others(const std::vector<uint32_t>& layer_index_list, bool top_layer_only)
             {
                 if (layer_index_list.empty()) {
@@ -1202,7 +1411,9 @@ namespace Slic3r
                 }
 
                 // draw opaque
-                GLShaderProgram* p_shader = wxGetApp().get_shader("gcode");
+                const bool band_cache_ready = update_color_band_lod();
+                const bool band_lod = band_cache_ready && !use_original_preview_rendering();
+                GLShaderProgram* p_shader = wxGetApp().get_shader(band_lod ? "advanced_color_band" : "gcode");
                 if (!p_shader) {
                     return;
                 }
@@ -1216,6 +1427,41 @@ namespace Slic3r
                 p_shader->set_uniform("view_model_matrix", view_model_matrix);
                 p_shader->set_uniform("projection_matrix", camera.get_projection_matrix());
                 p_shader->set_uniform("normal_matrix", (Matrix3d)view_model_matrix.matrix().block(0, 0, 3, 3).inverse().transpose());
+
+                p_shader->set_uniform("preview_shading", remove_moire_enabled() ? preview_shading : default_shading);
+                bool recolor = false;
+                if (band_lod) {
+                    p_shader->set_uniform("step_highlight", top_layer_only ? step_highlight_strength : 0.f);
+                    p_shader->set_uniform("step_history_highlight", top_layer_only ? step_history_highlight_strength : 0.f);
+                    p_shader->set_uniform("filament_step_tuning",
+                                          remove_moire_enabled() && top_layer_only &&
+                                          m_view_type == EViewType::ColorPrint);
+                    const Matrix3d normal = view_model_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
+                    p_shader->set_uniform("view_normal_matrix", normal);
+                    set_color_band_camera_uniforms(*p_shader, normal, view_model_matrix, camera.get_dir_forward());
+                    GLint viewport[4];
+                    glGetIntegerv(GL_VIEWPORT, viewport);
+                    const Matrix4d vp = camera.get_projection_matrix().matrix() * view_matrix.matrix();
+                    auto screen = [&](const Vec3d& point) -> Vec2d {
+                        const Vec4d clip = vp * Vec4d(point.x(), point.y(), point.z(), 1.0);
+                        return Vec2d(clip.x() / clip.w() * viewport[2], clip.y() / clip.w() * viewport[3]) * 0.5;
+                    };
+                    const Vec3d target = wxGetApp().plater()->get_camera().get_target();
+                    const float pixels_per_mm = float((screen(target + camera.get_dir_up().normalized()) -
+                                                       screen(target)).norm());
+                    p_shader->set_uniform("minimum_band_width", std::isfinite(pixels_per_mm) && pixels_per_mm > 0.f
+                        ? ColorBandLOD::target_band_pixels / pixels_per_mm : 0.f);
+                    p_shader->set_uniform("color_cycle_scale", ColorBandLOD::color_cycle_scale(m_gcode_result->mixed_color_sublayer));
+                    p_shader->set_uniform("sublayer_filter_extra", m_gcode_result->mixed_color_sublayer
+                        ? ColorBandLOD::sublayer_filter_extra : 0.f);
+                    const bool all_visible = std::all_of(m_tools.m_tool_visibles.begin(), m_tools.m_tool_visibles.end(),
+                                                        [](bool visible) { return visible; });
+                    recolor = all_visible && supports_color_band_recolor(m_view_type);
+                    m_color_band_texture->bind(6);
+                    p_shader->set_uniform("s_color_band_patterns", 6);
+                    p_shader->set_uniform("s_color_band_moves", 5);
+                    p_shader->set_uniform("wall_lod_roles", int(color_band_lod_roles()));
+                }
 
                 auto data_range = get_range_according_to_view_type(m_view_type);
                 Extrusions::Range::EType range_type = Extrusions::Range::EType::Linear;
@@ -1237,6 +1483,7 @@ namespace Slic3r
                 //int tool_colos_count = -1;
                 switch (m_view_type) {
                 //case EViewType::Summary:
+                case EViewType::Tool:
                 case EViewType::ColorPrint:
                 {
                     //tool_colos_count = m_tools.m_tool_colors.size();
@@ -1260,6 +1507,13 @@ namespace Slic3r
                     p_shader->set_uniform("s_color_range_texture", color_range_stage);
                     break;
                 }
+                case EViewType::FlushPurpose:
+                {
+                    const uint8_t color_range_stage = texture_stage;
+                    bind_flush_purpose_colors_texture(color_range_stage);
+                    p_shader->set_uniform("s_color_range_texture", color_range_stage);
+                    break;
+                }
                 case EViewType::FeatureType:
                 {
                     const uint8_t color_range_stage = texture_stage;
@@ -1269,6 +1523,24 @@ namespace Slic3r
                 }
                 }
 
+                int layer_stride = 0;
+                if (remove_moire_enabled() && m_gcode_result && !p_layer_manager->empty()) {
+                    const auto& viewport = camera.get_viewport();
+                    const Matrix4d vp = camera.get_projection_matrix().matrix() * view_matrix.matrix();
+                    const auto screen = [&](const Vec3d& point) -> Vec2d {
+                        const Vec4d clip = vp * Vec4d(point.x(), point.y(), point.z(), 1.0);
+                        return Vec2d(clip.x() / clip.w() * viewport[2], clip.y() / clip.w() * viewport[3]) * 0.5;
+                    };
+                    const double height = m_paths_bounding_box.max.z() / p_layer_manager->size();
+                    const Vec3d target = wxGetApp().plater()->get_camera().get_target();
+                    layer_stride = preview_layer_lod_stride(
+                        (screen(target + camera.get_dir_up().normalized() * height) - screen(target)).norm(), m_stride_factor);
+                }
+
+                const size_t bottom = p_layer_manager->get_current_layer_start();
+                const size_t top = p_layer_manager->get_current_layer_end();
+                const bool protect_cuts = recolor && m_gcode_result->mixed_color_sublayer && !top_layer_only;
+                const auto bands = ColorBandLOD::band_layers(protect_cuts, bottom, top, p_layer_manager->size());
                 for (size_t i = 0; i < layer_index_list.size(); ++i) {
 
                     auto& t_layer = (*p_layer_manager)[layer_index_list[i]];
@@ -1277,7 +1549,7 @@ namespace Slic3r
 
                     t_layer.update_width_height_data_texture(*m_gcode_result);
 
-                    t_layer.update_per_move_data_texture();
+                    t_layer.update_per_move_data(m_view_type, *m_gcode_result);
 
                     if (0 == i) {
                         m_p_layer_manager->update_transient_other_texture();
@@ -1298,6 +1570,27 @@ namespace Slic3r
                                                     float(m_view_type)));
                         p_shader->set_uniform("u_isTopLayer_hasCustomOptins", Vec2f(float(i == 0), 0.0f));
 					}
+
+                    if (band_lod) {
+                        const bool neutral = (top_layer_only && i != 0) ||
+                            (m_view_type == EViewType::ColorPrint && !t_layer.get_effects().empty());
+                        glsafe(::glActiveTexture(GL_TEXTURE5));
+                        const bool use_wall_lod = (!top_layer_only || neutral) &&
+                            t_layer.bind_color_band_data(5, m_color_band_generation, m_move_color_band_ids,
+                                                         *m_gcode_result, m_mixed_model_paths, m_view_type,
+                                                         m_is_lite_mode, m_ironing_planes);
+                        p_shader->set_uniform("neutral_history", neutral);
+                        p_shader->set_uniform("wall_lod_enabled", use_wall_lod);
+                        const bool interior = !protect_cuts || bands.contains(layer_index_list[i]);
+                        p_shader->set_uniform("band_recolor_enabled", recolor && interior);
+                        const size_t first = !neutral && protect_cuts ? bands.begin : bottom;
+                        const size_t end = !neutral && protect_cuts ? bands.end : (neutral && top_layer_only ? top : top + 1);
+                        const float min_z = first ? p_layer_manager->get_layer(first - 1).get_z()
+                                                  : float(m_paths_bounding_box.min.z());
+                        const float max_z = (interior || neutral) && first < end
+                            ? p_layer_manager->get_layer(end - 1).get_z() : min_z;
+                        p_shader->set_uniform("wall_lod_z_range", Vec2f(min_z, max_z));
+                    }
 
                     uint8_t position_texture_stage = texture_stage + 1;
                     t_layer.bind_position_data_texture(position_texture_stage);
@@ -1320,9 +1613,14 @@ namespace Slic3r
                     else {
                         t_layer.bind_other_segment_texture(segment_texture_stage);
                         seg_count = t_layer.get_other_segment_count();
+                        if (preview_layer_lod_skip(layer_stride, layer_index_list[i],
+                                p_layer_manager->get_current_layer_start(), p_layer_manager->get_current_layer_end(),
+                                t_layer.has_layer_lod_protected_surface()))
+                            seg_count = t_layer.get_wall_lod_segment_count();
                     }
                     p_shader->set_uniform("s_segment_texture", segment_texture_stage);
-                    m_triangular_prism.render_geometry_instance(0, seg_count);
+                    if (seg_count > 0)
+                        m_triangular_prism.render_geometry_instance(0, seg_count);
                 }
                 // end draw opaque
 
@@ -1357,6 +1655,7 @@ namespace Slic3r
                 p_shader->set_uniform("projection_matrix", camera.get_projection_matrix());
                 p_shader->set_uniform("normal_matrix", (Matrix3d)view_model_matrix.matrix().block(0, 0, 3, 3).inverse().transpose());
                 bool b_unlit = false;
+                p_shader->set_uniform("preview_shading", remove_moire_enabled() ? preview_shading : default_shading);
                 p_shader->set_uniform("u_isUnlit_optionTextureSize_topLayerOnly_emissionFactor", Vec4f(float(b_unlit), float(Options_Colors.size()), float(top_layer_only), 0.25f));
 
                 uint8_t texture_stage = 0;
@@ -1374,7 +1673,7 @@ namespace Slic3r
 
                     t_layer.update_width_height_data_texture(*m_gcode_result);
 
-                    t_layer.update_per_move_data_texture();
+                    t_layer.update_per_move_data(m_view_type, *m_gcode_result);
 
                     if (0 == i) {
                         m_p_layer_manager->update_transient_options_texture();
@@ -1527,6 +1826,13 @@ namespace Slic3r
                     return m_extrusions.ranges.volumetric_rate;
                 case Slic3r::GUI::EViewType::Acceleration:
 					return m_extrusions.ranges.acceleration;
+                case Slic3r::GUI::EViewType::FlushPurpose:
+                {
+                    t_range.min = 0;
+                    t_range.max = 2;
+                    t_range.count = 3;
+                    return t_range;
+                }
                 case Slic3r::GUI::EViewType::FeatureType:
                 {
                     t_range.min = 0;
@@ -1601,6 +1907,43 @@ namespace Slic3r
             {
                 if (m_p_color_range_texture) {
                     m_p_color_range_texture->unbind();
+                }
+            }
+
+            void AdvancedRenderer::bind_flush_purpose_colors_texture(uint8_t stage) const
+            {
+                const auto color_count = Flush_Purpose_Colors.size();
+                const uint32_t width = color_count;
+                const uint32_t height = 1;
+                if (!m_p_flush_purpose_colors_texture) {
+                    m_p_flush_purpose_colors_texture = std::make_shared<GLTexture>();
+                    m_p_flush_purpose_colors_texture->set_width(width)
+                        .set_height(height)
+                        .set_internal_format(Slic3r::GUI::ETextureFormat::RGBA8)
+                        .set_sampler(Slic3r::GUI::ESamplerType::Sampler2D)
+                        .set_pixel_data_format(Slic3r::GUI::EPixelFormat::RGBA)
+                        .set_pixel_data_type(Slic3r::GUI::EPixelDataType::Float)
+                        .set_mag_filter(ESamplerFilterMode::Nearset)
+                        .set_min_filter(ESamplerFilterMode::Nearset)
+                        .build();
+
+                    std::vector<float> temp_data;
+                    temp_data.resize(width * height * 4);
+                    std::memset(temp_data.data(), 0, temp_data.size() * sizeof(float));
+                    for (size_t i = 0; i < color_count; ++i) {
+                        for (int j = 0; j < Flush_Purpose_Colors[i].get_data().size(); ++j) {
+                            temp_data[i * 4 + j] = Flush_Purpose_Colors[i][j];
+                        }
+                    }
+                    std::vector<uint8_t> pixel_data;
+                    pixel_data.resize(temp_data.size() * sizeof(float));
+                    memcpy(pixel_data.data(), temp_data.data(), temp_data.size() * sizeof(float));
+                    std::shared_ptr<Slic3r::GUI::PixelBufferDescriptor> pbd = std::make_shared<Slic3r::GUI::PixelBufferDescriptor>(std::move(pixel_data), Slic3r::GUI::EPixelFormat::RGBA, Slic3r::GUI::EPixelDataType::Float);
+                    m_p_flush_purpose_colors_texture->set_image(0, 0, 0, 0, width, height, 1, pbd);
+                }
+
+                if (m_p_flush_purpose_colors_texture) {
+                    m_p_flush_purpose_colors_texture->bind(stage);
                 }
             }
 
@@ -1728,6 +2071,7 @@ namespace Slic3r
                     memcpy(pixel_data.data(), temp_data.data(), temp_data.size() * sizeof(float));
                     std::shared_ptr<Slic3r::GUI::PixelBufferDescriptor> pbd = std::make_shared<Slic3r::GUI::PixelBufferDescriptor>(std::move(pixel_data), Slic3r::GUI::EPixelFormat::RGBA, Slic3r::GUI::EPixelDataType::Float);
                     m_p_tool_colors_texture->set_image(0, 0, 0, 0, width, height, 1, pbd);
+                    m_b_tool_colors_dirty = false;
                 }
 
                 if (m_p_tool_colors_texture) {
@@ -1915,12 +2259,13 @@ namespace Slic3r
                 t_count = 1;
                 for (uint32_t sid = m_start_sid + 1; sid <= m_end_sid; ++sid) {
                     size_t prev_move_index = t_sid_to_index[t_count - 1];
-                    SegmentVertex t_perv_vertex = m_segment_vertices[prev_move_index];
-                    const auto& prev_move = gcode_result.moves[t_perv_vertex.m_move_id];
 
+                    //SegmentVertex t_perv_vertex = m_segment_vertices[prev_move_index];
+                    //const auto& prev_move = gcode_result.moves[t_perv_vertex.m_move_id];
                     size_t curr_move_index = t_sid_to_index[t_count];
-                    SegmentVertex t_curr_vertex = m_segment_vertices[curr_move_index];
-                    const auto& curr_move = gcode_result.moves[t_curr_vertex.m_move_id];
+                    //SegmentVertex t_curr_vertex = m_segment_vertices[curr_move_index];
+                    //const auto& curr_move = gcode_result.moves[t_curr_vertex.m_move_id];
+                    const auto& curr_move = gcode_result.moves[m_segment_vertices[curr_move_index].m_move_id];
 
                     Segment t_seg;
                     t_seg.m_first_mid = prev_move_index;
@@ -1982,11 +2327,125 @@ namespace Slic3r
                 return m_segment_vertices;
             }
 
-            void Layer::update_visible_segment_list(const LayerManager& t_layer_manager, const std::vector<bool>& filament_visible_flags, uint32_t start_seg_index, uint32_t end_seg_index)
+            void Layer::update_visible_segment_list(const LayerManager& t_layer_manager, const std::vector<bool>& filament_visible_flags, uint32_t start_seg_index, uint32_t end_seg_index, bool force_rebuild)
             {
+                m_remove_moire = t_layer_manager.remove_moire_enabled();
+                if (!m_remove_moire) {
+                    // Preserve the original ordering and geometry without LOD regrouping.
+                    if (!is_valid()) {
+                        return;
+                    }
+                    m_visible_segment_list.clear();
+
+                    m_b_options_segment_dirty = true;
+                    m_options_segment_list.clear();
+                    m_options_segment_count = 0;
+
+                    m_b_other_segment_dirty = true;
+                    m_other_segment_list.clear();
+                    m_other_segment_count = 0;
+
+                    uint32_t seg_count = m_segments.size();
+                    if (!seg_count) {
+                        return;
+                    }
+                    m_visible_segment_list.reserve(seg_count);
+                    m_options_segment_list.reserve(seg_count);
+                    m_other_segment_list.reserve(seg_count);
+
+                    uint32_t prev_seg_index = -1u;
+
+                    uint32_t t_start_seg_index = start_seg_index == UINT32_MAX ? 0 : start_seg_index;
+                    t_start_seg_index = std::min(t_start_seg_index, seg_count - 1);
+
+                    uint32_t t_end_seg_index = end_seg_index == UINT32_MAX ? seg_count : end_seg_index;
+                    t_end_seg_index = std::min(t_end_seg_index, seg_count - 1);
+                    if (t_start_seg_index > t_end_seg_index) {
+                        std::swap(t_start_seg_index, t_end_seg_index);
+                    }
+
+                    const auto t_view_type = t_layer_manager.get_view_type();
+                    for (int i_seg = t_start_seg_index; i_seg <= t_end_seg_index; ++i_seg) {
+                        const auto& t_seg = m_segments[i_seg];
+                        if (!t_layer_manager.is_toolpath_move_type_visible(t_seg.m_type)) {
+                            continue;
+                        }
+                        if (t_seg.m_type == EMoveType::Extrude) {
+                            if (!t_layer_manager.is_extrusion_role_visible(t_seg.m_role)) {
+                                continue;
+                            }
+                        }
+
+                        if (t_view_type == EViewType::ColorPrint &&
+                            (t_seg.m_extruder_id < filament_visible_flags.size() && !filament_visible_flags[t_seg.m_extruder_id])) {
+                            continue;
+                        }
+                        m_visible_segment_list.emplace_back(i_seg);
+
+                        switch (t_seg.m_type) {
+                        case EMoveType::Tool_change:
+                        case EMoveType::Color_change:
+                        case EMoveType::Pause_Print:
+                        case EMoveType::Custom_GCode:
+                        case EMoveType::Retract:
+                        case EMoveType::Unretract:
+                        case EMoveType::Seam:
+                        {
+                            add_legacy_segment(t_seg, m_segment_vertices, m_options_segment_list, prev_seg_index);
+                            break;
+                        }
+                        case EMoveType::Extrude:
+                        case EMoveType::Travel:
+                        case EMoveType::Wipe:
+                        {
+                            add_legacy_segment(t_seg, m_segment_vertices, m_other_segment_list, prev_seg_index, true);
+                            break;
+                        }
+                        }
+                    }
+
+                    return;
+                }
+
                 if (!is_valid()) {
                     return;
                 }
+                if (!m_present_masks_initialized) {
+                    for (const auto& segment : m_segments) {
+                        m_present_move_types |= uint32_t{1} << unsigned(segment.m_type);
+                        if (segment.m_type == EMoveType::Extrude)
+                            m_present_roles |= uint32_t{1} << unsigned(segment.m_role);
+                    }
+                    m_present_masks_initialized = true;
+                }
+                uint32_t move_types = 0;
+                for (unsigned type = 0; type < unsigned(EMoveType::Count); ++type)
+                    if ((m_present_move_types & (uint32_t{1} << type)) &&
+                        t_layer_manager.is_toolpath_move_type_visible(EMoveType(type)))
+                        move_types |= uint32_t{1} << type;
+                const uint32_t roles = (move_types & (uint32_t{1} << unsigned(EMoveType::Extrude)))
+                    ? t_layer_manager.get_extrusion_role_visibility_flags() & m_present_roles : 0;
+                const bool surface_only = t_layer_manager.is_surface_only();
+                const uint32_t hidden_surface_roles = (uint32_t{1} << erInternalInfill) |
+                    (uint32_t{1} << erSolidInfill) | (uint32_t{1} << erInternalBridgeInfill);
+                const uint32_t draw_roles = surface_only ? roles & ~hidden_surface_roles : roles;
+                // LOD priority can reorder draw records without changing their vertex references.
+                const bool same_geometry = m_visibility_initialized && m_cached_draw_roles == draw_roles &&
+                    m_cached_move_types == move_types && m_cached_start == start_seg_index &&
+                    m_cached_end == end_seg_index && m_cached_filament_visibility == filament_visible_flags;
+                // Global outer-wall precedence can change inner-wall LOD even on
+                // a layer without an outer wall. Include the effective LOD mask.
+                const uint32_t lod_roles = t_layer_manager.get_wall_lod_roles() & roles;
+                if (!force_rebuild && same_geometry && m_cached_roles == roles && m_cached_lod_roles == lod_roles)
+                    return;
+                m_visibility_initialized = true;
+                m_cached_roles = roles;
+                m_cached_draw_roles = draw_roles;
+                m_cached_move_types = move_types;
+                m_cached_lod_roles = lod_roles;
+                m_cached_start = start_seg_index;
+                m_cached_end = end_seg_index;
+                m_cached_filament_visibility = filament_visible_flags;
                 m_visible_segment_list.clear();
 
                 m_b_options_segment_dirty = true;
@@ -1998,14 +2457,18 @@ namespace Slic3r
                 m_other_segment_count = 0;
 
                 uint32_t seg_count = m_segments.size();
+                m_wall_lod_segment_count = 0;
+                m_layer_lod_protected_surface = false;
                 if (!seg_count) {
+                    if (force_rebuild || !same_geometry)
+                        collect_visible_geometry();
                     return;
                 }
                 m_visible_segment_list.reserve(seg_count);
                 m_options_segment_list.reserve(seg_count);
                 m_other_segment_list.reserve(seg_count);
 
-                uint32_t prev_seg_index = -1u;
+                std::array<uint32_t, 2> previous{UINT32_MAX, UINT32_MAX};
 
                 uint32_t t_start_seg_index = start_seg_index == UINT32_MAX ? 0 : start_seg_index;
                 t_start_seg_index = std::min(t_start_seg_index, seg_count - 1);
@@ -2017,6 +2480,7 @@ namespace Slic3r
                 }
 
                 const auto t_view_type = t_layer_manager.get_view_type();
+                std::vector<float> sampled_segments;
                 for (int i_seg = t_start_seg_index; i_seg <= t_end_seg_index; ++i_seg) {
                     const auto& t_seg = m_segments[i_seg];
                     if (!t_layer_manager.is_toolpath_move_type_visible(t_seg.m_type)) {
@@ -2028,11 +2492,15 @@ namespace Slic3r
                         }
                     }
 
-                    if (t_view_type == EViewType::ColorPrint &&
-                        (t_seg.m_extruder_id < filament_visible_flags.size() && !filament_visible_flags[t_seg.m_extruder_id])) {
+                    if (t_seg.m_extruder_id < filament_visible_flags.size() && !filament_visible_flags[t_seg.m_extruder_id]) {
                         continue;
                     }
                     m_visible_segment_list.emplace_back(i_seg);
+                    // Keep chronological steps intact; omit only the draw records.
+                    if (surface_only && t_seg.m_type == EMoveType::Extrude && role_been_filtered_in_lite_mode(t_seg.m_role))
+                        continue;
+                    if (t_seg.m_type == EMoveType::Extrude && (t_seg.m_role == erTopSolidInfill || t_seg.m_role == erBrim))
+                        m_layer_lod_protected_surface = true;
 
                     switch (t_seg.m_type) {
                     case EMoveType::Tool_change:
@@ -2043,18 +2511,44 @@ namespace Slic3r
                     case EMoveType::Unretract:
                     case EMoveType::Seam:
                     {
-                        add_segment(t_seg, m_segment_vertices, m_options_segment_list, prev_seg_index);
+                        add_segment(t_seg, m_segment_vertices, m_options_segment_list);
                         break;
                     }
                     case EMoveType::Extrude:
                     case EMoveType::Travel:
                     case EMoveType::Wipe:
                     {
-                        add_segment(t_seg, m_segment_vertices, m_other_segment_list, prev_seg_index, true);
+                        const bool sampled = t_seg.m_type == EMoveType::Extrude &&
+                            preview_path_uses_layer_lod(t_view_type, t_seg.m_role, surface_only, true, lod_roles);
+                        add_segment(t_seg, m_segment_vertices, sampled ? sampled_segments : m_other_segment_list, &previous);
                         break;
                     }
                     }
                 }
+                m_wall_lod_segment_count = uint32_t(m_other_segment_list.size() / 4);
+                m_other_segment_list.insert(m_other_segment_list.end(), sampled_segments.begin(), sampled_segments.end());
+                if (force_rebuild || !same_geometry)
+                    collect_visible_geometry();
+            }
+
+            void Layer::collect_visible_geometry()
+            {
+                m_visible_positions.assign(m_position_data.size(), false);
+                m_visible_vertices.assign(m_segment_vertices.size(), false);
+                const auto collect = [&](const std::vector<float>& records) {
+                    for (size_t offset = 0; offset < records.size(); offset += 4) {
+                        const uint32_t first = uint32_t(records[offset]);
+                        const uint32_t second = uint32_t(records[offset + 1]);
+                        m_visible_positions[first] = m_visible_positions[second] = true;
+                        m_visible_vertices[m_position_data[second].m_segment_vertex_index] = true;
+                        if (records[offset + 2] > 0.5f)
+                            m_visible_positions[uint32_t(records[offset + 3])] = true;
+                    }
+                };
+                collect(m_options_segment_list);
+                collect(m_other_segment_list);
+                m_b_position_dirty = m_b_width_height_data_dirty = m_b_per_move_data_dirty = true;
+                m_color_band_data_dirty = true;
             }
 
             const std::vector<uint32_t>& Layer::get_visible_segment_list() const
@@ -2074,6 +2568,8 @@ namespace Slic3r
 
             void Layer::update_position_data_texture()
             {
+                if (!m_b_position_dirty || (m_remove_moire && m_visible_positions.empty()))
+                    return;
                 const uint32_t width = 1;
                 const uint32_t height = 1;
                 if (!m_p_position_texture) {
@@ -2089,22 +2585,12 @@ namespace Slic3r
                         .build();
                 }
 
-                if (m_b_position_dirty) {
-                    std::vector<float> t_buffer_data;
-                    t_buffer_data.resize(m_position_data.size() * 4);
-                    memset(t_buffer_data.data(), 0, t_buffer_data.size() * sizeof(float));
-                    for (size_t i = 0; i < m_position_data.size(); ++i) {
-                        const auto& t_pos_data = m_position_data[i];
-                        t_buffer_data[4 * i] = t_pos_data.m_position[0];
-                        t_buffer_data[4 * i + 1] = t_pos_data.m_position[1];
-                        t_buffer_data[4 * i + 2] = t_pos_data.m_position[2];
-                        t_buffer_data[4 * i + 3] = float(t_pos_data.m_segment_vertex_index);
-                    }
-                    const bool rt = m_p_position_texture->set_buffer(t_buffer_data);
-                    if (rt) {
-                        m_b_position_dirty = false;
-                    }
-                }
+                m_b_position_dirty = !upload_visible_texels<4>(*m_p_position_texture, m_visible_positions,
+                    m_uploaded_positions, m_position_data.size(), m_remove_moire, [&](size_t i) {
+                        const auto& p = m_position_data[i];
+                        return std::array<float, 4>{p.m_position[0], p.m_position[1], p.m_position[2],
+                                                    float(p.m_segment_vertex_index)};
+                    });
             }
 
             void Layer::bind_position_data_texture(uint8_t stage) const
@@ -2116,6 +2602,8 @@ namespace Slic3r
 
             void Layer::update_width_height_data_texture(const GCodeProcessorResult& gcode_result)
             {
+                if (!m_b_width_height_data_dirty || (m_remove_moire && m_visible_vertices.empty()))
+                    return;
                 const uint32_t width = 1;
                 const uint32_t height = 1;
                 if (!m_p_width_height_data_texture) {
@@ -2131,25 +2619,12 @@ namespace Slic3r
                         .build();
                 }
 
-                if (m_b_width_height_data_dirty) {
-                    std::vector<float> t_segment_width_height;
-                    for (auto iter = m_segment_vertices.begin(); iter != m_segment_vertices.end(); ++iter)
-                    {
-                        const auto& t_move = gcode_result.moves[iter->m_move_id];
-                        float width = t_move.width;
-                        float height = t_move.height;
-                        if (t_move.type == EMoveType::Travel) {
-                            width = 0.1f;
-                            height = 0.1f;
-                        }
-                        t_segment_width_height.emplace_back(float(width));
-                        t_segment_width_height.emplace_back(float(height));
-                    }
-                    const auto& rt = m_p_width_height_data_texture->set_buffer(t_segment_width_height);
-                    if (rt) {
-                        m_b_width_height_data_dirty = false;
-                    }
-                }
+                m_b_width_height_data_dirty = !upload_visible_texels<2>(*m_p_width_height_data_texture,
+                    m_visible_vertices, m_uploaded_widths, m_segment_vertices.size(), m_remove_moire, [&](size_t i) {
+                        const auto& move = gcode_result.moves[m_segment_vertices[i].m_move_id];
+                        return move.type == EMoveType::Travel ? std::array<float, 2>{0.1f, 0.1f}
+                                                             : std::array<float, 2>{move.width, move.height};
+                    });
             }
 
             void Layer::bind_width_height_data_texture(uint8_t stage) const
@@ -2161,22 +2636,13 @@ namespace Slic3r
 
             void Layer::update_per_move_data(EViewType t_view_type, const GCodeProcessorResult& gcode_result)
             {
-                m_per_move_data_list.clear();
-                m_per_move_data_list.reserve(4 * m_segment_vertices.size());
-                for (auto iter = m_segment_vertices.begin(); iter != m_segment_vertices.end(); ++iter)
-                {
-                    const auto& t_move = gcode_result.moves[iter->m_move_id];
-                    m_per_move_data_list.emplace_back(float(t_move.type));
-                    const float t_move_range_data = get_move_data_from_view_type(t_view_type, t_move);
-                    m_per_move_data_list.emplace_back(t_move_range_data);
-                    m_per_move_data_list.emplace_back(t_move.delta_extruder);
-                    m_per_move_data_list.emplace_back(0.0f);
+                if (m_per_move_view_type != t_view_type) {
+                    m_per_move_view_type = t_view_type;
+                    m_uploaded_move_data.clear();
+                    m_b_per_move_data_dirty = true;
                 }
-                m_b_per_move_data_dirty = true;
-            }
-
-            void Layer::update_per_move_data_texture()
-            {
+                if (!m_b_per_move_data_dirty || (m_remove_moire && m_visible_vertices.empty()))
+                    return;
                 const uint32_t width = 1;
                 const uint32_t height = 1;
                 if (!m_p_per_move_data_texture) {
@@ -2192,13 +2658,12 @@ namespace Slic3r
                         .build();
                 }
 
-                if (m_b_per_move_data_dirty) {
-                    const auto& rt = m_p_per_move_data_texture->set_buffer(m_per_move_data_list);
-                    if (rt) {
-                        m_per_move_data_list.clear();
-                        m_b_per_move_data_dirty = false;
-                    }
-                }
+                m_b_per_move_data_dirty = !upload_visible_texels<4>(*m_p_per_move_data_texture,
+                    m_visible_vertices, m_uploaded_move_data, m_segment_vertices.size(), m_remove_moire, [&](size_t i) {
+                        const auto& move = gcode_result.moves[m_segment_vertices[i].m_move_id];
+                        return std::array<float, 4>{float(move.type), get_move_data_from_view_type(t_view_type, move),
+                                                    move.delta_extruder, 0.f};
+                    });
             }
 
             void Layer::bind_per_move_data_texture(uint8_t stage) const
@@ -2210,6 +2675,12 @@ namespace Slic3r
 
             void Layer::update_other_segment_texture()
             {
+                if (m_b_other_segment_dirty && m_other_segment_list.empty()) {
+                    m_p_other_segment_texture.reset();
+                    m_other_segment_count = 0;
+                    m_b_other_segment_dirty = false;
+                    return;
+                }
                 const uint32_t width = 1;
                 const uint32_t height = 1;
                 if (!m_p_other_segment_texture) {
@@ -2254,6 +2725,12 @@ namespace Slic3r
 
             void Layer::update_options_segment_texture()
             {
+                if (m_b_options_segment_dirty && m_options_segment_list.empty()) {
+                    m_p_options_segment_texture.reset();
+                    m_options_segment_count = 0;
+                    m_b_options_segment_dirty = false;
+                    return;
+                }
                 const uint32_t width = 1;
                 const uint32_t height = 1;
                 if (!m_p_options_segment_texture) {
@@ -2328,13 +2805,14 @@ namespace Slic3r
                 uint32_t t_index = m_segment_vertices.size();
                 SegmentVertex t_seg_vertex;
                 t_seg_vertex.m_move_id = move_id;
-                t_seg_vertex.m_indices.clear();
-                t_seg_vertex.m_indices.reserve(10);
+                /*t_seg_vertex.m_indices.clear();
+                t_seg_vertex.m_indices.reserve(10);*/
+                const size_t position_begin = m_position_data.size();
+                t_seg_vertex.m_position_begin = static_cast<uint32_t>(position_begin);
                 float hight_offset = 0.0f;
                 if (t_move.type == EMoveType::Wipe) {
                     hight_offset = 0.5f * GCodeProcessor::Wipe_Height;
                 }
-                uint32_t pos_index = m_position_data.size();
                 if (t_move.is_arc_move_with_interpolation_points()) {
                     const size_t loop_num = t_move.interpolation_points.size();
                     for (size_t i = 0; i < loop_num; ++i) {
@@ -2343,8 +2821,6 @@ namespace Slic3r
                         t_pos_data.m_position.z() += hight_offset;
                         t_pos_data.m_segment_vertex_index = t_index;
                         m_position_data.emplace_back(std::move(t_pos_data));
-                        t_seg_vertex.m_indices.push_back(pos_index);
-                        ++pos_index;
                     }
                 }
 
@@ -2353,13 +2829,14 @@ namespace Slic3r
                 t_pos_data.m_position.z() += hight_offset;
                 t_pos_data.m_segment_vertex_index = t_index;
                 m_position_data.emplace_back(std::move(t_pos_data));
-                t_seg_vertex.m_indices.push_back(pos_index);
+                //t_seg_vertex.m_indices.push_back(pos_index);
+                t_seg_vertex.m_position_count = static_cast<uint32_t>(m_position_data.size() - position_begin);
                 m_segment_vertices.emplace_back(std::move(t_seg_vertex));
 
                 return t_index;
             }
 
-            LayerManager::LayerManager()
+            LayerManager::LayerManager(bool remove_moire) : m_remove_moire(remove_moire)
             {
                 for (unsigned int i = 0; i < erCount; ++i) {
                     m_extrusion_role_visible_flag |= 1 << i;
@@ -2436,6 +2913,7 @@ namespace Slic3r
 
                 m_current_move_range.first = 0;
                 m_current_move_range.second = 0;
+                m_surface_only = false;
 
                 m_other_segment_list.clear();
                 m_other_segment_count = 0;
@@ -2445,7 +2923,6 @@ namespace Slic3r
                 m_options_segment_count = 0;
                 m_b_options_segment_dirty = true;
 
-                m_b_view_type_dirty = true;
             }
 
             void LayerManager::set_current_layer_start(uint32_t layer_index)
@@ -2580,6 +3057,14 @@ namespace Slic3r
                 return role < erCount && m_extrusion_role_visible_flag & (1 << static_cast<int>(role));
             }
 
+            void LayerManager::set_wall_lod_roles(uint32_t roles)
+            {
+                if (m_wall_lod_roles == roles)
+                    return;
+                m_wall_lod_roles = roles;
+                mark_visibility_dirty();
+            }
+
             void LayerManager::set_extrusion_role_visible(ExtrusionRole role, bool visible)
             {
                 if (is_extrusion_role_visible(role) == visible) {
@@ -2611,12 +3096,24 @@ namespace Slic3r
             {
                 if (is_visibility_dirty() || b_force_update) {
                     for (size_t i_layer = 0; i_layer < m_layer_list.size(); ++i_layer) {
-                        m_layer_list[i_layer].update_visible_segment_list(*this, filament_visible_flags);
+                        m_layer_list[i_layer].update_visible_segment_list(*this, filament_visible_flags, UINT32_MAX, UINT32_MAX, b_force_update);
                     }
                     clear_visibility_dirty();
                     return true;
                 }
                 return false;
+            }
+
+            void LayerManager::update_surface_visibility(bool surface_only, const std::vector<bool>& filament_visible_flags)
+            {
+                if (m_surface_only == surface_only)
+                    return;
+                m_surface_only = surface_only;
+                for (Layer& layer : m_layer_list)
+                    layer.update_visible_segment_list(*this, filament_visible_flags);
+                // The top layer has a separate transient texture. Refresh it too,
+                // without marking slider visibility dirty or resetting playback.
+                mark_move_dirty();
             }
 
             void LayerManager::update_transient_segment_list(bool b_force_update)
@@ -2651,7 +3148,8 @@ namespace Slic3r
                 const auto& t_segment_vertices = t_top_layer.get_segment_vertices();
                 size_t t_start_seg_count = m_current_move_range.first;
                 size_t t_end_seg_count = m_current_move_range.second;
-                uint32_t prev_seg_index = -1u;
+                std::array<uint32_t, 2> previous{UINT32_MAX, UINT32_MAX};
+                uint32_t legacy_previous = UINT32_MAX;
 
                 m_options_segment_list.reserve(1000);
                 m_other_segment_list.reserve(1000);
@@ -2660,6 +3158,8 @@ namespace Slic3r
                         continue;
                     }
                     const auto& t_seg = t_segments[t_segments_indices[j_seg - 1]];
+                    if (m_surface_only && t_seg.m_type == EMoveType::Extrude && role_been_filtered_in_lite_mode(t_seg.m_role))
+                        continue;
                 
                     switch (t_seg.m_type) {
                     case EMoveType::Tool_change:
@@ -2670,14 +3170,20 @@ namespace Slic3r
                     case EMoveType::Unretract:
                     case EMoveType::Seam:
                     {
-                        add_segment(t_seg, t_segment_vertices, m_options_segment_list, prev_seg_index);
+                        if (m_remove_moire)
+                            add_segment(t_seg, t_segment_vertices, m_options_segment_list);
+                        else
+                            add_legacy_segment(t_seg, t_segment_vertices, m_options_segment_list, legacy_previous);
                         break;
                     }
                     case EMoveType::Extrude:
                     case EMoveType::Travel:
                     case EMoveType::Wipe:
                     {
-                        add_segment(t_seg, t_segment_vertices, m_other_segment_list, prev_seg_index, true);
+                        if (m_remove_moire)
+                            add_segment(t_seg, t_segment_vertices, m_other_segment_list, &previous);
+                        else
+                            add_legacy_segment(t_seg, t_segment_vertices, m_other_segment_list, legacy_previous, true);
                         break;
                     }
                     }
@@ -2686,22 +3192,14 @@ namespace Slic3r
                 clear_move_dirty();
             }
 
-            void LayerManager::update_per_move_data(EViewType t_view_type, const GCodeProcessorResult& t_gcode_result)
-            {
-                if (!is_view_type_dirty())
-                {
-                    return;
-                }
-
-                for (size_t i_layer = 0; i_layer < m_layer_list.size(); ++i_layer) {
-                    m_layer_list[i_layer].update_per_move_data(t_view_type, t_gcode_result);
-                }
-
-                clear_view_type_dirty();
-            }
-
             void LayerManager::update_transient_options_texture()
             {
+                if (m_b_options_segment_dirty && m_options_segment_list.empty()) {
+                    m_p_options_segment_texture.reset();
+                    m_options_segment_count = 0;
+                    m_b_options_segment_dirty = false;
+                    return;
+                }
                 const uint32_t width = 1;
                 const uint32_t height = 1;
                 if (!m_p_options_segment_texture) {
@@ -2747,6 +3245,12 @@ namespace Slic3r
 
             void LayerManager::update_transient_other_texture()
             {
+                if (m_b_other_segment_dirty && m_other_segment_list.empty()) {
+                    m_p_other_segment_texture.reset();
+                    m_other_segment_count = 0;
+                    m_b_other_segment_dirty = false;
+                    return;
+                }
                 const uint32_t width = 1;
                 const uint32_t height = 1;
                 if (!m_p_other_segment_texture) {
@@ -2841,12 +3345,7 @@ namespace Slic3r
 
             void LayerManager::set_view_type(EViewType type)
             {
-                if (m_view_type == type)
-                {
-                    return;
-                }
                 m_view_type = type;
-                mark_view_type_diry();
             }
 
             EViewType LayerManager::get_view_type() const
@@ -2858,22 +3357,6 @@ namespace Slic3r
             {
                 return m_b_move_dirty;
             }
-
-            void LayerManager::mark_view_type_diry()
-            {
-                m_b_view_type_dirty = true;
-            }
-
-            void LayerManager::clear_view_type_dirty()
-            {
-                m_b_view_type_dirty = false;
-            }
-
-            bool LayerManager::is_view_type_dirty() const
-            {
-                return m_b_view_type_dirty;
-            }
-        //}
 
         namespace render
         {

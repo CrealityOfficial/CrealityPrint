@@ -576,6 +576,7 @@ WipeTower2::WipeTower2(const PrintConfig& config, const PrintRegionConfig& defau
     // Read absolute value of first layer speed, if given as percentage,
     // it is taken over following default. Speeds from config are not
     // easily accessible here.
+    m_multi_diameter = multi_nozzle_diameter_mode_enabled(config);
     const float default_speed = 60.f;
     const size_t nozzle_idx = get_physical_nozzle_index(config, initial_tool);
     m_first_layer_speed = float(config.initial_layer_speed.get_at(nozzle_idx));
@@ -655,8 +656,14 @@ void WipeTower2::set_extruder(size_t idx, const PrintConfig& config)
     }
 
     m_filpar[idx].filament_area = float((M_PI/4.f) * pow(config.filament_diameter.get_at(idx), 2)); // all extruders are assumed to have the same filament diameter at this point
-    float nozzle_diameter = float(config.nozzle_diameter.get_at(idx));
+    float nozzle_diameter = m_multi_diameter ?
+        float(get_physical_nozzle_diameter(config, static_cast<unsigned int>(idx))) : float(config.nozzle_diameter.get_at(idx));
     m_filpar[idx].nozzle_diameter = nozzle_diameter; // to be used in future with (non-single) multiextruder MM
+    if (m_multi_diameter) {
+        const size_t nozzle = get_physical_nozzle_index(config, static_cast<unsigned int>(idx));
+        const double limit = config.max_layer_height.empty() ? 0. : config.max_layer_height.get_at(nozzle);
+        m_filpar[idx].max_layer_height = float(multi_nozzle_max_layer_height(nozzle_diameter, limit));
+    }
 
     float max_vol_speed = float(config.filament_max_volumetric_speed.get_at(idx));
     if (max_vol_speed!= 0.f)
@@ -707,8 +714,12 @@ std::vector<WipeTower::ToolChangeResult> WipeTower2::prime(
 	// If false, the last priming are will be large enough to wipe the last extruder sufficiently.
     bool 						/*last_wipe_inside_wipe_tower*/)
 {
+    if (tools.empty())
+        return {};
 	this->set_layer(initial_layer_print_height, initial_layer_print_height, tools.size(), true, false);
 	m_current_tool 		= tools.front();
+    if (m_multi_diameter)
+        m_perimeter_width = m_filpar.at(tools.front()).nozzle_diameter * Width_To_Nozzle_Ratio;
     
     // The Prusa i3 MK2 has a working space of [0, -2.2] to [250, 210].
     // Due to the XYZ calibration, this working space may shrink slightly from all directions,
@@ -730,6 +741,13 @@ std::vector<WipeTower::ToolChangeResult> WipeTower2::prime(
     // Iterate over all priming toolchanges and push respective ToolChangeResults into results vector.
     for (size_t idx_tool = 0; idx_tool < tools.size(); ++ idx_tool) {
         size_t old_tool = m_current_tool;
+        if (m_multi_diameter) {
+            const float diameter = m_filpar.at(tools[idx_tool]).nozzle_diameter;
+            if (m_layer_height > m_filpar.at(tools[idx_tool]).max_layer_height + EPSILON)
+                throw ConfigurationError("Priming layer height exceeds the selected nozzle limit");
+            m_perimeter_width = diameter * Width_To_Nozzle_Ratio;
+            m_extrusion_flow = extrusion_flow(m_layer_height);
+        }
 
         WipeTowerWriter2 writer(m_layer_height, m_perimeter_width, m_gcode_flavor, m_filpar);
         writer.set_extrusion_flow(m_extrusion_flow)
@@ -758,7 +776,7 @@ std::vector<WipeTower::ToolChangeResult> WipeTower2::prime(
         toolchange_Load(writer, cleaning_box); // Prime the tool.
         if (idx_tool + 1 == tools.size()) {
             // Last tool should not be unloaded, but it should be wiped enough to become of a pure color.
-            toolchange_Wipe(writer, cleaning_box, wipe_volumes[tools[idx_tool-1]][tool]);
+            toolchange_Wipe(writer, cleaning_box, wipe_volumes[tools[idx_tool == 0 ? 0 : idx_tool - 1]][tool]);
         } else {
             // Ram the hot material out of the melt zone, retract the filament into the cooling tubes and let it cool.
             //writer.travel(writer.x(), writer.y() + m_perimeter_width, 7200);

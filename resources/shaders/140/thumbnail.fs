@@ -1,6 +1,7 @@
 #version 140
 
 uniform bool ban_light;
+uniform bool assembly_thumbnail;
 uniform vec4 uniform_color;
 uniform float emission_factor;
 
@@ -14,7 +15,7 @@ in vec4 world_pos;
 
 void main()
 {
-    if (world_pos.z < 0.0)
+    if (!assembly_thumbnail && world_pos.z < 0.0)
         discard;
 
 	vec4 _color;

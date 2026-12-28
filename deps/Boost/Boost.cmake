@@ -2,21 +2,29 @@
 set(_context_abi_line "")
 set(_context_arch_line "")
 set(_context_asm_flags "")
-set(_boost_project_args "")
+set(_boost_zstd_args "")
+set(_boost_msvc_args "")
+if (MSVC)
+    # Use the Windows locale backend and bundled ZLIB. Auto-detection can pick
+    # up Strawberry Perl's optional libraries and export dependencies that are
+    # not included in our dependency bundle.
+    set(_boost_msvc_args
+        -DBOOST_LOCALE_ENABLE_ICONV:BOOL=OFF
+        -DBOOST_LOCALE_ENABLE_WINAPI:BOOL=ON
+        -DBOOST_IOSTREAMS_ENABLE_BZIP2:BOOL=OFF
+        -DBOOST_IOSTREAMS_ENABLE_LZMA:BOOL=OFF
+        -DBOOST_IOSTREAMS_ENABLE_ZSTD:BOOL=OFF
+    )
+endif ()
 if (APPLE)
     # Boost 1.84 hard-codes zstd::libzstd_shared in Boost.Iostreams.  Our
     # macOS dependency bundle intentionally builds zstd as static-only, so
     # patch that target before configuring Boost and enforce the build order.
-    set(_boost_project_args
+    set(_boost_zstd_args
         PATCH_COMMAND ${CMAKE_COMMAND}
             -DBOOST_SOURCE_DIR=<SOURCE_DIR>
             -P ${CMAKE_CURRENT_LIST_DIR}/apply-static-zstd-patch.cmake
         DEPENDS dep_zstd
-    )
-elseif (FLATPAK)
-    # Boost.Locale 1.84 also groups include/boost/locale.hpp, outside include/boost/locale/.
-    set(_boost_project_args
-        PATCH_COMMAND ${PATCH_CMD} --no-index ${CMAKE_CURRENT_LIST_DIR}/locale-header-group.patch
     )
 endif ()
 
@@ -39,9 +47,10 @@ endif ()
 orcaslicer_add_cmake_project(Boost
     URL "https://github.com/boostorg/boost/releases/download/boost-1.84.0/boost-1.84.0.tar.gz"
     URL_HASH SHA256=4d27e9efed0f6f152dc28db6430b9d3dfb40c0345da7342eaa5a987dde57bd95
-    ${_boost_project_args}
+    ${_boost_zstd_args}
     LIST_SEPARATOR |
     CMAKE_ARGS
+        ${_boost_msvc_args}
         -DBOOST_EXCLUDE_LIBRARIES:STRING=contract|fiber|numpy|stacktrace|wave|test
         -DBOOST_LOCALE_ENABLE_ICU:BOOL=OFF # do not link to libicu, breaks compatibility between distros
         -DBUILD_TESTING:BOOL=OFF

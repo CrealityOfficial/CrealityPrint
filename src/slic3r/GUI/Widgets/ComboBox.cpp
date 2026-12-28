@@ -50,6 +50,8 @@ ComboBox::ComboBox(wxWindow *parent,
     TextInput::Create(parent, "", value, (style & CB_NO_DROP_ICON) ? "" : "drop_down", pos, size,
                       style | wxTE_PROCESS_ENTER);
     drop.Create(this, style & DD_STYLE_MASK, flags);
+    drop.suffixes = &suffixes;
+    drop.item_enabled = &item_enabled;
 
     if (style & wxCB_READONLY) {
         GetTextCtrl()->Hide();
@@ -76,6 +78,7 @@ ComboBox::ComboBox(wxWindow *parent,
         if (active_drop_down == this)
             active_drop_down = nullptr;
         drop_down = false;
+        Refresh(false);
         wxCommandEvent e(wxEVT_COMBOBOX_CLOSEUP);
         GetEventHandler()->ProcessEvent(e);
     });
@@ -110,6 +113,7 @@ void ComboBox::SetSelection(int n)
         SetIcon(icons[drop.selection].IsNull() ? create_scaled_bitmap("drop_down", this, 16): icons[drop.selection]); // ORCA fix combo boxes without arrows
 }
 void ComboBox::SelectAndNotify(int n) { 
+    if (n < 0 || !IsItemEnabled(n) || IsGroupHeader(n)) return;
     SetSelection(n);
     sendComboBoxEvent();
 }
@@ -125,7 +129,11 @@ void ComboBox::Rescale()
             : icons[drop.selection];
         SetIconBitmapWithoutRescale(bitmap);
     }
-    TextInput::Rescale();
+    // Changing icons or monitors must not reset an editable combo's value font.
+    if (auto* editor = GetTextCtrl(); editor && editor->IsShown())
+        RescaleWithFont(editor->GetFont());
+    else
+        TextInput::Rescale();
     drop.Rescale();
 }
 
@@ -192,6 +200,8 @@ int ComboBox::Append(const wxString &item,
     types.push_back(wxClientData_None);
     indents.push_back(0);
     bolds.push_back(0);
+    suffixes.emplace_back();
+    item_enabled.push_back(1);
     group_headers.push_back(false);
     drop.Invalidate();
     return texts.size() - 1;
@@ -207,6 +217,8 @@ int ComboBox::AppendGroupHeader(const wxString &text)
     group_headers.push_back(true);
     indents.push_back(0);
     bolds.push_back(0);
+    suffixes.emplace_back();
+    item_enabled.push_back(1);
     drop.Invalidate();
     return texts.size() - 1;
 }
@@ -221,6 +233,8 @@ void ComboBox::DoClear()
     group_headers.clear();
     indents.clear();
     bolds.clear();
+    suffixes.clear();
+    item_enabled.clear();
     //icons_backup.clear();
     drop.Invalidate(true);
     // SetIcon() calls Rescale(), which can restore the selected item's bitmap.
@@ -240,7 +254,28 @@ void ComboBox::DoDeleteOneItem(unsigned int pos)
         group_headers.erase(group_headers.begin() + pos);
     indents.erase(indents.begin() + pos);
     bolds.erase(bolds.begin() + pos);
+    suffixes.erase(suffixes.begin() + pos);
+    item_enabled.erase(item_enabled.begin() + pos);
     drop.Invalidate(true);
+}
+
+void ComboBox::SetItemSuffix(unsigned int n, const wxString& suffix)
+{
+    if (n >= suffixes.size()) return;
+    suffixes[n] = suffix;
+    drop.Invalidate();
+}
+
+void ComboBox::EnableItem(unsigned int n, bool enabled)
+{
+    if (n >= item_enabled.size()) return;
+    item_enabled[n] = enabled ? 1 : 0;
+    drop.Invalidate();
+}
+
+bool ComboBox::IsItemEnabled(unsigned int n) const
+{
+    return n < item_enabled.size() && item_enabled[n] != 0;
 }
 
 void ComboBox::SetItemIndent(unsigned int n, int level)
@@ -322,6 +357,8 @@ int ComboBox::DoInsertItems(const wxArrayStringsAdapter &items,
         group_headers.insert(group_headers.begin() + pos, false);
         indents.insert(indents.begin() + pos, 0);
         bolds.insert(bolds.begin() + pos, 0);
+        suffixes.insert(suffixes.begin() + pos, wxString());
+        item_enabled.insert(item_enabled.begin() + pos, 1);
         ++pos;
     }
     drop.Invalidate(true);
@@ -385,6 +422,7 @@ void ComboBox::ForceDropdownOpen()
     DismissActiveDropDown();
     drop.autoPosition();
     drop_down = true;
+    Refresh(false);
     active_drop_down = this;
     drop.Popup(&drop);
 
@@ -401,6 +439,7 @@ void ComboBox::mouseDown(wxMouseEvent &event)
         DismissActiveDropDown();
         drop.autoPosition();
         drop_down = true;
+        Refresh(false);
         active_drop_down = this;
         //drop.Raise();
         drop.Popup();
@@ -413,7 +452,7 @@ void ComboBox::mouseDown(wxMouseEvent &event)
 int ComboBox::nextSelectableItem(int direction) const
 {
     int next = GetSelection() + direction;
-    while (next >= 0 && next < static_cast<int>(GetCount()) && IsGroupHeader(next))
+    while (next >= 0 && next < static_cast<int>(GetCount()) && (IsGroupHeader(next) || !IsItemEnabled(next)))
         next += direction;
     return next >= 0 && next < static_cast<int>(GetCount()) ? next : -1;
 }
@@ -445,6 +484,7 @@ void ComboBox::keyDown(wxKeyEvent& event)
                 DismissActiveDropDown();
                 drop.autoPosition();
                 drop_down = true;
+                Refresh(false);
                 active_drop_down = this;
                 drop.Popup();
                 wxCommandEvent e(wxEVT_COMBOBOX_DROPDOWN);

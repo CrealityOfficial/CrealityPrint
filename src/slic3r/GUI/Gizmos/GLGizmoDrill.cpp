@@ -482,14 +482,13 @@ void GLGizmoDrill::on_render_input_window(float x, float y, float bottom_limit, 
     m_label_width = label_width;
     
     ImGuiWrapper::push_toolbar_style(m_parent.get_scale());
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0, 4.0));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 6.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f);
 
     float  item_height        = ImGui::GetFrameHeight();
     ImVec2 updown_button_size = ImVec2(15.0f * m_parent.get_scale(), item_height / 2.0);
     float  space_size         = m_imgui->get_style_scaling() * 14.0f;
-    float  unit_size          = MAX(162,ImGuiWrapper::calc_text_size(MAX_SIZE).x +
+    float  unit_size          = MAX(130.0f * m_parent.get_scale(),ImGuiWrapper::calc_text_size(MAX_SIZE).x +
                                 ImGuiWrapper::calc_text_size(m_new_unit_string).x + space_size +
                                 updown_button_size.x);
     float end_text_size = ImGuiWrapper::calc_text_size(this->m_new_unit_string).x;
@@ -505,10 +504,10 @@ void GLGizmoDrill::on_render_input_window(float x, float y, float bottom_limit, 
     ImGui::PushItemWidth(m_label_width);
     m_imgui->text(m_labels_map["Radius"]);
     ImGui::SameLine(m_label_width);
-    ImGui::PushItemWidth(m_control_width);
 
     draw_cp_input_double("##Radius:", &m_radius, 0.05, Vec2d(unit_size, item_height));
-    m_radius == RADIUS_DEFAULT ? ImGui::Dummy(ImVec2(0, 0)): ImGui::SameLine(0, 6);
+    if (m_radius != RADIUS_DEFAULT)
+        ImGui::SameLine(0, 6.0f * m_parent.get_scale());
     if (render_reset_button("reset_radius")) {
         m_radius = RADIUS_DEFAULT;
     }
@@ -522,15 +521,12 @@ void GLGizmoDrill::on_render_input_window(float x, float y, float bottom_limit, 
         ImGui::PopStyleColor();
     }
     ImGui::SameLine(m_label_width);
-    ImGui::PushItemWidth(m_control_width);
     draw_cp_input_double("##Depth:", &m_depth, 0.05, Vec2d(unit_size, item_height), m_one_layer_only ? ImGuiInputTextFlags_ReadOnly : 0);
     ImGui::PopStyleVar();
 
-    ImGui::Dummy(ImVec2(0, 0));
     const bool is_changed1 = render_combo(m_labels_map["Direction"], m_directions, m_direction);
 
-    ImGui::Dummy(ImVec2(0, 0));
-    ImGui::SameLine(m_label_width);
+    ImGui::SetCursorPosX(m_label_width);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, is_dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.3f) : ImVec4{ 214 / 255.0f, 214 / 255.0f, 220 / 255.0f, 1.0f });
     m_imgui->bbl_checkbox(_L("One layer only"), m_one_layer_only);
@@ -538,7 +534,7 @@ void GLGizmoDrill::on_render_input_window(float x, float y, float bottom_limit, 
     ImGui::PopStyleVar();
 
     GizmoImguiEnd();
-    ImGui::PopStyleVar(3);
+    ImGui::PopStyleVar(2);
 
     ImGuiWrapper::pop_toolbar_style();
 }
@@ -619,7 +615,7 @@ bool GLGizmoDrill::render_reset_button(const std::string& label_id) const
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.4f, 0.4f, 0.4f, 0.0f});
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.4f, 0.4f, 0.4f, 0.0f});
 
-    const bool revert = m_imgui->button(wxString(ImGui::RevertBtn) + "##" + label_id);
+    const bool revert = m_parent.get_gizmos_manager().render_tool_reset_button(label_id.c_str());
 
     ImGui::PopStyleColor(3);
 
@@ -633,71 +629,9 @@ bool GLGizmoDrill::render_reset_button(const std::string& label_id) const
 
 void GLGizmoDrill::draw_cp_input_double(const std::string& label, double* v, double stride, const Vec2d& size, int disable)
 {
-    bool is_dark = wxGetApp().dark_mode();
-    ImVec4 borderColor_dark = { 110 / 255.f, 110 / 255.f, 114 / 255.f ,1.0f };
-    ImVec4 borderColor_light = { 214 / 255.0f,214 / 255.0f, 220 / 255.0f, 1.0f };
-    ImGui::PushStyleColor(ImGuiCol_Button, {0.25f, 0.25f, 0.25f, 0.0f});
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.4f, 0.4f, 0.4f, 0.0f});
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.4f, 0.4f, 0.4f, 0.0f});
-    ImVec2 bd = ImVec2(0, 0);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, bd);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, bd);
-
-    if (disable) {
-        ImGui::PushStyleColor(ImGuiCol_Text, is_dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.3f) : ImVec4{ 214 / 255.0f, 214 / 255.0f, 220 / 255.0f, 0.5f });
-    }
-
-    {
-        ImDrawList* draw_list = ImGui::GetWindowDrawList();
-        ImVec2      pos       = ImGui::GetCursorScreenPos();
-        ImVec2 pos_max = ImVec2(pos.x + size.x(), pos.y + size.y());
-        draw_list->AddRect(pos, pos_max, ImGui::GetColorU32(is_dark ? borderColor_dark : borderColor_light), 5.0f, ImDrawFlags_RoundCornersAll);
-    }
-    const ImVec2 updown_button_size = ImVec2(15.0f * m_parent.get_scale(), size.y() * 0.5);
-    const char*  text               = m_new_unit_string.c_str();
-    float        text_size          = ImGui::CalcTextSize(text).x;
-    float        space              = 5.0f;
-    ImGui::PushItemWidth(size.x() - updown_button_size.x - text_size - space * 3.0);
-    ImGui::BBLInputDouble(label.c_str(), v, 0.0f, 0.0f, "%.2f", disable);
-    ImGui::SameLine(0, space);
-    ImGui::Text("%s", text);
-    ImGui::SameLine(0, space);
-    {
-        ImGui::BeginGroup();
-
-        ImVec2 pos   = ImGui::GetCursorScreenPos();
-        bool   hover = ImGui::IsMouseHoveringRect(pos, ImVec2(pos.x + updown_button_size.x, pos.y + updown_button_size.y));
-
-        if (hover)
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGuiWrapper::COL_CREALITY);
-
-        if (ImGui::ArrowButtonEX_CP((label + "##up").c_str(), ImGuiDir_Up, updown_button_size, disable)) {
-            *v += stride;
-        }
-        if (hover)
-            ImGui::PopStyleColor();
-
-        pos   = ImGui::GetCursorScreenPos();
-        hover = ImGui::IsMouseHoveringRect(pos, ImVec2(pos.x + updown_button_size.x, pos.y + updown_button_size.y));
-
-        if (hover)
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGuiWrapper::COL_CREALITY);
-
-        if (ImGui::ArrowButtonEX_CP((label + "##down").c_str(), ImGuiDir_Down, updown_button_size, disable)) {
-            *v -= stride;
-        }
-
-        if (hover)
-            ImGui::PopStyleColor();
-
-        
-        ImGui::EndGroup();
-    }
-    if (disable) {
-        ImGui::PopStyleColor();
-    }
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(3);
+    m_imgui->disabled_begin(disable != 0);
+    m_parent.draw_input_double(label, v, stride, size, "%.2f", m_new_unit_string.c_str());
+    m_imgui->disabled_end();
 }
 
 }

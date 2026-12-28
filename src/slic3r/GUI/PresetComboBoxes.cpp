@@ -1,5 +1,6 @@
 #include "PresetComboBoxes.hpp"
 #include "OfficialFilamentColorDialog.hpp"
+#include "FilamentPanel.h"
 
 #include <cstddef>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/NozzlePreset.hpp"
 #include "libslic3r/MaterialListManager.hpp"
 #include "libslic3r/Color.hpp"
 
@@ -273,21 +275,85 @@ wxColor PresetComboBox::different_color(wxColor const &clr)
     return *wxBLACK;
 }
 
+// Keep the canonical preset name (including for compatibility and save-as).
+wxString printer_settings_preset_label(const PresetBundle* bundle, const Preset& preset)
+{
+    if (bundle && preset.type == Preset::TYPE_PRINTER && preset.is_system &&
+        preset.name == bundle->printers.get_selected_preset_name() &&
+        multi_nozzle_diameter_mode_enabled(bundle->project_config) &&
+        nozzle_preset_capabilities(preset.config).allows_mode(true)) {
+        const std::string display = preset.config.opt_string("printer_model") + " Multiple nozzle";
+        if (!bundle->printers.find_preset(display, false))
+            return from_u8((preset.is_dirty ? Preset::suffix_modified() : std::string()) + display);
+    }
+    return from_u8(preset.label(true));
+}
+
+// Mode names are presentation only. Selection and dirty updates use the item-to-preset map.
+static wxString process_preset_display_label(const PresetBundle* bundle, const Preset& preset, const wxString& label)
+{
+    if (bundle == nullptr || preset.type != Preset::TYPE_PRINT || !preset.is_system ||
+        !has_nozzle_type_parameters(preset.config) ||
+        !multi_nozzle_diameter_mode_enabled(bundle->project_config))
+        return label;
+
+    const Preset& printer = bundle->printers.get_edited_preset();
+    if (!nozzle_preset_capabilities(printer.config).allows_mode(true))
+        return label;
+
+    const Preset* base = bundle->printers.get_preset_base(printer);
+    const auto* compatible = preset.config.option<ConfigOptionStrings>("compatible_printers");
+    if (base == nullptr || compatible == nullptr ||
+        std::find(compatible->values.begin(), compatible->values.end(), base->name) == compatible->values.end())
+        return label;
+
+    // Keep sibling-diameter and user preset names intact, even when incompatible items are shown.
+    const size_t machine_tail = preset.name.find('@');
+    if (machine_tail == std::string::npos)
+        return label;
+    std::string quality = preset.name.substr(0, machine_tail);
+    boost::algorithm::trim(quality);
+    if (quality.empty())
+        return label;
+    return (preset.is_dirty ? from_u8(Preset::suffix_modified()) : wxString()) +
+        "Multi-diameter " + from_u8(quality);
+}
+
+static bool should_warn_about_layer_height(const PresetBundle &bundle, const Preset &preset)
+{
+    // Resolve the plate's actual nozzles before checking merged physical layers.
+    const auto &printer = bundle.printers.get_edited_preset().config;
+    if (is_multi_diameter_execution_candidate(printer, bundle.project_config))
+        return false;
+    return !bundle.is_print_preset_compatible_with_nozzle_variants(preset);
+}
+
+static wxString append_preset_compatibility_error(wxString description, const Preset &preset)
+{
+    if (!preset.compatibility_error.empty()) {
+        if (!description.empty())
+            description += "\n";
+        description += from_u8(preset.compatibility_error);
+    }
+    return description;
+}
+
 wxString PresetComboBox::get_tooltip(const Preset &preset)
 {
     if (m_type == Preset::TYPE_FILAMENT && m_preset_bundle != nullptr) {
         const bool is_user_base_filament = preset.is_user() && preset.inherits().empty() &&
             (preset.file.find("filament/base") != std::string::npos || preset.file.find("filament\\base") != std::string::npos);
         if (is_user_base_filament)
-            return from_u8(preset.label(true));
+            return append_preset_compatibility_error(from_u8(preset.label(true)), preset);
 
-        return from_u8(MaterialListManager::instance().display_name_with_material_alias(preset, true));
+        return append_preset_compatibility_error(
+            from_u8(MaterialListManager::instance().display_name_with_material_alias(preset, true)), preset);
     }
 
-    wxString tooltip = from_u8(preset.name);
+    wxString tooltip = process_preset_display_label(m_preset_bundle, preset, from_u8(preset.name));
     if (m_type == Preset::TYPE_PRINT && m_preset_bundle != nullptr &&
         m_preset_bundle->is_print_preset_compatible_with_nozzle_variants(preset, true) &&
-        !m_preset_bundle->is_print_preset_compatible_with_nozzle_variants(preset))
+        should_warn_about_layer_height(*m_preset_bundle, preset))
         tooltip += "\n" + _L("Outside recommended range") + "\n" +
                    _L("Usable, but printing quality may be affected.");
     // BBS: FIXME
@@ -307,7 +373,7 @@ wxString PresetComboBox::get_tooltip(const Preset &preset)
             temperature[0], temperature[1], temperature[2], temperature[3]);
     }
 #endif
-    return tooltip;
+    return append_preset_compatibility_error(tooltip, preset);
 }
 
 wxString PresetComboBox::get_preset_name(const Preset & preset)
@@ -320,6 +386,8 @@ void PresetComboBox::update(std::string select_preset_name)
     Freeze();
     Clear();
     m_preset_names_by_item.clear();
+    m_device_filaments_by_item.clear();
+    m_first_ams_filament = m_last_ams_filament = 0;
     invalidate_selection();
 
     const std::deque<Preset>& presets = m_collection->get_presets();
@@ -866,7 +934,7 @@ void PlaterPresetComboBox::OnSelect(wxCommandEvent &evt)
     auto selected_item = evt.GetSelection();
 
     auto marker = reinterpret_cast<Marker>(this->GetClientData(selected_item));
-    if (marker >= LABEL_ITEM_MARKER && marker < LABEL_ITEM_MAX) {
+    if (marker >= LABEL_ITEM_DISABLED && marker < LABEL_ITEM_MAX) {
         this->SetSelection(m_last_selected);
         if ((LABEL_ITEM_WIZARD_ADD_PRINTERS == marker) || (LABEL_ITEM_WIZARD_ADD_NOZZLE == marker) ||
             (LABEL_ITEM_WIZARD_OTHER_PRINTER == marker))
@@ -875,7 +943,7 @@ void PlaterPresetComboBox::OnSelect(wxCommandEvent &evt)
             return;
         }
         evt.StopPropagation();
-        if (marker == LABEL_ITEM_MARKER)
+        if (marker == LABEL_ITEM_MARKER || marker == LABEL_ITEM_DISABLED)
             return;
         //if (marker == LABEL_ITEM_WIZARD_PRINTERS)
         //    show_add_menu();
@@ -892,7 +960,7 @@ void PlaterPresetComboBox::OnSelect(wxCommandEvent &evt)
         return;
     } else if (marker == LABEL_ITEM_PHYSICAL_PRINTER || m_last_selected != selected_item || m_collection->current_is_dirty()) {
         m_last_selected = selected_item;
-        if (m_type == Preset::TYPE_FILAMENT) {
+        if (m_type == Preset::TYPE_FILAMENT && device_filament_for_item(selected_item) == nullptr) {
             update_ams_color();
             if (m_funcSelectedItemCb != nullptr)
                 m_funcSelectedItemCb(m_last_selected);
@@ -930,39 +998,30 @@ bool PlaterPresetComboBox::switch_to_tab()
     if (!tab)
         return false;
 
-    //BBS  Select NoteBook Tab params
-    if (tab->GetParent() == wxGetApp().params_panel())
-        wxGetApp().mainframe->select_tab(MainFrame::tp3DEditor);
-    else
-        wxGetApp().params_dialog()->Popup();
-    tab->restore_last_select_item();
+    auto prepare = [&]() {
+        tab->restore_last_select_item();
 
-    const Preset* selected_filament_preset = nullptr;
-    if (m_type == Preset::TYPE_FILAMENT)
-    {
-        const std::string selected_preset = into_u8(GetString(GetSelection()));
-        if (!boost::algorithm::starts_with(selected_preset, Preset::suffix_modified()))
-        {
-            if (auto filament_tab = dynamic_cast<TabFilament*>(tab)) {
-                filament_tab->set_active_extruder_by_preset_index(m_filament_idx);
-            }
-            const std::string& preset_name = filament_preset_name;
-            if (wxGetApp().get_tab(m_type)->select_preset(preset_name)) {
-                wxGetApp().get_tab(m_type)->get_combo_box()->set_filament_idx(m_filament_idx);
-            }
-            else {
-                wxGetApp().params_dialog()->Hide();
-                return false;
+        if (m_type == Preset::TYPE_FILAMENT) {
+            const std::string selected_preset = into_u8(GetString(GetSelection()));
+            if (!boost::algorithm::starts_with(selected_preset, Preset::suffix_modified())) {
+                if (auto* filament_tab = dynamic_cast<TabFilament*>(tab))
+                    filament_tab->set_active_extruder_by_preset_index(m_filament_idx);
+                if (!tab->select_preset(filament_preset_name))
+                    return false;
+                tab->get_combo_box()->set_filament_idx(m_filament_idx);
             }
         }
-    }
 
-    if (m_type == Preset::TYPE_PRINTER || m_type == Preset::TYPE_FILAMENT)
-    {
-        wxGetApp().params_dialog()->panel()->OnPanelShowInit();
-    }
+        if (m_type == Preset::TYPE_PRINTER || m_type == Preset::TYPE_FILAMENT)
+            wxGetApp().params_dialog()->panel()->OnPanelShowInit();
+        return true;
+    };
 
-    return true;
+    if (tab->GetParent() == wxGetApp().params_panel()) {
+        wxGetApp().mainframe->select_tab(MainFrame::tp3DEditor);
+        return prepare();
+    }
+    return wxGetApp().params_dialog()->Popup(prepare);
 }
 
 void PlaterPresetComboBox::change_extruder_color()
@@ -1035,7 +1094,7 @@ wxString PlaterPresetComboBox::get_preset_name(const Preset& preset)
     if (m_type == Preset::TYPE_FILAMENT && m_preset_bundle != nullptr)
         return from_u8(m_preset_bundle->get_preset_display_name_with_material_alias(m_type, preset));
 
-    return from_u8(preset.label(false));
+    return process_preset_display_label(m_preset_bundle, preset, from_u8(preset.label(false)));
 }
 
 // Filament brand used to group the drop-down list, e.g. "Creality" or "Generic".
@@ -1058,6 +1117,12 @@ std::string PlaterPresetComboBox::filament_brand_of(const Preset& preset) const
     return std::string();
 }
 
+const DeviceFilamentChoice* PresetComboBox::device_filament_for_item(int item) const
+{
+    const auto it = m_device_filaments_by_item.find(item);
+    return it == m_device_filaments_by_item.end() ? nullptr : &it->second;
+}
+
 std::string PresetComboBox::preset_name_for_item(int item) const
 {
     const auto it = m_preset_names_by_item.find(item);
@@ -1077,8 +1142,11 @@ void PlaterPresetComboBox::update()
     this->Freeze();
     this->Clear();
     m_preset_names_by_item.clear();
+    m_device_filaments_by_item.clear();
+    m_first_ams_filament = m_last_ams_filament = 0;
     invalidate_selection();
 
+    bool selected_filament_unavailable = false;
     const Preset* selected_filament_preset = nullptr;
     std::string filament_color;
     if (m_type == Preset::TYPE_FILAMENT)
@@ -1138,10 +1206,20 @@ void PlaterPresetComboBox::update()
                             m_type == Preset::TYPE_PRINTER && m_preset_bundle->physical_printers.has_selection() ? false :
                             i == m_collection->get_selected_idx();
 
+        if ((!preset.is_visible && !((m_type == Preset::TYPE_FILAMENT || m_type == Preset::TYPE_PRINT) && is_selected)) ||
+            (!preset.is_compatible && !is_selected))
+            continue;
+
+        if (m_type == Preset::TYPE_FILAMENT && !m_preset_bundle->is_filament_compatible_with_single_diameter(preset)) {
+            if (!is_selected)
+                continue;
+            // Keep an imported or previously selected material visible for replacement.
+            selected_filament_unavailable = true;
+        }
+
         const bool nozzle_layer_height_compatible =
             m_type != Preset::TYPE_PRINT || m_preset_bundle->is_print_preset_compatible_with_nozzle_variants(preset, true);
-        if (!preset.is_visible || (!preset.is_compatible && !is_selected) ||
-            (!nozzle_layer_height_compatible && !is_selected))
+        if (!nozzle_layer_height_compatible && !is_selected)
             continue;
 
         bool single_bar = false;
@@ -1162,22 +1240,32 @@ void PlaterPresetComboBox::update()
         assert(bmp);
 
         const wxString name = get_preset_name(preset);
-        wxString description = from_u8(preset.description);
+        wxString description = append_preset_compatibility_error(from_u8(preset.description), preset);
         if (m_type == Preset::TYPE_PRINT && nozzle_layer_height_compatible &&
-            !m_preset_bundle->is_print_preset_compatible_with_nozzle_variants(preset)) {
+            should_warn_about_layer_height(*m_preset_bundle, preset)) {
             if (!description.empty())
                 description += "\n";
             description += _L("Outside recommended range") + "\n" +
                            _L("Usable, but printing quality may be affected.");
         }
         preset_descriptions.emplace(name, description);
-        if (m_type == Preset::TYPE_FILAMENT)
+        if (m_type == Preset::TYPE_FILAMENT) {
             preset_vendors.emplace(name, from_u8(filament_brand_of(preset)));
+            if (is_selected) {
+                // Several diameter recipes may share one material display name.
+                // Keep this slot's actual recipe, including its display metadata.
+                preset_descriptions[name] = description;
+                preset_vendors[name] = from_u8(filament_brand_of(preset));
+            }
+        }
 
         if (preset.is_default || preset.is_system) {
             //BBS: move system to the end
-            if (system_presets.emplace(name, bmp).second)
-                system_preset_names.emplace(name, preset.name);
+            if (system_presets.emplace(name, bmp).second ||
+                (m_type == Preset::TYPE_FILAMENT && is_selected)) {
+                system_presets[name] = bmp;
+                system_preset_names[name] = preset.name;
+            }
             if (is_selected) {
                 tooltip = get_tooltip(preset);
                 selected_system_preset = name;
@@ -1191,8 +1279,11 @@ void PlaterPresetComboBox::update()
         //BBS: add project embedded preset logic
         else if (preset.is_project_embedded)
         {
-            if (project_embedded_presets.emplace(name, bmp).second)
-                project_preset_names.emplace(name, preset.name);
+            if (project_embedded_presets.emplace(name, bmp).second ||
+                (m_type == Preset::TYPE_FILAMENT && is_selected)) {
+                project_embedded_presets[name] = bmp;
+                project_preset_names[name] = preset.name;
+            }
             if (is_selected) {
                 selected_user_preset = name;
                 tooltip = wxString::FromUTF8(preset.name.c_str());
@@ -1203,8 +1294,11 @@ void PlaterPresetComboBox::update()
 
             if (preset.m_is_user_printer_hidden)
             {
-                if (nonsys_presets.emplace(name, bmp).second)
-                    nonsys_preset_names.emplace(name, preset.name);
+                if (nonsys_presets.emplace(name, bmp).second ||
+                    (m_type == Preset::TYPE_FILAMENT && is_selected)) {
+                    nonsys_presets[name] = bmp;
+                    nonsys_preset_names[name] = preset.name;
+                }
                 if (is_selected)
                 {
                     selected_user_preset = name;
@@ -1217,7 +1311,35 @@ void PlaterPresetComboBox::update()
         //if (i + 1 == m_collection->num_default_presets())
         //    set_label_marker(Append(separator(L("System presets")), wxNullBitmap));
     }
-    if (m_type == Preset::TYPE_FILAMENT && m_preset_bundle->is_bbl_vendor())
+    if (m_type == Preset::TYPE_FILAMENT && m_preset_bundle->is_cx_vendor()) {
+        const auto choices = build_device_filament_choices(*m_preset_bundle, size_t(m_filament_idx));
+        for (bool available : {true, false}) {
+            bool header_added = false;
+            for (const auto& choice : choices) {
+                if (choice.enabled != available) continue;
+                if (!header_added) {
+                    set_label_marker(AppendGroupHeader(available ? _L("Available Nozzles") : _L("Unavailable")));
+                    header_added = true;
+                }
+                const Preset* preset = m_collection->find_preset(choice.preset_name, false);
+                const wxString text = choice.nozzle_diameter > 0.0 && preset != nullptr ? get_preset_name(*preset) :
+                    (choice.requested_name.empty() && preset != nullptr ? get_preset_name(*preset) : from_u8(choice.requested_name));
+                wxBitmap* icon = get_extruder_color_icon(choice.color, into_u8(choice.source_label), FromDIP(34), FromDIP(18), -1, "-cfs-menu");
+                const int item = Append(text, icon != nullptr ? *icon : wxNullBitmap);
+                m_device_filaments_by_item.emplace(item, choice);
+                m_preset_names_by_item[item] = choice.preset_name;
+                if (choice.nozzle_diameter > 0.0) {
+                    const wxString flow = choice.nozzle_volume_type == nvtStandard ? _L("Standard") :
+                        choice.nozzle_volume_type == nvtHighFlow ? _L("High Flow") : _L("TPU High Flow");
+                    SetItemSuffix(item, wxString::Format("%g %s", choice.nozzle_diameter, flow));
+                }
+                SetItemTooltip(item, choice.source_label + "  " + text +
+                    (choice.reason.empty() ? wxString() : "\n" + choice.reason));
+                EnableItem(item, choice.enabled);
+                if (!choice.enabled) set_label_marker(item, LABEL_ITEM_DISABLED);
+            }
+        }
+    } else if (m_type == Preset::TYPE_FILAMENT && m_preset_bundle->is_bbl_vendor())
         add_ams_filaments(into_u8(selected_user_preset), true);
 
     // Only system filaments are grouped by brand. Project and user presets
@@ -1241,7 +1363,9 @@ void PlaterPresetComboBox::update()
                 SetItemTooltip(item_id, preset_descriptions[it->first]);
                 if (group_by_vendor)
                     SetItemIndent(item_id, 1);
-                validate_selection(it->first == selected_name);
+                validate_selection(m_type == Preset::TYPE_FILAMENT
+                    ? preset_name_for_item(item_id) == m_preset_bundle->filament_presets[m_filament_idx]
+                    : it->first == selected_name);
             }
             return;
         }
@@ -1271,7 +1395,9 @@ void PlaterPresetComboBox::update()
                     m_preset_names_by_item.emplace(item_id, name_it->second);
                 SetItemTooltip(item_id, preset_descriptions[preset_it->first]);
                 SetItemIndent(item_id, 2);
-                validate_selection(preset_it->first == selected_name);
+                validate_selection(m_type == Preset::TYPE_FILAMENT
+                    ? preset_name_for_item(item_id) == m_preset_bundle->filament_presets[m_filament_idx]
+                    : preset_it->first == selected_name);
             }
         }
     };
@@ -1345,6 +1471,12 @@ void PlaterPresetComboBox::update()
     }
 
     update_selection();
+    if (selected_filament_unavailable && GetSelection() != wxNOT_FOUND &&
+        preset_name_for_item(GetSelection()) == m_preset_bundle->filament_presets[m_filament_idx]) {
+        EnableItem(GetSelection(), false);
+        set_label_marker(GetSelection(), LABEL_ITEM_DISABLED);
+        SetItemTooltip(GetSelection(), _L("This nozzle specification is not supported."));
+    }
     Thaw();
 
     if (!tooltip.IsEmpty()) {
@@ -1434,7 +1566,9 @@ wxString TabPresetComboBox::get_preset_name(const Preset& preset)
     if (m_type == Preset::TYPE_FILAMENT && m_preset_bundle != nullptr)
         return from_u8(MaterialListManager::instance().display_name_with_material_alias(preset, true));
 
-    return from_u8(preset.label(true));
+    if (m_type == Preset::TYPE_PRINTER)
+        return printer_settings_preset_label(m_preset_bundle, preset);
+    return process_preset_display_label(m_preset_bundle, preset, from_u8(preset.label(true)));
 }
 
 // Update the choice UI from the list of presets.
@@ -1477,23 +1611,25 @@ void TabPresetComboBox::update()
     for (size_t i = presets.front().is_visible ? 0 : m_collection->num_default_presets(); i < presets.size(); ++i)
     {
         const Preset& preset = presets[i];
+        if ((!preset.is_visible && !((m_type == Preset::TYPE_FILAMENT || m_type == Preset::TYPE_PRINT) && i == idx_selected)) ||
+            (!show_incompatible && !preset.is_compatible && i != idx_selected && !preset.is_project_embedded))
+            continue;
+
         const bool nozzle_layer_height_compatible =
             m_type != Preset::TYPE_PRINT || m_preset_bundle->is_print_preset_compatible_with_nozzle_variants(preset, true);
-        if (!preset.is_visible ||
-            (!show_incompatible && !preset.is_compatible && i != idx_selected && !preset.is_project_embedded) ||
-            (!nozzle_layer_height_compatible && i != idx_selected))
+        if (!nozzle_layer_height_compatible && i != idx_selected)
             continue;
 
         // marker used for disable incompatible printer models for the selected physical printer
-        bool is_enabled = nozzle_layer_height_compatible;
+        bool is_enabled = nozzle_layer_height_compatible && preset.compatibility_error.empty();
 
         wxBitmap* bmp = get_bmp(preset);
         assert(bmp);
 
         const wxString name = get_preset_name(preset);
-        wxString description = from_u8(preset.description);
+        wxString description = append_preset_compatibility_error(from_u8(preset.description), preset);
         if (m_type == Preset::TYPE_PRINT && nozzle_layer_height_compatible &&
-            !m_preset_bundle->is_print_preset_compatible_with_nozzle_variants(preset)) {
+            should_warn_about_layer_height(*m_preset_bundle, preset)) {
             if (!description.empty())
                 description += "\n";
             description += _L("Outside recommended range") + "\n" +
@@ -1625,14 +1761,19 @@ void TabPresetComboBox::update()
     //    set_label_marker(Append(separator(L("Add/Remove materials")), *bmp), LABEL_ITEM_WIZARD_MATERIALS);
 
     update_selection();
+    if (idx_selected < presets.size())
+        SetToolTip(get_tooltip(presets[idx_selected]));
     Thaw();
 }
 
 void TabPresetComboBox::msw_rescale()
 {
     PresetComboBox::msw_rescale();
-    // BBS: new layout
-    wxSize sz = wxSize(20 * m_em_unit, 30 * m_em_unit / 10);
+    // Theme changes also rescale the combo. Keep the process header at its
+    // original field height so the page tabs and parameter list stay in place.
+    const bool process_header = GetParent() && GetParent()->GetName() == "right_settings_preset_header";
+    const int height = process_header ? FromDIP(settings_process_input_height) : 30 * m_em_unit / 10;
+    const wxSize sz(20 * m_em_unit, height);
     SetMinSize(sz);
     SetSize(sz);
 }
@@ -1658,7 +1799,8 @@ void TabPresetComboBox::update_dirty()
             preset_name = PhysicalPrinter::get_preset_name(preset_name);
         }
 
-        if (m_type == Preset::TYPE_FILAMENT) {
+        if (m_type == Preset::TYPE_FILAMENT || m_type == Preset::TYPE_PRINT ||
+            (m_type == Preset::TYPE_PRINTER && marker != LABEL_ITEM_PHYSICAL_PRINTER)) {
             preset_name = preset_name_for_item(static_cast<int>(ui_id));
             if (preset_name.empty())
                 continue;

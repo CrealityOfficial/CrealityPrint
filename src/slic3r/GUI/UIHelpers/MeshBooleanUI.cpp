@@ -360,115 +360,47 @@ void MeshBooleanUI::draw_control_buttons()
 
 void MeshBooleanUI::draw_action_buttons()
 {
-    if (!m_parent || !m_volume_manager || !m_warning_manager || !m_imgui) return;
+    if (!m_parent || !m_volume_manager || !m_warning_manager || !m_imgui)
+        return;
 
-    ImGui::Spacing();
+    const bool can_execute = is_ok_button_enabled();
+    const bool busy = is_async_busy && is_async_busy();
+    const auto execute_label = _u8L("Execute");
+    const auto reset_label = busy ? _u8L("Cancel") : _u8L("Reset");
+    const ImVec2 execute_size = ImGui::CalcToolPopupButtonSize(execute_label.c_str());
+    const ImVec2 reset_size = ImGui::CalcToolPopupButtonSize(reset_label.c_str());
+    const float spacing = ImGuiWrapper::tool_popup_button_gap(8.0f);
+    const float list_right = (ImGui::GetWindowWidth() + m_computed_list_width - 4.0f) * 0.5f;
+    ImGui::SetCursorPosX(std::max(ImGui::GetStyle().WindowPadding.x, list_right - execute_size.x - spacing - reset_size.x));
 
-    // Compute base enable state
-    bool enable_button = false;
-    if (m_operation_mode == MeshBooleanOperation::Difference) enable_button = m_volume_manager->validate_for_difference();
-    else enable_button = (m_operation_mode == MeshBooleanOperation::Union) ? m_volume_manager->validate_for_union() : m_volume_manager->validate_for_intersection();
-
-    // Calculate adaptive button widths based on text
-    float button_spacing = 15.0f;
-    float button_padding = 2.0f * ImGui::GetStyle().FramePadding.x;
-    float min_button_width = 76.0f;
-
-    // Calculate Execute Boolean button width
-    std::string execute_text = _L("Execute").ToStdString();
-    float execute_text_width = ImGui::CalcTextSize(execute_text.c_str()).x;
-    float execute_button_width = std::max(execute_text_width + button_padding, min_button_width);
-
-    // Calculate Reset/Cancel button width
-    bool async_is_busy = is_async_busy ? is_async_busy() : false;
-    std::string reset_cancel_text = async_is_busy ? _L("Cancel").ToStdString() : _L("Reset").ToStdString();
-    float reset_cancel_text_width = ImGui::CalcTextSize(reset_cancel_text.c_str()).x;
-    float reset_cancel_button_width = std::max(reset_cancel_text_width + button_padding, min_button_width);
-
-    // Calculate total width for buttons
-    float buttons_total_width = execute_button_width + reset_cancel_button_width + button_spacing;
-
-    // Position buttons (right-aligned)
-    float line_width = m_computed_list_width - 4.0f;
-    float ctrl_start_x = (ImGui::GetWindowWidth() - line_width) * 0.5f;
-    float buttons_start_x = ctrl_start_x + line_width - buttons_total_width;
-    ImGui::SetCursorPosX(buttons_start_x);
-
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
-
-    // Recompute enabled using helper
-    enable_button = is_ok_button_enabled();
-
-    // OK button (green)
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.082353f, 0.752941f, 0.349020f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.00f, 0.6f, 0.20f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.00f, 0.60f, 0.22f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-
-    bool ok_clicked = false;
-    if (!enable_button) {
-        ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
-        if (m_is_dark_mode) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(39.0f / 255.0f, 39.0f / 255.0f, 39.0f / 255.0f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(108.0f / 255.0f, 108.0f / 255.0f, 108.0f / 255.0f, 1.0f));
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(230.0f / 255.0f, 230.0f / 255.0f, 230.0f / 255.0f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(163.0f / 255.0f, 163.0f / 255.0f, 163.0f / 255.0f, 1.0f));
-        }
-    }
-
-    ok_clicked = m_imgui->button((_L("Execute") + "##btn").c_str(), execute_button_width, 0.0f);
-
-    if (!enable_button) {
-        ImGui::PopItemFlag();
-        ImGui::PopStyleColor(2);
-    }
-
-    ImGui::PopStyleColor(4); // remove green
-
-    if (ok_clicked && enable_button) {
+    ImGuiWrapper::push_confirm_button_style();
+    m_imgui->disabled_begin(!can_execute);
+    const bool execute = ImGui::Button(execute_label.c_str(), execute_size);
+    m_imgui->disabled_end();
+    ImGuiWrapper::pop_confirm_button_style();
+    if (execute)
+    {
         m_warning_manager->clear_warnings();
-        if (on_execute_mesh_boolean) on_execute_mesh_boolean();
+        if (on_execute_mesh_boolean)
+            on_execute_mesh_boolean();
     }
 
-    ImGui::SameLine(0, button_spacing);
-
-    // Cancel/Reset button - context sensitive
-    bool cancel_enabled = true; // Always enabled
-
-    // Determine button text based on async state (reuse already calculated text)
-    auto button_text = async_is_busy ? _L("Cancel") : _L("Reset");
-    bool is_cancel = async_is_busy;
-
-    if (!cancel_enabled) {
-        ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
-        if (m_is_dark_mode) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(39.0f / 255.0f, 39.0f / 255.0f, 39.0f / 255.0f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(108.0f / 255.0f, 108.0f / 255.0f, 108.0f / 255.0f, 1.0f));
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(230.0f / 255.0f, 230.0f / 255.0f, 230.0f / 255.0f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(163.0f / 255.0f, 163.0f / 255.0f, 163.0f / 255.0f, 1.0f));
+    ImGui::SameLine(0.0f, spacing);
+    if (ImGui::Button(reset_label.c_str(), reset_size))
+    {
+        if (busy)
+        {
+            if (on_cancel_async_operation)
+                on_cancel_async_operation();
         }
-    }
-    // Note: Cancel and Reset buttons now use default button colors (no red highlighting)
-
-    if (m_imgui->button((button_text + "##btn").c_str(), reset_cancel_button_width, 0.0f)) {
-        if (is_cancel) {
-            if (on_cancel_async_operation) on_cancel_async_operation();
-        } else {
+        else
+        {
             m_volume_manager->clear_all();
             m_warning_manager->clear_warnings();
-            if (on_reset_operation) on_reset_operation();
+            if (on_reset_operation)
+                on_reset_operation();
         }
     }
-
-    if (!cancel_enabled) {
-        ImGui::PopItemFlag();
-        ImGui::PopStyleColor(2);
-    }
-
-    ImGui::PopStyleVar();
-    ImGui::Spacing();
 }
 
 void MeshBooleanUI::draw_only_entity_checkbox()

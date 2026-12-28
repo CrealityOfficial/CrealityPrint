@@ -12,6 +12,8 @@
 #include "ZaaIntervalProtocol.hpp"
 #include "CustomFanControl.hpp"
 #include <regex>
+#include <string_view>
+#include <utility>
 
 namespace Slic3r {
 
@@ -25,9 +27,9 @@ public:
     float x = 0, y = 0, z = 0, e = 0;
     float dx = 0, dy = 0, dz = 0, de = 0;
     BufferData(std::string line, float time = 0, int16_t fan_speed = 0, bool is_kickstart = false, bool zaa_protected = false)
-        : raw(line), time(time), fan_speed(fan_speed), is_kickstart(is_kickstart), zaa_protected(zaa_protected) {
-        //avoid double \n
-        if(!line.empty() && line.back() == '\n') line.pop_back();
+        : raw(std::move(line)), time(time), fan_speed(fan_speed), is_kickstart(is_kickstart), zaa_protected(zaa_protected) {
+        // Preserve the original raw bytes, including a trailing newline.
+        // Previously only the discarded parameter was trimmed after copying.
     }
 };
 
@@ -69,6 +71,14 @@ private:
     bool m_processing_zaa = false;
 
 public:
+    // Only tag forced tool-change commands when the downstream filter will consume the tag.
+    static constexpr std::string_view timelapse_return_marker = ";_TIMELAPSE_TOWER_RETURN";
+    static constexpr std::string_view toolchange_fan_marker = " ;_TOOLCHANGE_FAN";
+    static bool enabled(const GCodeConfig& config, bool execution = false)
+    {
+        return execution || config.fan_speedup_time.value != 0 || config.fan_kickstart.value > 0;
+    }
+
     FanMover(const GCodeWriter& writer, const float nb_seconds_delay, const bool with_D_option, const bool relative_e,
         const bool only_overhangs, const float kickstart)
         : regex_fan_speed("S[0-9]+"), 
@@ -78,11 +88,18 @@ public:
 
     // Adds the gcode contained in the given string to the analysis and returns it after removing the workcodes
     const std::string& process_gcode(const std::string& gcode, bool flush);
+    // Recycle consumed input only after process_gcode() and output readers finish.
+    // Delayed commands own their text in m_buffer and are not affected by the swap.
+    std::string take_output(std::string&& consumed_input) {
+        consumed_input.swap(m_process_output);
+        m_process_output.clear();
+        return std::move(consumed_input);
+    }
 
 private:
     BufferData& put_in_buffer(BufferData&& data) {
         m_buffer_time_size += data.time;
-        m_buffer.emplace_back(data);
+        m_buffer.emplace_back(std::move(data));
         return m_buffer.back();
     }
     std::list<BufferData>::iterator remove_from_buffer(std::list<BufferData>::iterator data) {

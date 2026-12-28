@@ -352,8 +352,9 @@ bool ArcSegment::try_create_arc(
         difference = (test_arc_length - approximate_length) / approximate_length;
         if (std::fabs(difference) >= path_tolerance_percent)
             return false;
-        //BBS: Set the new length and flip the direction (but not the angle)!
+        // Keep the accepted complementary sweep consistent with its length and direction.
         arc_length = test_arc_length;
+        angle_radians = test_radians;
         direction = direction == ArcDirection::Arc_Dir_CCW ? ArcDirection::Arc_Dir_CW : ArcDirection::Arc_Dir_CCW;
     }
 

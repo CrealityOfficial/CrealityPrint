@@ -1,0 +1,15 @@
+CGAL 5.4: 补 #include <boost/next_prior.hpp> (gcc8/boost>=1.84 硬错误)
+
+boost::next/prior 原依赖传递包含, boost >= 1.84 不再提供;
+UOS 20 的 GCC 8 下报硬错误, 直接补头文件。
+---
+--- a/Intersections_3/include/CGAL/Intersections_3/internal/Plane_3_Triangle_3_intersection.h
++++ b/Intersections_3/include/CGAL/Intersections_3/internal/Plane_3_Triangle_3_intersection.h
+@@ -13,6 +13,7 @@
+ #ifndef CGAL_INTERNAL_INTERSECTIONS_PLANE_3_TRIANGLE_3_INTERSECTION_H
+ #define CGAL_INTERNAL_INTERSECTIONS_PLANE_3_TRIANGLE_3_INTERSECTION_H
+ 
++#include <boost/next_prior.hpp>
+ #include <CGAL/Intersection_traits_3.h>
+ #include <CGAL/Intersections_3/internal/Line_3_Plane_3_intersection.h>
+ 

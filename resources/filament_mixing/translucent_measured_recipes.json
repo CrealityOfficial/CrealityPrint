@@ -1,0 +1,3604 @@
+{
+  "entries": [
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        15,
+        85
+      ],
+      "measured_lab": [
+        44.357609,
+        37.14822,
+        -20.873863
+      ],
+      "measured_rgb": "#95518C",
+      "source": "measured",
+      "sample_id": "L001"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        20,
+        80
+      ],
+      "measured_lab": [
+        44.0716,
+        34.151174,
+        -22.847544
+      ],
+      "measured_rgb": "#8E538F",
+      "source": "measured",
+      "sample_id": "L002"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        25,
+        75
+      ],
+      "measured_lab": [
+        43.233077,
+        31.412665,
+        -24.463073
+      ],
+      "measured_rgb": "#86538F",
+      "source": "measured",
+      "sample_id": "L003"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        30,
+        70
+      ],
+      "measured_lab": [
+        43.715959,
+        29.789845,
+        -26.219526
+      ],
+      "measured_rgb": "#835693",
+      "source": "measured",
+      "sample_id": "L004"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        40,
+        60
+      ],
+      "measured_lab": [
+        44.733194,
+        26.582541,
+        -28.41349
+      ],
+      "measured_rgb": "#7E5C99",
+      "source": "measured",
+      "sample_id": "L005"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        50,
+        50
+      ],
+      "measured_lab": [
+        45.485777,
+        21.795173,
+        -29.896258
+      ],
+      "measured_rgb": "#76619E",
+      "source": "measured",
+      "sample_id": "L006"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        60,
+        40
+      ],
+      "measured_lab": [
+        45.4414,
+        17.702633,
+        -31.669925
+      ],
+      "measured_rgb": "#6C64A1",
+      "source": "measured",
+      "sample_id": "L007"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        70,
+        30
+      ],
+      "measured_lab": [
+        46.301835,
+        12.351688,
+        -32.870065
+      ],
+      "measured_rgb": "#616AA5",
+      "source": "measured",
+      "sample_id": "L008"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        75,
+        25
+      ],
+      "measured_lab": [
+        44.18624,
+        10.10328,
+        -34.823735
+      ],
+      "measured_rgb": "#5366A2",
+      "source": "measured",
+      "sample_id": "L009"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        80,
+        20
+      ],
+      "measured_lab": [
+        44.271494,
+        6.690322,
+        -35.416606
+      ],
+      "measured_rgb": "#4968A3",
+      "source": "measured",
+      "sample_id": "L010"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        }
+      ],
+      "ratios": [
+        85,
+        15
+      ],
+      "measured_lab": [
+        42.65657,
+        3.36878,
+        -36.592248
+      ],
+      "measured_rgb": "#3766A1",
+      "source": "measured",
+      "sample_id": "L011"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        15,
+        85
+      ],
+      "measured_lab": [
+        60.457292,
+        -29.891923,
+        56.635855
+      ],
+      "measured_rgb": "#7A9E20",
+      "source": "measured",
+      "sample_id": "L012"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        20,
+        80
+      ],
+      "measured_lab": [
+        58.838521,
+        -32.170436,
+        52.36288
+      ],
+      "measured_rgb": "#6F9B27",
+      "source": "measured",
+      "sample_id": "L013"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        25,
+        75
+      ],
+      "measured_lab": [
+        56.140121,
+        -35.526316,
+        47.874229
+      ],
+      "measured_rgb": "#5F952B",
+      "source": "measured",
+      "sample_id": "L014"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        30,
+        70
+      ],
+      "measured_lab": [
+        57.7489,
+        -36.114522,
+        46.749584
+      ],
+      "measured_rgb": "#629932",
+      "source": "measured",
+      "sample_id": "L015"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        40,
+        60
+      ],
+      "measured_lab": [
+        55.465909,
+        -39.806221,
+        42.117302
+      ],
+      "measured_rgb": "#509536",
+      "source": "measured",
+      "sample_id": "L016"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        50,
+        50
+      ],
+      "measured_lab": [
+        55.045076,
+        -41.154034,
+        38.132818
+      ],
+      "measured_rgb": "#48943D",
+      "source": "measured",
+      "sample_id": "L017"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        60,
+        40
+      ],
+      "measured_lab": [
+        52.896059,
+        -42.701025,
+        30.425413
+      ],
+      "measured_rgb": "#358F47",
+      "source": "measured",
+      "sample_id": "L018"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        70,
+        30
+      ],
+      "measured_lab": [
+        49.698804,
+        -43.221,
+        22.792631
+      ],
+      "measured_rgb": "#1B874E",
+      "source": "measured",
+      "sample_id": "L019"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        75,
+        25
+      ],
+      "measured_lab": [
+        49.378421,
+        -42.626038,
+        18.893129
+      ],
+      "measured_rgb": "#128654",
+      "source": "measured",
+      "sample_id": "L020"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        80,
+        20
+      ],
+      "measured_lab": [
+        48.984602,
+        -42.224723,
+        14.846543
+      ],
+      "measured_rgb": "#00855A",
+      "source": "measured",
+      "sample_id": "L021"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        85,
+        15
+      ],
+      "measured_lab": [
+        46.964423,
+        -41.608184,
+        8.899492
+      ],
+      "measured_rgb": "#00805F",
+      "source": "measured",
+      "sample_id": "L022"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        85
+      ],
+      "measured_lab": [
+        71.67259,
+        -16.012949,
+        -17.124483
+      ],
+      "measured_rgb": "#76B9CE",
+      "source": "measured",
+      "sample_id": "L023"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        80
+      ],
+      "measured_lab": [
+        69.923884,
+        -16.956454,
+        -19.540055
+      ],
+      "measured_rgb": "#6AB5CE",
+      "source": "measured",
+      "sample_id": "L024"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        25,
+        75
+      ],
+      "measured_lab": [
+        66.938128,
+        -18.611645,
+        -22.693027
+      ],
+      "measured_rgb": "#54AECB",
+      "source": "measured",
+      "sample_id": "L025"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        70
+      ],
+      "measured_lab": [
+        66.428617,
+        -18.522765,
+        -23.503161
+      ],
+      "measured_rgb": "#51ADCB",
+      "source": "measured",
+      "sample_id": "L026"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        60
+      ],
+      "measured_lab": [
+        64.770874,
+        -19.136965,
+        -25.672778
+      ],
+      "measured_rgb": "#42A9CA",
+      "source": "measured",
+      "sample_id": "L027"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        50,
+        50
+      ],
+      "measured_lab": [
+        60.823359,
+        -19.948799,
+        -29.346253
+      ],
+      "measured_rgb": "#179FC6",
+      "source": "measured",
+      "sample_id": "L028"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        60,
+        40
+      ],
+      "measured_lab": [
+        57.991513,
+        -19.650909,
+        -31.552983
+      ],
+      "measured_rgb": "#0098C2",
+      "source": "measured",
+      "sample_id": "L029"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        70,
+        30
+      ],
+      "measured_lab": [
+        56.179347,
+        -19.029572,
+        -32.714572
+      ],
+      "measured_rgb": "#0093BF",
+      "source": "measured",
+      "sample_id": "L030"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        75,
+        25
+      ],
+      "measured_lab": [
+        55.187845,
+        -18.793752,
+        -33.006442
+      ],
+      "measured_rgb": "#0090BD",
+      "source": "measured",
+      "sample_id": "L031"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        80,
+        20
+      ],
+      "measured_lab": [
+        53.140754,
+        -18.425164,
+        -33.936339
+      ],
+      "measured_rgb": "#008BB9",
+      "source": "measured",
+      "sample_id": "L032"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        85,
+        15
+      ],
+      "measured_lab": [
+        50.53858,
+        -17.646378,
+        -35.117278
+      ],
+      "measured_rgb": "#0084B4",
+      "source": "measured",
+      "sample_id": "L033"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        15,
+        85
+      ],
+      "measured_lab": [
+        63.526208,
+        12.303147,
+        62.664565
+      ],
+      "measured_rgb": "#C8901D",
+      "source": "measured",
+      "sample_id": "L034"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        20,
+        80
+      ],
+      "measured_lab": [
+        62.021663,
+        15.468683,
+        59.970112
+      ],
+      "measured_rgb": "#C88A22",
+      "source": "measured",
+      "sample_id": "L035"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        25,
+        75
+      ],
+      "measured_lab": [
+        59.020815,
+        21.099037,
+        53.315644
+      ],
+      "measured_rgb": "#C57E2C",
+      "source": "measured",
+      "sample_id": "L036"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        30,
+        70
+      ],
+      "measured_lab": [
+        58.818027,
+        22.217609,
+        51.206917
+      ],
+      "measured_rgb": "#C67D31",
+      "source": "measured",
+      "sample_id": "L037"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        40,
+        60
+      ],
+      "measured_lab": [
+        57.995514,
+        26.075142,
+        48.965137
+      ],
+      "measured_rgb": "#C87834",
+      "source": "measured",
+      "sample_id": "L038"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        50,
+        50
+      ],
+      "measured_lab": [
+        56.449008,
+        29.795887,
+        44.450544
+      ],
+      "measured_rgb": "#C8713A",
+      "source": "measured",
+      "sample_id": "L039"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        60,
+        40
+      ],
+      "measured_lab": [
+        53.783419,
+        34.971736,
+        38.884654
+      ],
+      "measured_rgb": "#C5663F",
+      "source": "measured",
+      "sample_id": "L040"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        70,
+        30
+      ],
+      "measured_lab": [
+        54.409152,
+        37.404686,
+        32.920622
+      ],
+      "measured_rgb": "#C9664B",
+      "source": "measured",
+      "sample_id": "L041"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        75,
+        25
+      ],
+      "measured_lab": [
+        52.485462,
+        40.343583,
+        31.438986
+      ],
+      "measured_rgb": "#C75E4A",
+      "source": "measured",
+      "sample_id": "L042"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        80,
+        20
+      ],
+      "measured_lab": [
+        52.845767,
+        42.533346,
+        26.354689
+      ],
+      "measured_rgb": "#CA5D53",
+      "source": "measured",
+      "sample_id": "L043"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        85,
+        15
+      ],
+      "measured_lab": [
+        51.004091,
+        43.270603,
+        24.392154
+      ],
+      "measured_rgb": "#C45752",
+      "source": "measured",
+      "sample_id": "L044"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        85
+      ],
+      "measured_lab": [
+        71.220217,
+        31.222286,
+        -9.117826
+      ],
+      "measured_rgb": "#DF9AC0",
+      "source": "measured",
+      "sample_id": "L045"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        80
+      ],
+      "measured_lab": [
+        70.04997,
+        34.366661,
+        -9.358581
+      ],
+      "measured_rgb": "#E094BD",
+      "source": "measured",
+      "sample_id": "L046"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        25,
+        75
+      ],
+      "measured_lab": [
+        67.825138,
+        38.760142,
+        -10.059068
+      ],
+      "measured_rgb": "#E08BB8",
+      "source": "measured",
+      "sample_id": "L047"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        70
+      ],
+      "measured_lab": [
+        66.254687,
+        41.248124,
+        -10.338526
+      ],
+      "measured_rgb": "#DF84B5",
+      "source": "measured",
+      "sample_id": "L048"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        60
+      ],
+      "measured_lab": [
+        63.307771,
+        46.75299,
+        -10.738052
+      ],
+      "measured_rgb": "#DF77AE",
+      "source": "measured",
+      "sample_id": "L049"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        50,
+        50
+      ],
+      "measured_lab": [
+        62.045333,
+        48.020654,
+        -10.616065
+      ],
+      "measured_rgb": "#DD73AA",
+      "source": "measured",
+      "sample_id": "L050"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        60,
+        40
+      ],
+      "measured_lab": [
+        59.954879,
+        51.114377,
+        -10.644077
+      ],
+      "measured_rgb": "#DB6AA5",
+      "source": "measured",
+      "sample_id": "L051"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        70,
+        30
+      ],
+      "measured_lab": [
+        58.096216,
+        51.619395,
+        -10.467513
+      ],
+      "measured_rgb": "#D7649F",
+      "source": "measured",
+      "sample_id": "L052"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        75,
+        25
+      ],
+      "measured_lab": [
+        56.199252,
+        53.647276,
+        -10.173306
+      ],
+      "measured_rgb": "#D45D9A",
+      "source": "measured",
+      "sample_id": "L053"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        80,
+        20
+      ],
+      "measured_lab": [
+        54.427692,
+        54.719676,
+        -9.873397
+      ],
+      "measured_rgb": "#D15695",
+      "source": "measured",
+      "sample_id": "L054"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        85,
+        15
+      ],
+      "measured_lab": [
+        52.877808,
+        56.566311,
+        -9.409316
+      ],
+      "measured_rgb": "#CF5090",
+      "source": "measured",
+      "sample_id": "L055"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        85
+      ],
+      "measured_lab": [
+        81.019261,
+        -13.522448,
+        49.161436
+      ],
+      "measured_rgb": "#CFCE6B",
+      "source": "measured",
+      "sample_id": "L056"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        80
+      ],
+      "measured_lab": [
+        80.978324,
+        -13.874168,
+        55.690152
+      ],
+      "measured_rgb": "#D0CE5D",
+      "source": "measured",
+      "sample_id": "L057"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        25,
+        75
+      ],
+      "measured_lab": [
+        80.319989,
+        -13.778002,
+        60.754414
+      ],
+      "measured_rgb": "#D1CC4F",
+      "source": "measured",
+      "sample_id": "L058"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        70
+      ],
+      "measured_lab": [
+        79.851467,
+        -13.447722,
+        64.139746
+      ],
+      "measured_rgb": "#D1CA46",
+      "source": "measured",
+      "sample_id": "L059"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        60
+      ],
+      "measured_lab": [
+        79.055798,
+        -13.323212,
+        67.958686
+      ],
+      "measured_rgb": "#D0C839",
+      "source": "measured",
+      "sample_id": "L060"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        50,
+        50
+      ],
+      "measured_lab": [
+        78.197971,
+        -12.648283,
+        73.246988
+      ],
+      "measured_rgb": "#D0C525",
+      "source": "measured",
+      "sample_id": "L061"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        60,
+        40
+      ],
+      "measured_lab": [
+        77.70669,
+        -12.288172,
+        75.537425
+      ],
+      "measured_rgb": "#CFC419",
+      "source": "measured",
+      "sample_id": "L062"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        70,
+        30
+      ],
+      "measured_lab": [
+        76.111901,
+        -12.322082,
+        76.41066
+      ],
+      "measured_rgb": "#CBBF08",
+      "source": "measured",
+      "sample_id": "L063"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        75,
+        25
+      ],
+      "measured_lab": [
+        75.787362,
+        -12.023739,
+        77.277868
+      ],
+      "measured_rgb": "#CABE00",
+      "source": "measured",
+      "sample_id": "L064"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        80,
+        20
+      ],
+      "measured_lab": [
+        76.035578,
+        -11.795795,
+        79.270017
+      ],
+      "measured_rgb": "#CCBF00",
+      "source": "measured",
+      "sample_id": "L065"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        85,
+        15
+      ],
+      "measured_lab": [
+        74.371292,
+        -11.172609,
+        79.481782
+      ],
+      "measured_rgb": "#C8BA00",
+      "source": "measured",
+      "sample_id": "L066"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        15,
+        15,
+        70
+      ],
+      "measured_lab": [
+        54.668164,
+        -5.242274,
+        42.970171
+      ],
+      "measured_rgb": "#908435",
+      "source": "measured",
+      "sample_id": "L067"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        70,
+        15,
+        15
+      ],
+      "measured_lab": [
+        43.940819,
+        -20.813714,
+        8.834868
+      ],
+      "measured_rgb": "#467159",
+      "source": "measured",
+      "sample_id": "L068"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        15,
+        70,
+        15
+      ],
+      "measured_lab": [
+        45.988567,
+        18.960289,
+        10.791615
+      ],
+      "measured_rgb": "#91615C",
+      "source": "measured",
+      "sample_id": "L069"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        15,
+        20,
+        65
+      ],
+      "measured_lab": [
+        53.173266,
+        -3.585223,
+        40.784295
+      ],
+      "measured_rgb": "#8E7F36",
+      "source": "measured",
+      "sample_id": "L070"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        65,
+        15,
+        20
+      ],
+      "measured_lab": [
+        44.120051,
+        -19.860998,
+        14.162996
+      ],
+      "measured_rgb": "#4D7150",
+      "source": "measured",
+      "sample_id": "L071"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        20,
+        65,
+        15
+      ],
+      "measured_lab": [
+        46.238016,
+        17.08309,
+        7.263123
+      ],
+      "measured_rgb": "#8D6362",
+      "source": "measured",
+      "sample_id": "L072"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        15,
+        30,
+        55
+      ],
+      "measured_lab": [
+        51.784838,
+        1.968864,
+        35.760642
+      ],
+      "measured_rgb": "#91793D",
+      "source": "measured",
+      "sample_id": "L073"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        55,
+        15,
+        30
+      ],
+      "measured_lab": [
+        45.720037,
+        -17.714463,
+        19.701682
+      ],
+      "measured_rgb": "#5A744B",
+      "source": "measured",
+      "sample_id": "L074"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        30,
+        55,
+        15
+      ],
+      "measured_lab": [
+        46.087231,
+        9.632832,
+        5.323686
+      ],
+      "measured_rgb": "#816765",
+      "source": "measured",
+      "sample_id": "L075"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        15,
+        40,
+        45
+      ],
+      "measured_lab": [
+        51.378709,
+        7.971031,
+        32.010792
+      ],
+      "measured_rgb": "#987444",
+      "source": "measured",
+      "sample_id": "L076"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        45,
+        15,
+        40
+      ],
+      "measured_lab": [
+        48.881779,
+        -14.85866,
+        26.394274
+      ],
+      "measured_rgb": "#6B7A46",
+      "source": "measured",
+      "sample_id": "L077"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        40,
+        45,
+        15
+      ],
+      "measured_lab": [
+        46.241024,
+        2.304094,
+        6.398634
+      ],
+      "measured_rgb": "#766C63",
+      "source": "measured",
+      "sample_id": "L078"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        20,
+        30,
+        50
+      ],
+      "measured_lab": [
+        50.361793,
+        -0.746402,
+        29.931957
+      ],
+      "measured_rgb": "#877744",
+      "source": "measured",
+      "sample_id": "L079"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        50,
+        20,
+        30
+      ],
+      "measured_lab": [
+        46.820449,
+        -14.814878,
+        18.994825
+      ],
+      "measured_rgb": "#61754F",
+      "source": "measured",
+      "sample_id": "L080"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        30,
+        50,
+        20
+      ],
+      "measured_lab": [
+        46.977882,
+        7.061316,
+        13.538356
+      ],
+      "measured_rgb": "#836B59",
+      "source": "measured",
+      "sample_id": "L081"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        20,
+        40,
+        40
+      ],
+      "measured_lab": [
+        48.146003,
+        5.399459,
+        23.999836
+      ],
+      "measured_rgb": "#886E4A",
+      "source": "measured",
+      "sample_id": "L082"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        40,
+        20,
+        40
+      ],
+      "measured_lab": [
+        48.60445,
+        -11.870725,
+        27.221316
+      ],
+      "measured_rgb": "#707844",
+      "source": "measured",
+      "sample_id": "L083"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        }
+      ],
+      "ratios": [
+        40,
+        40,
+        20
+      ],
+      "measured_lab": [
+        43.748655,
+        -0.302357,
+        10.334613
+      ],
+      "measured_rgb": "#6E6756",
+      "source": "measured",
+      "sample_id": "L084"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        15,
+        70
+      ],
+      "measured_lab": [
+        60.603589,
+        15.354979,
+        -22.036245
+      ],
+      "measured_rgb": "#9B8BB9",
+      "source": "measured",
+      "sample_id": "L085"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        70,
+        15,
+        15
+      ],
+      "measured_lab": [
+        46.941553,
+        3.950261,
+        -34.892016
+      ],
+      "measured_rgb": "#4A70AA",
+      "source": "measured",
+      "sample_id": "L086"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        70,
+        15
+      ],
+      "measured_lab": [
+        48.955977,
+        37.454391,
+        -20.65884
+      ],
+      "measured_rgb": "#A25C98",
+      "source": "measured",
+      "sample_id": "L087"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        20,
+        65
+      ],
+      "measured_lab": [
+        61.609221,
+        20.976174,
+        -20.665378
+      ],
+      "measured_rgb": "#A989BA",
+      "source": "measured",
+      "sample_id": "L088"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        65,
+        15,
+        20
+      ],
+      "measured_lab": [
+        49.770226,
+        2.220507,
+        -34.277632
+      ],
+      "measured_rgb": "#4E78B0",
+      "source": "measured",
+      "sample_id": "L089"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        65,
+        15
+      ],
+      "measured_lab": [
+        49.029772,
+        33.915351,
+        -23.590244
+      ],
+      "measured_rgb": "#9A609D",
+      "source": "measured",
+      "sample_id": "L090"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        30,
+        55
+      ],
+      "measured_lab": [
+        58.028983,
+        25.183602,
+        -22.205731
+      ],
+      "measured_rgb": "#A57DB3",
+      "source": "measured",
+      "sample_id": "L091"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        55,
+        15,
+        30
+      ],
+      "measured_lab": [
+        51.345101,
+        6.08536,
+        -32.902654
+      ],
+      "measured_rgb": "#607AB2",
+      "source": "measured",
+      "sample_id": "L092"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        55,
+        15
+      ],
+      "measured_lab": [
+        48.166924,
+        26.456016,
+        -27.976435
+      ],
+      "measured_rgb": "#8864A2",
+      "source": "measured",
+      "sample_id": "L093"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        40,
+        45
+      ],
+      "measured_lab": [
+        54.277532,
+        26.881884,
+        -23.795747
+      ],
+      "measured_rgb": "#9D73AB",
+      "source": "measured",
+      "sample_id": "L094"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        45,
+        15,
+        40
+      ],
+      "measured_lab": [
+        52.963651,
+        9.981517,
+        -30.692452
+      ],
+      "measured_rgb": "#717BB3",
+      "source": "measured",
+      "sample_id": "L095"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        45,
+        15
+      ],
+      "measured_lab": [
+        48.409679,
+        21.443794,
+        -29.613414
+      ],
+      "measured_rgb": "#7E68A5",
+      "source": "measured",
+      "sample_id": "L096"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        30,
+        50
+      ],
+      "measured_lab": [
+        54.888343,
+        21.196252,
+        -25.324616
+      ],
+      "measured_rgb": "#9378AF",
+      "source": "measured",
+      "sample_id": "L097"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        50,
+        20,
+        30
+      ],
+      "measured_lab": [
+        50.4993,
+        11.078604,
+        -32.360121
+      ],
+      "measured_rgb": "#6A75AF",
+      "source": "measured",
+      "sample_id": "L098"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        50,
+        20
+      ],
+      "measured_lab": [
+        49.658047,
+        27.024667,
+        -27.657824
+      ],
+      "measured_rgb": "#8D67A5",
+      "source": "measured",
+      "sample_id": "L099"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        40,
+        40
+      ],
+      "measured_lab": [
+        55.376078,
+        26.148373,
+        -23.789557
+      ],
+      "measured_rgb": "#9E76AE",
+      "source": "measured",
+      "sample_id": "L100"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        20,
+        40
+      ],
+      "measured_lab": [
+        55.061528,
+        11.217219,
+        -29.465798
+      ],
+      "measured_rgb": "#7B80B7",
+      "source": "measured",
+      "sample_id": "L101"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        40,
+        20
+      ],
+      "measured_lab": [
+        49.344073,
+        20.207151,
+        -29.731226
+      ],
+      "measured_rgb": "#7E6CA8",
+      "source": "measured",
+      "sample_id": "L102"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        15,
+        70
+      ],
+      "measured_lab": [
+        69.127916,
+        -34.954344,
+        33.510369
+      ],
+      "measured_rgb": "#7AB86A",
+      "source": "measured",
+      "sample_id": "L103"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        70,
+        15,
+        15
+      ],
+      "measured_lab": [
+        52.663708,
+        -42.278815,
+        9.962047
+      ],
+      "measured_rgb": "#008F6B",
+      "source": "measured",
+      "sample_id": "L104"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        70,
+        15
+      ],
+      "measured_lab": [
+        64.983855,
+        -30.768806,
+        59.009246
+      ],
+      "measured_rgb": "#85AA26",
+      "source": "measured",
+      "sample_id": "L105"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        20,
+        65
+      ],
+      "measured_lab": [
+        69.373155,
+        -32.787263,
+        40.456612
+      ],
+      "measured_rgb": "#85B85D",
+      "source": "measured",
+      "sample_id": "L106"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        65,
+        15,
+        20
+      ],
+      "measured_lab": [
+        54.120017,
+        -42.956572,
+        12.61214
+      ],
+      "measured_rgb": "#0C936A",
+      "source": "measured",
+      "sample_id": "L107"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        65,
+        15
+      ],
+      "measured_lab": [
+        63.457774,
+        -34.262796,
+        52.66613
+      ],
+      "measured_rgb": "#78A833",
+      "source": "measured",
+      "sample_id": "L108"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        30,
+        55
+      ],
+      "measured_lab": [
+        68.850597,
+        -33.266212,
+        49.377669
+      ],
+      "measured_rgb": "#87B649",
+      "source": "measured",
+      "sample_id": "L109"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        55,
+        15,
+        30
+      ],
+      "measured_lab": [
+        58.540469,
+        -42.651703,
+        21.258887
+      ],
+      "measured_rgb": "#399F66",
+      "source": "measured",
+      "sample_id": "L110"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        55,
+        15
+      ],
+      "measured_lab": [
+        60.845718,
+        -38.246858,
+        47.094299
+      ],
+      "measured_rgb": "#65A239",
+      "source": "measured",
+      "sample_id": "L111"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        40,
+        45
+      ],
+      "measured_lab": [
+        68.442039,
+        -32.663895,
+        52.835528
+      ],
+      "measured_rgb": "#89B540",
+      "source": "measured",
+      "sample_id": "L112"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        45,
+        15,
+        40
+      ],
+      "measured_lab": [
+        59.831696,
+        -42.327134,
+        21.932186
+      ],
+      "measured_rgb": "#40A268",
+      "source": "measured",
+      "sample_id": "L113"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        45,
+        15
+      ],
+      "measured_lab": [
+        58.205003,
+        -42.692231,
+        36.955114
+      ],
+      "measured_rgb": "#4B9D48",
+      "source": "measured",
+      "sample_id": "L114"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        30,
+        50
+      ],
+      "measured_lab": [
+        65.132822,
+        -36.790639,
+        42.152467
+      ],
+      "measured_rgb": "#71AE4F",
+      "source": "measured",
+      "sample_id": "L115"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        50,
+        20,
+        30
+      ],
+      "measured_lab": [
+        57.174574,
+        -43.377478,
+        24.438798
+      ],
+      "measured_rgb": "#379B5D",
+      "source": "measured",
+      "sample_id": "L116"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        50,
+        20
+      ],
+      "measured_lab": [
+        60.638001,
+        -39.321522,
+        44.947743
+      ],
+      "measured_rgb": "#61A23D",
+      "source": "measured",
+      "sample_id": "L117"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        40,
+        40
+      ],
+      "measured_lab": [
+        64.308831,
+        -37.278417,
+        47.299963
+      ],
+      "measured_rgb": "#71AB42",
+      "source": "measured",
+      "sample_id": "L118"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        20,
+        40
+      ],
+      "measured_lab": [
+        60.511268,
+        -42.008882,
+        28.047434
+      ],
+      "measured_rgb": "#4BA45E",
+      "source": "measured",
+      "sample_id": "L119"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Cyan"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        40,
+        20
+      ],
+      "measured_lab": [
+        58.911275,
+        -41.764955,
+        38.566183
+      ],
+      "measured_rgb": "#519F46",
+      "source": "measured",
+      "sample_id": "L120"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        15,
+        70
+      ],
+      "measured_lab": [
+        66.116022,
+        20.092611,
+        39.96419
+      ],
+      "measured_rgb": "#D69259",
+      "source": "measured",
+      "sample_id": "L121"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        70,
+        15,
+        15
+      ],
+      "measured_lab": [
+        55.358774,
+        41.145443,
+        21.941261
+      ],
+      "measured_rgb": "#CE6561",
+      "source": "measured",
+      "sample_id": "L122"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        70,
+        15
+      ],
+      "measured_lab": [
+        62.717516,
+        15.814027,
+        59.331487
+      ],
+      "measured_rgb": "#CA8B26",
+      "source": "measured",
+      "sample_id": "L123"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        20,
+        65
+      ],
+      "measured_lab": [
+        68.272721,
+        17.031069,
+        44.083905
+      ],
+      "measured_rgb": "#D99957",
+      "source": "measured",
+      "sample_id": "L124"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        65,
+        15,
+        20
+      ],
+      "measured_lab": [
+        57.807584,
+        38.310241,
+        24.842573
+      ],
+      "measured_rgb": "#D26E62",
+      "source": "measured",
+      "sample_id": "L125"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        65,
+        15
+      ],
+      "measured_lab": [
+        61.719245,
+        18.852982,
+        56.513999
+      ],
+      "measured_rgb": "#CB872B",
+      "source": "measured",
+      "sample_id": "L126"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        30,
+        55
+      ],
+      "measured_lab": [
+        67.37944,
+        17.497511,
+        48.495264
+      ],
+      "measured_rgb": "#D8964B",
+      "source": "measured",
+      "sample_id": "L127"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        55,
+        15,
+        30
+      ],
+      "measured_lab": [
+        58.056225,
+        37.452517,
+        24.419267
+      ],
+      "measured_rgb": "#D26F63",
+      "source": "measured",
+      "sample_id": "L128"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        55,
+        15
+      ],
+      "measured_lab": [
+        59.835188,
+        25.294726,
+        49.270943
+      ],
+      "measured_rgb": "#CD7D38",
+      "source": "measured",
+      "sample_id": "L129"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        15,
+        40,
+        45
+      ],
+      "measured_lab": [
+        66.901594,
+        15.979322,
+        52.0313
+      ],
+      "measured_rgb": "#D69643",
+      "source": "measured",
+      "sample_id": "L130"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        45,
+        15,
+        40
+      ],
+      "measured_lab": [
+        60.709707,
+        31.770344,
+        32.782406
+      ],
+      "measured_rgb": "#D47B5A",
+      "source": "measured",
+      "sample_id": "L131"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        45,
+        15
+      ],
+      "measured_lab": [
+        58.366222,
+        30.14212,
+        44.14749
+      ],
+      "measured_rgb": "#CE763F",
+      "source": "measured",
+      "sample_id": "L132"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        30,
+        50
+      ],
+      "measured_lab": [
+        66.388552,
+        19.771144,
+        46.438823
+      ],
+      "measured_rgb": "#D8924D",
+      "source": "measured",
+      "sample_id": "L133"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        50,
+        20,
+        30
+      ],
+      "measured_lab": [
+        59.496841,
+        34.434227,
+        30.905507
+      ],
+      "measured_rgb": "#D4755B",
+      "source": "measured",
+      "sample_id": "L134"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        30,
+        50,
+        20
+      ],
+      "measured_lab": [
+        60.77133,
+        25.870874,
+        48.012758
+      ],
+      "measured_rgb": "#D07F3D",
+      "source": "measured",
+      "sample_id": "L135"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        20,
+        40,
+        40
+      ],
+      "measured_lab": [
+        64.562005,
+        21.320873,
+        49.610448
+      ],
+      "measured_rgb": "#D68C42",
+      "source": "measured",
+      "sample_id": "L136"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        20,
+        40
+      ],
+      "measured_lab": [
+        60.816566,
+        30.862575,
+        34.753472
+      ],
+      "measured_rgb": "#D47C57",
+      "source": "measured",
+      "sample_id": "L137"
+    },
+    {
+      "mode": "CMYW",
+      "material": "Creality Hyper PLA Translucent",
+      "components": [
+        {
+          "key": "Magenta"
+        },
+        {
+          "key": "Yellow"
+        },
+        {
+          "key": "White"
+        }
+      ],
+      "ratios": [
+        40,
+        40,
+        20
+      ],
+      "measured_lab": [
+        59.058851,
+        29.90087,
+        42.946557
+      ],
+      "measured_rgb": "#D07843",
+      "source": "measured",
+      "sample_id": "L138"
+    }
+  ]
+}

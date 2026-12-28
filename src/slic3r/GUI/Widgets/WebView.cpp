@@ -4,6 +4,7 @@
 
 #include <boost/log/trivial.hpp>
 
+#include <wx/dialog.h>
 #include <wx/webviewarchivehandler.h>
 #include <wx/webviewfshandler.h>
 #include <wx/textfile.h>
@@ -18,6 +19,11 @@
 #include <wx/uri.h>
 #if defined(__WIN32__) || defined(__WXMAC__)
 #include "wx/private/jsscriptwrapper.h"
+#endif
+
+#ifdef __WXMSW__
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 #endif
 
 #ifdef __WIN32__
@@ -57,6 +63,33 @@ webkit_javascript_result_unref              (WebKitJavascriptResult *js_result);
 
 #include <cstdlib>
 #include <set>
+
+void WebView::ApplyDialogTheme(wxDialog &dialog, bool is_dark)
+{
+    // Match the top of the slicer page background while the WebView loads.
+    const wxColour client_background = is_dark ? wxColour(0x20, 0x24, 0x2A) : wxColour(0xF3, 0xF4, 0xF8);
+    if (dialog.SetBackgroundColour(client_background))
+        dialog.Refresh(false);
+
+#ifdef __WXMSW__
+    const HWND hwnd = dialog.GetHWND();
+    if (!hwnd)
+        return;
+
+    const COLORREF background = RGB(client_background.Red(), client_background.Green(), client_background.Blue());
+    const COLORREF text = is_dark ? RGB(0xF1, 0xF3, 0xF5) : RGB(0x20, 0x24, 0x2F);
+    // Use the Windows 11 attribute IDs so older SDKs can still compile this.
+    constexpr DWORD caption_color_attribute = 35; // DWMWA_CAPTION_COLOR
+    constexpr DWORD caption_text_color_attribute = 36; // DWMWA_TEXT_COLOR
+    if (SUCCEEDED(::DwmSetWindowAttribute(hwnd, caption_color_attribute, &background, sizeof(background)))) {
+        ::DwmSetWindowAttribute(hwnd, caption_text_color_attribute, &text, sizeof(text));
+        ::RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    }
+#elif defined(__WXOSX_COCOA__)
+    Slic3r::GUI::set_native_dialog_appearance(dialog.GetHandle(), is_dark);
+#endif
+}
+
 #ifdef __WIN32__
 // Run Download and Install in another thread so we don't block the UI thread
 DWORD DownloadAndInstallWV2RT() {
@@ -231,7 +264,7 @@ private:
             pendingUrl.clear();
             BOOST_LOG_TRIVIAL(warning)
                 << __FUNCTION__ << ": loading deferred URL: " << url.ToStdString();
-            wxWebViewEdge::LoadURL(url);
+            LoadURL(url);
         }
 
         event.Skip();
@@ -472,7 +505,7 @@ static void initialize_webview_userdata_dir()
 }
 #endif
 
-wxWebView* WebView::CreateWebView(wxWindow * parent, wxString const & url)
+wxWebView* WebView::CreateWebView(wxWindow * parent, wxString const & url, NavigationMode navigation_mode)
 {
     if (g_webview_shutting_down) {
         BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": using inert view during application shutdown";
@@ -534,11 +567,12 @@ wxWebView* WebView::CreateWebView(wxWindow * parent, wxString const & url)
     // Initial startup keeps the old direct-navigation behaviour. GUI recreation
     // snapshots a deferred-navigation policy because m_is_recreating_gui may be
     // reset before the asynchronous WebView2 creation event is delivered.
-    const bool defer_navigation = Slic3r::GUI::wxGetApp().is_recreating_gui();
+    const bool defer_navigation = Slic3r::GUI::wxGetApp().is_recreating_gui() ||
+        navigation_mode == NavigationMode::WaitForBackend;
     wxWebView* webView = new WebViewEdge(*g_webview_configuration, defer_navigation);
     BOOST_LOG_TRIVIAL(warning)
         << __FUNCTION__ << ": WebView2 navigation mode="
-        << (defer_navigation ? "deferred (GUI recreation)" : "direct (initial startup)");
+        << (defer_navigation ? "deferred (before navigation setup)" : "direct (initial startup)");
 #elif defined(__WXOSX__) || defined(__WXGTK__)
     wxWebView *webView = new WebViewWebKit;
 #else
@@ -551,8 +585,7 @@ wxWebView* WebView::CreateWebView(wxWindow * parent, wxString const & url)
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 Edg/107.0.1418.52", SLIC3R_VERSION, 
             Slic3r::GUI::wxGetApp().dark_mode() ? "dark" : "light"));
         if (defer_navigation) {
-            // During GUI recreation, wait for wxEVT_WEBVIEW_CREATED before
-            // navigating to avoid ERROR_INVALID_STATE while old controls close.
+            // Keep the first URL pending until wxEVT_WEBVIEW_CREATED.
             webView->Create(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
             if (!url2.empty())
                 webView->LoadURL(url2);
@@ -830,7 +863,8 @@ bool WebView::RunScript(wxWebView *webView, wxString const &javascript)
         return false;
 
     if (Slic3r::GUI::wxGetApp().app_config->get("internal_developer_mode") == "true"
-            && javascript.find("studio_userlogin") == wxString::npos)
+            && javascript.find("studio_userlogin") == wxString::npos
+            && javascript.find("__crealityCurrentProjectUpload") == wxString::npos)
         wxLogMessage("Running JavaScript:\n%s\n", javascript);
 
     try {

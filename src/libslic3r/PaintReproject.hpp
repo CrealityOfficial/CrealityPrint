@@ -45,6 +45,11 @@ using PaintReprojectCancelCallback   = std::function<bool()>;
 // a merged source selector can be layered on later).
 // ---------------------------------------------------------------------------
 
+// Legacy callers keep their existing adaptive refinement. An explicit Cut
+// and optional mesh-repair policy preserves a proven source red grammar;
+// this does not convert an existing adaptive annotation or waive GPU admission.
+enum class PaintReprojectRefinement { LegacyAdaptive, PreserveCanonicalSource };
+
 // Cutting: provenance from the explicit destination->source face map, measured
 // by in-plane coplanar overlap. destination_to_source maps a destination-mesh
 // vertex back into the source-mesh coordinate frame.
@@ -58,6 +63,15 @@ using PaintReprojectCancelCallback   = std::function<bool()>;
                                    const Transform3d      &destination_to_source,
                                    const PaintReprojectProgressCallback &progress = nullptr,
                                    const PaintReprojectCancelCallback   &cancel   = nullptr);
+
+// Explicit policy overload; the original entry point retains its ABI and defaults.
+[[nodiscard]] bool reproject_paint(const ModelVolume &src_volume,
+                                   ModelVolume       &dst_volume,
+                                   const std::vector<int> &dst_to_src_face,
+                                   const Transform3d      &destination_to_source,
+                                   const PaintReprojectProgressCallback &progress,
+                                   const PaintReprojectCancelCallback   &cancel,
+                                   PaintReprojectRefinement refinement);
 
 // Repair/boolean: no face map. Provenance is the nearest source face and paint
 // is sampled at the nearest 3D point on the source mesh. dst_to_src maps a
@@ -86,6 +100,23 @@ using PaintReprojectCancelCallback   = std::function<bool()>;
                                              const PaintReprojectProgressCallback &progress = nullptr,
                                              const PaintReprojectCancelCallback   &cancel   = nullptr,
                                              const Transform3d      *dst_world_matrix = nullptr);
+
+// Explicit policy overload; the original entry point retains its ABI and defaults.
+[[nodiscard]] bool reproject_paint_geometric(const TriangleMesh     &src_mesh,
+                                             const FacetsAnnotation &src_supported,
+                                             const FacetsAnnotation &src_seam,
+                                             const FacetsAnnotation &src_mmu,
+                                             const FacetsAnnotation &src_fuzzy,
+                                             const TriangleMesh     &dst_mesh,
+                                             const Transform3d      &dst_to_src,
+                                             FacetsAnnotation       &dst_supported,
+                                             FacetsAnnotation       &dst_seam,
+                                             FacetsAnnotation       &dst_mmu,
+                                             FacetsAnnotation       &dst_fuzzy,
+                                             const PaintReprojectProgressCallback &progress,
+                                             const PaintReprojectCancelCallback   &cancel,
+                                             const Transform3d      *dst_world_matrix,
+                                             PaintReprojectRefinement refinement);
 
 } // namespace Slic3r
 

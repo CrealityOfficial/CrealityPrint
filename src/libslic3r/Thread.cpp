@@ -6,10 +6,12 @@
 	#include <pthread.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <tbb/global_control.h>
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
 
@@ -219,7 +221,9 @@ void name_tbb_thread_pool_threads_set_locale()
 	// see GH issue #5661 PrusaSlicer hangs on Linux when run with non standard task affinity
 	// TBB will respect the task affinity mask on Linux and spawn less threads than std::thread::hardware_concurrency().
 //	const size_t nthreads_hw = std::thread::hardware_concurrency();
-	const size_t nthreads_hw = tbb::this_task_arena::max_concurrency();
+	const size_t nthreads_hw = std::min(
+		size_t(tbb::this_task_arena::max_concurrency()),
+		tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism));
 	size_t       nthreads    = nthreads_hw;
 
 #ifdef SLIC3R_PROFILE

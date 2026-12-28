@@ -8,6 +8,7 @@
 namespace Slic3r {
 
 class PrintObject;
+class PrintObjectConfig;
 class PrintRegion;
 class Print;
 
@@ -105,6 +106,18 @@ public:
 
     static Flow bridging_flow(float dmr, float nozzle_diameter) { return Flow { dmr, dmr, bridge_extrusion_spacing(dmr), nozzle_diameter, true, 0.0f}; }
 
+    // Scale only authored nonzero absolute widths. Percentages already resolve
+    // against the actual nozzle, and zero retains Flow's role-specific Auto rule.
+    static ConfigOptionFloatOrPercent width_for_nozzle(const ConfigOptionFloatOrPercent& width,
+        double preset_nozzle_diameter, double actual_nozzle_diameter, bool multi_nozzle_diameter_mode);
+
+    // Read-only diameter preview from the authored process/type table. It shares
+    // runtime width scaling and defaults without requiring physical nozzle indices.
+    static double resolve_extrusion_width_for_nozzle(
+        const std::string &opt_key, const ConfigOptionResolver &config,
+        double preset_nozzle_diameter, double actual_nozzle_diameter,
+        bool multi_nozzle_diameter_mode, size_t parameter_row = 0);
+
     static Flow new_from_config_width(
         FlowRole role, const ConfigOptionFloatOrPercent& width, float nozzle_diameter, float height, float adaptive_width = 0.0f);
 
@@ -164,14 +177,18 @@ struct FlowWidthConfig
 // Filament IDs are 1-based. Mixed filaments use the same representative member
 // as resolve_filament_mapping(), including before its runtime proxy is installed.
 size_t resolve_flow_nozzle_index(const Print &print, unsigned int filament_id);
+// Keep explicit selections; resolve automatic support to a stable 1-based model
+// filament. source_config allows runtime projection without changing presets.
+unsigned int resolve_support_filament(const PrintObject &object, bool is_interface,
+                                      const PrintObjectConfig *source_config = nullptr);
 FlowWidthConfig resolve_model_flow_width(const PrintObject &object, const PrintRegion &region,
                                         FlowRole role, bool first_layer = false);
 FlowWidthConfig resolve_support_flow_width(const PrintObject &object, bool is_interface, bool first_layer = false);
 FlowWidthConfig resolve_infill_detail_flow_width(const PrintObject &object, const PrintRegion &region,
                                                 FlowRole role, bool skin);
 
-FlowWidthConfig resolve_skirt_flow_width(const Print &print);
-FlowWidthConfig resolve_brim_flow_width(const Print &print);
+FlowWidthConfig resolve_skirt_flow_width(const Print &print, const PrintObject *object = nullptr);
+FlowWidthConfig resolve_brim_flow_width(const Print &print, const PrintObject *object = nullptr);
 
 extern Flow support_material_flow(const PrintObject* object, float layer_height = 0.f);
 extern Flow support_transition_flow(const PrintObject *object); //BBS

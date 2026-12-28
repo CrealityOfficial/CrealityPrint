@@ -10,20 +10,19 @@
 #include "Widgets/CheckBox.hpp"
 #include "Widgets/ComboBox.hpp"
 #include "Widgets/TextInput.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "GUI_App.hpp"
 #include "wx/hyperlink.h"
-#include <wx/radiobox.h>
 #include <array>
 #include "libslic3r/calib.hpp"
 
 class ImgBtn;
 namespace Slic3r { namespace GUI {
 
-class PA_Calibration_Dlg : public DPIDialog
+class PA_Calibration_Dlg : public StyledDialog
 {
 public:
     PA_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~PA_Calibration_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
 	void on_show(wxShowEvent& event);
 
@@ -40,10 +39,6 @@ protected:
 	Calib_Params m_params;
 
 
-	//wxRadioBox* m_rbExtruderType;
-	//wxRadioBox* m_rbMethod;
-    wxStaticBox* extruderBox; 
-    wxStaticBox* methodBox;
     wxRadioButton* m_radioNear;
     wxRadioButton* m_radioFar;
     int            m_selectedExtruderType;
@@ -65,19 +60,17 @@ protected:
 	Plater* m_plater;
 };
 
-class Temp_Calibration_Dlg : public DPIDialog
+class Temp_Calibration_Dlg : public StyledDialog
 {
 public:
     Temp_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Temp_Calibration_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
 
 protected:
     virtual void on_start(wxCommandEvent& event);
-    virtual void on_filament_type_changed(wxCommandEvent& event);
+    void on_filament_type_changed(int selection);
     Calib_Params m_params;
 
-    wxRadioBox* m_rbFilamentType;
     TextInput* m_tiStart;
     TextInput* m_tiEnd;
     TextInput* m_tiStep;
@@ -86,11 +79,10 @@ protected:
     Plater* m_plater;
 };
 
-class MaxVolumetricSpeed_Test_Dlg : public DPIDialog
+class MaxVolumetricSpeed_Test_Dlg : public StyledDialog
 {
 public:
     MaxVolumetricSpeed_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~MaxVolumetricSpeed_Test_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 protected:
@@ -107,10 +99,9 @@ protected:
     int        m_bedTempValue;
 };
 
-class VFA_Test_Dlg : public DPIDialog {
+class VFA_Test_Dlg : public StyledDialog {
 public:
     VFA_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~VFA_Test_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -129,11 +120,10 @@ protected:
 };
 
 
-class Retraction_Test_Dlg : public DPIDialog
+class Retraction_Test_Dlg : public StyledDialog
 {
 public:
     Retraction_Test_Dlg (wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Retraction_Test_Dlg ();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -151,11 +141,10 @@ protected:
     int        m_bedTempValue;
 };
 
-class Retraction_Speed_Dlg : public DPIDialog
+class Retraction_Speed_Dlg : public StyledDialog
 {
 public:
     Retraction_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Retraction_Speed_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -201,11 +190,10 @@ private:
     float m_CurrentValue   = 0.8f;
 };
 
-class Limit_Speed_Dlg : public DPIDialog
+class Limit_Speed_Dlg : public StyledDialog
 {
 public:
     Limit_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Limit_Speed_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -224,11 +212,10 @@ protected:
     int        m_bedTempValue;
 };
 
-class Speed_Tower_Dlg : public DPIDialog
+class Speed_Tower_Dlg : public StyledDialog
 {
 public:
     Speed_Tower_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Speed_Tower_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -247,11 +234,10 @@ protected:
     int        m_bedTempValue;
 };
 
-class Jitter_Speed_Dlg : public DPIDialog
+class Jitter_Speed_Dlg : public StyledDialog
 {
 public:
     Jitter_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Jitter_Speed_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -270,11 +256,10 @@ protected:
     int     m_bedTempValue;
 };
 
-class Fan_Speed_Dlg : public DPIDialog
+class Fan_Speed_Dlg : public StyledDialog
 {
 public:
     Fan_Speed_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Fan_Speed_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -293,11 +278,10 @@ protected:
     int     m_bedTempValue;
 };
 
-class Limit_Acceleration_Dlg : public DPIDialog
+class Limit_Acceleration_Dlg : public StyledDialog
 {
 public:
     Limit_Acceleration_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Limit_Acceleration_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -317,11 +301,10 @@ protected:
 };
 
 
-class Acceleration_Tower_Dlg : public DPIDialog
+class Acceleration_Tower_Dlg : public StyledDialog
 {
 public:
     Acceleration_Tower_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Acceleration_Tower_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -342,11 +325,10 @@ protected:
 
 
 
-class Dec_Acceleration_Dlg : public DPIDialog
+class Dec_Acceleration_Dlg : public StyledDialog
 {
 public:
     Dec_Acceleration_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);
-    ~Dec_Acceleration_Dlg();
     void on_dpi_changed(const wxRect& suggested_rect) override;
     void on_show(wxShowEvent& event);
 
@@ -365,7 +347,7 @@ protected:
     int        m_bedTempValue;
 };
 
-class XY_Offset_Calibration_Dlg : public DPIDialog
+class XY_Offset_Calibration_Dlg : public StyledDialog
 {
 public:
     XY_Offset_Calibration_Dlg(wxWindow* parent, wxWindowID id, Plater* plater);

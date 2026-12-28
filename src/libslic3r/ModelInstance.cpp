@@ -2,6 +2,7 @@
 #include "Model.hpp"
 #include "ModelObject.hpp"
 #include "Arrange.hpp"
+#include "ClipperUtils.hpp"
 #include "ModelVolume.hpp"
 
 #include <algorithm>
@@ -141,6 +142,22 @@ double ModelInstance::get_auto_brim_width(double deltaT, double adhension) const
     if (brim_width < 5 && brim_width < 1.5 * thermalLength)
         brim_width = 0;
     return brim_width;
+}
+
+bool ModelInstance::intersects_plate(const BoundingBoxf3 &plate_box, const BoundingBoxf3 &instance_box) const
+{
+    if (!plate_box.intersects(instance_box))
+        return false;
+
+    // A false corner overlap is only possible when the footprint extends past both axes.
+    if ((instance_box.min.x() >= plate_box.min.x() && instance_box.max.x() <= plate_box.max.x()) ||
+        (instance_box.min.y() >= plate_box.min.y() && instance_box.max.y() <= plate_box.max.y()))
+        return true;
+
+    // A diagonal part may miss the plate even when its bounding box covers a corner.
+    // Keep the original box result if the projected hull is degenerate.
+    const Polygon hull = get_object()->convex_hull_2d(get_matrix());
+    return !hull.is_valid() || !intersection(hull, plate_box.polygon(true)).empty();
 }
 
 //BBS: instance's convex_hull_2d

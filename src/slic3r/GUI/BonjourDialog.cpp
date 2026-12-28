@@ -1,15 +1,18 @@
-#include "slic3r/Utils/Bonjour.hpp"   // On Windows, boost needs to be included before wxWidgets headers
+#include "slic3r/Utils/Bonjour.hpp"
+#include "Widgets/DialogWindow.hpp"   // On Windows, boost needs to be included before wxWidgets headers
 
 #include "BonjourDialog.hpp"
+#include "Widgets/DialogScroll.hpp"
+#include "Widgets/DialogList.hpp"
 
 #include <set>
 #include <mutex>
 
-#include <boost/nowide/convert.hpp>
+#include <algorithm>
 
 #include <wx/sizer.h>
 #include <wx/button.h>
-#include <wx/listctrl.h>
+#include <wx/dataview.h>
 #include <wx/stattext.h>
 #include <wx/timer.h>
 #include <wx/wupdlock.h>
@@ -55,8 +58,8 @@ struct LifetimeGuard
 };
 
 BonjourDialog::BonjourDialog(wxWindow *parent, Slic3r::PrinterTechnology tech)
-	: wxDialog(parent, wxID_ANY, _(L("Network lookup")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE|wxRESIZE_BORDER)
-	, list(new wxListView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLC_REPORT|wxSIMPLE_BORDER))
+	: Slic3r::GUI::DialogWindow(parent, wxID_ANY, _(L("Network lookup")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE|wxRESIZE_BORDER)
+	, list(GUI::DialogStyle::CreateList(this))
 	, replies(new ReplySet)
 	, label(new wxStaticText(this, wxID_ANY, ""))
 	, timer(new wxTimer())
@@ -70,21 +73,18 @@ BonjourDialog::BonjourDialog(wxWindow *parent, Slic3r::PrinterTechnology tech)
 
 	vsizer->Add(label, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, em);
 
-	list->SetSingleStyle(wxLC_SINGLE_SEL);
-	list->SetSingleStyle(wxLC_SORT_DESCENDING);
-	list->AppendColumn(_(L("Address")), wxLIST_FORMAT_LEFT, 5 * em);
-	list->AppendColumn(_(L("Hostname")), wxLIST_FORMAT_LEFT, 10 * em);
-	list->AppendColumn(_(L("Service name")), wxLIST_FORMAT_LEFT, 20 * em);
+	GUI::DialogStyle::AppendTextColumn(*list, _(L("Address")), 5 * em);
+	GUI::DialogStyle::AppendTextColumn(*list, _(L("Hostname")), 10 * em);
+	GUI::DialogStyle::AppendTextColumn(*list, _(L("Service name")), 20 * em);
 	if (tech == ptFFF) {
-		list->AppendColumn(_(L("OctoPrint version")), wxLIST_FORMAT_LEFT, 5 * em);
+		GUI::DialogStyle::AppendTextColumn(*list, _(L("OctoPrint version")), 5 * em);
 	}
 
-	vsizer->Add(list, 1, wxEXPAND | wxALL, em);
+	vsizer->Add(GUI::DialogStyle::ScrollArea(*list, true), 1, wxEXPAND | wxALL, em);
 
 	wxBoxSizer *button_sizer = new wxBoxSizer(wxHORIZONTAL);
-	button_sizer->Add(new wxButton(this, wxID_OK, "OK"), 0, wxALL, em);
-	button_sizer->Add(new wxButton(this, wxID_CANCEL, "Cancel"), 0, wxALL, em);
-	// ^ Note: The Ok/Cancel labels are translated by wxWidgets
+	button_sizer->Add(new wxButton(this, wxID_OK, _(L("OK"))), 0, wxALL, em);
+	button_sizer->Add(new wxButton(this, wxID_CANCEL, _(L("Cancel"))), 0, wxALL, em);
 
 	vsizer->Add(button_sizer, 0, wxALIGN_CENTER);
 	SetSizerAndFit(vsizer);
@@ -145,7 +145,7 @@ bool BonjourDialog::show_and_lookup()
 		})
 		.lookup();
 
-	bool res = ShowModal() == wxID_OK && list->GetFirstSelected() >= 0;
+	bool res = ShowModal() == wxID_OK && list->GetSelectedRow() >= 0;
 	{
 		// Tell the background thread the dialog is going away...
 		std::lock_guard<std::mutex> lock_guard(dguard->mutex);
@@ -156,8 +156,8 @@ bool BonjourDialog::show_and_lookup()
 
 wxString BonjourDialog::get_selected() const
 {
-	auto sel = list->GetFirstSelected();
-	return sel >= 0 ? list->GetItemText(sel) : wxString();
+	auto sel = list->GetSelectedRow();
+	return sel >= 0 ? list->GetTextValue(sel, 0) : wxString();
 }
 
 
@@ -186,33 +186,31 @@ void BonjourDialog::on_reply(BonjourReplyEvent &e)
 
 	list->DeleteAllItems();
 
-	// The whole list is recreated so that we benefit from it already being sorted in the set.
-	// (And also because wxListView's sorting API is bananas.)
-	for (const auto &reply : *replies) {
-		auto item = list->InsertItem(0, reply.full_address);
-		list->SetItem(item, 1, reply.hostname);
-		list->SetItem(item, 2, reply.service_name);
-
-		if (tech == ptFFF) {
-			const auto it = reply.txt_data.find("version");
-			if (it != reply.txt_data.end()) {
-				list->SetItem(item, 3, GUI::from_u8(it->second));
-			}
-		}
-	}
-
+	// Preserve descending reply order and restore the selected address after
+	// rebuilding the list, even when earlier rows have been inserted.
 	const int em = GUI::wxGetApp().em_unit();
-
-	for (int i = 0; i < list->GetColumnCount(); i++) {
-		list->SetColumnWidth(i, wxLIST_AUTOSIZE);
-		if (list->GetColumnWidth(i) < 10 * em) { list->SetColumnWidth(i, 10 * em); }
+	std::vector<int> widths(list->GetColumnCount(), 10 * em);
+	for (unsigned i = 0; i < widths.size(); ++i)
+		widths[i] = std::max(widths[i], list->GetTextExtent(list->GetColumn(i)->GetTitle()).x + FromDIP(16));
+	int selection = wxNOT_FOUND;
+	for (auto it = replies->rbegin(); it != replies->rend(); ++it) {
+		const auto& reply = *it;
+		wxVector<wxVariant> row{GUI::from_u8(reply.full_address), GUI::from_u8(reply.hostname),
+		                        GUI::from_u8(reply.service_name)};
+		if (tech == ptFFF) {
+			const auto version = reply.txt_data.find("version");
+			row.emplace_back(version != reply.txt_data.end() ? GUI::from_u8(version->second) : wxString());
+		}
+		for (size_t i = 0; i < row.size(); ++i)
+			widths[i] = std::max(widths[i], list->GetTextExtent(row[i].GetString()).x + FromDIP(16));
+		if (!selected.empty() && selected == row.front().GetString())
+			selection = int(list->GetItemCount());
+		list->AppendItem(row);
 	}
-
-	if (!selected.IsEmpty()) {
-		// Attempt to preserve selection
-		auto hit = list->FindItem(-1, selected);
-		if (hit >= 0) { list->SetItemState(hit, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED); }
-	}
+	for (unsigned i = 0; i < widths.size(); ++i)
+		list->GetColumn(i)->SetWidth(widths[i]);
+	if (selection != wxNOT_FOUND)
+		list->SelectRow(selection);
 }
 
 void BonjourDialog::on_timer(wxTimerEvent &)
@@ -237,8 +235,8 @@ void BonjourDialog::on_timer_process()
 }
 
 IPListDialog::IPListDialog(wxWindow* parent, const wxString& hostname, const std::vector<boost::asio::ip::address>& ips, size_t& selected_index)
-	: wxDialog(parent, wxID_ANY, _(L("Multiple resolved IP addresses")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
-	, m_list(new wxListView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLC_REPORT | wxSIMPLE_BORDER))
+	: Slic3r::GUI::DialogWindow(parent, wxID_ANY, _(L("Multiple resolved IP addresses")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+	, m_list(GUI::DialogStyle::CreateList(this))
 	, m_selected_index (selected_index)
 {
 	const int em = GUI::wxGetApp().em_unit();
@@ -249,19 +247,17 @@ IPListDialog::IPListDialog(wxWindow* parent, const wxString& hostname, const std
 	auto* label = new wxStaticText(this, wxID_ANY, GUI::format_wxstr(_L("There are several IP addresses resolving to hostname %1%.\nPlease select one that should be used."), hostname));
 	vsizer->Add(label, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, em);
 
-	m_list->SetSingleStyle(wxLC_SINGLE_SEL);
-	m_list->AppendColumn(_(L("Address")), wxLIST_FORMAT_LEFT, 40 * em);
+	GUI::DialogStyle::AppendTextColumn(*m_list, _(L("Address")), wxCOL_WIDTH_AUTOSIZE);
+	for (const auto& ip : ips)
+		m_list->AppendItem({GUI::from_u8(ip.to_string())});
+	if (!ips.empty())
+		m_list->SelectRow(0);
 
-	for (size_t i = 0; i < ips.size(); i++) 
-		m_list->InsertItem(i, boost::nowide::widen(ips[i].to_string()));
-
-	m_list->Select(0);
-
-	vsizer->Add(m_list, 1, wxEXPAND | wxALL, em);
+	vsizer->Add(GUI::DialogStyle::ScrollArea(*m_list, true), 1, wxEXPAND | wxALL, em);
 
 	wxBoxSizer* button_sizer = new wxBoxSizer(wxHORIZONTAL);
-	button_sizer->Add(new wxButton(this, wxID_OK, "OK"), 0, wxALL, em);
-	button_sizer->Add(new wxButton(this, wxID_CANCEL, "Cancel"), 0, wxALL, em);
+	button_sizer->Add(new wxButton(this, wxID_OK, _(L("OK"))), 0, wxALL, em);
+	button_sizer->Add(new wxButton(this, wxID_CANCEL, _(L("Cancel"))), 0, wxALL, em);
 
 	vsizer->Add(button_sizer, 0, wxALIGN_CENTER);
 	SetSizerAndFit(vsizer);
@@ -276,7 +272,7 @@ IPListDialog::~IPListDialog()
 void IPListDialog::EndModal(int retCode)
 {
 	if (retCode == wxID_OK) {
-		m_selected_index = (size_t)m_list->GetFirstSelected();
+		m_selected_index = (size_t)m_list->GetSelectedRow();
 	}
 	wxDialog::EndModal(retCode);
 }

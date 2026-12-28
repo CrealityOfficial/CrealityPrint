@@ -9,6 +9,12 @@
 
 namespace Slic3r {
 
+struct NoWipeTowerPrintStartOverride {
+    std::unique_ptr<ExtrusionEntity> output;
+    Point original_start = Point::Zero();
+    size_t region_idx = size_t(-1);
+};
+
 // Identifies an existing legal endpoint inside one already selected infill
 // island. Indices are relative to that source tree and never own its entities.
 struct NoWipeTowerPrintStartCandidate
@@ -38,10 +44,15 @@ std::unique_ptr<ExtrusionEntity> no_wipe_tower_print_start_baseline(
 // extrusion geometry. Output ordering and directions are locked. A stale or
 // illegal candidate returns nullptr so callers can retain their original plan.
 std::unique_ptr<ExtrusionEntity> no_wipe_tower_print_start_clone(
-    const ExtrusionEntity& selected_island, const NoWipeTowerPrintStartCandidate& candidate);
+    const ExtrusionEntity& selected_island, const NoWipeTowerPrintStartCandidate& candidate,
+    bool preserve_end = false);
+
+// Native support and special/nested dispatch retain their original output.
+bool no_wipe_tower_print_start_model_eligible(const ExtrusionEntity& source);
 
 class NoWipeTowerPrintStartHistory
 {
+    friend struct IdlePurgeCheckpoint;
 public:
     // layer_index is the actual output-layer ordinal, shared across objects and
     // tools. Locations use platform coordinates in millimetres.

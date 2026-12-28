@@ -74,11 +74,24 @@ int main(int argc, char** argv)
         require(preview && preview->IsShown(), "drag must display the chip preview");
         require(!preview->AcceptsFocus() && wxWindow::FindFocus() == focus && source->HasCapture(),
                 "preview must not steal focus or mouse capture");
+#ifdef __WXMSW__
+        // Simulate the popup being rescaled from 125% to 100% on another display.
+        preview->SetClientSize(wxSize(72, 39));
+        // Repaint a sibling underneath the preview, as happens on nozzle hover.
+        preview->Follow(second->ClientToScreen(wxPoint(1, 1)));
+        require(preview->GetClientSize() == bitmap.GetSize(), "drag preview must restore the whole chip after DPI resizing");
+        preview->Update();
+        second->Refresh();
+        second->Update();
+        wxColour pixel;
+        require(wxWindowDC(preview.get()).GetPixel(85, 44, &pixel) && pixel == *wxBLUE,
+                "repainting the drop target must not erase the drag preview");
+#endif
         preview->Follow(frame->ClientToScreen(wxPoint(-5, -5)));
         require(!preview->IsShown() && source->HasCapture(), "leaving the dialog hides only the preview");
         const wxSize bounds = frame->GetClientSize();
         preview->Follow(frame->ClientToScreen(wxPoint(bounds.x - 1, bounds.y - 1)));
-        require(preview->IsShown() && wxRect(wxPoint(0, 0), bounds).Contains(preview->GetRect()),
+        require(preview->IsShown() && wxRect(frame->ClientToScreen(wxPoint(0, 0)), bounds).Contains(preview->GetScreenRect()),
                 "preview must stay inside the dialog at its bottom/right edge");
         mouse(source, wxEVT_LEFT_UP, 60, false);
         require(!preview, "drop must clear the preview");

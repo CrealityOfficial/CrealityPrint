@@ -216,13 +216,16 @@ enum CopyFileResult {
 	FAIL_CHECK_ORIGIN_NOT_OPENED,
 	FAIL_CHECK_TARGET_NOT_OPENED
 };
+// Buffered copies skip Linux fdatasync and are only suitable for recoverable data.
+enum class FileCopySync { Sync, Buffered };
+
 // Copy a file, adjust the access attributes, so that the target is writable.
-CopyFileResult copy_file_inner(const std::string &from, const std::string &to, std::string& error_message);
+CopyFileResult copy_file_inner(const std::string &from, const std::string &to, std::string& error_message, FileCopySync sync = FileCopySync::Sync);
 // Copy file to a temp file first, then rename it to the final file name.
 // If with_check is true, then the content of the copied file is compared to the content
 // of the source file before renaming.
 // Additional error info is passed in error message.
-extern CopyFileResult copy_file(const std::string &from, const std::string &to, std::string& error_message, const bool with_check = false);
+extern CopyFileResult copy_file(const std::string &from, const std::string &to, std::string& error_message, const bool with_check = false, FileCopySync sync = FileCopySync::Sync);
 
 // Compares two files if identical.
 extern CopyFileResult check_copy(const std::string& origin, const std::string& copy);
@@ -466,7 +469,8 @@ public:
     ScopeGuard() {}
     ScopeGuard(Closure closure) : closure(std::move(closure)) {}
     ScopeGuard(const ScopeGuard&) = delete;
-    ScopeGuard(ScopeGuard &&other) : closure(std::move(other.closure)) {}
+    // A moved-from std::function can still hold its callable.
+    ScopeGuard(ScopeGuard&& other) noexcept : closure(std::exchange(other.closure, Closure{})) {}
 
     ~ScopeGuard()
     {
@@ -474,9 +478,10 @@ public:
     }
 
     ScopeGuard& operator=(const ScopeGuard&) = delete;
-    ScopeGuard& operator=(ScopeGuard &&other)
+    ScopeGuard& operator=(ScopeGuard&& other) noexcept
     {
-        closure = std::move(other.closure);
+        if (this != &other)
+            closure = std::exchange(other.closure, Closure{});
         return *this;
     }
 
@@ -753,7 +758,8 @@ inline std::string filter_characters(const std::string& str, const std::string& 
     return filteredStr;
 }
 
-void copy_directory_recursively(const boost::filesystem::path &source, const boost::filesystem::path &target, std::function<bool(const std::string)> filter = nullptr);
+void copy_directory_recursively(const boost::filesystem::path &source, const boost::filesystem::path &target, std::function<bool(const std::string)> filter = nullptr,
+                                FileCopySync sync = FileCopySync::Sync);
 
 // Orca: Since 1.7.9 Boost deprecated save_string_file and load_string_file, copy and modified from boost 1.7.8
 void save_string_file(const boost::filesystem::path& p, const std::string& str);

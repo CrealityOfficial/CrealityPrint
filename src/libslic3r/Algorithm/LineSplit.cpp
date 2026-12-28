@@ -4,6 +4,8 @@
 #include "SVG.hpp"
 #include "Utils.hpp"
 
+#include <cstdint>
+
 //#define DEBUG_SPLIT_LINE
 
 namespace Slic3r {
@@ -41,6 +43,14 @@ static size_t to_src_idx(const ClipperZUtils::ZPoint& p)
 }
 
 static Point to_point(const ClipperZUtils::ZPoint& p) { return {p.x(), p.y()}; }
+
+static std::uint64_t squared_xy_distance(const ClipperZUtils::ZPoint& a, const ClipperZUtils::ZPoint& b)
+{
+    const std::int64_t dx = static_cast<std::int64_t>(a.x()) - b.x();
+    const std::int64_t dy = static_cast<std::int64_t>(a.y()) - b.y();
+    // Clipper's 32-bit deltas can have a squared length of 2^63.
+    return static_cast<std::uint64_t>(dx * dx) + static_cast<std::uint64_t>(dy * dy);
+}
 
 using SplitNode = std::vector<ClipperZUtils::ZPath*>;
 
@@ -185,14 +195,14 @@ SplittedLine do_split_line(const ClipperZUtils::ZPath& path, const ExPolygons& c
             std::sort(segment.begin(), segment.end(), [&path](const ClipperZUtils::ZPoint& a, const ClipperZUtils::ZPoint& b) -> bool {
                 if (is_new(a) && is_new(b) && a.z() == b.z()) {
                     // Make sure a point is closer to the src point than b
-                    const auto src = to_point(path[-a.z() - 1]);
-                    return (to_point(a) - src).squaredNorm() < (to_point(b) - src).squaredNorm();
+                    const auto& src = path[-a.z() - 1];
+                    return squared_xy_distance(a, src) < squared_xy_distance(b, src);
                 }
                 const auto a_idx = to_src_idx(a);
                 const auto b_idx = to_src_idx(b);
                 if (a_idx == b_idx) {
                     // On same line, prefer the src point first
-                    return is_src(a);
+                    return is_src(a) && !is_src(b);
                 } else {
                     return a_idx < b_idx;
                 }
@@ -213,17 +223,16 @@ SplittedLine do_split_line(const ClipperZUtils::ZPath& path, const ExPolygons& c
             } else if (is_new(front)) {
                 const auto id = -front.z() - 1; // Get the src path index
                 const ClipperZUtils::ZPoint& src_p = path[id]; // Get the corresponding src point
-                const auto dist2 = (front - src_p).block<2, 1>(0,0).squaredNorm(); // Distance between the src point and current point
+                const auto start_distance_sq = squared_xy_distance(front, src_p);
                 // Find the place on the src line that current point should lie on
                 auto& node = split_chain[id];
-                auto it = std::find_if(node.begin(), node.end(), [dist2, &src_p](const ClipperZUtils::ZPath* p) {
+                auto it = std::find_if(node.begin(), node.end(), [start_distance_sq, &src_p](const ClipperZUtils::ZPath* p) {
                     const ClipperZUtils::ZPoint& p_front = p->front();
                     if (is_src(p_front)) {
                         return false;
                     }
 
-                    const auto dist2_2 = (p_front - src_p).block<2, 1>(0, 0).squaredNorm();
-                    return dist2_2 > dist2;
+                    return squared_xy_distance(p_front, src_p) > start_distance_sq;
                 });
                 // Insert this split
                 node.insert(it, &segment);
@@ -257,8 +266,7 @@ SplittedLine do_split_line(const ClipperZUtils::ZPath& path, const ExPolygons& c
             idx++;
         } else {
             if (!is_src(node.front()->front())) {
-                const auto& last = result.back();
-                if (result.empty() || last.get_src_index() != to_src_idx(p)) {
+                if (result.empty() || result.back().get_src_index() != to_src_idx(p)) {
                     result.emplace_back(to_point(p), false, idx);
                 }
             }

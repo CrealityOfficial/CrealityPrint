@@ -1,0 +1,12 @@
+/build/
+/dist/
+/runtime/
+/runs/
+/.pytest_cache/
+__pycache__/
+*.egg-info/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib

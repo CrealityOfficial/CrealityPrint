@@ -4,6 +4,7 @@
 //#include <wx/gdicmn.h>
 
 #include "libslic3r/Preset.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "wxExtensions.hpp"
 #include "GUI_Utils.hpp"
 #include "Widgets/RadioBox.hpp"
@@ -20,13 +21,13 @@ class wxStaticBitmap;
 #define SAVE_PRESET_DIALOG_DEF_COLOUR wxColour(255, 255, 255)
 #define SAVE_PRESET_DIALOG_INPUT_WIDTH 360
 #define SAVE_PRESET_DIALOG_INPUT_HEIGHT 24
-#define SAVE_PRESET_DIALOG_BUTTON_WIDTH 60
+#define SAVE_PRESET_DIALOG_BUTTON_WIDTH 64
 #define SAVE_PRESET_DIALOG_BUTTON_HEIGHT 24
 
 namespace Slic3r {
 namespace GUI {
 
-class SavePresetDialog : public DPIDialog
+class SavePresetDialog : public StyledDialog
 {
     enum ActionType
     {

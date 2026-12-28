@@ -5,22 +5,65 @@
 #include <stdexcept>
 
 #include <miniz.h>
+#include <boost/filesystem.hpp>
+#include <fstream>
 #include <boost/asio.hpp>
 
 #include "TestHelper.hpp"
+#include "UndoRedo.hpp"
+#include "TestAsyncCallbacks.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/ModelInstance.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/PaintProfiling.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/Check3mfVendor.hpp"
+#include "slic3r/GUI/Jobs/ArrangeJob.hpp"
+#include "slic3r/GUI/Jobs/Worker.hpp"
+#include "slic3r/GUI/FilamentPanel.h"
+#include "slic3r/GUI/MixedFilamentDialog.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/MainFrame.hpp"
+#include "slic3r/GUI/BBLTopbar.hpp"
+#include "slic3r/GUI/Widgets/SideButton.hpp"
 #include "slic3r/GUI/Widgets/WebView.hpp"
+#include "slic3r/GUI/Widgets/ComboBox.hpp"
+#include "slic3r/GUI/Widgets/PopupListStyle.hpp"
+#include "slic3r/GUI/Widgets/CheckBox.hpp"
+#include "slic3r/GUI/Widgets/ProgressDialog.hpp"
+#include <wx/eventfilter.h>
 #include "slic3r/GUI/print_manage/AppMgr.hpp"
 #include "slic3r/GUI/Tab.hpp"
+#include "slic3r/GUI/WebGuideDialog.hpp"
 #include "slic3r/GUI/OptionsGroup.hpp"
+#include "slic3r/GUI/OG_CustomCtrl.hpp"
+#include "slic3r/GUI/ParamsPanel.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
+#include "slic3r/GUI/Gizmos/GLGizmoMmuSegmentation.hpp"
+#include "slic3r/GUI/Camera.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Fill/PageFillSession.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Integration/AuthorityEntryImport.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Integration/PainterProjectSave.hpp"
+#include <wx/button.h>
+#include <wx/timer.h>
+#include <wx/weakref.h>
+#include "slic3r/GUI/GpuSurfacePaint/Authority/AuthorityProjectRegistry.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Compatibility/CompatibilityProjectCoordinator.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Rendering/PagedStoreResidency.hpp"
+#include "libslic3r/ModelObject.hpp"
+#include "libslic3r/ModelVolume.hpp"
+#include <wx/glcanvas.h>
+#include <wx/utils.h>
+#include <wx/thread.h>
+#include <wx/filedlg.h>
+#include <wx/modalhook.h>
+#include <imgui/imgui.h>
+#include <cmath>
+#include <map>
+#include <set>
+#include "libslic3r/Format/bbs_3mf.hpp"
 using boost::asio::ip::tcp;
 using namespace Slic3r;
 using namespace Slic3r::GUI;
@@ -28,8 +71,15 @@ using namespace Slic3r::GUI;
 static const std::pair<unsigned int, unsigned int> THUMBNAIL_SIZE_3MF = {300, 300};
 
 using ASync_Callback_Type = function<void(nlohmann::json)>;
-static std::unordered_map<std::string, ASync_Callback_Type> async_callback_list;
+static Test::AsyncCallbackRegistry<ASync_Callback_Type> async_callback_list;
 static std::unordered_map<std::string, std::vector<std::pair<nlohmann::json, ASync_Callback_Type>>> event_async_callback_list;
+
+#ifdef GPU_PAINT_PAGE_HOVER_TESTS
+#include "slic3r/GUI/Notebook.hpp"
+#include "tests/gpu_surface_paint/page_hover/Native.hpp"
+#include "tests/gpu_surface_paint/page_hover/ProductionDrawProbe.hpp"
+#include "tests/gpu_surface_paint/page_hover/HistoryRecovery.hpp"
+#endif
 
 namespace Test {
 
@@ -269,13 +319,15 @@ std::string TestHelper::call_cmd_inner(std::string cmd, std::string json_str)
 void call_when_target_eventloop_exec(std::string cmd, nlohmann::json& arg, ASync_Callback_Type callback)
 {
     wxCommandEvent e(EVT_TEST_HELPER_CMD);
-    std::srand(std::time(nullptr));
-    std::string cmdkey = std::to_string(std::rand());
-    cmd += cmdkey;
-    arg["cmd"] = cmd;
-    e.SetString(arg.dump(-1, ' ', true));
-    async_callback_list.insert({arg["cmd"], callback});
-    wxPostEvent(&wxGetApp(), e); // Post event so async_callback_list[cmd] callback runs in GUI thread
+    const std::string key = async_callback_list.add(cmd, std::move(callback));
+    try {
+        arg["cmd"] = key;
+        e.SetString(arg.dump(-1, ' ', true));
+        wxPostEvent(&wxGetApp(), e);
+    } catch (...) {
+        async_callback_list.take(key); // Posting failed; retire this callback only.
+        throw;
+    }
 }
 
 void respone_on_next_eventloop(std::string command, int code, std::string error = "", nlohmann::json ret = {})
@@ -363,7 +415,7 @@ public:
     std::string                        app_id;
     std::map<std::string, AsyncCmdStatus> cmd_status;
     bool                                  capture_mode = false;
-    bool                                  ban_dialog   = true;
+    std::atomic<bool>                     ban_dialog{true};
 
     Status()
     {
@@ -397,6 +449,89 @@ static int app_ready(nlohmann::json arg, std::string& payload, std::string& erro
         return 3;
     }
     payload = status.app_id;
+    return 0;
+}
+
+// Exercise the same JSON importer as the file dialog, without touching the
+// active bundle, its user directory or the application's archive staging area.
+static int probe_filament_import(nlohmann::json arg, std::string& payload, std::string& error)
+{
+    namespace fs = boost::filesystem;
+    try {
+        if (!enable_test || !application_ready.load())
+            throw std::runtime_error("Expected a ready test session");
+        const auto& input = arg.at("preset");
+        const auto name = input.at("name").get<std::string>();
+        if (!input.is_object() || input.dump().size() > 65536 ||
+            name.empty() || name.size() > 100 || name.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 @._-") != std::string::npos ||
+            !input.contains("filament_settings_id") || input.contains("printer_settings_id") ||
+            input.contains("print_settings_id") || !input.at("inherits").is_string())
+            throw std::runtime_error("Expected a standalone filament preset");
+
+        struct Scratch {
+            fs::path path = fs::temp_directory_path() / fs::unique_path("filament-%%%%-%%%%-%%%%");
+            Scratch() { if (!fs::create_directory(path)) throw std::runtime_error("Cannot create import directory"); }
+            ~Scratch() { boost::system::error_code ec; fs::remove_all(path, ec); }
+        } scratch;
+        const auto source = scratch.path / "input.json";
+        std::ofstream stream;
+        stream.exceptions(std::ios::failbit | std::ios::badbit);
+        stream.open(source.string(), std::ios::binary);
+        stream << input.dump();
+        stream.close();
+
+        PresetBundle bundle;
+        bundle.set_is_validation_mode(true);
+        bundle.load_vendor_configs_from_json(resources_dir() + "/profiles", "Creality", PresetBundle::LoadSystem,
+                                             ForwardCompatibilitySubstitutionRule::EnableSystemSilent);
+        bundle.filaments.update_user_presets_directory(scratch.path.string(), "filament");
+        PresetsConfigSubstitutions substitutions;
+        std::vector<std::string> files;
+        int overwrite = 0;
+        std::string file = source.string();
+        if (!bundle.import_json_presets(substitutions, file, [](const std::string&) { return 2; },
+                                        ForwardCompatibilitySubstitutionRule::Enable, overwrite, files) || files.empty())
+            throw std::runtime_error("Filament import failed");
+
+        auto rows = nlohmann::json::array();
+        for (const auto& preset : bundle.filaments.get_presets()) {
+            if (!preset.is_user())
+                continue;
+            const auto& cfg = preset.config;
+            const auto* printers = cfg.option<ConfigOptionStrings>("compatible_printers");
+            const auto* speed = cfg.option<ConfigOptionFloats>("filament_max_volumetric_speed");
+            const auto* advance = cfg.option<ConfigOptionFloats>("pressure_advance");
+            if (!printers || !speed || !advance || !fs::is_regular_file(preset.file))
+                throw std::runtime_error("Incomplete imported filament");
+            std::vector<std::string> compatible;
+            for (const auto& machine : printers->values) {
+                const auto* printer = bundle.printers.find_preset_baseline(machine);
+                if (printer && is_compatible_with_printer(bundle.filaments.get_preset_with_vendor_profile(preset),
+                                                         bundle.printers.get_preset_with_vendor_profile(*printer)))
+                    compatible.push_back(machine);
+            }
+            rows.push_back({{"name", preset.name}, {"parent", cfg.opt_string("inherits")},
+                            {"compatible", compatible}, {"speed", speed->values}, {"advance", advance->values}});
+        }
+        payload = nlohmann::json{{"presets", rows}}.dump();
+        return 0;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return 1;
+    }
+}
+
+static int inspect_filament_sync_labels(nlohmann::json arg, std::string& payload, std::string&)
+{
+    DM::Device device{};
+    device.model = arg.at("model").get<std::string>();
+    device.cfsName = arg.at("source").get<std::string>();
+    const auto labels = arg.contains("slot")
+        ? FilamentSyncLabels::selected(device, wxString::FromUTF8(arg.at("slot").get<std::string>().c_str()))
+        : FilamentSyncLabels::automatic(device, arg.at("box_id").get<int>(), arg.at("material_id").get<int>(),
+                                        arg.value("cfs_mini", false));
+    payload = nlohmann::json{{"display", labels.display.ToStdString()}, {"mapping", labels.mapping.ToStdString()}}.dump();
     return 0;
 }
 
@@ -539,21 +674,19 @@ static int capture_plate_overview_cmd(nlohmann::json arg, std::string& payload, 
 static int handle_app_cmd(nlohmann::json arg, std::string& payload, std::string& error)
 {
     std::string cmd = arg["cmd"].get<std::string>();
-    auto it = async_callback_list.find(cmd);
-    if (it == async_callback_list.end()) {
+    auto callback = async_callback_list.take(cmd);
+    if (!callback) {
         error = "unknown app callback";
         return 1;
     }
     // Check again on the GUI thread before touching application objects.
     if (!application_ready.load() || !wxGetApp().initialized() ||
         !wxGetApp().preset_bundle || !wxGetApp().plater()) {
-        async_callback_list.erase(it);
         nlohmann::json out = {{"ret", 1}, {"error", "app not ready"}};
         Test::Visitor().call_cmd("cmd_respone", out.dump());
         return -1;
     }
-    it->second(arg);
-    async_callback_list.erase(cmd);
+    callback(arg); // No registry lock is held while GUI/application code runs.
     return -1;
 }
 
@@ -588,6 +721,47 @@ static int trigger_load_project(nlohmann::json arg, std::string& payload, std::s
     return 0; 
 }
 
+// Read the live controls without reloading the page: a reload would hide stale selections.
+static nlohmann::json filament_role_state()
+{
+    auto* tab = wxGetApp().get_tab(Preset::TYPE_PRINT);
+    if (!tab || !tab->get_config() || !wxGetApp().preset_bundle)
+        throw std::runtime_error("Print settings are not available");
+    nlohmann::json state;
+    state["physical_count"] = wxGetApp().preset_bundle->filament_presets.size();
+    state["plate_count"] = wxGetApp().plater()->get_partplate_list().get_plate_count();
+    for (const char* key : {"sparse_infill_filament", "solid_infill_filament", "wall_filament", "wipe_tower_filament"}) {
+        auto* choice = dynamic_cast<GUI::Choice*>(tab->get_field(key));
+        auto* combo = choice ? dynamic_cast<::ComboBox*>(choice->window) : nullptr;
+        if (!combo)
+            throw std::runtime_error(std::string("Missing filament selector: ") + key);
+        state[key] = {{"value", tab->get_config()->opt_int(key)}, {"selection", combo->GetSelection()},
+                      {"count", combo->GetCount()}};
+    }
+    return state;
+}
+
+static bool load_test_project(Plater &plater, const wxString &file, const nlohmann::json &args)
+{
+    // Simulate only the native mismatch dialog choice. The actual preset
+    // switch still goes through the same post-load path as an interactive import.
+    ScopeGuard clear_choice([] { ChoosePresetDlg::test_project_printer.clear(); });
+    ChoosePresetDlg::test_project_printer = args.value("project_printer", std::string());
+    if (!args.contains("remembered_bed"))
+        return plater.load_project(file);
+
+    const auto printer = wxGetApp().preset_bundle->printers.get_selected_preset_name();
+    auto *app = wxGetApp().app_config;
+    const auto previous = app->get_printer_setting(printer, "curr_bed_type");
+    ScopeGuard restore([app, printer, previous] {
+        confirm_import_printer = false;
+        app->set_printer_setting(printer, "curr_bed_type", previous);
+    });
+    app->set_printer_setting(printer, "curr_bed_type", args.at("remembered_bed").get<std::string>());
+    confirm_import_printer = true;
+    return plater.load_project(file);
+}
+
 static int trigger_load_project2(nlohmann::json arg, std::string& payload, std::string& error)
 {
     const auto started_at = std::chrono::steady_clock::now();
@@ -609,7 +783,25 @@ static int trigger_load_project2(nlohmann::json arg, std::string& payload, std::
                 wxGetApp().discard_all_current_preset_changes(); // Reset presets
             }
 
-            plater->load_project(wxString::FromUTF8(file)); // Load project synchronously
+            const bool inspect_roles = j.value("inspect_filament_roles", false);
+            if (inspect_roles) {
+                auto* tab = wxGetApp().get_tab(Preset::TYPE_PRINT);
+                if (!tab)
+                    throw std::runtime_error("Print tab is not available");
+                tab->select_item(wxString("Multimaterial"));
+            }
+            const bool inspect_bed = j.contains("remembered_bed");
+            const bool loaded = load_test_project(*plater, wxString::FromUTF8(file), j);
+            if (!loaded)
+                throw std::runtime_error("Project did not load");
+            nlohmann::json bed;
+            if (inspect_bed) {
+                auto &bundle = *wxGetApp().preset_bundle;
+                bed["printer"] = bundle.printers.get_selected_preset_name();
+                bed["project"] = static_cast<int>(bundle.project_config.opt_enum<BedType>("curr_bed_type"));
+                bed["sidebar"] = static_cast<int>(plater->sidebar_printer().get_selected_bed_type());
+            }
+            const auto roles = inspect_roles ? filament_role_state() : nlohmann::json();
 
             if (!plater->is_view3D_shown())
                 throw std::runtime_error("View3D is not the current canvas after loading project");
@@ -619,7 +811,7 @@ static int trigger_load_project2(nlohmann::json arg, std::string& payload, std::
             if (!canvas->is_rendering_enabled())
                 throw std::runtime_error("View3D rendering is disabled");
 
-            call_when_event_spread(render_event, j, [started_at, file, response_sent](nlohmann::json) {
+            call_when_event_spread(render_event, j, [started_at, file, response_sent, roles, bed](nlohmann::json) {
                 if (*response_sent)
                     return;
                 *response_sent = true;
@@ -632,6 +824,10 @@ static int trigger_load_project2(nlohmann::json arg, std::string& payload, std::
                 response["file"]        = file;
                 response["status"]      = "loaded";
                 response["duration_ms"] = duration_ms;
+                if (!bed.is_null())
+                    response["bed"] = bed;
+                if (!roles.is_null())
+                    response["filament_roles"] = roles;
                 Test::Visitor().call_cmd("cmd_respone", response.dump(-1, ' ', true));
             });
             render_callback_registered = true;
@@ -703,85 +899,110 @@ static void PostButtonClick(wxWindow* btn)
     wxPostEvent(btn, evt);
 }
 
+static void reply_button_click(wxWindow* button, const char* failure = nullptr)
+{
+    nlohmann::json out;
+    if (failure) {
+        out = {{"ret", 1}, {"error", failure}};
+    } else {
+        try {
+            const auto* native = wxDynamicCast(button, wxButton);
+            out = {{"ret", 0}, {"info", "wxEVT_BUTTON posted"}, {"id", button->GetId()},
+                   {"name", std::string(button->GetName().ToUTF8())},
+                   {"label", native ? std::string(native->GetLabel().ToUTF8()) : ""}};
+            PostButtonClick(button);
+        } catch (const std::exception& ex) {
+            out = {{"ret", 1}, {"error", std::string("exception: ") + ex.what()}};
+        }
+    }
+    Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
+}
+
+static bool button_ready(wxWindow* button)
+{
+    return button && !button->IsBeingDeleted() && button->IsEnabled() && button->IsShown();
+}
+
+// Keep polling on the GUI thread. A timer owned by the frame would deliver
+// wxEVT_TIMER to the frame instead of the callback that retires this request.
+class ButtonClickPoll final : public wxTimer
+{
+    using Clock = std::chrono::steady_clock;
+    wxWeakRef<wxWindow> m_top;
+    int m_id;
+    wxString m_name, m_label;
+    int m_interval;
+    Clock::time_point m_deadline;
+
+    void finish(wxWindow* button, const char* failure = nullptr)
+    {
+        Stop();
+        if (auto* top = m_top.get())
+            top->Unbind(wxEVT_DESTROY, &ButtonClickPoll::on_destroy, this);
+        wxTheApp->ScheduleForDestruction(this);
+        reply_button_click(button, failure);
+    }
+
+    void on_destroy(wxWindowDestroyEvent& event)
+    {
+        event.Skip();
+        if (event.GetEventObject() == m_top.get())
+            finish(nullptr, "top window destroyed");
+    }
+
+public:
+    ButtonClickPoll(wxWindow* top, int id, const wxString& name, const wxString& label, int timeout, int interval)
+        : m_top(top), m_id(id), m_name(name), m_label(label), m_interval(interval),
+          m_deadline(Clock::now() + std::chrono::milliseconds(timeout))
+    {
+        top->Bind(wxEVT_DESTROY, &ButtonClickPoll::on_destroy, this);
+    }
+
+    void Notify() override
+    {
+        auto* top = m_top.get();
+        if (!top || top->IsBeingDeleted() || top != wxTheApp->GetTopWindow())
+            return finish(nullptr, "top window destroyed or replaced");
+
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(m_deadline - Clock::now());
+        if (remaining.count() <= 0)
+            return finish(nullptr, "timeout waiting for button to become enabled/visible");
+
+        auto* button = FindButton(top, m_id, m_name, m_label);
+        if (button_ready(button))
+            return finish(button);
+        if (!StartOnce((std::min)(m_interval, static_cast<int>(remaining.count()))))
+            finish(nullptr, "failed to start button timer");
+    }
+};
+
 static int click_button_cmd(nlohmann::json arg, std::string& payload, std::string& error)
 {
-    call_when_target_eventloop_exec("click_button", arg, [](nlohmann::json j) {
-        nlohmann::json out;
-
-        int      id    = j.contains("id") ? j["id"].get<int>() : wxID_ANY;
-        wxString name  = j.contains("name") ? wxString::FromUTF8(j["name"].get<std::string>()) : "";
-        wxString label = j.contains("label") ? wxString::FromUTF8(j["label"].get<std::string>()) : "";
-
-        int timeout_ms  = j.contains("timeout_ms") ? j["timeout_ms"].get<int>() : 5000;
-        int interval_ms = j.contains("interval_ms") ? j["interval_ms"].get<int>() : 100;
-
+    const int timeout = arg.value("timeout_ms", 5000);
+    const int interval = arg.value("interval_ms", 100);
+    if (timeout < 0 || interval <= 0) {
+        error = "timeout_ms must be non-negative and interval_ms must be positive";
+        return 1;
+    }
+    const int id = arg.value("id", static_cast<int>(wxID_ANY));
+    const auto name = arg.value("name", std::string());
+    const auto label = arg.value("label", std::string());
+    call_when_target_eventloop_exec("click_button", arg, [=](nlohmann::json) {
         wxWindow* top = wxTheApp->GetTopWindow();
-        if (!top) {
-            out["ret"]   = 1;
-            out["error"] = "no top window";
-            Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
-            return;
-        }
+        if (!top || top->IsBeingDeleted())
+            return reply_button_click(nullptr, "no top window");
 
-        wxWindow* btn = FindButton(top, id, name, label);
-        if (!btn) {
-            out["ret"]   = 1;
-            out["error"] = "button not found (id/name/label unmatched)";
-            Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
-            return;
-        }
+        const wxString wx_name = wxString::FromUTF8(name);
+        const wxString wx_label = wxString::FromUTF8(label);
+        auto* button = FindButton(top, id, wx_name, wx_label);
+        if (!button)
+            return reply_button_click(nullptr, "button not found (id/name/label unmatched)");
+        if (button_ready(button))
+            return reply_button_click(button);
 
-        auto try_click = [&](wxWindow* found_btn) -> bool {
-            if (!found_btn)
-                return false;
-            if (!found_btn->IsEnabled() || !found_btn->IsShown())
-                return false;
-            try {
-                PostButtonClick(found_btn);
-                out["ret"]   = 0;
-                out["info"]  = "wxEVT_BUTTON posted";
-                out["id"]    = found_btn->GetId();
-                out["name"]  = std::string(found_btn->GetName().ToUTF8());
-                out["label"] = std::string(wxDynamicCast(found_btn, wxButton) ? wxDynamicCast(found_btn, wxButton)->GetLabel().ToUTF8() :
-                                                                                "");
-            } catch (const std::exception& ex) {
-                out["ret"]   = 1;
-                out["error"] = std::string("exception: ") + ex.what();
-            }
-            Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
-            return true;
-        };
-
-        if (try_click(btn))
-            return;
-
-        // Start timer polling: Button exists but is currently unavailable/invisible
-        wxTimer*   timer    = new wxTimer(top);
-        wxLongLong start_ll = wxGetUTCTimeMillis(); 
-
-        timer->Bind(wxEVT_TIMER, [=](wxTimerEvent&) mutable {
-            wxWindow* cur_btn = FindButton(top, id, name, label);
-            if (try_click(cur_btn)) {
-                timer->Stop();
-                delete timer; 
-                return;
-            }
-
-            wxLongLong diff       = wxGetUTCTimeMillis() - start_ll;
-            long       elapsed_ms = diff.ToLong(); 
-
-            if (elapsed_ms >= timeout_ms) {
-                timer->Stop();
-                out["ret"]   = 1;
-                out["error"] = "timeout waiting for button to become enabled/visible";
-                Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
-                delete timer;
-            }
-        });
-
-        timer->Start(interval_ms, wxTIMER_CONTINUOUS);
+        auto* poll = new ButtonClickPoll(top, id, wx_name, wx_label, timeout, interval);
+        poll->Notify();
     });
-
     return -1;
 }
 
@@ -867,6 +1088,138 @@ static int get_error_cmd(nlohmann::json arg, std::string& payload, std::string& 
         });
     return -1;
 }
+
+static int inspect_filament_guide(nlohmann::json arg, std::string&, std::string&)
+{
+    call_when_target_eventloop_exec("inspect_filament_guide", arg, [](nlohmann::json j) {
+        nlohmann::json out;
+        try {
+            auto &app = wxGetApp();
+            if (!enable_test || !app.preset_bundle || !app.has_current_preset_changes())
+                throw std::runtime_error("Expected a project with unsaved preset edits in test mode");
+
+            // Apply the real guide decision to a copy so the test cannot save a new user selection.
+            const auto &original = *app.preset_bundle;
+            auto bundle = std::make_unique<PresetBundle>(original);
+            const auto name = j.at("name").get<std::string>();
+            auto *target = bundle->filaments.find_preset(name);
+            if (!target || !target->is_system || !target->is_compatible)
+                throw std::runtime_error("Expected a compatible system filament");
+
+            std::map<std::string, std::string> enabled;
+            for (const auto &slot : bundle->filament_presets)
+                enabled[slot] = "true";
+            if (enabled.count(name))
+                throw std::runtime_error("Test filament is already in use");
+            AppConfig current, selection;
+            current.set_section(AppConfig::SECTION_FILAMENTS, enabled);
+            target->set_visible_from_appconfig(current);
+            out["initial"] = target->is_visible;
+            struct DialogCapture final : wxModalDialogHook {
+                std::vector<std::string> titles;
+                int Enter(wxDialog *dialog) override {
+                    titles.push_back(into_u8(dialog->GetTitle()));
+                    return wxID_CANCEL;
+                }
+            } dialogs;
+            dialogs.Register();
+            bool transfer = false;
+            for (bool add : {true, false}) {
+                if (add)
+                    enabled[name] = "true";
+                else
+                    enabled.erase(name);
+                selection.set_section(AppConfig::SECTION_FILAMENTS, enabled);
+                const bool ok = GuideFrame::apply_config(GuideFrame::BBL_FILAMENT_ONLY, selection, &current,
+                                                         bundle.get(), app.preset_updater, transfer);
+                const auto *after = bundle->filaments.find_preset(name);
+                out["steps"].push_back({
+                    {"applied", ok}, {"visible", after && after->is_visible},
+                    {"enabled", current.get_section(AppConfig::SECTION_FILAMENTS).count(name) != 0},
+                    {"slots", bundle->filament_presets == original.filament_presets},
+                    {"project", bundle->project_config.equals(original.project_config)},
+                    {"printer", bundle->printers.get_edited_preset().config.equals(original.printers.get_edited_preset().config)},
+                    {"filament", bundle->filaments.get_edited_preset().config.equals(original.filaments.get_edited_preset().config)},
+                    {"process", bundle->prints.get_edited_preset().config.equals(original.prints.get_edited_preset().config)}
+                });
+                if (!ok)
+                    break;
+            }
+            out["dialogs"] = dialogs.titles;
+            out["transfer"] = transfer;
+            out["ret"] = 0;
+        } catch (const std::exception &e) {
+            out["ret"] = 1;
+            out["error"] = e.what();
+        }
+        Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
+    });
+    return -1;
+}
+
+// The paint test driver requires Prepare. Color edits also need coverage in Preview.
+static int preview_filament(nlohmann::json arg, std::string&, std::string&)
+{
+    call_when_target_eventloop_exec("preview_filament", arg, [](nlohmann::json j) {
+        nlohmann::json out;
+        try {
+            auto* plater = wxGetApp().plater();
+            auto* plate = plater ? plater->get_partplate_list().get_curr_plate() : nullptr;
+            if (!enable_test || !plate || !wxGetApp().preset_bundle)
+                throw std::runtime_error("Expected an active plate in test mode");
+            const auto slot = j.at("slot").get<size_t>();
+            if (j.contains("color")) {
+                const auto color = j.at("color").get<std::string>();
+                if (color.size() != 7 || color.front() != '#' ||
+                    color.find_first_not_of("0123456789abcdefABCDEF", 1) != std::string::npos)
+                    throw std::runtime_error("Expected #RRGGBB");
+                auto* panel = dynamic_cast<::FilamentPanel*>(plater->sidebar().filament_panel());
+                if (!panel || !plater->is_preview_shown())
+                    throw std::runtime_error("Expected the filament panel in Preview");
+                const auto items = panel->get_filament_items();
+                if (slot >= items.size() || !items[slot] || items[slot]->index() != int(slot))
+                    throw std::runtime_error("Invalid physical filament slot");
+                items[slot]->update_bk_color(color);
+            }
+            const auto& config = wxGetApp().preset_bundle->project_config;
+            const auto* colors = config.option<ConfigOptionStrings>("filament_colour");
+            if (!colors || slot >= colors->values.size())
+                throw std::runtime_error("Missing filament color");
+            out["color"] = colors->values[slot];
+            out["pending"] = plater->is_background_process_update_scheduled();
+            out["multi"] = multi_nozzle_diameter_mode_enabled(config);
+            out["valid"] = plate->is_slice_result_valid();
+            out["exportable"] = plate->is_slice_result_ready_for_export();
+            out["preview"] = plater->is_preview_shown();
+        } catch (const std::exception& e) {
+            out["ret"] = 1;
+            out["error"] = e.what();
+        }
+        Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
+    });
+    return -1;
+}
+
+static int trigger_flowrate_calibration(nlohmann::json arg, std::string&, std::string&)
+{
+    call_when_target_eventloop_exec("trigger_flowrate_calibration", arg, [](nlohmann::json j) {
+        nlohmann::json out;
+        try {
+            auto* plater = wxGetApp().plater();
+            const int pass = j.at("pass").get<int>();
+            if (!plater || (pass != 1 && pass != 2))
+                throw std::runtime_error("Expected an active plater and flow calibration pass 1 or 2");
+            plater->calib_flowrate(pass);
+            out["object_count"] = plater->model().objects.size();
+        } catch (const std::exception& e) {
+            out["ret"] = 1;
+            out["error"] = e.what();
+        }
+        Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
+    });
+    return -1;
+}
+
 static int reset_project_cmd(nlohmann::json arg, std::string& payload, std::string& error)
 {
     call_when_target_eventloop_exec("reset_project", arg, [](nlohmann::json j) {
@@ -960,6 +1313,88 @@ static int new_project(nlohmann::json arg, std::string& payload, std::string& er
     });
     return -1;
 }
+static int trigger_arrange_current_plate(nlohmann::json arg, std::string&, std::string&)
+{
+    call_when_target_eventloop_exec("trigger_arrange_current_plate", arg, [](nlohmann::json) {
+        nlohmann::json out;
+        try {
+            auto* plater = wxGetApp().plater();
+            if (!enable_test || !plater || !plater->can_arrange() || plater->m_arrange_running.load())
+                throw std::runtime_error("No idle project to arrange");
+            auto* plate = plater->get_partplate_list().get_curr_plate();
+            if (!plate || plate->is_locked() || !plate->has_objects_for_arrange())
+                throw std::runtime_error("Current plate is locked or empty");
+            // Use the plate button's handler, including deferred tower refresh and the job guard.
+            const int hover = plate->get_index() * PartPlate::GRABBER_COUNT + PartPlate::e_at_lay;
+            if (plater->select_plate_by_hover_id(hover) != 0)
+                throw std::runtime_error("Current plate arrangement rejected");
+            out = {{"ret", 0}, {"status", "requested"}};
+        } catch (const std::exception& e) {
+            out = {{"ret", 1}, {"error", e.what()}};
+        }
+        Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
+    });
+    return -1;
+}
+
+static int inspect_current_plate_arrangement(nlohmann::json arg, std::string&, std::string&)
+{
+    call_when_target_eventloop_exec("inspect_current_plate_arrangement", arg, [](nlohmann::json) {
+        nlohmann::json out;
+        try {
+            auto* plater = wxGetApp().plater();
+            if (!enable_test || !plater || !plater->canvas3D())
+                throw std::runtime_error("Prepare canvas is unavailable");
+            auto& plates = plater->get_partplate_list();
+            auto* plate = plates.get_curr_plate();
+            if (!plate)
+                throw std::runtime_error("No current plate");
+            const bool busy = plater->m_arrange_running.load() || !plater->get_ui_job_worker().is_idle() ||
+                              plater->is_tower_validation_pending();
+            out = {{"ret", 0}, {"busy", busy}, {"plate_index", plate->get_index()}, {"plate_count", plates.get_plate_count()}};
+            if (!busy) {
+                const auto& settings = plater->canvas3D()->get_arrange_settings();
+                out["distance"] = settings.distance;
+                out["rotate"] = settings.enable_rotation;
+                // Observe the prepare scene without switching plates or requesting a reload.
+                if (plater->is_view3D_shown()) {
+                    out["background_update_pending"] = plater->is_background_process_update_scheduled();
+                    auto& towers = out["visible_tower_plates"];
+                    towers = nlohmann::json::array();
+                    for (const auto* volume : plater->get_view3D_canvas3D()->get_volumes().volumes)
+                        if (volume && volume->is_wipe_tower && volume->is_active && volume->model.is_initialized())
+                            towers.push_back(volume->object_idx() - 1000);
+                }
+                const auto& bundle = *wxGetApp().preset_bundle;
+                out["printer"] = bundle.printers.get_selected_preset_name();
+                for (const char* key : {"wipe_tower_x", "wipe_tower_y"})
+                    if (const auto* values = bundle.project_config.option<ConfigOptionFloats>(key))
+                        out[key] = values->values;
+                out["wipe_tower_rotation_angle"] = bundle.full_config().opt_float("wipe_tower_rotation_angle");
+                out["instances"] = nlohmann::json::array();
+                const auto& objects = plater->model().objects;
+                for (size_t i = 0; i < objects.size(); ++i) {
+                    const auto* object = objects[i];
+                    for (size_t j = 0; j < object->instances.size(); ++j) {
+                        const auto& p = object->instances[j]->get_offset();
+                        out["instances"].push_back({{"name", object->name}, {"inside", plate->contain_instance_totally(int(i), int(j))},
+                                                    {"x", p.x()}, {"y", p.y()}});
+                    }
+                }
+                if (auto tower = get_wipe_tower_arrangepoly(*plater)) {
+                    const auto polygon = tower->transformed_poly();
+                    for (const auto& pt : polygon.contour.points)
+                        out["tower"].push_back({unscale<double>(pt.x()), unscale<double>(pt.y())});
+                }
+            }
+        } catch (const std::exception& e) {
+            out = {{"ret", 1}, {"error", e.what()}};
+        }
+        Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
+    });
+    return -1;
+}
+
 static int move_model_instance(nlohmann::json arg, std::string& payload, std::string& error)
 {
     call_when_target_eventloop_exec("move_model_instance", arg, [](nlohmann::json arg) {
@@ -1037,6 +1472,10 @@ static int trigger_slice(nlohmann::json arg, std::string& payload, std::string& 
             auto* mainframe = wxGetApp().mainframe;
             if (plater == nullptr || mainframe == nullptr)
                 throw std::runtime_error("plater or mainframe is not available");
+
+            // Slice All never emits a completion event for an empty project.
+            if (plater->model().objects.empty())
+                throw std::runtime_error("Cannot slice an empty project");
 
             call_when_event_spread(slice_completed_event, arg, [started_at, response_sent](nlohmann::json completed_arg) {
                 bool        render_callback_registered = false;
@@ -1193,6 +1632,36 @@ static int trigger_slice_plate(nlohmann::json arg, std::string& payload, std::st
             output["error"] = e.what();
             Test::Visitor().call_cmd("cmd_respone", output.dump(-1, ' ', true));
         }
+    });
+    return -1;
+}
+
+static int inspect_slice_save(nlohmann::json arg, std::string&, std::string&)
+{
+    call_when_target_eventloop_exec("inspect_slice_save", arg, [](nlohmann::json j) {
+        nlohmann::json out;
+        auto* frame = wxGetApp().mainframe;
+        if (!enable_test || !frame || !frame->plater() || !frame->topbar()) {
+            out = {{"ret", 1}, {"error", "Project toolbar unavailable"}};
+        } else {
+            const bool slicing = frame->plater()->is_background_process_slicing();
+            out = {{"ret", 0}, {"slicing", slicing}, {"save", frame->can_save()},
+                   {"save_as", frame->can_save_as()}, {"toolbar", frame->topbar()->GetSaveProjectItemEnabled()}};
+            out["slice_enabled"] = frame->m_slice_btn && frame->m_slice_btn->IsEnabled();
+            if (slicing && j.value("cancel", false))
+                out["cancelled"] = frame->plater()->cancel_background_slicing();
+            else if (slicing && j.value("press_save", false)) {
+                wxKeyEvent key(wxEVT_CHAR_HOOK);
+                key.m_keyCode = 'S';
+#ifdef __WXOSX__
+                key.SetMetaDown(true);
+#else
+                key.SetControlDown(true);
+#endif
+                out["handled"] = frame->GetEventHandler()->ProcessEvent(key);
+            }
+        }
+        Test::Visitor().call_cmd("cmd_respone", out.dump(-1, ' ', true));
     });
     return -1;
 }
@@ -1549,6 +2018,8 @@ static int set_process_paramter(nlohmann::json arg, std::string& payload, std::s
     return -1;
 }
 
+#include "GpuPaintTestCommands.ipp"
+
 void TestHelper::register_cmd() 
 { 
     // cp internal module uses cmds that return std::string; they are not exposed over socket
@@ -1566,13 +2037,18 @@ void TestHelper::register_cmd()
     m_cmd2func["ping"]                 = empty_respone;
     m_cmd2func["trigger_load_project"] = trigger_load_project;
     m_cmd2func["query_status"]         = query_status; // status
+    m_cmd2func["probe_filament_import"] = probe_filament_import;
+    m_cmd2func["inspect_filament_sync_labels"] = inspect_filament_sync_labels;
     m_cmd2func["app_ready"]            = app_ready;
     m_cmd2func["get_widget_geometry"]  = get_widget_geometry;
     m_cmd2func["new_project"]          = new_project;
+    m_cmd2func["trigger_arrange_current_plate"] = trigger_arrange_current_plate;
+    m_cmd2func["inspect_current_plate_arrangement"] = inspect_current_plate_arrangement;
     m_cmd2func["move_model_instance"]  = move_model_instance;
     m_cmd2func["trigger_slice"]        = trigger_slice;
     m_cmd2func["trigger_slice_plate"]  = trigger_slice_plate;
     m_cmd2func["get_slicing_progress"] = get_slicing_progress;
+    m_cmd2func["inspect_slice_save"] = inspect_slice_save;
     m_cmd2func["select_printer"]       = select_printer;
     m_cmd2func["binding_phy_printer"]  = binding_phy_printer;
     m_cmd2func["trigger_send_to_print"] = trigger_send_to_print;
@@ -1584,8 +2060,12 @@ void TestHelper::register_cmd()
     m_cmd2func["trigger_load_project2"] = trigger_load_project2;
     m_cmd2func["click_button"]          = click_button_cmd;
     m_cmd2func["export_gcode"]          = export_gcode_cmd;
+    m_cmd2func["inspect_filament_guide"] = inspect_filament_guide;
+    m_cmd2func["preview_filament"]     = preview_filament;
+    m_cmd2func["trigger_flowrate_calibration"] = trigger_flowrate_calibration;
     m_cmd2func["reset_project"]         = reset_project_cmd;
     m_cmd2func["get_error"]         = get_error_cmd;
+    m_cmd2func["gpu_paint_test"]    = gpu_paint_test_cmd;
 }
 
 } // namespace Test

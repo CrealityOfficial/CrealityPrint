@@ -1,4 +1,5 @@
 #include "AppUpdater.hpp"
+#include "Widgets/DialogWindow.hpp"
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
 #include "Widgets/WebView.hpp"
@@ -721,7 +722,7 @@ void AppUpdater::install_update()
 #else
              BOOST_LOG_TRIVIAL(error) << "AppUpdater: updater.exe not found at " << updater_src.string();
 #endif
-             wxMessageBox(_L("Failed to locate updater executable."), _L("Update Error"), wxOK | wxICON_ERROR);
+             show_dialog_message(_L("Failed to locate updater executable."), _L("Update Error"), wxOK | wxICON_ERROR);
              return;
          }
          
@@ -735,11 +736,11 @@ void AppUpdater::install_update()
 #endif
          } catch (const fs::filesystem_error& e) {
              BOOST_LOG_TRIVIAL(error) << "AppUpdater: Failed to copy updater.exe: " << e.what();
-             wxMessageBox(_L("Failed to prepare updater executable."), _L("Update Error"), wxOK | wxICON_ERROR);
+             show_dialog_message(_L("Failed to prepare updater executable."), _L("Update Error"), wxOK | wxICON_ERROR);
              return;
          } catch (const std::exception& e) {
              BOOST_LOG_TRIVIAL(error) << "AppUpdater: Failed to copy updater.exe: " << e.what();
-             wxMessageBox(_L("Failed to prepare updater executable."), _L("Update Error"), wxOK | wxICON_ERROR);
+             show_dialog_message(_L("Failed to prepare updater executable."), _L("Update Error"), wxOK | wxICON_ERROR);
              return;
          }
          

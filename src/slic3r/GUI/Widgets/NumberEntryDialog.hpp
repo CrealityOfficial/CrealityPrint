@@ -1,10 +1,11 @@
 #ifndef NUMBERENTRYDIALOG_HPP
 #define NUMBERENTRYDIALOG_HPP
 
-#include <wx/wx.h>
+#include "StyledDialog.hpp"
+#include <wx/spinctrl.h>
 #include <functional>
 
-class NumberEntryDialog : public wxDialog {
+class NumberEntryDialog : public Slic3r::GUI::StyledInputDialog {
 public:
 
     enum class Purpose {

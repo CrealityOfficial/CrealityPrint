@@ -1,6 +1,7 @@
 #include "clipper/clipper_z.hpp"
 
 #include "ClipperUtils.hpp"
+#include "Brim.hpp"
 #include "EdgeGrid.hpp"
 #include "Layer.hpp"
 #include "Print.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <unordered_set>
 #include <tbb/parallel_for.h>
 
@@ -548,6 +550,20 @@ static ExPolygons inner_brim_area(const Print& print, const ConstPrintObjectPtrs
     return no_brim_area;
 }
 
+static unsigned int scheduled_wall_filament_1based(const LayerRegion& layer_region)
+{
+    const int physical_tool_0based =
+        layer_region.perimeters.texture_mapping_extruder_override;
+    if (physical_tool_0based < 0)
+        return layer_region.region().extruder(frExternalPerimeter);
+
+    const PrintObject *object = layer_region.layer()->object();
+    const size_t num_physical = object->print()->config().filament_diameter.size();
+    if (size_t(physical_tool_0based) >= num_physical)
+        throw SlicingError("Texture Mapping brim source contains a non-physical tool override.");
+    return unsigned(physical_tool_0based + 1);
+}
+
 //BBS maximum temperature difference from print object class
 double getTemperatureFromExtruder(const PrintObject* printObject) {
     auto print = printObject->print();
@@ -556,7 +572,7 @@ double getTemperatureFromExtruder(const PrintObject* printObject) {
     if (!firstLayerRegions.empty()) {
         for (const LayerRegion* regionPtr : firstLayerRegions) {
             if (regionPtr->has_extrusions())
-                extrudersFirstLayer.push_back(regionPtr->region().extruder(frExternalPerimeter));
+                extrudersFirstLayer.push_back(scheduled_wall_filament_1based(*regionPtr));
         }
     }
 
@@ -585,7 +601,7 @@ double getadhesionCoeff(const PrintObject* printObject)
     if (!firstLayerRegions.empty()) {
         for (const LayerRegion* regionPtr : firstLayerRegions) {
             if (regionPtr->has_extrusions())
-                extrudersFirstLayer.push_back(regionPtr->region().extruder(frExternalPerimeter));
+                extrudersFirstLayer.push_back(scheduled_wall_filament_1based(*regionPtr));
         }
     }
     double adhesionCoeff = 1;
@@ -888,15 +904,151 @@ static ExPolygons make_brim_ears(const PrintObject* object, const double& flowWi
     return mouse_ears_ex;
 }
 
+static bool native_inner_brim(BrimType type)
+{
+    return type == btInnerOnly || type == btOuterAndInner || type == btEar || type == btPainted;
+}
+
+static bool native_outer_brim(BrimType type)
+{
+    return type == btOuterOnly || type == btOuterAndInner || type == btAutoBrim || type == btEar || type == btPainted;
+}
+
+static void append_brim_side_exclusions(const ExPolygon &island, const Polygons &holes, BrimType type,
+                                       float no_brim_offset, ExPolygons &excluded)
+{
+    if (!native_inner_brim(type))
+        append(excluded, diff_ex(holes, offset_ex(holes, -scale_(5.))));
+    if (!native_outer_brim(type))
+        append(excluded, diff_ex(offset(island.contour, no_brim_offset), holes));
+    if (!native_inner_brim(type) && !native_outer_brim(type))
+        append(excluded, diff_ex(holes, offset_ex(holes, -no_brim_offset)));
+}
+
+ExPolygons model_brim_exclusion(const PrintObject &source, const ExPolygons &footprint, float no_brim_offset)
+{
+    auto excluded = offset_ex(footprint, float(scale_(source.config().brim_object_gap.value)), jtRound, SCALED_RESOLUTION);
+    for (const ExPolygon &island : footprint) {
+        Polygons holes = island.holes;
+        polygons_reverse(holes);
+        append_brim_side_exclusions(island, holes, source.config().brim_type.value, no_brim_offset, excluded);
+    }
+    return union_ex(excluded);
+}
+
+// Shared by the legacy first-layer cache and the settled multi-diameter plan.
+// Keep auto/inner/painted/ear rules here; only the footprint and Flow differ.
+static void model_brim_areas(const PrintObject *object, const ExPolygons &footprint,
+    const std::vector<groupedVolumeSlices> &volume_groups, Flow flow, float no_brim_offset,
+    ExPolygons &brim_area_object, ExPolygons &no_brim_area_object, Polygons &holes_object,
+    std::optional<double> adhesion_override = std::nullopt)
+{
+    const BrimType     brim_type = object->config().brim_type.value;
+    float              brim_offset = scale_(object->config().brim_object_gap.value);
+    double             flowWidth = flow.scaled_spacing() * SCALING_FACTOR;
+    float              brim_width = scale_(floor(object->config().brim_width.value / flowWidth / 2) * flowWidth * 2);
+    const float        scaled_flow_width = flow.scaled_spacing();
+    const float        scaled_additional_brim_width = scale_(floor(5 / flowWidth / 2) * flowWidth * 2);
+    const float        scaled_half_min_adh_length = scale_(1.1);
+    bool               has_brim_auto = object->config().brim_type == btAutoBrim;
+    const bool         use_auto_brim_ears = object->config().brim_type == btEar;
+    const bool         use_brim_ears = object->config().brim_type == btPainted;
+    const bool         has_inner_brim = native_inner_brim(brim_type);
+    const bool         has_outer_brim = native_outer_brim(brim_type);
+    coord_t            ear_detection_length = scale_(object->config().brim_ears_detection_length.value);
+    coordf_t           brim_ears_max_angle = object->config().brim_ears_max_angle.value;
+
+    double             adhesion = adhesion_override ? *adhesion_override : getadhesionCoeff(object);
+    double             maxSpeed = Model::findMaxSpeed(object->model_object());
+    // BBS: brims are generated by volume groups
+    for (const auto& volumeGroup : volume_groups) {
+        // find volumePtrs included in this group
+        std::vector<ModelVolume*> groupVolumePtrs;
+        for (auto& volumeID : volumeGroup.volume_ids) {
+            ModelVolume* currentModelVolumePtr = nullptr;
+            //BBS: support shared object logic
+            const PrintObject* shared_object = object->get_shared_object();
+            if (!shared_object)
+                shared_object = object;
+            for (auto volumePtr : shared_object->model_object()->volumes) {
+                if (volumePtr->id() == volumeID) {
+                    currentModelVolumePtr = volumePtr;
+                    break;
+                }
+            }
+            if (currentModelVolumePtr != nullptr) groupVolumePtrs.push_back(currentModelVolumePtr);
+        }
+        if (groupVolumePtrs.empty()) continue;
+        double groupHeight = 0.;
+        // config brim width in auto-brim mode
+        if (has_brim_auto) {
+            double brimWidthRaw = configBrimWidthByVolumeGroups(adhesion, maxSpeed, groupVolumePtrs, volumeGroup.slices, groupHeight);
+            brim_width = scale_(floor(brimWidthRaw / flowWidth / 2) * flowWidth * 2);
+        }
+        for (const ExPolygon& ex_poly : volumeGroup.slices) {
+            // BBS: additional brim width will be added if part's adhesion area is too small and brim is not generated
+            float brim_width_mod;
+            if (brim_width < scale_(5.) && has_brim_auto && groupHeight > 10.) {
+                brim_width_mod = ex_poly.area() / ex_poly.contour.length() < scaled_half_min_adh_length
+                    && brim_width < scaled_flow_width ? brim_width + scaled_additional_brim_width : brim_width;
+            }
+            else {
+                brim_width_mod = brim_width;
+            }
+            //BBS: brim width should be limited to the 1.5*boundingboxSize of a single polygon.
+            if (has_brim_auto) {
+                BoundingBox bbox2 = ex_poly.contour.bounding_box();
+                brim_width_mod = std::min(brim_width_mod, float(std::max(bbox2.size()(0), bbox2.size()(1))));
+            }
+            brim_width_mod = floor(brim_width_mod / scaled_flow_width / 2) * scaled_flow_width * 2;
+
+            Polygons ex_poly_holes_reversed = ex_poly.holes;
+            polygons_reverse(ex_poly_holes_reversed);
+
+            if (has_outer_brim) {
+                // BBS: inner and outer boundary are offset from the same polygon incase of round off error.
+                auto innerExpoly = offset_ex(ex_poly.contour, brim_offset, jtRound, SCALED_RESOLUTION);
+                ExPolygons outerExpoly;
+                if (use_brim_ears) {
+                    outerExpoly = make_brim_ears(object, flowWidth, brim_offset, flow, true);
+                    //outerExpoly = offset_ex(outerExpoly, brim_width_mod, jtRound, SCALED_RESOLUTION);
+                } else if (use_auto_brim_ears) {
+                    coord_t size_ear = (brim_width_mod - brim_offset - flow.scaled_spacing());
+                    outerExpoly = make_brim_ears_auto(innerExpoly, size_ear, ear_detection_length, brim_ears_max_angle, true);
+                }else {
+                    outerExpoly = offset_ex(innerExpoly, brim_width_mod, jtRound, SCALED_RESOLUTION);
+                }
+                append(brim_area_object, diff_ex(outerExpoly, innerExpoly));
+            }
+            if (has_inner_brim) {
+                ExPolygons outerExpoly;
+                auto innerExpoly = offset_ex(ex_poly_holes_reversed, -brim_width - brim_offset);
+                if (use_brim_ears) {
+                    outerExpoly = make_brim_ears(object, flowWidth, brim_offset, flow, false);
+                } else if (use_auto_brim_ears) {
+                    coord_t size_ear = (brim_width - brim_offset - flow.scaled_spacing());
+                    outerExpoly = make_brim_ears_auto(offset_ex(ex_poly_holes_reversed, -brim_offset), size_ear, ear_detection_length, brim_ears_max_angle, false);
+                }else {
+                    outerExpoly = offset_ex(ex_poly_holes_reversed, -brim_offset);
+                }
+                append(brim_area_object, diff_ex(outerExpoly, innerExpoly));
+            }
+            append_brim_side_exclusions(ex_poly, ex_poly_holes_reversed, brim_type, no_brim_offset, no_brim_area_object);
+            append(holes_object, ex_poly_holes_reversed);
+        }
+    }
+    auto objectIsland = offset_ex(footprint, brim_offset, jtRound, SCALED_RESOLUTION);
+    append(no_brim_area_object, objectIsland);
+}
+
 //BBS: create all brims
 static ExPolygons outer_inner_brim_area(const Print& print,
-    const float no_brim_offset, std::map<ObjectID, ExPolygons>& brimAreaMap,
+    std::map<ObjectID, ExPolygons>& brimAreaMap,
     std::map<ObjectID, ExPolygons>& supportBrimAreaMap,
     std::vector<std::pair<ObjectID, unsigned int>>& objPrintVec,
     std::vector<unsigned int>& printExtruders)
 {
     unsigned int support_material_extruder = printExtruders.front() + 1;
-    Flow flow = print.brim_flow();
 
     ExPolygons brim_area;
     ExPolygons no_brim_area;
@@ -918,20 +1070,6 @@ static ExPolygons outer_inner_brim_area(const Print& print,
         ++extruderNo;
         for (const auto& objectWithExtruder : objPrintVec) {
             const PrintObject* object = print.get_object(objectWithExtruder.first);
-            const BrimType     brim_type = object->config().brim_type.value;
-            float              brim_offset = scale_(object->config().brim_object_gap.value);
-            double             flowWidth = print.brim_flow().scaled_spacing() * SCALING_FACTOR;
-            float              brim_width = scale_(floor(object->config().brim_width.value / flowWidth / 2) * flowWidth * 2);
-            const float        scaled_flow_width = print.brim_flow().scaled_spacing();
-            const float        scaled_additional_brim_width = scale_(floor(5 / flowWidth / 2) * flowWidth * 2);
-            const float        scaled_half_min_adh_length = scale_(1.1);
-            bool               has_brim_auto = object->config().brim_type == btAutoBrim;
-            const bool         use_auto_brim_ears = object->config().brim_type == btEar;
-            const bool         use_brim_ears = object->config().brim_type == btPainted;
-            const bool         has_inner_brim = brim_type == btInnerOnly || brim_type == btOuterAndInner || use_auto_brim_ears || use_brim_ears;
-            const bool         has_outer_brim = brim_type == btOuterOnly || brim_type == btOuterAndInner || brim_type == btAutoBrim || use_auto_brim_ears || use_brim_ears;
-            coord_t            ear_detection_length = scale_(object->config().brim_ears_detection_length.value);
-            coordf_t           brim_ears_max_angle = object->config().brim_ears_max_angle.value;
 
             ExPolygons         brim_area_object;
             ExPolygons         no_brim_area_object;
@@ -940,94 +1078,11 @@ static ExPolygons outer_inner_brim_area(const Print& print,
             Polygons           holes_object;
             Polygons           holes_support;
             if (objectWithExtruder.second == extruderNo && brimToWrite.at(object->id()).obj) {
-                double             adhesion = getadhesionCoeff(object);
-                double             maxSpeed = Model::findMaxSpeed(object->model_object());
-                // BBS: brims are generated by volume groups
-                for (const auto& volumeGroup : object->firstLayerObjGroups()) {
-                    // find volumePtrs included in this group
-                    std::vector<ModelVolume*> groupVolumePtrs;
-                    for (auto& volumeID : volumeGroup.volume_ids) {
-                        ModelVolume* currentModelVolumePtr = nullptr;
-                        //BBS: support shared object logic
-                        const PrintObject* shared_object = object->get_shared_object();
-                        if (!shared_object)
-                            shared_object = object;
-                        for (auto volumePtr : shared_object->model_object()->volumes) {
-                            if (volumePtr->id() == volumeID) {
-                                currentModelVolumePtr = volumePtr;
-                                break;
-                            }
-                        }
-                        if (currentModelVolumePtr != nullptr) groupVolumePtrs.push_back(currentModelVolumePtr);
-                    }
-                    if (groupVolumePtrs.empty()) continue;
-                    double groupHeight = 0.;
-                    // config brim width in auto-brim mode
-                    if (has_brim_auto) {
-                        double brimWidthRaw = configBrimWidthByVolumeGroups(adhesion, maxSpeed, groupVolumePtrs, volumeGroup.slices, groupHeight);
-                        brim_width = scale_(floor(brimWidthRaw / flowWidth / 2) * flowWidth * 2);
-                    }
-                    for (const ExPolygon& ex_poly : volumeGroup.slices) {
-                        // BBS: additional brim width will be added if part's adhesion area is too small and brim is not generated
-                        float brim_width_mod;
-                        if (brim_width < scale_(5.) && has_brim_auto && groupHeight > 10.) {
-                            brim_width_mod = ex_poly.area() / ex_poly.contour.length() < scaled_half_min_adh_length
-                                && brim_width < scaled_flow_width ? brim_width + scaled_additional_brim_width : brim_width;
-                        }
-                        else {
-                            brim_width_mod = brim_width;
-                        }
-                        //BBS: brim width should be limited to the 1.5*boundingboxSize of a single polygon.
-                        if (has_brim_auto) {
-                            BoundingBox bbox2 = ex_poly.contour.bounding_box();
-                            brim_width_mod = std::min(brim_width_mod, float(std::max(bbox2.size()(0), bbox2.size()(1))));
-                        }
-                        brim_width_mod = floor(brim_width_mod / scaled_flow_width / 2) * scaled_flow_width * 2;
-
-                        Polygons ex_poly_holes_reversed = ex_poly.holes;
-                        polygons_reverse(ex_poly_holes_reversed);
-
-                        if (has_outer_brim) {
-                            // BBS: inner and outer boundary are offset from the same polygon incase of round off error.
-                            auto innerExpoly = offset_ex(ex_poly.contour, brim_offset, jtRound, SCALED_RESOLUTION);
-                            ExPolygons outerExpoly;
-                            if (use_brim_ears) {
-                                outerExpoly = make_brim_ears(object, flowWidth, brim_offset, flow, true);
-                                //outerExpoly = offset_ex(outerExpoly, brim_width_mod, jtRound, SCALED_RESOLUTION);
-                            } else if (use_auto_brim_ears) {
-                                coord_t size_ear = (brim_width_mod - brim_offset - flow.scaled_spacing());
-                                outerExpoly = make_brim_ears_auto(innerExpoly, size_ear, ear_detection_length, brim_ears_max_angle, true);
-                            }else {
-                                outerExpoly = offset_ex(innerExpoly, brim_width_mod, jtRound, SCALED_RESOLUTION);
-                            }
-                            append(brim_area_object, diff_ex(outerExpoly, innerExpoly));
-                        }
-                        if (has_inner_brim) {
-                            ExPolygons outerExpoly;
-                            auto innerExpoly = offset_ex(ex_poly_holes_reversed, -brim_width - brim_offset);
-                            if (use_brim_ears) {
-                                outerExpoly = make_brim_ears(object, flowWidth, brim_offset, flow, false);
-                            } else if (use_auto_brim_ears) {
-                                coord_t size_ear = (brim_width - brim_offset - flow.scaled_spacing());
-                                outerExpoly = make_brim_ears_auto(offset_ex(ex_poly_holes_reversed, -brim_offset), size_ear, ear_detection_length, brim_ears_max_angle, false);
-                            }else {
-                                outerExpoly = offset_ex(ex_poly_holes_reversed, -brim_offset);
-                            }
-                            append(brim_area_object, diff_ex(outerExpoly, innerExpoly));
-                        }
-                        if (!has_inner_brim) {
-                            // BBS: brim should be apart from holes
-                            append(no_brim_area_object, diff_ex(ex_poly_holes_reversed, offset_ex(ex_poly_holes_reversed, -scale_(5.))));
-                        }
-                        if (!has_outer_brim)
-                            append(no_brim_area_object, diff_ex(offset(ex_poly.contour, no_brim_offset), ex_poly_holes_reversed));
-                        if (!has_inner_brim && !has_outer_brim)
-                            append(no_brim_area_object, offset_ex(ex_poly_holes_reversed, -no_brim_offset));
-                        append(holes_object, ex_poly_holes_reversed);
-                    }
-                }
-                auto objectIsland = offset_ex(object->layers().front()->lslices, brim_offset, jtRound, SCALED_RESOLUTION);
-                append(no_brim_area_object, objectIsland);
+                Flow flow = print.brim_flow(object);
+                model_brim_areas(object, object->layers().front()->lslices, object->firstLayerObjGroups(),
+                    flow, float(flow.scaled_spacing()), brim_area_object, no_brim_area_object, holes_object);
+                auto objectIsland = offset_ex(object->layers().front()->lslices,
+                    scale_(object->config().brim_object_gap.value), jtRound, SCALED_RESOLUTION);
 
                 brimToWrite.at(object->id()).obj = false;
                 for (const PrintInstance& instance : object->instances()) {
@@ -1114,7 +1169,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
                 for (int iao = 0; iao != tempArea.size(); ++iao)
                     if (iao != ia) otherExPoly.push_back(tempArea[iao]);
 
-                auto offsetedTa = offset_ex(tempArea[ia], print.brim_flow().scaled_spacing() * 2, jtRound, SCALED_RESOLUTION);
+                auto offsetedTa = offset_ex(tempArea[ia], print.brim_flow(object).scaled_spacing() * 2, jtRound, SCALED_RESOLUTION);
                 if (!intersection_ex(offsetedTa, objectIslands).empty() ||
                     !intersection_ex(offsetedTa, otherExPoly).empty() ||
                     !intersection_ex(offsetedTa, otherExPolys).empty())
@@ -1605,19 +1660,18 @@ static void make_inner_brim(const Print& print, const ConstPrintObjectPtrs& top_
 
 
 //BBS: generate out brim by offseting ExPolygons 'islands_area_ex'
-Polygons tryExPolygonOffset(const ExPolygons islandAreaEx, const Print& print)
+static Polygons brim_offset_loops(const ExPolygons &islandAreaEx, const Flow &flow,
+    const std::function<void()> &cancel = {})
 {
-    const auto scaled_resolution = scaled<double>(print.config().resolution.value);
     Polygons   loops;
     ExPolygons islands_ex;
-    Flow       flow = print.brim_flow();
-
     double resolution = 0.0125 / SCALING_FACTOR;
     islands_ex = islandAreaEx;
     for (ExPolygon& poly_ex : islands_ex)
         poly_ex.douglas_peucker(resolution);
     islands_ex = offset_ex(std::move(islands_ex), -0.5f * float(flow.scaled_spacing()), jtRound, resolution);
     for (size_t i = 0; !islands_ex.empty(); ++i) {
+        if (cancel) cancel();
         for (ExPolygon& poly_ex : islands_ex)
             poly_ex.douglas_peucker(resolution);
         polygons_append(loops, to_polygons(islands_ex));
@@ -1628,10 +1682,15 @@ Polygons tryExPolygonOffset(const ExPolygons islandAreaEx, const Print& print)
     }
     return loops;
 }
+Polygons tryExPolygonOffset(const ExPolygons islandAreaEx, const Print& print)
+{
+    return brim_offset_loops(islandAreaEx, print.brim_flow());
+}
+
 //BBS: a function creates the ExtrusionEntityCollection from the brim area defined by ExPolygons
-ExtrusionEntityCollection makeBrimInfill(const ExPolygons& singleBrimArea, const Print& print, const Polygons& islands_area) {
-    Polygons        loops = tryExPolygonOffset(singleBrimArea, print);
-    Flow  flow = print.brim_flow();
+static ExtrusionEntityCollection brim_infill(const ExPolygons &singleBrimArea, const Flow &flow,
+    const Point &shift, const std::function<void()> &cancel = {}, const ExPolygons *centerline_exclusion = nullptr) {
+    Polygons loops = brim_offset_loops(singleBrimArea, flow, cancel);
     loops = union_pt_chained_outside_in(loops);
 
     std::vector<Polylines> loops_pl_by_levels;
@@ -1639,7 +1698,7 @@ ExtrusionEntityCollection makeBrimInfill(const ExPolygons& singleBrimArea, const
         Polylines              loops_pl = to_polylines(loops);
         loops_pl_by_levels.assign(loops_pl.size(), Polylines());
         tbb::parallel_for(tbb::blocked_range<size_t>(0, loops_pl.size()),
-            [&loops_pl_by_levels, &loops_pl, &islands_area](const tbb::blocked_range<size_t>& range) {
+            [&loops_pl_by_levels, &loops_pl](const tbb::blocked_range<size_t>& range) {
                 for (size_t i = range.begin(); i < range.end(); ++i) {
                     loops_pl_by_levels[i] = chain_polylines({ std::move(loops_pl[i]) });
                     //loops_pl_by_levels[i] = chain_polylines(intersection_pl({ std::move(loops_pl[i]) }, islands_area));
@@ -1659,14 +1718,102 @@ ExtrusionEntityCollection makeBrimInfill(const ExPolygons& singleBrimArea, const
     optimize_polylines_by_reversing(&all_loops);
     all_loops = connect_brim_lines(std::move(all_loops), offset(singleBrimArea, float(SCALED_EPSILON)), float(flow.scaled_spacing()) * 2.f);
 
-    //BBS: finally apply the plate offset which may very large
-    auto plate_offset = print.get_plate_origin();
-    Point scaled_plate_offset = Point(scaled(plate_offset.x()), scaled(plate_offset.y()));
-    for (Polyline& one_loop : all_loops)
-        one_loop.translate(scaled_plate_offset);
+    // Simplification and short connections are part of native brim infill.
+    // Clip their final centerlines too, keeping the free parts of a partial loop.
+    if (centerline_exclusion && !centerline_exclusion->empty()) {
+        const Polygons forbidden = to_polygons(*centerline_exclusion);
+        Polylines retained;
+        for (auto &line : all_loops) {
+            if (cancel) cancel();
+            if (intersection_pl(line, forbidden).empty()) retained.emplace_back(std::move(line));
+            else append(retained, diff_pl(line, forbidden));
+        }
+        all_loops = std::move(retained);
+    }
 
-    extrusion_entities_append_loops_and_paths(brim.entities, std::move(all_loops), erBrim, float(flow.mm3_per_mm()), float(flow.width()), float(print.skirt_first_layer_height()));
+    //BBS: finally apply the plate offset which may very large
+    for (Polyline& one_loop : all_loops)
+        one_loop.translate(shift);
+
+    extrusion_entities_append_loops_and_paths(brim.entities, std::move(all_loops), erBrim,
+        float(flow.mm3_per_mm()), float(flow.width()), flow.height());
     return brim;
+}
+
+static ExtrusionEntityCollection makeBrimInfill(const ExPolygons& singleBrimArea, const Print& print, ObjectID object_id)
+{
+    const auto origin = print.get_plate_origin();
+    return brim_infill(singleBrimArea, print.brim_flow(print.get_object(object_id)), Point(scaled(origin.x()), scaled(origin.y())));
+}
+
+ExtrusionEntityCollection make_brim_from_footprint(const PrintObject &source, const ExPolygons &footprint,
+    const ExPolygons &occupied, const Flow &flow, unsigned filament_id, const std::function<void()> &cancel,
+    size_t instance_index, const ExPolygons &centerline_exclusion)
+{
+    if (footprint.empty() || source.config().brim_type == btNoBrim || source.has_raft())
+        return {};
+    if (cancel) cancel();
+    std::vector<groupedVolumeSlices> groups;
+    ExPolygons assigned;
+    for (const auto &original : source.firstLayerObjGroups()) {
+        groupedVolumeSlices group = original;
+        group.slices = diff_ex(intersection_ex(original.slices, footprint), assigned);
+        if (group.slices.empty()) continue;
+        expolygons_append(assigned, group.slices);
+        groups.push_back(std::move(group));
+    }
+    // Coarse-band sampling can change the first contour. Newly covered pieces
+    // still use the same native auto-brim rules and actual model volume data.
+    groupedVolumeSlices remaining;
+    remaining.slices = diff_ex(footprint, assigned);
+    if (!remaining.slices.empty()) {
+        const PrintObject *owner = source.get_shared_object();
+        if (owner == nullptr) owner = &source;
+        for (const ModelVolume *volume : owner->model_object()->volumes)
+            if (volume->is_model_part()) remaining.volume_ids.push_back(volume->id());
+        groups.push_back(std::move(remaining));
+    }
+    ExPolygons area, excluded;
+    Polygons holes;
+    // A settled coarse bed band may have no extrusion in the old fine-grid
+    // first layer. Resolve adhesion from its actual runtime material instead.
+    const auto &types = source.print()->config().filament_type.values;
+    if (filament_id >= types.size())
+        throw ConfigurationError("Brim material has no runtime filament type");
+    const std::string &type = types[filament_id];
+    const double adhesion = (type == "PETG" || type == "PCTG") ? 2. : type == "TPU" ? 0.5 : 1.;
+    model_brim_areas(&source, footprint, groups, flow, float(flow.scaled_spacing()), area, excluded, holes, adhesion);
+    expolygons_append(excluded, occupied);
+    // brim_offset_loops places its first line half a spacing inside the
+    // allowed area. Translate centerline clearance to this native area once.
+    if (!centerline_exclusion.empty())
+        expolygons_append(excluded, offset_ex(centerline_exclusion, -0.5f * float(flow.scaled_spacing()),
+                                              jtRound, SCALED_RESOLUTION));
+    area = diff_ex(union_ex(area), union_ex(excluded));
+    // Preserve the legacy bed clipping while all plan geometry remains local.
+    Polygon bed;
+    for (const Vec2d &point : source.print()->config().printable_area.values)
+        bed.points.emplace_back(scale_(point.x()), scale_(point.y()));
+    if (instance_index >= source.instances().size())
+        throw ConfigurationError("Brim instance is not part of its source object");
+    if (!bed.empty()) {
+        bed.translate(-source.instances()[instance_index].shift_without_plate_offset());
+        // The native infill offsets its centerline by half spacing, while the
+        // deposited bead extends by half width. Reserve that difference and
+        // the native contour simplification tolerance before clipping at the bed.
+        const double bead_margin = 0.5 * std::max(0., double(flow.width() - flow.spacing())) + 0.0125;
+        const ExPolygons safe_bed = offset_ex(ExPolygons{ExPolygon(std::move(bed))},
+            -float(scale_(bead_margin) + 2), jtRound, SCALED_RESOLUTION);
+        area = intersection_ex(area, safe_bed);
+    }
+    ExPolygons connected;
+    const auto expanded_footprint = offset_ex(footprint,
+        float(scale_(source.config().brim_object_gap.value)) + 2.f * float(flow.scaled_spacing()), jtRound, SCALED_RESOLUTION);
+    for (const ExPolygon &piece : area) {
+        if (cancel) cancel();
+        if (!intersection_ex(ExPolygons{piece}, expanded_footprint).empty()) connected.push_back(piece);
+    }
+    return brim_infill(connected, flow, Point(0, 0), cancel, &centerline_exclusion);
 }
 
 static void index_actual_brim_paths_by_instance(
@@ -1731,14 +1878,9 @@ void make_brim(const Print& print, PrintTryCancel try_cancel, Polygons& islands_
     std::map<ObjectInstanceID, ExPolygons>* objectBrimAreasByInstanceOut)
 {
 
-    double brim_width_max = 0;
-    std::map<ObjectID, double> brim_width_map;
     std::map<ObjectID, ExPolygons> brimAreaMap;
     std::map<ObjectID, ExPolygons> supportBrimAreaMap;
-    Flow                 flow = print.brim_flow();
-    const auto           scaled_resolution = scaled<double>(print.config().resolution.value);
-    ExPolygons           islands_area_ex = outer_inner_brim_area(print,
-        float(flow.scaled_spacing()), brimAreaMap, supportBrimAreaMap, objPrintVec, printExtruders);
+    ExPolygons islands_area_ex = outer_inner_brim_area(print, brimAreaMap, supportBrimAreaMap, objPrintVec, printExtruders);
 
     // BBS: Find boundingbox of the first layer
     for (const ObjectID printObjID : print.print_object_ids()) {
@@ -1778,12 +1920,12 @@ void make_brim(const Print& print, PrintTryCancel try_cancel, Polygons& islands_
 
     for (auto iter = brimAreaMap.begin(); iter != brimAreaMap.end(); ++iter) {
         if (!iter->second.empty()) {
-            brimMap.insert(std::make_pair(iter->first, makeBrimInfill(iter->second, print, islands_area)));
+            brimMap.insert(std::make_pair(iter->first, makeBrimInfill(iter->second, print, iter->first)));
         };
     }
     for (auto iter = supportBrimAreaMap.begin(); iter != supportBrimAreaMap.end(); ++iter) {
         if (!iter->second.empty()) {
-            supportBrimMap.insert(std::make_pair(iter->first, makeBrimInfill(iter->second, print, islands_area)));
+            supportBrimMap.insert(std::make_pair(iter->first, makeBrimInfill(iter->second, print, iter->first)));
         };
     }
 
@@ -1809,9 +1951,6 @@ void make_brim(const Print& print, PrintTryCancel try_cancel, Polygons& islands_
         append_brim_coverage(brimMapByInstance);
         append_brim_coverage(supportBrimMapByInstance);
     }
-
-    size_t          num_loops = size_t(floor(brim_width_max / flow.spacing()));
-    BOOST_LOG_TRIVIAL(debug) << "brim_width_max, num_loops: " << brim_width_max << ", " << num_loops;
 }
 
 } // namespace Slic3r

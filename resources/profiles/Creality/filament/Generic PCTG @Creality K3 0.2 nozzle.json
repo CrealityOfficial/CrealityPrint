@@ -1,0 +1,13 @@
+{
+    "alias": "Generic PCTG",
+    "compatible_printers": [
+        "Creality K3 0.2 nozzle"
+    ],
+    "filament_id": "00032",
+    "from": "system",
+    "inherits": "fdm_filament_pctg_k3",
+    "instantiation": "true",
+    "name": "Generic PCTG @Creality K3 0.2 nozzle",
+    "setting_id": "CPF-caba58269fba39f10a81b0161b04b8ee",
+    "type": "filament"
+}

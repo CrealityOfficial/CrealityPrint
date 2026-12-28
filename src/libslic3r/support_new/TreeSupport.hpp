@@ -34,6 +34,57 @@ struct LayerHeightData
 };
 
 enum TreeNodeType { eCircle, eSquare, ePolygon };
+enum class TreeSupportAreaType : uint8_t { Base, Roof, Floor, RoofFirst };
+
+struct TreeSupportArea
+{
+    size_t              area_index;
+    TreeSupportAreaType type;
+    int                 interface_id    = 0;
+    TreeNodeType        node_type       = eCircle;
+    coordf_t            dist_to_top;
+    bool                need_infill     = false;
+    bool                cross_infill    = false;
+    bool                need_extra_wall = false;
+    // Raw producer reinforcement fact retained independently of native routing.
+    bool                receiver_structural_obligation = false;
+    bool                need_cooling    = false;
+
+    TreeSupportArea(size_t index, TreeSupportAreaType area_type, coordf_t distance_to_top,
+                    TreeNodeType tree_node_type = eCircle)
+        : area_index(index), type(area_type), node_type(tree_node_type), dist_to_top(distance_to_top)
+    {}
+};
+
+struct TreeSupportLayerAreas
+{
+    SupportLayer* output_layer = nullptr;
+    coordf_t      print_z      = 0.0;
+    coordf_t      height       = 0.0;
+
+    // Final layer geometry captured by draw_circles and published in one place.
+    ExPolygons support_islands;
+    bool       has_output_slices = false;
+
+    // Intermediate geometry owned by the non-organic tree-support pipeline.
+    // Only final extrusion paths and explicitly published downstream data are
+    // stored on SupportLayer.
+    ExPolygons base_areas;
+    ExPolygons roof_areas;
+    ExPolygons roof_1st_layer;
+    ExPolygons floor_areas;
+    ExPolygons roof_gap_areas;
+
+    std::vector<TreeSupportArea> areas;
+    bool carries_bed_base = false; // The base Flow spans [0, print_z] on this fine layer.
+};
+
+struct TreeSupportAreas
+{
+    std::vector<TreeSupportLayerAreas> layers;
+    void fold_thin_bed_base(const PrintObject& object, double diameter, double top_gap,
+                            const std::vector<ExPolygons>& placed = {});
+};
 
 /*!
  * \brief Represents the metadata of a node in the tree.
@@ -182,6 +233,19 @@ struct SupportNode
 
     coordf_t print_z;
     coordf_t height;
+
+    bool is_foldable_base() const
+    {
+        return valid && type == eCircle && to_buildplate && distance_to_top > 1 &&
+               support_roof_layers_below < 0 && child && parent && parents.size() == 1 &&
+               parents.front() == parent && merged_neighbours.empty();
+    }
+
+    bool continues_branch_above(const SupportNode& below) const
+    {
+        return is_foldable_base() && below.is_foldable_base() && child == &below && below.parent == this &&
+               height > EPSILON && below.height > EPSILON && std::abs(print_z - height - below.print_z) <= EPSILON;
+    }
 
     bool operator==(const SupportNode& other) const { return position == other.position; }
 };
@@ -377,7 +441,11 @@ public:
      *
      * \param storage The data storage to get global settings from.
      */
-    TreeSupport(PrintObject& object, const SlicingParameters& slicing_params);
+    // Resolved plan workspaces own both support materials before geometry and Flow are generated.
+    TreeSupport(PrintObject& object, const SlicingParameters& slicing_params, bool resolved_support_flow = false);
+    // Detached multi-diameter workspaces only, before any collision lookup.
+    BoundingBox obstacle_bounds() const;
+    void add_placed_obstacles(std::vector<ExPolygons> obstacles, const std::function<void()>& cancel);
 
     /*!
      * \brief Create the areas that need support.
@@ -387,6 +455,11 @@ public:
      * where the resulting support areas are stored.
      */
     void generate();
+    void set_branch_layer_height_range(double minimum, double maximum)
+    {
+        m_branch_min_height = minimum;
+        m_branch_max_height = maximum;
+    }
 
     void detect_overhangs(bool check_support_necessity = false);
 
@@ -440,6 +513,10 @@ public:
     std::vector<ExPolygons>                  long_internal_solid_roofs_by_layer;
 
 private:
+    ExPolygon&       area_geometry(TreeSupportLayerAreas& layer_areas, const TreeSupportArea& area);
+    const ExPolygon& area_geometry(const TreeSupportLayerAreas& layer_areas, const TreeSupportArea& area) const;
+
+    TreeSupportAreas                                 m_areas;
     std::vector<std::vector<SupportNode*>>           contact_nodes;
     std::shared_ptr<TreeSupportData>                 m_ts_data;
     PrintObject*                                     m_object;
@@ -447,6 +524,10 @@ private:
     SlicingParameters                                m_slicing_params;
     // Various precomputed support parameters to be shared with external functions.
     SupportParameters                             m_support_params;
+    bool                                          m_resolved_support_flow = false;
+    std::vector<ExPolygons>                       m_placed_obstacles;
+    double                                        m_branch_min_height = 0.;
+    double                                        m_branch_max_height = 0.;
     size_t                                        m_raft_layers = 0; // number of raft layers, including raft base, raft interface, raft gap
     size_t                                        m_highest_overhang_layer = 0;
     std::vector<std::vector<MinimumSpanningTree>> m_spanning_trees;
@@ -471,7 +552,7 @@ private:
     bool with_infill = false;
 
     /*!
-     * \brief Draws circles around each node of the tree into the final support.
+     * \brief Builds the per-layer tree-support area result from the generated nodes.
      *
      * This also handles the areas that have to become support roof, support
      * bottom, the Z distances, etc.
@@ -481,6 +562,7 @@ private:
      * \param contact_nodes The nodes to draw as support.
      */
     void draw_circles();
+    void publish_areas();
 
     // Remove final support regions which are not carried by support below or by the model.
     void prune_floating_supports();

@@ -46,8 +46,12 @@ void CreateFontStyleImagesJob::process(Ctl &ctl)
             bounding_box.merge(BoundingBox(shape.contour.points));
         for (ExPolygon &shape : shapes) shape.translate(-bounding_box.min);
         
-        // calculate conversion from FontPoint to screen pixels by size of font
-        double scale = get_text_shape_scale(item.prop, *item.font.font_file);
+        if (bounding_box.size().x() < 1 || bounding_box.size().y() < 1) {
+            scales[index] = 0.0;
+            image.tex_size = ImVec2(0.0f, 0.0f);
+            continue;
+        }
+        double scale = m_input.max_size.y() / static_cast<double>(bounding_box.size().y());
         scales[index] = scale;
 
         //double scale = font_prop.size_in_mm * SCALING_FACTOR;
@@ -75,6 +79,8 @@ void CreateFontStyleImagesJob::process(Ctl &ctl)
             m_width = image.tex_size.x;
     }
     m_height = offset_y;
+    if (m_width <= 0 || m_height <= 0)
+        return;
     for (StyleManager::StyleImage &image : m_images) {
         const Point &o = image.offset;
         const ImVec2 &s = image.tex_size;
@@ -89,6 +95,8 @@ void CreateFontStyleImagesJob::process(Ctl &ctl)
 
     // upload sub textures
     for (StyleManager::StyleImage &image : m_images) {
+        if (image.tex_size.x <= 0.0f || image.tex_size.y <= 0.0f)
+            continue;
         sla::Resolution resolution(image.tex_size.x, image.tex_size.y);
         size_t index = &image - &m_images.front();
         double pixel_dim = SCALING_FACTOR / scales[index];
@@ -102,7 +110,7 @@ void CreateFontStyleImagesJob::process(Ctl &ctl)
         sla::RasterEncoder encoder = [&offset = image.offset, &pix = m_pixels, w=m_width,h=m_height]
         (const void *ptr, size_t width, size_t height, size_t num_components) {
             // bigger value create darker image
-            unsigned char gray_level = 1;
+            unsigned char gray_level = 2;
             size_t size {static_cast<size_t>(w*h)};
             assert((offset.x() + width) <= (size_t)w);
             assert((offset.y() + height) <= (size_t)h);
@@ -122,7 +130,7 @@ void CreateFontStyleImagesJob::process(Ctl &ctl)
 
 void CreateFontStyleImagesJob::finalize(bool canceled, std::exception_ptr &)
 {
-    if (canceled) return;
+    if (canceled || m_width <= 0 || m_height <= 0) return;
     // upload texture on GPU
     GLuint tex_id;
     GLenum target = GL_TEXTURE_2D, format = GL_RGBA, type = GL_UNSIGNED_BYTE;

@@ -73,6 +73,19 @@ void Camera::set_target(const Vec3d& target)
     }
 }
 
+void Camera::set_view_projection(const Transform3d& view, const Transform3d& projection,
+                                 const Vec3d& target, double zoom)
+{
+    m_view_matrix       = view;
+    m_projection_matrix = projection;
+    m_view_rotation     = Eigen::Quaterniond(view.matrix().block<3, 3>(0, 0));
+    m_view_rotation.normalize();
+    m_target   = target;
+    m_zoom     = zoom;
+    m_distance = (get_position() - m_target).norm();
+    update_zenit();
+}
+
 void Camera::set_zoom(double zoom)
 {
     // Don't allow to zoom too far outside the scene.
@@ -97,7 +110,7 @@ void Camera::select_view(const std::string& direction)
     };
 
     if (direction == "iso")
-        set_default_orientation();
+        select_iso_view(45.0);
     else if (direction == "iso_front_right")
         select_iso_view(-45.0);
     else if (direction == "iso_rear_right")
@@ -123,6 +136,7 @@ void Camera::select_view(const std::string& direction)
     }
 }
 
+// For asymmetric orthographic projections, invert ndc = scale * position + offset at each edge.
 double Camera::get_near_left() const
 {
     switch (m_type)
@@ -131,7 +145,7 @@ double Camera::get_near_left() const
         return m_frustrum_zs.first * (m_projection_matrix.matrix()(0, 2) - 1.0) / m_projection_matrix.matrix()(0, 0);
     default:
     case EType::Ortho:
-        return -1.0 / m_projection_matrix.matrix()(0, 0) - 0.5 * m_projection_matrix.matrix()(0, 0) * m_projection_matrix.matrix()(0, 3);
+        return (-1.0 - m_projection_matrix.matrix()(0, 3)) / m_projection_matrix.matrix()(0, 0);
     }
 }
 
@@ -143,7 +157,7 @@ double Camera::get_near_right() const
         return m_frustrum_zs.first * (m_projection_matrix.matrix()(0, 2) + 1.0) / m_projection_matrix.matrix()(0, 0);
     default:
     case EType::Ortho:
-        return 1.0 / m_projection_matrix.matrix()(0, 0) - 0.5 * m_projection_matrix.matrix()(0, 0) * m_projection_matrix.matrix()(0, 3);
+        return (1.0 - m_projection_matrix.matrix()(0, 3)) / m_projection_matrix.matrix()(0, 0);
     }
 }
 
@@ -155,7 +169,7 @@ double Camera::get_near_top() const
         return m_frustrum_zs.first * (m_projection_matrix.matrix()(1, 2) + 1.0) / m_projection_matrix.matrix()(1, 1);
     default:
     case EType::Ortho:
-        return 1.0 / m_projection_matrix.matrix()(1, 1) - 0.5 * m_projection_matrix.matrix()(1, 1) * m_projection_matrix.matrix()(1, 3);
+        return (1.0 - m_projection_matrix.matrix()(1, 3)) / m_projection_matrix.matrix()(1, 1);
     }
 }
 
@@ -167,7 +181,7 @@ double Camera::get_near_bottom() const
         return m_frustrum_zs.first * (m_projection_matrix.matrix()(1, 2) - 1.0) / m_projection_matrix.matrix()(1, 1);
     default:
     case EType::Ortho:
-        return -1.0 / m_projection_matrix.matrix()(1, 1) - 0.5 * m_projection_matrix.matrix()(1, 1) * m_projection_matrix.matrix()(1, 3);
+        return (-1.0 - m_projection_matrix.matrix()(1, 3)) / m_projection_matrix.matrix()(1, 1);
     }
 }
 
@@ -428,6 +442,14 @@ void Camera::rotate_local_with_target(const Vec3d& rotation_rad, Vec3d target)
 	}
 }
 
+void Camera::calc_horizontal_rotate_rad(float& rotation_rad) const
+{
+    if (is_looking_front()) {
+        const Vec3d right = get_dir_right();
+        rotation_rad = static_cast<float>(std::atan2(-right.y(), right.x()));
+    }
+}
+
 // Virtual trackball, rotate around an axis, where the eucledian norm of the axis gives the rotation angle in radians.
 void Camera::rotate_local_around_target(const Vec3d& rotation_rad)
 {
@@ -674,14 +696,7 @@ void Camera::look_at(const Vec3d& position, const Vec3d& target, const Vec3d& up
 
 void Camera::set_default_orientation()
 {
-    m_zenit = 45.0f;
-    const double theta_rad = Geometry::deg2rad(-(double)m_zenit);
-    const double phi_rad = Geometry::deg2rad(45.0);
-    const double sin_theta = ::sin(theta_rad);
-    const Vec3d camera_pos = m_target + m_distance * Vec3d(sin_theta * ::sin(phi_rad), sin_theta * ::cos(phi_rad), ::cos(theta_rad));
-    m_view_rotation = Eigen::AngleAxisd(theta_rad, Vec3d::UnitX()) * Eigen::AngleAxisd(phi_rad, Vec3d::UnitZ());
-    m_view_rotation.normalize();
-    m_view_matrix.fromPositionOrientationScale(m_view_rotation * (-camera_pos), m_view_rotation, Vec3d::Ones());
+    select_view("topfront");
 }
 
 Vec3d Camera::validate_target(const Vec3d& target) const

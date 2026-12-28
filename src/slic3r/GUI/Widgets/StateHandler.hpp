@@ -40,7 +40,7 @@ public:
 
     void update_binds();
 
-    int states() const { return states_ | states2_; }
+    int states() const;
 
     void set_state(int state, int mask);
 

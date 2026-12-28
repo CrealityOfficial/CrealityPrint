@@ -1,0 +1,16 @@
+{
+    "alias": "Generic ABS",
+    "compatible_printers": [
+        "Creality K3 0.2 nozzle"
+    ],
+    "filament_id": "00004",
+    "filament_max_volumetric_speed": [
+        "1"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_abs_k3",
+    "instantiation": "true",
+    "name": "Generic ABS @Creality K3 0.2 nozzle",
+    "setting_id": "CPF-442a6b3c615692a9b539259ec46053d0",
+    "type": "filament"
+}

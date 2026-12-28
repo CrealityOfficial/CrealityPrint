@@ -170,7 +170,7 @@ std::string PresetHints::maximum_volumetric_flow_description(const PresetBundle 
         };
         if (perimeter_extruder_active) {
             test_flow(frExternalPerimeter, outer_wall_line_width, std::max(outer_wall_speed, small_perimeter_speed), L("outer wall"));
-            test_flow(frPerimeter,         inner_wall_line_width,          std::max(inner_wall_speed,          small_perimeter_speed), L("inner wall"));
+            test_flow(frPerimeter, inner_wall_line_width, std::max(inner_wall_speed, small_perimeter_speed), L("inner wall"));
         }
         if (! bridging && infill_extruder_active)
             test_flow(frInfill, sparse_infill_line_width, sparse_infill_speed, L("sparse infill"));

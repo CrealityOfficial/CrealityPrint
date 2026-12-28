@@ -2537,3 +2537,7 @@ src/libslic3r/ArcFitter.cpp
 src/libslic3r/TriangleMeshSlicer.cpp
 src/libslic3r/PresetBundle.hpp
 src/libslic3r/ExPolygonsIndex.cpp
+
+src/slic3r/GUI/GpuSurfacePaint/Integration/PainterQueue.cpp
+
+src/slic3r/GUI/GpuSurfacePaint/Compatibility/PainterCompatibility.cpp

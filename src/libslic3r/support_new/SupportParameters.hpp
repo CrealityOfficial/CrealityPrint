@@ -11,6 +11,32 @@
 
 namespace Slic3r {
 struct SupportParameters {
+    static SupportMaterialStyle resolve_style(const PrintObject &object)
+    {
+        const PrintObjectConfig &config = object.config();
+        SupportMaterialStyle support_style = config.support_style.value;
+        // Keep a style override from one support type from leaking into another
+        // type. The GUI intentionally retains the override so switching back to
+        // the previous type restores it, therefore this validation belongs at
+        // the point where the style is resolved for slicing.
+        if ((support_style == smsSnug || support_style == smsGrid) && is_tree(config.support_type.value))
+            support_style = smsDefault;
+        else if ((support_style == smsTreeSlim || support_style == smsTreeStrong ||
+                  support_style == smsTreeHybrid || support_style == smsTreeOrganic) &&
+                 !is_tree(config.support_type.value))
+            support_style = smsDefault;
+
+        if (support_style != smsDefault)
+            return support_style;
+        if (!is_tree(config.support_type.value))
+            return smsGrid;
+        // The K3 mixed-diameter planner follows the conventional tree generator.
+        if (object.print()->uses_multi_diameter_execution() || object.has_variable_layer_heights ||
+            config.overhang_optimization.getBool() || object.slicing_parameters().soluble_interface)
+            return smsTreeHybrid;
+        return smsTreeOrganic;
+    }
+
     SupportParameters() = delete;
     SupportParameters(const PrintObject& object)
     {
@@ -22,10 +48,14 @@ struct SupportParameters {
 	    this->soluble_interface_non_soluble_base =
 	        // Zero z-gap between the overhangs and the support interface.
 	        slicing_params.soluble_interface &&
-	        // Interface extruder soluble.
-	        object_config.support_interface_filament.value > 0 && print_config.filament_soluble.get_at(object_config.support_interface_filament.value - 1) &&
+	        // Runtime support IDs must be resolved before reading physical properties.
+	        object_config.support_interface_filament.value > 0 &&
+            object.print()->filament_is_soluble_for_runtime(
+                static_cast<unsigned int>(object_config.support_interface_filament.value)) &&
 	        // Base extruder: Either "print with active extruder" not soluble.
-	        (object_config.support_filament.value == 0 || ! print_config.filament_soluble.get_at(object_config.support_filament.value - 1));
+	        (object_config.support_filament.value == 0 ||
+            !object.print()->filament_is_soluble_for_runtime(
+                static_cast<unsigned int>(object_config.support_filament.value)));
 
 	    {
 	        this->num_top_interface_layers    = std::max(0, object_config.support_interface_top_layers.value);
@@ -86,7 +116,7 @@ struct SupportParameters {
         this->support_material_ironing_flow = Slic3r::support_material_ironing_flow(&object, ironing_layer_height, ironing_width);
         this->support_material_ironing_flow.set_spacing(ironing_spacing);
 
-        this->ironing         = object_config.support_ironing;
+        this->ironing         = support_interface_ironing_enabled(object_config);
         this->ironing_flow    = support_material_interface_flow.with_height(support_material_interface_flow.height() * 0.01 *
                                                                             object_config.support_ironing_flow.value);
         this->ironing_spacing = object_config.support_ironing_spacing;
@@ -119,7 +149,7 @@ struct SupportParameters {
         //this->gap_xy_first_layer = this->gap_xy;
         bridge_flow_ratio /= object.num_printing_regions();
 
-        this->support_material_bottom_interface_flow = slicing_params.soluble_interface || !object_config.thick_bridges ?
+        this->support_material_bottom_interface_flow = slicing_params.gap_object_support == 0. || !object_config.thick_bridges ?
             this->support_material_interface_flow.with_flow_ratio(bridge_flow_ratio) :
             Flow::bridging_flow(bridge_flow_ratio * this->support_material_interface_flow.nozzle_diameter(), this->support_material_interface_flow.nozzle_diameter());
 
@@ -205,11 +235,9 @@ struct SupportParameters {
 	        assert(slicing_params.raft_layers() == 0);
 	    }
 
-        const size_t support_nozzle_index = get_physical_nozzle_index(print_config, object_config.support_interface_filament - 1);
-        const auto nozzle_diameter = print_config.nozzle_diameter.get_at(support_nozzle_index);
-        const double configured_support_width = nozzle_variant_abs_value(object_config.support_line_width, support_nozzle_index, nozzle_diameter);
-        const double configured_default_width = nozzle_variant_abs_value(object_config.line_width, support_nozzle_index, nozzle_diameter);
-        support_extrusion_width = configured_support_width > 0 ? configured_support_width : configured_default_width;
+        const FlowWidthConfig support_width = resolve_support_flow_width(object, true);
+        const double nozzle_diameter = support_width.nozzle_diameter;
+        support_extrusion_width = support_width.width.get_abs_value(nozzle_diameter);
         // Check if set to zero, use default if so.
         if (support_extrusion_width <= 0.0) {
             support_extrusion_width = Flow::auto_extrusion_width(FlowRole::frSupportMaterial, (float) nozzle_diameter);
@@ -223,28 +251,10 @@ struct SupportParameters {
                                                        tree_support_wall_count == 0 ? 0.25 * sqr(scaled<double>(5.0)) * M_PI :
                                                                                                           std::numeric_limits<double>::max();
 
-        support_style = object_config.support_style;
-        if (support_style == smsDefault)
-        {
-            if (is_tree(object_config.support_type))
-            {
-                // organic support doesn't work with variable layer heights (including adaptive layer height and height range modifier, see #4313)
-                if (!object.has_variable_layer_heights && !object_config.overhang_optimization.getBool() && !slicing_params.soluble_interface)
-                {
-                    BOOST_LOG_TRIVIAL(warning) << "tree support default to organic support";
-                    support_style = smsTreeOrganic;
-                }
-                else
-                {
-                    BOOST_LOG_TRIVIAL(warning) << "tree support default to hybrid tree due to adaptive layer height";
-                    support_style = smsTreeHybrid;
-                }
-            }
-            else
-            {
-                support_style = smsGrid;
-            }
-        }
+        support_style = resolve_style(object);
+        if (object_config.support_style.value == smsDefault && is_tree(object_config.support_type.value))
+            BOOST_LOG_TRIVIAL(warning) << "tree support default to "
+                << (support_style == smsTreeOrganic ? "organic support" : "hybrid tree");
     }
 	// Both top / bottom contacts and interfaces are soluble.
     bool                    soluble_interface;

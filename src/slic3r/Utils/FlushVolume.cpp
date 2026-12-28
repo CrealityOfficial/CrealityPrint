@@ -30,6 +30,10 @@ void calc_flushing_volumes()
     std::vector<double> m_matrix = project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values;
     const std::vector<std::string> extruder_colours = wxGetApp().plater()->get_extruder_colors_from_plater_config();
     const auto full_config = preset_bundle.full_config();
+    if (uses_shared_flush_matrix(preset_bundle)) {
+        update_shared_flush_volumes(preset_bundle, full_config);
+        return;
+    }
     const size_t filament_count = preset_bundle.filament_presets.size();
     const size_t nozzle_count = size_t(std::max(1, preset_bundle.get_printer_extruder_count()));
     const size_t block_size = filament_count * filament_count;
@@ -55,7 +59,12 @@ void calc_flushing_volumes()
         m_matrix = std::move(expanded_matrix);
     }
 
+    // The plater color list follows the logical N+M+T runtime namespace, while
+    // the flush matrix and every filament property vector are physical-only.
+    // Restrict this calculation to the matrix dimension so a virtual
+    // FullSpectrum/Texture slot can never index a physical property array.
     std::vector<wxColour> m_colours;
+    m_colours.reserve(filament_count);
     for (size_t index = 0; index < filament_count; ++index) {
         Slic3r::ColorRGB rgb;
         Slic3r::decode_color(extruder_colours[index], rgb);

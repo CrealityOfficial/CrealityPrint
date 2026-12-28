@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.13)
 project(libslic3r)
 
 include(PrecompiledHeader)
+include(SurfacePaint/sources.cmake)
 configure_file(DataDirectoryVersion.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/DataDirectoryVersion.hpp @ONLY)
 
 string(TIMESTAMP COMPILE_TIME %Y%m%d-%H%M%S)
@@ -17,7 +18,7 @@ set(GUI_SIMPLE ON)
 
 message("aaaa SLIC3R_APP_NAME=${SLIC3R_APP_NAME}")
 if(EXISTS "${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h")
-    if(GENERATE_ORCA_HEADER)
+    if(GENERATE_ORCA_HEADER OR CREALITY_ISOLATE_METADATA)
         message("libslic3r_version is exists")
         file(READ "${CMAKE_CURRENT_SOURCE_DIR}/libslic3r_version.h.in" SLIC3R_VERSION_FILE OFFSET 2 LIMIT 1)
         if("${SLIC3R_VERSION_FILE}" MATCHES  "1")
@@ -42,6 +43,8 @@ if (TARGET openvdb_libs)
 endif()
 
 set(lisbslic3r_sources
+    DoubleWallCoverage.cpp
+    DoubleWallCoverage.hpp
     DataDirectoryMigration.cpp
     DataDirectoryMigration.hpp
     PresetMigrationValidation.cpp
@@ -49,6 +52,28 @@ set(lisbslic3r_sources
     ArcFitter.hpp
     pchheader.cpp
     pchheader.hpp
+    AdaptiveLayerMerge.cpp
+    AdaptiveLayerMerge.hpp
+    MultiDiameterDiagnostics.hpp
+    MultiDiameterDiagnostics.cpp
+    MultiDiameterModel.hpp
+    MultiDiameterModel.cpp
+    MultiDiameterContactGeometry.cpp
+    MultiDiameterContactGrid.hpp
+    MultiDiameterPathClearance.hpp
+    SupportMergePlan.hpp
+    SupportMergePlan.cpp
+    AdhesionPlan.hpp
+    AdhesionPlan.cpp
+    MultiDiameterModelInput.cpp
+    MultiDiameterSegmentation.cpp
+    MultiDiameterWalls.cpp
+    MultiDiameterRecovery.cpp
+    MultiDiameterValidation.cpp
+    MultiDiameterSurfaces.cpp
+    MultiDiameterFillSurfaceCache.hpp
+    MultiDiameterFillPlan.cpp
+    MultiDiameterInfill.cpp
     AABBTreeIndirect.hpp
     AABBTreeLines.hpp
     AABBMesh.hpp
@@ -84,8 +109,13 @@ set(lisbslic3r_sources
     ClipperZUtils.hpp
     Color.cpp
     Color.hpp
+    ColorSpaceConversion.hpp
+    ColorSolver.cpp
+    ColorSolver.hpp
     Config.cpp
     Config.hpp
+    FilamentCompatibility.cpp
+    FilamentCompatibility.hpp
     CurveAnalyzer.cpp
     CurveAnalyzer.hpp
     EdgeGrid.cpp
@@ -183,6 +213,10 @@ set(lisbslic3r_sources
     Format/bbs_3mf.cpp
     Format/bbs_3mf.hpp
     Format/ThreeMFArchive.hpp
+    Format/DualWall3mf.cpp
+    Format/DualWall3mf.hpp
+    Format/DualWallFilamentFallback.cpp
+    Format/DualWallFilamentFallback.hpp
     Format/AMF.cpp
     Format/AMF.hpp
     Format/OBJ.cpp
@@ -221,6 +255,14 @@ set(lisbslic3r_sources
     GCode/FanMover.hpp
     GCode/FilamentChangeTopology.cpp
     GCode/FilamentChangeTopology.hpp
+    GCode/PrintExecutionPlan.cpp
+    GCode/PrintExecutionPlan.hpp
+    GCode/PrintExecutionInput.cpp
+    GCode/PrintExecutionConflict.cpp
+    GCode/PrintExecutionConflict.hpp
+    GCode/PrintExecutionModel.cpp
+    GCode/PrintExecutionInput.hpp
+    GCode/PrintExecutionExport.cpp
     GCode/PostProcessor.cpp
     GCode/PostProcessor.hpp
     GCode/PressureEqualizer.cpp
@@ -284,6 +326,10 @@ set(lisbslic3r_sources
     GCode/WipeTower2.hpp
     GCode/GCodeProcessor.cpp
     GCode/GCodeProcessor.hpp
+    GCode/GCodeExportBuffer.cpp
+    GCode/GCodeExportBuffer.hpp
+    GCode/GCodeExportWriteTask.cpp
+    GCode/GCodeExportWriteTask.hpp
     GCode/AvoidCrossingPerimeters.cpp
     GCode/AvoidCrossingPerimeters.hpp
     GCode/ExtrusionProcessor.hpp
@@ -371,6 +417,7 @@ set(lisbslic3r_sources
     MultiPoint.cpp
     MultiPoint.hpp
     MutablePriorityQueue.hpp
+    NanoSVG.cpp
     NSVGUtils.cpp
     NSVGUtils.hpp
     MaterialListManager.cpp
@@ -399,6 +446,9 @@ set(lisbslic3r_sources
     PolygonTrimmer.hpp
     Polyline.cpp
     Polyline.hpp
+    LegacyK3Project.cpp
+    LegacyK3Project.hpp
+    NozzlePreset.hpp
     Preset.cpp
     Preset.hpp
     PresetBundle.cpp
@@ -414,6 +464,8 @@ set(lisbslic3r_sources
     DeviceAddUtils.hpp
     PrinterCover.hpp
     Print.cpp
+    PrintFilamentCompatibility.cpp
+    PrintFilamentUsage.cpp
     Print.hpp
     PrintApply.cpp
     PrintBase.cpp
@@ -421,7 +473,14 @@ set(lisbslic3r_sources
     PrintConfig.cpp
     PrintConfig.hpp
     PrintObject.cpp
+    VariableSection.cpp
+    VariableSection.hpp
     PrintObjectSlice.cpp
+    IndependentIslandAnalysis.cpp
+    IndependentIslandAnalysis.hpp
+    SupportRiskAnalysis.cpp
+    SupportRiskAnalysis.hpp
+    SupportRiskSnapshot.cpp
     PrintRegion.cpp
     PNGReadWrite.hpp
     PNGReadWrite.cpp
@@ -436,6 +495,8 @@ set(lisbslic3r_sources
     Diagnostics/Session.hpp
     Diagnostics/Fingerprint.cpp
     Diagnostics/Fingerprint.hpp
+    Diagnostics/LayerModuleFingerprint.cpp
+    Diagnostics/LayerModuleFingerprint.hpp
     Diagnostics/Hasher.cpp
     Diagnostics/Hasher.hpp
     Diagnostics/Performance.cpp
@@ -501,6 +562,29 @@ set(lisbslic3r_sources
 	ColorDecomposeRecipe.hpp
 	ColorDecomposeKM.cpp
 	ColorDecomposeKM.hpp
+    ImageProjectionCore.cpp
+    ImageProjectionCore.hpp
+    ImageMapRawFilamentOffsetAtlas.cpp
+    ImageMapRawFilamentOffsetAtlas.hpp
+    ImageProjectionRawAtlas.cpp
+    ImageProjectionRawAtlas.hpp
+    SurfaceColorData.cpp
+    SurfaceColorData.hpp
+    TextureMapping.cpp
+    TextureMapping.hpp
+    TextureMappingExterior.hpp
+    TextureMappingOffset.cpp
+    TextureMappingOffset.hpp
+    TextureMappingLineWidthGeometry.cpp
+    TextureMappingLineWidthGeometry.hpp
+    TextureMappingSurfaceSampler.cpp
+    TextureMappingSurfaceSampler.hpp
+    TextureMappingTargetColor.cpp
+    TextureMappingTargetColor.hpp
+    VirtualFilamentResolver.cpp
+    VirtualFilamentResolver.hpp
+    FilamentManagerInitialization.cpp
+    FilamentManagerInitialization.hpp
     PrincipalComponents2D.cpp
     PrincipalComponents2D.hpp
     #SupportSpotsGenerator.cpp
@@ -535,6 +619,7 @@ set(lisbslic3r_sources
     Timer.hpp
     Thread.cpp
     Thread.hpp
+    PaintProfiling.hpp
     TriangleSelector.cpp
     TriangleSelector.hpp
     TriangleSetSampling.cpp
@@ -647,6 +732,17 @@ list(APPEND lisbslic3r_sources
     common_header/common_header.h
     common_header/common_header.cpp
 )
+
+list(APPEND lisbslic3r_sources
+    AssemblyModelSupport.cpp
+    AssemblyModelSupport.hpp
+    AssemblyModelSync.cpp
+    Format/AssemblyStepsJson.cpp
+    Format/AssemblyStepsJson.hpp
+    Format/AssemblyTreeJson.cpp
+    Format/AssemblyTreeJson.hpp
+)
+
 if(WIN32)
     list(APPEND lisbslic3r_sources
         baseline.hpp
@@ -669,6 +765,21 @@ if (APPLE)
 endif ()
 
 include(creality.cmake)
+
+# Exact Orca ImageMap color prediction backends. Keep the large Pigment
+# Painter LUT isolated from the core target/PCH while preserving its bytes.
+add_library(slic3r_color_mixers STATIC
+    ColorMixing/pigment-painter/lut_wide.png.c
+    ColorMixing/pigment-painter/pigment_painter_mixer.cpp
+    ColorMixing/pigment-painter/pigment_painter_mixer.hpp
+    ColorMixing/prusa-fdm-mixer/prusa_fdm_mixer.cpp
+    ColorMixing/prusa-fdm-mixer/prusa_fdm_mixer.hpp
+)
+target_compile_features(slic3r_color_mixers PUBLIC cxx_std_17)
+target_link_libraries(slic3r_color_mixers PRIVATE PNG::PNG)
+set_property(TARGET slic3r_color_mixers PROPERTY FOLDER "libs")
+
+list(APPEND lisbslic3r_sources ${SURFACE_PAINT_SOURCES})
 
 add_library(libslic3r STATIC ${lisbslic3r_sources} 
     "${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h"
@@ -735,6 +846,9 @@ encoding_check(libslic3r)
 target_compile_definitions(libslic3r PUBLIC -DUSE_TBB -DTBB_USE_CAPTURED_EXCEPTION=0)
 target_include_directories(libslic3r PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(libslic3r PUBLIC ${EXPAT_INCLUDE_DIRS})
+if (MSVC)
+    target_compile_definitions(libslic3r PUBLIC XML_STATIC)
+endif ()
 
 # Find the OCCT and related libraries
 set(OpenCASCADE_DIR "${CMAKE_PREFIX_PATH}/lib/cmake/occt")
@@ -772,9 +886,12 @@ set(OCCT_LIBS
     TKernel
 )
 
+find_package(assimp CONFIG REQUIRED)
+
 target_link_libraries(libslic3r
     libnest2d
     admesh
+    slic3r_color_mixers
     cereal::cereal
     libigl
     miniz
@@ -793,6 +910,9 @@ target_link_libraries(libslic3r
     Clipper2
     mcut
     noise::noise
+    assimp::assimp
+    OpenSSL::SSL
+    OpenSSL::Crypto
     JPEG::JPEG
     qoi
     )
@@ -814,6 +934,50 @@ target_link_libraries(libslic3r ${_cgal_tgt})
 if(TARGET openssl::openssl)
     target_link_libraries(libslic3r_cgal PRIVATE openssl::openssl)
     target_link_libraries(libslic3r openssl::openssl)
+endif()
+
+# Dependencies belong to the core library so all executables inherit them.
+find_library(CP_TPMS_Gradual cr_tpms_library)
+if (CP_TPMS_Gradual)
+    target_link_libraries(libslic3r ${CP_TPMS_Gradual})
+else()
+    set(_msvc_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    if (MSVC AND CMAKE_GENERATOR_PLATFORM)
+        string(TOUPPER "${CMAKE_GENERATOR_PLATFORM}" _msvc_arch)
+    endif()
+    if ("${_msvc_arch}" STREQUAL "ARM64")
+        message(FATAL_ERROR "Missing Windows ARM64 CR_TPMS library: cr_tpms_library.lib")
+    else()
+        message(FATAL_ERROR "Missing CR_TPMS library: cr_tpms_library")
+    endif()
+endif()
+
+# cr_km_recipe: closed-source K-M recipe library.
+# The library and header are installed under <prefix>/{lib,include}.
+find_library(CP_KM_Recipe cr_km_recipe)
+if(NOT CP_KM_Recipe)
+    message(FATAL_ERROR "Missing CR_KM_RECIPE library. Build and install dep_CR_KM_RECIPE first.")
+endif()
+get_filename_component(_cr_km_recipe_libdir "${CP_KM_Recipe}" DIRECTORY)
+get_filename_component(_cr_km_recipe_root "${_cr_km_recipe_libdir}" DIRECTORY)
+target_include_directories(libslic3r PUBLIC "${_cr_km_recipe_root}/include")
+target_compile_definitions(libslic3r PUBLIC CR_CLOSE_STATIC_DEFINE)
+target_link_libraries(libslic3r ${CP_KM_Recipe})
+
+find_library(CP_FILLTENSOR_Gradual cr_FillTensor_library)
+if (CP_FILLTENSOR_Gradual)
+    target_compile_definitions(libslic3r PUBLIC CR_FILLTENSOR_STATIC_DEFINE)
+    target_link_libraries(libslic3r ${CP_FILLTENSOR_Gradual})
+else()
+    set(_msvc_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    if (MSVC AND CMAKE_GENERATOR_PLATFORM)
+        string(TOUPPER "${CMAKE_GENERATOR_PLATFORM}" _msvc_arch)
+    endif()
+    if ("${_msvc_arch}" STREQUAL "ARM64")
+        message(FATAL_ERROR "Missing Windows ARM64 CR_FILLTENSOR library: cr_FillTensor_library.lib")
+    else()
+        message(FATAL_ERROR "Missing CR_FILLTENSOR library: cr_FillTensor_library")
+    endif()
 endif()
 
 if(NOT BUILD_CLOUD_SLICER)
@@ -867,7 +1031,7 @@ if (TARGET openvdb_libs)
 endif()
 
 if(WIN32)
-    target_link_libraries(libslic3r Psapi.lib)
+    target_link_libraries(libslic3r Psapi.lib bcrypt)
 endif()
 
 if(SLIC3R_PROFILE)

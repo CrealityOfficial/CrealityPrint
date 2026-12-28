@@ -1,0 +1,681 @@
+{
+  "schema_version": "support_node_rules_v2",
+  "policy_status": "offline_candidate",
+  "nodes": {
+    "support_needed": {
+      "metrics": [
+        "overall.dangerous_area_mm2",
+        "overall.dangerous_area_to_footprint_ratio",
+        "overall.region_count",
+        "overall.tip_region_count",
+        "overall.tip_area_mm2",
+        "overall.height_p90_mm"
+      ],
+      "sample_count": 435,
+      "yes_count": 193,
+      "no_count": 242,
+      "active_rule": {
+        "kind": "decision_tree",
+        "selected_metrics": [
+          "overall.dangerous_area_to_footprint_ratio",
+          "overall.dangerous_area_mm2",
+          "overall.height_p90_mm",
+          "overall.region_count"
+        ],
+        "tree": {
+          "metric": "overall.dangerous_area_to_footprint_ratio",
+          "operator": "<=",
+          "threshold": 0.0036630304530262947,
+          "if_true": {
+            "metric": "overall.dangerous_area_to_footprint_ratio",
+            "operator": "<=",
+            "threshold": 1.7575921447132714e-06,
+            "if_true": {
+              "prediction": "no",
+              "yes_probability": 0.027707808564231762,
+              "weighted_samples": 162.68959020254343
+            },
+            "if_false": {
+              "prediction": "no",
+              "yes_probability": 0.058995611896635825,
+              "weighted_samples": 19.102149616751586
+            }
+          },
+          "if_false": {
+            "metric": "overall.dangerous_area_to_footprint_ratio",
+            "operator": "<=",
+            "threshold": 0.015603928826749325,
+            "if_true": {
+              "prediction": "unsure",
+              "yes_probability": 0.54424828516811,
+              "weighted_samples": 41.41282704577568
+            },
+            "if_false": {
+              "metric": "overall.dangerous_area_mm2",
+              "operator": "<=",
+              "threshold": 37.52075004577637,
+              "if_true": {
+                "prediction": "yes",
+                "yes_probability": 0.7149187592319055,
+                "weighted_samples": 25.221170727529646
+              },
+              "if_false": {
+                "prediction": "yes",
+                "yes_probability": 0.9181080743791339,
+                "weighted_samples": 186.5742624073993
+              }
+            }
+          }
+        }
+      },
+      "grouped_cv": {
+        "n": 435,
+        "TP": 187,
+        "FP": 46,
+        "TN": 196,
+        "FN": 6,
+        "accuracy": 0.8804597701149425,
+        "precision": 0.8025751072961373,
+        "recall": 0.9689119170984456,
+        "specificity": 0.8099173553719008,
+        "FNR": 0.031088082901554404,
+        "FPR": 0.19008264462809918,
+        "NPV": 0.9702970297029703,
+        "F1": 0.8779342723004695,
+        "balanced_accuracy": 0.8894146362351731,
+        "MCC": 0.775844987205316,
+        "accuracy_ci95": [
+          0.8465938908993736,
+          0.9076648359071174
+        ],
+        "recall_ci95": [
+          0.9338460084956854,
+          0.9856757278519184
+        ],
+        "folds": 5,
+        "grouping": "connected_source_and_exact_mesh_hash",
+        "prediction_counts": {
+          "no": 202,
+          "yes": 203,
+          "unsure": 30
+        },
+        "threshold_policy": "same exported 0.35/0.65 unsure with enable fallback"
+      },
+      "feature_ranking": [
+        {
+          "metric": "overall.dangerous_area_to_footprint_ratio",
+          "importance": 51.93653401124473
+        },
+        {
+          "metric": "overall.dangerous_area_mm2",
+          "importance": 36.562886232127006
+        },
+        {
+          "metric": "overall.height_p90_mm",
+          "importance": 6.376483978874673
+        },
+        {
+          "metric": "overall.region_count",
+          "importance": 3.368274103042016
+        },
+        {
+          "metric": "overall.tip_area_mm2",
+          "importance": 1.0511672352575219
+        },
+        {
+          "metric": "overall.tip_region_count",
+          "importance": 0.7046544394540278
+        }
+      ]
+    },
+    "planar_region_dominates": {
+      "metrics": [
+        "overall.largest_region_area_share",
+        "largest.normal_resultant_length",
+        "largest.normal_angle_p90_deg",
+        "largest.dihedral_angle_p90_deg"
+      ],
+      "sample_count": 192,
+      "yes_count": 58,
+      "no_count": 134,
+      "active_rule": {
+        "kind": "decision_tree",
+        "selected_metrics": [
+          "largest.normal_angle_p90_deg",
+          "largest.dihedral_angle_p90_deg",
+          "overall.largest_region_area_share",
+          "largest.normal_resultant_length"
+        ],
+        "tree": {
+          "metric": "largest.normal_angle_p90_deg",
+          "operator": "<=",
+          "threshold": 11.279823303222656,
+          "if_true": {
+            "metric": "overall.largest_region_area_share",
+            "operator": "<=",
+            "threshold": 0.1893003210425377,
+            "if_true": {
+              "prediction": "no",
+              "yes_probability": 0.20426829268292682,
+              "weighted_samples": 8.102933607822955
+            },
+            "if_false": {
+              "metric": "largest.normal_angle_p90_deg",
+              "operator": "<=",
+              "threshold": 1.6487817764282227,
+              "if_true": {
+                "prediction": "yes",
+                "yes_probability": 0.8454851374088616,
+                "weighted_samples": 88.09469891919717
+              },
+              "if_false": {
+                "prediction": "unsure",
+                "yes_probability": 0.5188053097345132,
+                "weighted_samples": 22.332475553268143
+              }
+            }
+          },
+          "if_false": {
+            "metric": "overall.largest_region_area_share",
+            "operator": "<=",
+            "threshold": 0.7978612780570984,
+            "if_true": {
+              "metric": "largest.dihedral_angle_p90_deg",
+              "operator": "<=",
+              "threshold": 14.477404594421387,
+              "if_true": {
+                "prediction": "no",
+                "yes_probability": 0.0,
+                "weighted_samples": 49.43283582089546
+              },
+              "if_false": {
+                "prediction": "unsure",
+                "yes_probability": 0.39762611275964393,
+                "weighted_samples": 8.325270200720537
+              }
+            },
+            "if_false": {
+              "metric": "overall.largest_region_area_share",
+              "operator": "<=",
+              "threshold": 0.9611048698425293,
+              "if_true": {
+                "prediction": "no",
+                "yes_probability": 0.22408026755852842,
+                "weighted_samples": 7.386515697375194
+              },
+              "if_false": {
+                "prediction": "unsure",
+                "yes_probability": 0.39762611275964393,
+                "weighted_samples": 8.325270200720537
+              }
+            }
+          }
+        }
+      },
+      "grouped_cv": {
+        "n": 192,
+        "TP": 51,
+        "FP": 47,
+        "TN": 87,
+        "FN": 7,
+        "accuracy": 0.71875,
+        "precision": 0.5204081632653061,
+        "recall": 0.8793103448275862,
+        "specificity": 0.6492537313432836,
+        "FNR": 0.1206896551724138,
+        "FPR": 0.35074626865671643,
+        "NPV": 0.925531914893617,
+        "F1": 0.6538461538461539,
+        "balanced_accuracy": 0.7642820380854349,
+        "MCC": 0.4854975854107172,
+        "accuracy_ci95": [
+          0.6513435611045405,
+          0.7775748124912546
+        ],
+        "recall_ci95": [
+          0.7712064595403911,
+          0.9402903395175928
+        ],
+        "folds": 5,
+        "grouping": "connected_source_and_exact_mesh_hash",
+        "prediction_counts": {
+          "no": 94,
+          "yes": 68,
+          "unsure": 30
+        },
+        "threshold_policy": "same exported 0.35/0.65 unsure with enable fallback"
+      },
+      "feature_ranking": [
+        {
+          "metric": "largest.normal_angle_p90_deg",
+          "importance": 38.148310527935976
+        },
+        {
+          "metric": "largest.dihedral_angle_p90_deg",
+          "importance": 26.855402056356205
+        },
+        {
+          "metric": "overall.largest_region_area_share",
+          "importance": 22.47260286868814
+        },
+        {
+          "metric": "largest.normal_resultant_length",
+          "importance": 12.523684547019675
+        }
+      ]
+    },
+    "planar_region_substantial": {
+      "metrics": [
+        "overall.near_horizontal_area_share",
+        "overall.dangerous_area_mm2",
+        "overall.tip_area_mm2",
+        "overall.region_count",
+        "overall.largest_region_area_share"
+      ],
+      "sample_count": 134,
+      "yes_count": 12,
+      "no_count": 122,
+      "active_rule": {
+        "kind": "decision_tree",
+        "selected_metrics": [
+          "overall.largest_region_area_share",
+          "overall.dangerous_area_mm2",
+          "overall.region_count",
+          "overall.tip_area_mm2"
+        ],
+        "tree": {
+          "metric": "overall.largest_region_area_share",
+          "operator": "<=",
+          "threshold": 0.5485179424285889,
+          "if_true": {
+            "metric": "overall.region_count",
+            "operator": "<=",
+            "threshold": 8.5,
+            "if_true": {
+              "prediction": "unsure",
+              "yes_probability": 0.4206896551724137,
+              "weighted_samples": 13.271857923497267
+            },
+            "if_false": {
+              "prediction": "no",
+              "yes_probability": 0.0,
+              "weighted_samples": 41.73770491803283
+            }
+          },
+          "if_false": {
+            "metric": "overall.dangerous_area_mm2",
+            "operator": "<=",
+            "threshold": 80.35129165649414,
+            "if_true": {
+              "prediction": "no",
+              "yes_probability": 0.0,
+              "weighted_samples": 6.590163934426232
+            },
+            "if_false": {
+              "prediction": "yes",
+              "yes_probability": 0.8482932996207333,
+              "weighted_samples": 72.40027322404373
+            }
+          }
+        }
+      },
+      "grouped_cv": {
+        "n": 134,
+        "TP": 7,
+        "FP": 34,
+        "TN": 88,
+        "FN": 5,
+        "accuracy": 0.7089552238805971,
+        "precision": 0.17073170731707318,
+        "recall": 0.5833333333333334,
+        "specificity": 0.7213114754098361,
+        "FNR": 0.4166666666666667,
+        "FPR": 0.2786885245901639,
+        "NPV": 0.946236559139785,
+        "F1": 0.2641509433962264,
+        "balanced_accuracy": 0.6523224043715847,
+        "MCC": 0.18876910542715833,
+        "accuracy_ci95": [
+          0.6270775329008736,
+          0.7791863044025716
+        ],
+        "recall_ci95": [
+          0.31951131254954973,
+          0.8067396863412435
+        ],
+        "folds": 5,
+        "grouping": "connected_source_and_exact_mesh_hash",
+        "prediction_counts": {
+          "no": 93,
+          "unsure": 14,
+          "yes": 27
+        },
+        "threshold_policy": "same exported 0.35/0.65 unsure with enable fallback"
+      },
+      "feature_ranking": [
+        {
+          "metric": "overall.largest_region_area_share",
+          "importance": 55.449901870470555
+        },
+        {
+          "metric": "overall.dangerous_area_mm2",
+          "importance": 22.802687488950745
+        },
+        {
+          "metric": "overall.region_count",
+          "importance": 11.442356210605123
+        },
+        {
+          "metric": "overall.tip_area_mm2",
+          "importance": 6.60160671307065
+        },
+        {
+          "metric": "overall.near_horizontal_area_share",
+          "importance": 3.703447716902938
+        }
+      ]
+    },
+    "planar_region_wide_continuous": {
+      "metrics": [
+        "overall.region_count",
+        "overall.largest_region_area_share",
+        "largest.area_mm2",
+        "largest.area_share",
+        "largest.xy_span_mm"
+      ],
+      "sample_count": 58,
+      "yes_count": 31,
+      "no_count": 27,
+      "active_rule": {
+        "kind": "ordered_conditions",
+        "rules": [
+          {
+            "all": [
+              {
+                "metric": "overall.region_count",
+                "operator": "<=",
+                "threshold": 3
+              },
+              {
+                "metric": "largest.area_share",
+                "operator": ">=",
+                "threshold": 0.65
+              },
+              {
+                "metric": "largest.area_mm2",
+                "operator": ">=",
+                "threshold": 100.0
+              },
+              {
+                "metric": "largest.xy_span_mm",
+                "operator": ">=",
+                "threshold": 15.0
+              }
+            ],
+            "prediction": "yes"
+          }
+        ],
+        "otherwise": "no",
+        "note": "一期只放行少块、主块占比高且尺度足够大的连续平面；其余使用 snug。"
+      },
+      "grouped_cv": {
+        "n": 58,
+        "TP": 24,
+        "FP": 23,
+        "TN": 4,
+        "FN": 7,
+        "accuracy": 0.4827586206896552,
+        "precision": 0.5106382978723404,
+        "recall": 0.7741935483870968,
+        "specificity": 0.14814814814814814,
+        "FNR": 0.22580645161290322,
+        "FPR": 0.8518518518518519,
+        "NPV": 0.36363636363636365,
+        "F1": 0.6153846153846154,
+        "balanced_accuracy": 0.46117084826762245,
+        "MCC": -0.09881101401041338,
+        "accuracy_ci95": [
+          0.3592818542405501,
+          0.6083773821659054
+        ],
+        "recall_ci95": [
+          0.6018758161665794,
+          0.886048644387375
+        ],
+        "folds": 5,
+        "grouping": "connected_source_and_exact_mesh_hash",
+        "prediction_counts": {
+          "unsure": 26,
+          "yes": 21,
+          "no": 11
+        },
+        "threshold_policy": "same exported 0.35/0.65 unsure with enable fallback"
+      },
+      "feature_ranking": [
+        {
+          "metric": "largest.area_mm2",
+          "importance": 40.94607705460046
+        },
+        {
+          "metric": "overall.largest_region_area_share",
+          "importance": 21.708768967228256
+        },
+        {
+          "metric": "largest.area_share",
+          "importance": 17.951958189239352
+        },
+        {
+          "metric": "largest.xy_span_mm",
+          "importance": 10.590035487142577
+        },
+        {
+          "metric": "overall.region_count",
+          "importance": 8.803160301789378
+        }
+      ]
+    },
+    "uniform_rigid_support_needed": {
+      "metrics": [
+        "largest.area_mm2",
+        "largest.area_share",
+        "largest.height_p90_mm",
+        "largest.xy_span_mm",
+        "largest.bed_reachable_area_share"
+      ],
+      "sample_count": 30,
+      "yes_count": 2,
+      "no_count": 28,
+      "active_rule": {
+        "kind": "ordered_conditions",
+        "rules": [
+          {
+            "all": [
+              {
+                "metric": "largest.area_share",
+                "operator": ">=",
+                "threshold": 0.9
+              },
+              {
+                "metric": "largest.area_mm2",
+                "operator": ">=",
+                "threshold": 350.0
+              },
+              {
+                "metric": "largest.height_p90_mm",
+                "operator": ">=",
+                "threshold": 15.0
+              },
+              {
+                "metric": "largest.xy_span_mm",
+                "operator": ">=",
+                "threshold": 23.0
+              }
+            ],
+            "prediction": "yes"
+          }
+        ],
+        "otherwise": "no",
+        "note": "grid 仅在整块、大面积、高位且跨距较大的平面同时成立时启用，否则 snug。"
+      },
+      "grouped_cv": null,
+      "feature_ranking": []
+    },
+    "tree_high_load": {
+      "metrics": [
+        "overall.dangerous_area_mm2",
+        "overall.height_p90_mm",
+        "largest.area_mm2",
+        "largest.xy_span_mm",
+        "largest.bed_reachable_area_share"
+      ],
+      "sample_count": 122,
+      "yes_count": 20,
+      "no_count": 102,
+      "active_rule": {
+        "kind": "constant",
+        "prediction": "unsure",
+        "note": "当前高度、面积和跨度无法区分 strong 标签，暂按决策树现有 tree_strong 回退，不启用伪阈值。"
+      },
+      "grouped_cv": {
+        "n": 122,
+        "TP": 18,
+        "FP": 87,
+        "TN": 15,
+        "FN": 2,
+        "accuracy": 0.27049180327868855,
+        "precision": 0.17142857142857143,
+        "recall": 0.9,
+        "specificity": 0.14705882352941177,
+        "FNR": 0.1,
+        "FPR": 0.8529411764705882,
+        "NPV": 0.8823529411764706,
+        "F1": 0.288,
+        "balanced_accuracy": 0.5235294117647059,
+        "MCC": 0.05030799847763282,
+        "accuracy_ci95": [
+          0.19957032944109504,
+          0.3554252934259929
+        ],
+        "recall_ci95": [
+          0.6989663547715128,
+          0.9721335187862319
+        ],
+        "folds": 5,
+        "grouping": "connected_source_and_exact_mesh_hash",
+        "prediction_counts": {
+          "no": 17,
+          "unsure": 100,
+          "yes": 5
+        },
+        "threshold_policy": "same exported 0.35/0.65 unsure with enable fallback"
+      },
+      "feature_ranking": [
+        {
+          "metric": "largest.area_mm2",
+          "importance": 38.771952248440556
+        },
+        {
+          "metric": "overall.height_p90_mm",
+          "importance": 17.538069910910007
+        },
+        {
+          "metric": "overall.dangerous_area_mm2",
+          "importance": 17.37476897445877
+        },
+        {
+          "metric": "largest.bed_reachable_area_share",
+          "importance": 13.62795087367378
+        },
+        {
+          "metric": "largest.xy_span_mm",
+          "importance": 12.687257992516892
+        }
+      ]
+    },
+    "tree_organic_shape": {
+      "metrics": [
+        "overall.region_count",
+        "overall.tip_region_count",
+        "overall.tip_area_mm2",
+        "overall.largest_region_area_share",
+        "largest.normal_angle_p90_deg",
+        "largest.local_unsupported_area_share",
+        "largest.bed_reachable_area_share"
+      ],
+      "sample_count": 101,
+      "yes_count": 100,
+      "no_count": 1,
+      "active_rule": {
+        "kind": "ordered_conditions",
+        "rules": [
+          {
+            "any": [
+              {
+                "metric": "overall.tip_region_count",
+                "operator": ">=",
+                "threshold": 1
+              },
+              {
+                "metric": "overall.tip_area_mm2",
+                "operator": ">=",
+                "threshold": 1.0
+              }
+            ],
+            "prediction": "yes"
+          },
+          {
+            "all": [
+              {
+                "metric": "overall.region_count",
+                "operator": ">=",
+                "threshold": 3
+              },
+              {
+                "metric": "overall.largest_region_area_share",
+                "operator": "<=",
+                "threshold": 0.85
+              }
+            ],
+            "any": [
+              {
+                "metric": "largest.local_unsupported_area_share",
+                "operator": ">=",
+                "threshold": 0.15
+              },
+              {
+                "metric": "largest.bed_reachable_area_share",
+                "operator": ">=",
+                "threshold": 0.25
+              }
+            ],
+            "prediction": "yes"
+          }
+        ],
+        "otherwise": "unsure",
+        "note": "只有明确尖端或分散外部可达曲面才判 organic；其余灰区回退 tree_hybrid。"
+      },
+      "grouped_cv": null,
+      "feature_ranking": []
+    },
+    "tree_small_low_sparse": {
+      "metrics": [
+        "overall.dangerous_area_mm2",
+        "overall.region_count",
+        "overall.height_p90_mm",
+        "largest.area_mm2",
+        "largest.xy_span_mm"
+      ],
+      "sample_count": 1,
+      "yes_count": 0,
+      "no_count": 1,
+      "active_rule": {
+        "kind": "constant",
+        "prediction": "no",
+        "note": "一期禁用 tree_slim，等待稳定性实验放行。"
+      },
+      "grouped_cv": null,
+      "feature_ranking": []
+    }
+  },
+  "validation": {}
+}

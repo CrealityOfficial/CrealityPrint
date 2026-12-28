@@ -33,6 +33,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #include <imgui/imgui_internal.h>
+#include "slic3r/GUI/Widgets/ImGuiDialogStyle.hpp"
 
 #include <wx/font.h>
 #include <wx/fontutil.h>
@@ -53,6 +54,7 @@
 #include <cereal/archives/binary.hpp>
 
 #include <glad/gl.h>
+#include <cfloat>
 #include <chrono> // measure enumeration of fonts
 
 // uncomment for easier debug
@@ -204,7 +206,8 @@ struct Facenames
     // true  .. already enumerated(During opened combo box)
     bool is_init = false;
 
-    bool has_truncated_names = false;
+    float truncated_name_width = -1.0f;
+    float truncated_name_font_size = 0.0f;
 
     // data of can_load() faces
     std::vector<FaceName> faces = {};
@@ -273,7 +276,6 @@ struct GuiCfg
 
     // maximal size of face name image
     Vec2i32 face_name_size             = Vec2i32(0, 0);
-    float face_name_texture_offset_x = 0.f;
 
     // maximal texture generate jobs running at once
     unsigned int max_count_opened_font_files = 10;
@@ -302,7 +304,7 @@ struct GuiCfg
 };
 GuiCfg create_gui_configuration();
 
-void draw_font_preview(FaceName &face, const std::string &text, Facenames &faces, const GuiCfg &cfg, bool is_visible);
+void draw_font_preview(FaceName &face, const std::string &text, Facenames &faces, const GuiCfg &cfg, float preview_width, float inset, bool is_visible);
 // for existing volume which is selected(could init different(to volume text) lines count when edit text)
 void init_text_lines(TextLinesModel &text_lines, const Selection& selection, /* const*/ StyleManager &style_manager, unsigned count_lines=0);
 } // namespace priv
@@ -515,6 +517,36 @@ bool GLGizmoEmboss::init_create(ModelVolumeType volume_type)
     m_text = _u8L("Text");
 #else
     m_text = _u8L("Embossed text");
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+    // wx can substitute missing screen glyphs, but embossing reads one font file.
+    // Only adjust the placeholder of a new volume, never an existing text object.
+    const auto supports_text = [this](const FontFile &file, unsigned int index) {
+        bool missing = false;
+        return !create_range_text(m_text, file, index, &missing).empty() && !missing;
+    };
+    const auto &current = m_style_manager.get_font_file_with_cache();
+    if (current.has_value() && !supports_text(*current.font_file, m_style_manager.get_font_prop().collection_number.value_or(0))) {
+#ifdef __APPLE__
+        constexpr const char *fallback_faces[] = {"PingFang SC", "Heiti SC", "Songti SC", "Hiragino Sans GB"};
+#else
+        constexpr const char *fallback_faces[] = {"Noto Sans CJK SC", "WenQuanYi Micro Hei", "Droid Sans Fallback", "Noto Sans CJK TC"};
+#endif
+        for (const char *face : fallback_faces) {
+            if (!wxFontEnumerator::IsValidFacename(face))
+                continue;
+            wxFont candidate = m_style_manager.get_wx_font();
+            if (!candidate.SetFaceName(face))
+                continue;
+            auto file = WxFontUtils::create_font_file(candidate);
+            if (file && supports_text(*file, 0) && m_style_manager.set_wx_font(candidate, std::move(file))) {
+                m_style_manager.get_font_prop().collection_number.reset();
+                return true;
+            }
+        }
+        // Installed fonts may not cover the UI language.
+        m_text = "Text";
+    }
 #endif
     return true;
 }
@@ -1755,6 +1787,7 @@ void GLGizmoEmboss::draw_font_list_line()
 
 void GLGizmoEmboss::draw_font_list()
 {
+    const ImGuiWrapper::ComboListStyle combo_style(m_parent.get_scale(), wxGetApp().dark_mode());
     ImGuiWrapper::push_combo_style(m_gui_cfg->screen_scale);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 4.0f * m_gui_cfg->screen_scale);
@@ -1775,19 +1808,26 @@ void GLGizmoEmboss::draw_font_list()
     // When deletation of font appear this variable is set
     std::optional<size_t> del_index;
     
+    const float popup_width = 3.1f * m_gui_cfg->input_width;
     ImGui::SetNextItemWidth(2 * m_gui_cfg->input_width);
     std::vector<int> filtered_items_idx;
     bool             is_filtered = false;
     if (m_imgui->bbl_combo_with_filter("##Combo_Font", selected, m_face_names->faces_names,
-        &filtered_items_idx, &is_filtered, m_imgui->scaled(32.f / 15.f))) {
+        &filtered_items_idx, &is_filtered, m_imgui->scaled(32.f / 15.f), popup_width)) {
         bool set_selection_focus = false;
         if (!m_face_names->is_init) {
             init_face_names(*m_face_names);
             set_selection_focus = true;
         }
 
-        if (!m_face_names->has_truncated_names)
-            init_truncated_names(*m_face_names, m_gui_cfg->input_width);
+        const float inset = 8.0f * m_parent.get_scale();
+        const float row_width = ImGui::GetContentRegionAvail().x;
+        const float preview_width = std::min(static_cast<float>(m_gui_cfg->face_name_size.x()),
+                                             std::max(0.0f, row_width * 0.4f - inset));
+        const float name_width = std::floor(std::max(0.0f, row_width - preview_width - 3.0f * inset));
+        if (m_face_names->truncated_name_width != name_width ||
+            m_face_names->truncated_name_font_size != ImGui::GetFontSize())
+            init_truncated_names(*m_face_names, name_width);
 
         if (m_face_names->texture_id == 0)
             init_font_name_texture();
@@ -1827,7 +1867,7 @@ void GLGizmoEmboss::draw_font_list()
             // on first draw set focus on selected font
             if (set_selection_focus && is_selected)
                 ImGui::SetScrollHereY();
-            ::draw_font_preview(face, m_text, *m_face_names, *m_gui_cfg, ImGui::IsItemVisible());
+            ::draw_font_preview(face, m_text, *m_face_names, *m_gui_cfg, preview_width, inset, ImGui::IsItemVisible());
         }
         
         ImGui::PopStyleVar(3);
@@ -1969,35 +2009,47 @@ void GLGizmoEmboss::draw_model_type()
     }
 }
 
-void GLGizmoEmboss::draw_style_rename_popup() {
+void GLGizmoEmboss::draw_style_rename_popup()
+{
     std::string& new_name = m_style_manager.get_style().name;
-    const std::string &old_name = m_style_manager.get_stored_style()->name;
-    std::string text_in_popup = GUI::format(_L("Rename style(%1%) for embossing text"), old_name) + ": ";
-    ImGui::Text("%s", text_in_popup.c_str());
-        
-    bool is_unique = (new_name == old_name) || // could be same as before rename
-        m_style_manager.is_unique_style_name(new_name);
+    const std::string& old_name = m_style_manager.get_stored_style()->name;
+    const auto& style = ImGui::GetStyle();
+    const std::string prompt = GUI::format(_L("Rename style(%1%) for embossing text"), old_name);
+    const std::string cancel = _u8L("Cancel");
+    const std::string confirm = _u8L("OK");
+    const ImVec2 cancel_size = ImGui::CalcToolPopupButtonSize(cancel.c_str());
+    const ImVec2 confirm_size = ImGui::CalcToolPopupButtonSize(confirm.c_str());
+    const float actions_width = cancel_size.x + style.ItemSpacing.x + confirm_size.x;
+    const float viewport_width = ImGui::GetMainViewport()->WorkSize.x - 2.0f * (style.WindowPadding.x + style.DisplaySafeAreaPadding.x);
+    const float form_width = std::max(actions_width, std::min(288.0f * style.ToolPopupScale, viewport_width));
 
-    bool allow_change = false;
-    if (new_name.empty()) {
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + form_width);
+    ImGui::TextUnformatted(prompt.c_str());
+    ImGui::SetNextItemWidth(form_width);
+    const bool submitted = ImGui::InputText("##rename style", &new_name, ImGuiInputTextFlags_EnterReturnsTrue);
+
+    const bool is_unique = new_name == old_name || m_style_manager.is_unique_style_name(new_name);
+    const bool allow_change = !new_name.empty() && is_unique;
+    if (new_name.empty())
         ImGuiWrapper::text_colored(ImGuiWrapper::COL_ORANGE_DARK, _u8L("Name can't be empty."));
-    }else if (!is_unique) { 
+    else if (!is_unique)
         ImGuiWrapper::text_colored(ImGuiWrapper::COL_ORANGE_DARK, _u8L("Name has to be unique."));
-    } else {
-        ImGui::NewLine();
-        allow_change = true;
-    }
+    ImGui::PopTextWrapPos();
 
-    bool store = false;
-    ImGuiInputTextFlags flags = ImGuiInputTextFlags_EnterReturnsTrue;
-    if (ImGui::InputText("##rename style", &new_name, flags) && allow_change) store = true;
-    if (m_imgui->button(_L("OK"), ImVec2(0.f, 0.f), allow_change)) store = true;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + form_width - actions_width);
+    const bool cancelled = ImGui::Button(cancel.c_str(), cancel_size);
     ImGui::SameLine();
-    if (ImGui::Button(_u8L("Cancel").c_str())) {
+    ImGuiWrapper::push_confirm_button_style();
+    const bool confirmed = m_imgui->button(_L("OK"), confirm_size, allow_change);
+    ImGuiWrapper::pop_confirm_button_style();
+
+    if (cancelled) {
         new_name = old_name;
         ImGui::CloseCurrentPopup();
+        return;
     }
 
+    const bool store = confirmed || (submitted && allow_change);
     if (store) {
         // rename style in all objects and volumes
         for (const ModelObject *mo :wxGetApp().plater()->model().objects) {
@@ -2029,18 +2081,12 @@ void GLGizmoEmboss::draw_style_rename_button()
         else            m_imgui->tooltip(_u8L("Can't rename temporary style.").c_str(), m_gui_cfg->max_tooltip_width);
     }
 
-    ImVec4 bg_color = m_is_dark_mode ? 
-        ImVec4(0.08f, 0.08f, 0.08f, 0.95f) : // 深色模式
-        ImVec4(0.92f, 0.92f, 0.92f, 0.95f);  // 浅色模式
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, bg_color);
-
-    if (ImGui::BeginPopupModal(popup_id, NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+    constexpr ImGuiWindowFlags popup_flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize;
+    if (const ImGuiDialogStyle style{float(m_gui_cfg->screen_scale), popup_id}; style.Begin(popup_flags)) {
         m_imgui->disable_background_fadeout_animation();
         draw_style_rename_popup();
         ImGui::EndPopup();
     }
-
-    ImGui::PopStyleColor(1);
 }
 
 void GLGizmoEmboss::draw_style_save_button(bool is_modified)
@@ -2127,15 +2173,12 @@ void GLGizmoEmboss::draw_style_add_button()
         }
     }
 
-    ImVec4 bg_color = m_is_dark_mode ? ImVec4(0.43f, 0.43f, 0.447f, 1.f) : ImVec4(1.f, 1.f, 1.f, 1.f);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, bg_color);
-
-    if (ImGui::BeginPopupModal(popup_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (const ImGuiDialogStyle style{float(m_gui_cfg->screen_scale), popup_id};
+        style.Begin(ImGuiWindowFlags_AlwaysAutoResize)) {
         m_imgui->disable_background_fadeout_animation();
         draw_style_save_as_popup();
         ImGui::EndPopup();
     }
-    ImGui::PopStyleColor(1);
 }
 
 void GLGizmoEmboss::draw_delete_style_button() {
@@ -2235,14 +2278,7 @@ void GLGizmoEmboss::draw_style_list() {
     bool is_changed = (stored_style)? !(*stored_style == current_style) : true;    
     bool is_modified = is_stored && is_changed;
 
-    const float &max_style_name_width = m_gui_cfg->max_style_name_width;
-    std::string &trunc_name = m_style_manager.get_truncated_name();
-    if (trunc_name.empty()) {
-        // generate trunc name
-        std::string current_name = current_style.name;
-        ImGuiWrapper::escape_double_hash(current_name);
-        trunc_name = ImGuiWrapper::trunc(current_name, max_style_name_width);
-    }
+    const float max_style_name_width = m_gui_cfg->max_style_name_width;
 
     std::string title = _u8L("Style");
     if (m_style_manager.exist_stored_style())
@@ -2250,17 +2286,32 @@ void GLGizmoEmboss::draw_style_list() {
     else
         ImGui::TextColored(ImGuiWrapper::COL_ORCA, "%s", title.c_str());
         
-    ImGui::SetNextItemWidth(1.5 * m_gui_cfg->input_width);
-    auto add_text_modify = [&is_modified](const std::string& name) {
-        if (!is_modified) return name;
-        return name + Preset::suffix_modified();
-    };
+    const auto& gui_style = ImGui::GetStyle();
+    const float scale = m_parent.get_scale();
+    float actions_width = 0.0f;
+    for (const auto icon : {IconType::rename, IconType::save, IconType::add, IconType::erase})
+        actions_width += get_icon(m_icons, icon, IconState::activable).size.x + gui_style.ItemSpacing.x;
+
+    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x - actions_width);
+    const float image_width = static_cast<float>(m_gui_cfg->max_style_image_size.x());
+    const float image_height = static_cast<float>(m_gui_cfg->max_style_image_size.y());
+    const float style_name_width = std::min(max_style_name_width, 1.3f * m_gui_cfg->input_width);
+    const float popup_width = std::max(width, style_name_width + image_width + 36.0f * scale);
+    const float row_height = std::max(32.0f * scale, image_height + gui_style.ItemSpacing.y);
+
+    std::string preview = current_style.name;
+    ImGuiWrapper::escape_double_hash(preview);
+    if (is_modified)
+        preview += Preset::suffix_modified();
+
     std::optional<size_t> selected_style_index;
-    std::string tooltip = "";
-    ImGuiWrapper::push_combo_style(m_parent.get_scale());
-    if (ImGui::BBLBeginCombo("##style_selector", add_text_modify(trunc_name).c_str())) {
+    std::string tooltip;
+    ImGuiWrapper::push_combo_style(scale);
+    ImGui::SetNextItemWidth(width);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(popup_width, 0.0f), ImVec2(FLT_MAX, 8.0f * row_height + 18.0f * scale));
+    if (ImGui::BeginCombo("##style_selector", preview.c_str())) {
         m_style_manager.init_style_images(m_gui_cfg->max_style_image_size, m_text);
-        m_style_manager.init_trunc_names(max_style_name_width);
+        m_style_manager.init_trunc_names(style_name_width);
         std::optional<std::pair<size_t,size_t>> swap_indexes;
         const StyleManager::Styles &styles = m_style_manager.get_styles();
         for (const StyleManager::Style &style : styles) {
@@ -2269,12 +2320,9 @@ void GLGizmoEmboss::draw_style_list() {
             ImGui::PushID(actual_style_name.c_str());
             bool is_selected = (index == m_style_manager.get_style_index());
 
-            float select_height = static_cast<float>(m_gui_cfg->max_style_image_size.y());
-            ImVec2 select_size(0.f, select_height); // 0,0 --> calculate in draw
-            const std::optional<StyleManager::StyleImage> &img = style.image;            
-            // allow click delete button
-            ImGuiSelectableFlags_ flags = ImGuiSelectableFlags_AllowItemOverlap; 
-            if (ImGui::BBLSelectable(style.truncated_name.c_str(), is_selected, flags, select_size)) {
+            const std::optional<StyleManager::StyleImage>& img = style.image;
+            const float select_height = img ? img->tex_size.y : 0.0f;
+            if (ImGui::Selectable(style.truncated_name.c_str(), is_selected, ImGuiSelectableFlags_AllowItemOverlap, ImVec2(0.0f, select_height))) {
                 selected_style_index = index;
             } else if (ImGui::IsItemHovered())
                 tooltip = actual_style_name;
@@ -2290,11 +2338,13 @@ void GLGizmoEmboss::draw_style_list() {
                     ImGui::ResetMouseDragDelta();
             }
 
-            // draw style name
-            if (img.has_value()) {
-                ImGui::SameLine(max_style_name_width);
-                ImVec4 tint_color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-                ImGui::Image(img->texture_id, img->tex_size, img->uv0, img->uv1, tint_color);
+            if (img && img->tex_size.x > 0.0f && img->tex_size.y > 0.0f && ImGui::IsItemVisible()) {
+                const ImVec2 row_min = ImGui::GetItemRectMin();
+                const ImVec2 row_max = ImGui::GetItemRectMax();
+                const ImVec2 image_pos(std::round(row_max.x - 8.0f * scale - img->tex_size.x),
+                                       std::round((row_min.y + row_max.y - img->tex_size.y) * 0.5f));
+                ImGui::GetWindowDrawList()->AddImage(img->texture_id, image_pos, image_pos + img->tex_size,
+                                                    img->uv0, img->uv1, ImGui::GetColorU32(ImGuiCol_Text));
             }
 
             ImGui::PopID();
@@ -2306,8 +2356,7 @@ void GLGizmoEmboss::draw_style_list() {
     } else {
         // do not keep in memory style images when no combo box open
         m_style_manager.free_style_images();
-        if (ImGui::IsItemHovered()) {            
-            std::string style_name = add_text_modify(current_style.name);
+        if (ImGui::IsItemHovered()) {
             tooltip = is_modified?
                 GUI::format(_L("Modified style \"%1%\""), current_style.name):
                 GUI::format(_L("Current style is \"%1%\""), current_style.name);
@@ -4106,11 +4155,25 @@ bool load(Facenames &facenames) {
 
 void init_truncated_names(Facenames &face_names, float max_width)
 {
+    const char* ellipsis = "...";
+    const float ellipsis_width = ImGui::CalcTextSize(ellipsis).x;
+    const ImFont* font = ImGui::GetFont();
+    const float font_size = ImGui::GetFontSize();
     for (FaceName &face : face_names.faces) {
-        std::string name_str(face.wx_name.ToUTF8().data());
-        face.name_truncated = ImGuiWrapper::trunc(name_str, max_width);
+        const std::string name(face.wx_name.ToUTF8().data());
+        if (ImGui::CalcTextSize(name.c_str()).x <= max_width) {
+            face.name_truncated = name;
+        } else if (max_width > ellipsis_width) {
+            const char* end = name.c_str();
+            font->CalcTextSizeA(font_size, max_width - ellipsis_width, 0.0f, name.c_str(), name.c_str() + name.size(), &end);
+            face.name_truncated.assign(name.c_str(), end);
+            face.name_truncated += ellipsis;
+        } else {
+            face.name_truncated = "##font_name";
+        }
     }
-    face_names.has_truncated_names = true;
+    face_names.truncated_name_width = max_width;
+    face_names.truncated_name_font_size = font_size;
 }
 
 void init_face_names(Facenames &face_names)
@@ -4126,7 +4189,7 @@ void init_face_names(Facenames &face_names)
     // Only not OS enumerated face has hash value 0
     if (face_names.hash == 0) {
         load(face_names);
-        face_names.has_truncated_names = false;
+        face_names.truncated_name_width = -1.0f;
     }
 
     using namespace std::chrono;
@@ -4199,26 +4262,24 @@ void init_face_names(Facenames &face_names)
         }
     }
     assert(std::is_sorted(face_names.bad.begin(), face_names.bad.end()));
-    face_names.has_truncated_names = false;
+    face_names.truncated_name_width = -1.0f;
     store(face_names);
 }
 
-void draw_font_preview(FaceName &face, const std::string& text, Facenames &faces, const GuiCfg &cfg, bool is_visible){
-    // Limit for opened font files at one moment
-    unsigned int &count_opened_fonts = faces.count_opened_font_files; 
-    // Size of texture
-    ImVec2 size(cfg.face_name_size.x(), cfg.face_name_size.y());
-    float  count_cached_textures_f = static_cast<float>(faces.count_cached_textures);
+void draw_font_preview(FaceName &face, const std::string& text, Facenames &faces, const GuiCfg &cfg,
+                       float preview_width, float inset, bool is_visible)
+{
+    unsigned int &count_opened_fonts = faces.count_opened_font_files;
+    const float count_cached_textures = static_cast<float>(faces.count_cached_textures);
     std::string state_text;
-    // uv0 and uv1 set to pixel 0,0 in texture
-    ImVec2 uv0(0.f, 0.f), uv1(1.f / size.x, 1.f / size.y / count_cached_textures_f);
+    ImVec2 uv0, uv1;
     if (face.is_created != nullptr) {
         // not created preview 
         if (*face.is_created) {
             // Already created preview
             size_t texture_index = face.texture_index;
-            uv0 = ImVec2(0.f, texture_index / count_cached_textures_f);
-            uv1 = ImVec2(1.f, (texture_index + 1) / count_cached_textures_f);
+            uv0 = ImVec2(0.0f, texture_index / count_cached_textures);
+            uv1 = ImVec2(1.0f, (texture_index + 1) / count_cached_textures);
         } else {
             // Not finished preview
             if (is_visible) {
@@ -4237,7 +4298,7 @@ void draw_font_preview(FaceName &face, const std::string& text, Facenames &faces
         face.cancel     = std::make_shared<std::atomic_bool>(false);
         face.is_created = std::make_shared<bool>(false);
 
-        const unsigned char gray_level = 5;
+        const unsigned char gray_level = 2;
         // format type and level must match to texture data
         const GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
         const GLint  level = 0;
@@ -4278,15 +4339,22 @@ void draw_font_preview(FaceName &face, const std::string& text, Facenames &faces
         state_text = " ... " + _u8L("In queue");
     }
 
-    if (!state_text.empty()) {
-        ImGui::SameLine(cfg.face_name_texture_offset_x);
-        ImGui::Text("%s", state_text.c_str());
-    }
+    if (!is_visible || preview_width <= 0.0f)
+        return;
 
-    ImGui::SameLine(cfg.face_name_texture_offset_x);
-    ImTextureID tex_id     = (void *) (intptr_t) faces.texture_id;
-    ImVec4 tint_color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-    ImGui::Image(tex_id, size, uv0, uv1, tint_color);
+    const ImVec2 row_min = ImGui::GetItemRectMin();
+    const ImVec2 row_max = ImGui::GetItemRectMax();
+    const float x = std::round(row_max.x - inset - preview_width);
+    if (!state_text.empty()) {
+        const ImRect column(ImVec2(x, row_min.y), ImVec2(x + preview_width, row_max.y));
+        ImGui::RenderTextClipped(column.Min, column.Max, state_text.c_str(), nullptr, nullptr, ImVec2(0.0f, 0.5f), &column);
+    } else if (face.is_created && *face.is_created) {
+        const float height = cfg.face_name_size.y() * preview_width / cfg.face_name_size.x();
+        const ImVec2 pos(x, std::round((row_min.y + row_max.y - height) * 0.5f));
+        const ImTextureID texture = (void*)(intptr_t)faces.texture_id;
+        ImGui::GetWindowDrawList()->AddImage(texture, pos, pos + ImVec2(preview_width, height), uv0, uv1,
+                                           ImGui::GetColorU32(ImGuiCol_Text));
+    }
 }
 
 GuiCfg create_gui_configuration()
@@ -4394,9 +4462,8 @@ GuiCfg create_gui_configuration()
 
     int max_style_image_width = static_cast<int>(std::round(cfg.max_style_name_width/2 - 2 * style.FramePadding.x));
     int max_style_image_height = static_cast<int>(std::round(input_height));
-    cfg.max_style_image_size = Vec2i32(max_style_image_width, line_height);
-    cfg.face_name_size = Vec2i32(cfg.input_width, line_height_with_spacing);
-    cfg.face_name_texture_offset_x = cfg.face_name_size.x() + space;
+    cfg.face_name_size = Vec2i32(static_cast<int>(std::round(cfg.input_width * 1.1f)), std::max(1, static_cast<int>(std::round(line_height * 1.05f))));
+    cfg.max_style_image_size = cfg.face_name_size;
 
     cfg.max_tooltip_width = ImGui::GetFontSize() * 20.0f;
 

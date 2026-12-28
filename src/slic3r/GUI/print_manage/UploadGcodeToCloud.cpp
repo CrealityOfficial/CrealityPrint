@@ -23,6 +23,7 @@
 #include "slic3r/GUI/Jobs/PlaterWorker.hpp"
 #include "slic3r/GUI/Auxiliary.hpp"
 
+#include <future>
 #include <string>
 #include <vector>
 #include <wx/event.h>
@@ -348,7 +349,7 @@ UploadGcodeToCloudDialog::UploadGcodeToCloudDialog(Plater* plater)
     m_rename_text->SetForegroundColour(*wxBLACK);
     m_rename_text->SetFont(::Label::Body_13);
     m_rename_text->SetMaxSize(wxSize(FromDIP(390), -1));
-    m_rename_button = new Button(m_rename_normal_panel, "", "ams_editable", wxBORDER_NONE, FromDIP(10));
+    m_rename_button = new Button(m_rename_normal_panel, "", "ams_editable", wxBORDER_NONE, bitmap_px_cnt(10, this));
     m_rename_button->SetBackgroundColor(*wxWHITE);
     m_rename_button->SetBackgroundColour(*wxWHITE);
 
@@ -775,11 +776,14 @@ void UploadGcodeToCloudDialog::get_current_plate_color()
             sizer->Layout();
         }
 
-        std::vector<int> plate_extruders = plate->get_extruders(true);
-        if (plate_extruders.size() > 0) {
-            for (const auto& extruder : plate_extruders) {
-                if (all_extruder_colors.size() > (extruder - 1) &&
-                    all_filament_types.size()  > (extruder - 1)) {
+        std::vector<int> plate_extruders = plate->get_used_extruders();
+        if (plate_extruders.empty())
+            plate_extruders = plate->get_potential_physical_extruders(true);
+        if (!plate_extruders.empty()) {
+            for (const int extruder : plate_extruders) {
+                if (extruder > 0 &&
+                    size_t(extruder) <= all_extruder_colors.size() &&
+                    size_t(extruder) <= all_filament_types.size()) {
                     bool findId = false;
                     for (int i = 0; i < plate_extruder_colors_json.size(); i++) {
                         auto extruderId = plate_extruder_colors_json.at(i)["extruder_id"];
@@ -922,11 +926,15 @@ std::string UploadGcodeToCloudDialog::build_match_color_cmd_info()
     std::vector<std::string> all_extruder_colors = Slic3r::GUI::wxGetApp().plater()->get_extruder_colors_from_plater_config();
 
     nlohmann::json   plate_extruder_colors_json = nlohmann::json::array();
-    std::vector<int> plate_extruders            = plate->get_extruders(true);
-    if (plate_extruders.size() > 0) {
-        for (const auto& extruder : plate_extruders) {
-            if (all_extruder_colors.size() > (extruder - 1)) {
-                nlohmann::json extruder_info = {{"extruder_id", extruder}, {"extruder_color", all_extruder_colors[extruder - 1]}};
+    std::vector<int> plate_extruders            = plate->get_used_extruders();
+    if (plate_extruders.empty())
+        plate_extruders = plate->get_potential_physical_extruders(true);
+    if (!plate_extruders.empty()) {
+        for (const int extruder : plate_extruders) {
+            if (extruder > 0 && size_t(extruder) <= all_extruder_colors.size()) {
+                nlohmann::json extruder_info = {
+                    {"extruder_id", extruder},
+                    {"extruder_color", all_extruder_colors[size_t(extruder - 1)]}};
                 plate_extruder_colors_json.push_back(extruder_info);
             }
         }
@@ -952,8 +960,6 @@ std::string UploadGcodeToCloudDialog::build_print_cmd_info()
     PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_plate(m_print_plate_idx);
     if (!plate)
         return "";
-
-    std::vector<int> plate_extruders = plate->get_extruders(true);
 
     std::vector<RemotePrint::MaterialMapPanel::ColorMatchInfo> colorMatchInfo;
     //if (m_materialMapPanel) {
@@ -1019,18 +1025,18 @@ void UploadGcodeToCloudDialog::send_gcode(bool start_print)
 {
     wxString cur_combo_selection = m_comboBox_printer->GetValue();
     if (cur_combo_selection.IsEmpty()) {
-        wxMessageBox("Please select a printer.", "Error", wxOK | wxICON_ERROR);
+        show_dialog_message("Please select a printer.", "Error", wxOK | wxICON_ERROR);
         return;
     }
 
     wxString ipAddress = extract_ip_address(cur_combo_selection);
     if (ipAddress.IsEmpty()) {
-        wxMessageBox("Invalid printer selection.", "Error", wxOK | wxICON_ERROR);
+        show_dialog_message("Invalid printer selection.", "Error", wxOK | wxICON_ERROR);
         return;
     }
 
     PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_plate(m_print_plate_idx);
-    if (!plate)
+    if (!plate || plate->has_tower_overlap())
         return;
 
     std::string gcodeFilePath = plate->get_tmp_gcode_path();
@@ -1063,6 +1069,9 @@ void UploadGcodeToCloudDialog::send_gcode(bool start_print)
 
 void UploadGcodeToCloudDialog::on_upload_3mf(wxCommandEvent& event)
 {
+    auto &plates = m_plater->get_partplate_list();
+    const auto *plate = m_print_plate_idx < 0 ? plates.get_curr_plate() : plates.get_plate(m_print_plate_idx);
+    if (!plate || plate->has_tower_overlap() || m_ssGCodeFilePath.empty()) return;
     /* auto modelDownload = wxGetApp().get_cloud_model_download();
     Plater* plater        = wxGetApp().mainframe->plater();
     int returnStatus =   plater->save_project(true);
@@ -1090,56 +1099,48 @@ void UploadGcodeToCloudDialog::on_upload_3mf(wxCommandEvent& event)
             //return;
             throw ErrorCodeException("isLogin", 1, "no login");
         }
-        do {
-            nRet = m_upload_file.getAliyunInfo();
-            if (nRet != 0) {
-                if (nRet == 4) {
-                    //LoginTip::getInstance().syncShowTokenInvalidTipDlg("");
-                    EndDialog(wxID_OK);
-                    wxGetApp().mainframe->select_tab(MainFrame::tpHome);
-                    wxGetApp().swith_community_sub_page("token_expired");
-                    return;
-                }
-                break;
-            }
-            nRet = m_upload_file.getOssInfo();
-            if (nRet != 0) {
-                if (nRet == 4) {
-                    //LoginTip::getInstance().syncShowTokenInvalidTipDlg("");
-                    EndDialog(wxID_OK);
-                    wxGetApp().mainframe->select_tab(MainFrame::tpHome);
-                    wxGetApp().swith_community_sub_page("token_expired");
-                    return;
-                }
-                break;
-            }
-
+        {
             std::string target_name = std::string(m_rename_text->GetLabelText().utf8_str().data());
-            std::string target_path = build_gcode_upload_path(m_ssGCodeFilePath, target_name);
 
             // show centered progress dialog during upload to Creality Cloud
             ProgressDialog progress_dlg(_L("Upload"), _L("Uploading to Creality Cloud..."), 100,
                                         wxGetApp().mainframe, wxPD_APP_MODAL | wxPD_AUTO_HIDE);
-            m_upload_file.setProcessCallback([&progress_dlg](int progress, double) {
-                progress_dlg.Update(progress);
-            });
+            progress_dlg.SetEscapeId(wxID_NONE);
+            auto upload = std::async(std::launch::async,
+                [&file = m_upload_file, path = m_ssGCodeFilePath, target_name, &progress_dlg] {
+                    ScopeGuard finish([&] {
+                        file.setProcessCallback(nullptr);
+                        progress_dlg.CallAfter([&progress_dlg] { progress_dlg.EndModal(wxID_OK); });
+                    });
 
-            nRet = m_upload_file.uploadFileToAliyun(m_ssGCodeFilePath, target_path, target_name);
-            m_upload_file.setProcessCallback(nullptr);
-            if (nRet != 0)
-                break;
-            nRet = m_upload_file.uploadGcodeToCXCloud(target_name, target_path);
-            if (nRet != 0) {
-                if (nRet == 4) {
-                    //LoginTip::getInstance().syncShowTokenInvalidTipDlg("");
-                    EndDialog(wxID_OK);
-                    wxGetApp().mainframe->select_tab(MainFrame::tpHome);
-                    wxGetApp().swith_community_sub_page("token_expired");
-                    return;
-                }
-                break;
-            }
-        } while (0);
+                    int status = file.getAliyunInfo();
+                    if (status != 0)
+                        return status;
+                    status = file.getOssInfo();
+                    if (status != 0)
+                        return status;
+
+                    const std::string target_path = build_gcode_upload_path(path, target_name);
+                    file.setProcessCallback([&progress_dlg](int progress, double) {
+                        // At 100% the dialog auto-hides, but cloud registration is still pending.
+                        if (progress < 100)
+                            progress_dlg.CallAfter([&progress_dlg, progress] { progress_dlg.Update(progress); });
+                    });
+                    status = file.uploadFileToAliyun(path, target_path, target_name);
+                    if (status != 0)
+                        return status;
+                    return file.uploadGcodeToCXCloud(target_name, target_path);
+                });
+            progress_dlg.ShowModal();
+            nRet = upload.get();
+        }
+        if (nRet == 4) {
+            //LoginTip::getInstance().syncShowTokenInvalidTipDlg("");
+            EndDialog(wxID_OK);
+            wxGetApp().mainframe->select_tab(MainFrame::tpHome);
+            wxGetApp().swith_community_sub_page("token_expired");
+            return;
+        }
         BOOST_LOG_TRIVIAL(info) << "upload status:" << nRet;
         if (nRet != 0) {
             MessageDialog* msg_dlg = new MessageDialog(this, _L("Upload fail"), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
@@ -1680,35 +1681,18 @@ void UploadGcodeToCloudDialog::on_dpi_changed(const wxRect& suggested_rect)
 
 std::vector<std::string> UploadGcodeToCloudDialog::get_all_filament_types()
 {
-    // get filament types
-    std::vector<std::string> filament_presets = wxGetApp().preset_bundle->filament_presets;
+    const PresetBundle& bundle = *wxGetApp().preset_bundle;
+
+    // This API is consumed only with physical plate IDs. Keep exactly one type
+    // per physical slot so a missing named preset can never shift later IDs.
     std::vector<std::string> all_filament_types;
-    for (const auto& preset_name : filament_presets) {
-        std::string     filament_type;
-        Slic3r::Preset* preset = wxGetApp().preset_bundle->filaments.find_preset(preset_name);
-        if (preset) {
-            preset->get_filament_type(filament_type);
-            all_filament_types.emplace_back(filament_type);
-        }
+    all_filament_types.reserve(bundle.filament_presets.size());
+    for (const std::string& preset_name : bundle.filament_presets) {
+        std::string filament_type = "PLA";
+        if (const Preset* preset = bundle.filaments.find_preset(preset_name))
+            const_cast<Preset&>(*preset).get_filament_type(filament_type);
+        all_filament_types.emplace_back(filament_type);
     }
-
-    // Append types for mixed (virtual) filaments so that the vector stays in
-    // sync with get_extruder_colors_from_plater_config() which already includes
-    // mixed display colors.  Mixed filaments are designed to blend same-type
-    // physical filaments (enforced by MixedFilamentDialog and
-    // check_mixed_filament_type_consistency), so we resolve each mixed
-    // filament's type from its primary component (component_a).
-    const auto& mixed = wxGetApp().preset_bundle->mixed_filaments.mixed_filaments();
-    size_t      num_physical = all_filament_types.size();
-    for (const auto& mf : mixed) {
-        if (!mf.enabled || mf.deleted)
-            continue;
-        if (mf.component_a >= 1 && mf.component_a <= num_physical)
-            all_filament_types.emplace_back(all_filament_types[mf.component_a - 1]);
-        else
-            all_filament_types.emplace_back("PLA");
-    }
-
     return all_filament_types;
 }
 
@@ -1722,8 +1706,10 @@ void UploadGcodeToCloudDialog::set_plate_info(int plate_idx)
     }
     
     PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_plate(plate_idx);
-    if (!plate)
+    if (!plate || plate->has_tower_overlap()) {
+        m_ssGCodeFilePath.clear();
         return;
+    }
 
     //process only gcode mode
 
@@ -1778,16 +1764,28 @@ void UploadGcodeToCloudDialog::set_plate_info(int plate_idx)
     const PrintEstimatedStatistics::Mode& plate_time_mode        = plate_print_statistics
                                                                 .modes[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)];
 
-    std::vector<int>         plate_extruders = plate->get_extruders(true);
-    std::vector<std::string> filament_types  = get_all_filament_types();
+    // Naming must follow the physical tools that actually reached G-code. The
+    // model-facing plate list may contain FullSpectrum or Texture runtime IDs,
+    // which are not valid indices into physical filament metadata.
+    std::vector<int> used_physical_extruders = plate->get_used_extruders();
+    if (used_physical_extruders.empty())
+        used_physical_extruders = plate->get_potential_physical_extruders(true);
+    const std::vector<std::string> filament_types = get_all_filament_types();
     /*   if (plate_extruders.size() > 0) {
            default_gcode_name = obj0_name + "_" + filament_types[plate_extruders[0] - 1] + "_" + get_bbl_time_dhms(plate_time_mode.model_time_s());
        }*/
     wxString project_name = GUI::wxGetApp().mainframe->plater()->get_project_name();
-    if (plate_extruders.size() > 0) {
-      //  default_gcode_name = project_name;
-     //   +"_" + filament_types[plate_extruders[0] - 1] + "_" + get_bbl_time_dhms(plate_time_mode.model_time_s());
-      default_gcode_name = obj0_name + "_" + filament_types[plate_extruders[0] - 1] + "_" + get_bbl_time_dhms(plate_time_mode.model_time_s());
+    if (!used_physical_extruders.empty()) {
+        const int physical_filament_id = used_physical_extruders.front();
+        if (physical_filament_id > 0 &&
+            size_t(physical_filament_id) <= filament_types.size()) {
+            default_gcode_name = obj0_name + "_" + filament_types[size_t(physical_filament_id - 1)] + "_" +
+                                 get_bbl_time_dhms(plate_time_mode.model_time_s());
+        } else {
+            // Corrupt or incomplete metadata must not turn a display name into
+            // an unchecked physical-array access.
+            default_gcode_name = obj0_name + "_" + get_bbl_time_dhms(plate_time_mode.model_time_s());
+        }
     }
     if (m_plater->only_gcode_mode()) {
         default_gcode_name = from_u8(fs::path(std::string(m_plater->get_last_loaded_gcode().utf8_str())).stem().string());

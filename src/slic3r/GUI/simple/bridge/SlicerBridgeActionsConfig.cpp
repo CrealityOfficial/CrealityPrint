@@ -1,4 +1,7 @@
 #include "SlicerBridge.hpp"
+#include "SlicerBridgeObjectTarget.hpp"
+#include "SlicerBridgeApplicabilityContract.hpp"
+#include "slic3r/GUI/ConfigManipulation.hpp"
 
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/MainFrame.hpp"
@@ -7,6 +10,7 @@
 #include "slic3r/GUI/Tab.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/ParamsPanel.hpp"
+#include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
@@ -37,6 +41,255 @@ using json = nlohmann::json;
 namespace Slic3r {
 namespace GUI {
 namespace Bridge {
+
+namespace {
+
+constexpr const char* kFlushMultiplier = "flush_multiplier";
+
+// The wiping dialog and slicer share the project value, regardless of selection.
+json ApplyProjectFlushMultiplier(PresetBundle& bundle, Plater& plater, const json& value)
+{
+    auto* option = bundle.project_config.option<ConfigOptionFloat>(kFlushMultiplier);
+    if (!option)
+        throw std::runtime_error("option not found in project_config");
+
+    CNumericLocalesSetter locales_setter;
+    double multiplier;
+    if (value.is_number()) {
+        multiplier = value.get<double>();
+    } else if (value.is_string()) {
+        const auto text = value.get<std::string>();
+        size_t parsed = 0;
+        multiplier = std::stod(text, &parsed);
+        if (parsed != text.size())
+            throw std::invalid_argument("invalid multiplier");
+    } else {
+        throw std::invalid_argument("unsupported value type");
+    }
+    // Match WipingDialog and PresetBundle::load_flush_multiplier.
+    if (!std::isfinite(multiplier) || multiplier < 0.0 || multiplier > 3.0)
+        throw std::invalid_argument("multiplier must be in [0, 3]");
+
+    const auto old_value = option->serialize();
+    option->value = multiplier;
+    bundle.save_flush_multiplier(*wxGetApp().app_config);
+    bundle.export_selections(*wxGetApp().app_config);
+    plater.update_project_dirty_from_presets();
+
+    // The agent expects an acknowledgement even for an explicit same-value write.
+    const auto new_value = option->serialize();
+    BOOST_LOG_TRIVIAL(info) << "[SlicerBridge] flush_multiplier set via project_config: "
+                            << old_value << " -> " << new_value;
+    return {{"key", kFlushMultiplier}, {"scope", "global"}, {"old_value", old_value}, {"new_value", new_value}};
+}
+
+std::string ApplicabilityLabel(const std::string& key)
+{
+    const auto found = print_config_def.options.find(key);
+    if (found != print_config_def.options.end() && !found->second.label.empty()) {
+        const auto localized = _u8L(found->second.label.c_str());
+        if (!localized.empty()) return localized;
+    }
+    return key;
+}
+
+json EvaluateConfigApplicability(const DynamicPrintConfig& effective_config, const json& patch,
+                                bool is_global_config, bool allow_legacy_support_linkage)
+{
+    auto* bundle = wxGetApp().preset_bundle;
+    if (!bundle || bundle->printers.get_edited_preset().printer_technology() != ptFFF)
+        return {{"success", false}, {"error_code", "CONFIG_APPLICABILITY_CONTEXT_UNAVAILABLE"},
+                {"message", "An active FFF printer configuration is required for parameter preflight."}};
+    return Applicability::Evaluate(effective_config, patch, allow_legacy_support_linkage,
+        [](DynamicPrintConfig& candidate, const std::string& key, const json& value) -> std::string {
+            if (!print_config_def.has(key)) return "Unknown parameter key.";
+            std::string serialized;
+            if (value.is_number_float()) serialized = std::to_string(value.get<double>());
+            else if (value.is_number_integer()) serialized = std::to_string(value.get<int>());
+            else if (value.is_boolean()) serialized = value.get<bool>() ? "1" : "0";
+            else if (value.is_string()) serialized = value.get<std::string>();
+            else return "Expected a string, number or boolean parameter value.";
+            DynamicPrintConfig parsed;
+            parsed.set_deserialize_strict(key, serialized);
+            const auto* option = parsed.option(key);
+            if (!option) return "Parameter cannot be parsed as a native configuration option.";
+            candidate.set_key_value(key, option->clone());
+            return {};
+        },
+        [is_global_config](DynamicPrintConfig& candidate) {
+            std::unordered_set<std::string> disabled;
+            ConfigManipulation probe(
+                []() {},
+                [&disabled](const std::string& key, bool enabled, int) {
+                    if (enabled) disabled.erase(key);
+                    else disabled.insert(key);
+                },
+                [](const std::string&, bool) {},
+                [](const std::string&, const boost::any&) {},
+                nullptr, nullptr);
+            // Only the temporary configuration and capture-only callbacks can
+            // change here. Visibility is not an authorization signal.
+            probe.toggle_print_fff_options(&candidate, is_global_config);
+            return disabled;
+        }, ApplicabilityLabel);
+}
+
+// Prepare every config on the UI thread before committing any live changes.
+json ProcessA2APlan(const json& params, const json& capture, bool commit)
+{
+    const auto fail = [](const std::string& message, const std::string& code = "A2A_PLAN_INVALID") {
+        return json{{"success", false}, {"error_code", code}, {"message", message}};
+    };
+    auto* plater = wxGetApp().plater();
+    auto* bundle = wxGetApp().preset_bundle;
+    if (!plater || !bundle || params.value("scope", std::string()) != "global" ||
+        !params.contains("plate_index") || !params["plate_index"].is_number_integer() || !params.contains("a2a_snapshot"))
+        return fail("A plate plan requires its original scene snapshot.");
+    const int index = params["plate_index"].get<int>();
+    if (index != plater->get_partplate_list().get_curr_plate_index() ||
+        !capture.value("success", false) || capture.value("a2a_snapshot", json()) != params["a2a_snapshot"])
+        return fail("The model, parameters, or current plate have changed. Please request a new recommendation.", "A2A_RECOMMENDATION_STALE");
+    auto* plate = plater->get_partplate_list().get_plate(index);
+    if (!plate) return fail("The target plate no longer exists.");
+    const auto& snapshot = params["a2a_snapshot"];
+    const auto& plan = params.at("a2a_plan");
+    if (!plan.is_object() || plan.value("schema_version", std::string()) != "a2a_parameter_plan.v1" ||
+        plan.size() != 3 || !plan.contains("global_parameters") || !plan["global_parameters"].is_object() ||
+        !plan.contains("objects") || !plan["objects"].is_object() || plan["objects"].size() > 32)
+        return fail("Invalid global/object parameter plan.");
+    const auto& global = plan["global_parameters"];
+    const auto& objects = plan["objects"];
+    if (global.empty() && objects.empty()) return fail("No parameter changes were selected.");
+    const auto valid_patch = [&](const json& patch, bool object) {
+        if (!patch.is_object() || patch.size() > 25) return false;
+        for (const auto& item : patch.items())
+            if (!snapshot["global_parameters"].contains(item.key()) ||
+                (object && item.key() == "prime_tower_enhance_type") ||
+                !(item.value().is_string() || item.value().is_boolean() || item.value().is_number())) return false;
+        return true;
+    };
+    if (!valid_patch(global, false)) return fail("Invalid global parameter keys or values.");
+    DynamicPrintConfig before = bundle->full_config_secure();
+    DynamicPrintConfig next_global = bundle->prints.get_edited_preset().config;
+    json changes = json::array();
+    const auto prepare = [&](const DynamicPrintConfig& effective, const json& patch,
+                             bool is_global, DynamicPrintConfig& next, const std::string& instance_id) -> json {
+        if (patch.empty()) return json();
+        const auto check = EvaluateConfigApplicability(effective, patch, is_global, false);
+        if (!check.value("success", false)) return check;
+        if (!check["blocked_keys"].empty() || !check["invalid_keys"].empty()) {
+            auto error = fail("Some parameters in the plan do not meet the prerequisites. Adjust the selected parameters or request a new recommendation.", "PARAM_NOT_MODIFIABLE");
+            error["instance_id"] = instance_id; error["applicability"] = check;
+            return error;
+        }
+        for (const auto& [key, value] : patch.items()) {
+            const std::string text = value.is_string() ? value.get<std::string>() :
+                value.is_boolean() ? (value.get<bool>() ? "1" : "0") : value.dump();
+            next.set_deserialize_strict(key, text);
+            json row = {{"key", key}, {"old_value", ObjectTarget::SerializeEffectiveValue(effective.option(key))},
+                        {"new_value", ObjectTarget::SerializeEffectiveValue(next.option(key))},
+                        {"scope", is_global ? "global" : "object"}};
+            if (!is_global) {
+                row["instance_id"] = instance_id;
+                row["object_name"] = snapshot["objects"][instance_id].value("name", instance_id);
+            }
+            changes.push_back(std::move(row));
+        }
+        return json();
+    };
+    auto error = prepare(before, global, true, next_global, "");
+    if (!error.is_null()) return error;
+    DynamicPrintConfig after = bundle->full_config_secure();
+    after.apply(next_global);
+    after.apply(*plate->config());
+    struct PreparedObject { ModelObject* object; DynamicPrintConfig config; json patch; };
+    std::vector<PreparedObject> prepared;
+    for (const auto& [instance_id, patch] : objects.items()) {
+        if (!snapshot["objects"].contains(instance_id) || !valid_patch(patch, true) || patch.empty())
+            return fail("Unknown object instance or invalid object parameter patch.");
+        const auto& target = snapshot["objects"][instance_id];
+        const auto uid = target.at("object_uid").get<std::string>();
+        int oi = -1, ii = -1, pi = -1;
+        json target_args = {{"object_uid", uid}, {"instance_index", target.at("instance_index")}};
+        json target_error;
+        if (!ObjectTarget::ResolveUID(plater->model(), target_args, oi, target_error) ||
+            !ObjectTarget::ResolveInstance(*plater, oi, target_args, ii, pi, target_error)) return target_error;
+        if (pi != index) return fail("Object instance is outside the analyzed plate.");
+        auto* object = plater->model().objects[oi];
+        if (std::to_string(object->instances[ii]->id().id) != target.at("instance_uid").get<std::string>())
+            return fail("The object instance identity changed.");
+        auto existing = std::find_if(prepared.begin(), prepared.end(),
+            [object](const PreparedObject& item) { return item.object == object; });
+        DynamicPrintConfig effective = after;
+        DynamicPrintConfig next = existing == prepared.end() ? object->config.get() : existing->config;
+        effective.apply(next);
+        error = prepare(effective, patch, false, next, instance_id);
+        if (!error.is_null()) return error;
+        for (auto& row : changes)
+            if (row.value("instance_id", std::string()) == instance_id)
+                row["old_value"] = target["baseline"]["config"].at(row.at("key").get<std::string>());
+        if (existing == prepared.end()) prepared.push_back({object, std::move(next), patch});
+        else { existing->config = std::move(next); existing->patch.update(patch); }
+    }
+    json proof = {{"schema_version", "a2a_parameter_plan.v1"}, {"plate_index", index}, {"plan", plan}};
+    if (!commit) return {{"success", true}, {"a2a_plan_validation", proof}};
+    plater->take_snapshot("Apply AI global and object recommendation");
+    bundle->prints.get_edited_preset().config = std::move(next_global);
+    for (auto& item : prepared) item.object->config.assign_config(std::move(item.config));
+    const auto recommend_id = params.value("recommend_id", std::string());
+    if (!recommend_id.empty()) {
+        const auto sequence = next_ai_recommendation_sequence();
+        const auto accept = [&](ModelObject* object, const std::string& key, const ConfigOption* option) {
+            if (option) object->ai_recommendation.accept(key,
+                {option->serialize(), int(option->type()), recommend_id, sequence}, object->ai_recommendation_volume_ids());
+        };
+        for (auto* object : plater->model().objects) if (object) {
+            for (const auto& item : global.items()) {
+                if (object->config.has(item.key())) continue;
+                bool plate_override = false;
+                for (auto* target_plate : plater->get_partplate_list().get_plate_list()) {
+                    if (!target_plate || !target_plate->config()->has(item.key())) continue;
+                    const auto target_objects = target_plate->get_objects_on_this_plate();
+                    if (std::find(target_objects.begin(), target_objects.end(), object) != target_objects.end()) {
+                        plate_override = true;
+                        break;
+                    }
+                }
+                if (!plate_override)
+                    accept(object, item.key(), bundle->prints.get_edited_preset().config.option(item.key()));
+            }
+        }
+        for (const auto& item : prepared)
+            for (const auto& entry : item.patch.items()) accept(item.object, entry.key(), item.object->config.option(entry.key()));
+    }
+    if (!global.empty()) {
+        for (auto* target_plate : plater->get_partplate_list().get_plate_list())
+            if (target_plate) target_plate->update_slice_result_valid_state(false);
+        plater->on_config_change(bundle->full_config());
+        if (auto* print_tab = wxGetApp().get_tab(Preset::TYPE_PRINT)) {
+            print_tab->update_dirty();
+            print_tab->reload_config();
+            print_tab->update();
+        }
+    } else plate->update_slice_result_valid_state(false);
+    plater->set_plater_dirty(true);
+    plater->update();
+    plater->update_project_dirty_from_presets();
+    if (auto* object_list = wxGetApp().obj_list()) {
+        for (const auto& item : prepared) object_list->object_config_options_changed({item.object, nullptr});
+        object_list->update_selections();
+        object_list->update_and_show_object_settings_item();
+    }
+    if (auto* panel = wxGetApp().params_panel()) {
+        panel->notify_object_config_changed();
+        if (global.empty() && !prepared.empty()) panel->switch_to_object_if_has_object_configs();
+    }
+    return {{"success", true}, {"scope", "global"}, {"plate_index", index},
+            {"a2a_plan_validation", proof}, {"changes", changes}, {"applied_count", changes.size()},
+            {"message", "Applied global and object parameters"}};
+}
+
+} // namespace
 
 json SlicerBridge::DoGetPresets(const json& params)
 {
@@ -89,7 +342,7 @@ json SlicerBridge::DoGetProject3mfContext(const json& params)
     // Match ConfigBase::save_to_json exactly so the Python packager receives
     // the same fully resolved project_settings.config that CP writes itself.
     // full_config_secure deliberately excludes credentials and other secrets.
-    const DynamicPrintConfig config = bundle->full_config_secure();
+    const DynamicPrintConfig config = bundle->full_config_secure(PresetBundle::ConfigPurpose::Project);
     json project_settings;
     project_settings["version"] = std::string(CREALITYPRINT_VERSION);
     project_settings["name"] = "project_settings";
@@ -335,6 +588,91 @@ json SlicerBridge::DoGetEditedConfig(const json& params)
     const ModelConfig* object_cfg = nullptr;
     const bool global_scope = params.value("scope", std::string()) == "global";
     if (global_scope) result["scope"] = "global";
+    if (global_scope && params.contains("plate_index")) {
+        auto* plater = wxGetApp().plater();
+        if (!plater || !params["plate_index"].is_number_integer())
+            return {{"success", false}, {"message", "Invalid target plate"}};
+        const int index = params["plate_index"].get<int>();
+        auto* plate = index >= 0 ? plater->get_partplate_list().get_plate(index) : nullptr;
+        if (!plate) return {{"success", false}, {"message", "The target plate no longer exists"}};
+        DynamicPrintConfig inherited = bundle->full_config_secure();
+        result["config"] = json::object();
+        result["plate_index"] = index;
+        if (!params.contains("keys") || !params["keys"].is_array())
+            return {{"success", false}, {"message", "Plate parameter reads require explicit keys"}};
+        for (const auto& key : params["keys"]) {
+            if (!key.is_string()) return {{"success", false}, {"message", "Invalid parameter key"}};
+            const auto name = key.get<std::string>();
+            const auto* option = name == kFlushMultiplier ? bundle->project_config.option(name) : inherited.option(name);
+            result["config"][name] = ObjectTarget::SerializeEffectiveValue(option);
+        }
+        return result;
+    }
+
+    if (!global_scope && (params.value("scope", std::string()) == "object" || params.contains("object_uid"))) {
+        auto* plater = wxGetApp().plater();
+        if (!plater)
+            return {{"success", false}, {"message", "Plater not available"}};
+        int object_index = -1;
+        int instance_index = -1;
+        int plate_index = -1;
+        json error;
+        if (!ObjectTarget::ResolveUID(plater->model(), params, object_index, error) ||
+            !ObjectTarget::ResolveInstance(*plater, object_index, params, instance_index, plate_index, error))
+            return error;
+        const auto* object = plater->model().objects[object_index];
+        DynamicPrintConfig inherited = bundle->full_config_secure();
+        if (plate_index >= 0) {
+            if (auto* plate = plater->get_partplate_list().get_plate(plate_index))
+                inherited.apply(*plate->config());
+        }
+        DynamicPrintConfig effective = inherited;
+        effective.apply(object->config.get());
+        result["scope"] = "object";
+        result["object_uid"] = std::to_string(object->id().id);
+        result["object_name"] = object->name;
+        result["instance_index"] = instance_index;
+        result["plate_index"] = plate_index;
+        result["config"] = json::object();
+        result["global_config"] = json::object();
+        result["object_overrides"] = json::object();
+        result["override_keys"] = json::array();
+        std::vector<std::string> keys;
+        if (params.contains("keys")) {
+            if (!params["keys"].is_array())
+                return {{"success", false}, {"error_code", "INVALID_CONFIG_KEYS"}, {"message", "keys must be an array of strings."}};
+            for (const auto& key : params["keys"]) {
+                if (!key.is_string())
+                    return {{"success", false}, {"error_code", "INVALID_CONFIG_KEYS"}, {"message", "keys must be an array of strings."}};
+                keys.push_back(key.get<std::string>());
+            }
+        } else {
+            for (const auto& [key, def] : print_config_def.options) {
+                if (!def.label.empty() && def.mode != comDevelop && def.printer_technology != ptSLA)
+                    keys.push_back(key);
+            }
+        }
+        for (const auto& key : keys) {
+            // Ignore stale object values written by older clients.
+            if (key == kFlushMultiplier) {
+                const auto value = ObjectTarget::SerializeEffectiveValue(bundle->project_config.option(key));
+                if (!value.empty()) {
+                    result["config"][key] = value;
+                    result["global_config"][key] = value;
+                }
+                continue;
+            }
+            const auto effective_value = ObjectTarget::SerializeEffectiveValue(effective.option(key));
+            const auto inherited_value = ObjectTarget::SerializeEffectiveValue(inherited.option(key));
+            if (!effective_value.empty()) result["config"][key] = effective_value;
+            if (!inherited_value.empty()) result["global_config"][key] = inherited_value;
+            if (const auto* override_value = object->config.option(key)) {
+                result["object_overrides"][key] = override_value->serialize();
+                result["override_keys"].push_back(key);
+            }
+        }
+        return result;
+    }
     if (auto* plater = wxGetApp().plater(); plater && !global_scope) {
         auto& selection = plater->get_selection();
         const int obj_idx = selection.get_object_idx();
@@ -364,6 +702,8 @@ json SlicerBridge::DoGetEditedConfig(const json& params)
     };
 
     auto get_opt = [&](const std::string& key) -> std::string {
+        if (key == kFlushMultiplier)
+            return serialize_current_value(bundle->project_config.option(key));
         if (object_cfg) {
             const ConfigOption* opt = object_cfg->option(key);
             if (opt) {
@@ -452,6 +792,9 @@ json SlicerBridge::DoSelectPreset(const json& params)
 
 json SlicerBridge::DoApplyConfig(const json& params)
 {
+    if (params.is_object() && params.contains("a2a_plan"))
+        return ProcessA2APlan(params, DoCaptureA2ARecommendationInput({{"protocol", "a2a"}, {"scope", "global"},
+            {"include_images", false}, {"plate_index", params.value("plate_index", -1)}}), true);
     auto* plater = wxGetApp().plater();
     if (!plater)
         return {{"success", false}, {"message", "Plater not available"}};
@@ -459,6 +802,28 @@ json SlicerBridge::DoApplyConfig(const json& params)
     auto* bundle = wxGetApp().preset_bundle;
     if (!bundle)
         return {{"success", false}, {"message", "PresetBundle not available"}};
+
+    if (params.is_object() && params.contains("a2a_snapshot")) {
+        json capture_args = {{"protocol", "a2a"}, {"scope", params.value("scope", std::string("global"))},
+                             {"include_images", false}};
+        for (const auto* key : {"object_uid", "instance_index", "plate_index"})
+            if (params.contains(key)) capture_args[key] = params[key];
+        const auto current = DoCaptureA2ARecommendationInput(capture_args);
+        if (!current.value("success", false) || current.value("a2a_snapshot", json()) != params["a2a_snapshot"])
+            return {{"success", false}, {"error_code", "A2A_RECOMMENDATION_STALE"},
+                    {"message", "The model, plate or parameters changed. Generate a new recommendation."}};
+    }
+    if (params.is_object() && params.value("scope", std::string()) == "global" && params.contains("plate_index")) {
+        json converted = params;
+        json patch = json::object();
+        for (const auto& [key, value] : params.items())
+            if (key != "scope" && key != "plate_index" && key != "a2a_snapshot" &&
+                key != "recommend_id" && key != "request_id") patch[key] = value;
+        converted["a2a_plan"] = {{"schema_version", "a2a_parameter_plan.v1"},
+                                 {"global_parameters", patch}, {"objects", json::object()}};
+        return ProcessA2APlan(converted, DoCaptureA2ARecommendationInput({{"protocol", "a2a"}, {"scope", "global"},
+            {"include_images", false}, {"plate_index", params.value("plate_index", -1)}}), true);
+    }
 
     // Compat: LLM sometimes calls with {"parameter": "key", "value": val}
     // instead of the expected {"key": val} flat form. Detect and convert.
@@ -501,74 +866,126 @@ json SlicerBridge::DoApplyConfig(const json& params)
     // "patch" are handled by the arg-shape normalization.
     static const std::unordered_set<std::string> kMetaKeys = {
         "scope", "object_name", "object_uid", "request_id", "workflow_id", "workflowId",
-        "parameter", "value", "patch", "recommend_id"
+        "parameter", "value", "patch", "recommend_id", "instance_index", "reset_keys",
+        "expected_values", "expected_overrides", "a2a_snapshot"
     };
 
-    // Compute the set of config keys whose UI fields are currently DISABLED, by
-    // replaying the professional panel's linkage rules (ConfigManipulation::
-    // toggle_print_fff_options) against the current full config.
-    //
-    // We can't rely on querying the live wx field's IsEnabled(): in AI (easy)
-    // mode the professional settings Tab isn't (re)built/toggled, so its fields
-    // report as enabled even when their linkage condition (e.g. skirt_loops==0
-    // greys out skirt_height) says otherwise. Running the linkage rules against
-    // the config values is the authoritative source of truth and works
-    // regardless of whether the Tab UI exists.
-    //
-    // A throwaway ConfigManipulation with capture-only callbacks lets us collect
-    // the toggle decisions without touching any real UI. We feed it a copy of the
-    // config because toggle_print_fff_options may normalize a few values in place.
-    //
-    // Crucially, we pre-apply the incoming patch onto the copy first, so linkage
-    // is evaluated against the *resulting* config. This keeps existing behaviour
-    // intact: e.g. changing skirt_loops and skirt_height in one request, or the
-    // support_type -> enable_support smart linkage below, must still succeed even
-    // though the target field looks disabled under the current (pre-patch) config.
-    std::unordered_set<std::string> disabled_keys;
-    {
-        DynamicPrintConfig cfg_copy = bundle->full_config();
-        for (auto& [key, value] : resolved_params.items()) {
-            if (kMetaKeys.count(key) || !print_config_def.has(key))
-                continue;
-            try {
-                std::string str_val;
-                if (value.is_number_float())        str_val = std::to_string(value.get<double>());
-                else if (value.is_number_integer()) str_val = std::to_string(value.get<int>());
-                else if (value.is_string())         str_val = value.get<std::string>();
-                else if (value.is_boolean())        str_val = value.get<bool>() ? "1" : "0";
-                else                                continue;
-                cfg_copy.set_deserialize_strict(key, str_val);
-            } catch (...) {
-                // Ignore un-parseable values here; the real apply loop below will
-                // surface the appropriate warning.
+    json proposed_patch = json::object();
+    for (const auto& [key, value] : resolved_params.items())
+        if (!kMetaKeys.count(key)) proposed_patch[key] = value;
+    const bool flush_only = proposed_patch.size() == 1 && proposed_patch.contains(kFlushMultiplier) &&
+                            (!resolved_params.contains("reset_keys") || resolved_params["reset_keys"].empty());
+
+    // Resolve the target before evaluating parameter linkage, so object overrides
+    // and the target plate's process settings are part of the effective baseline.
+    const std::string scope_val = resolved_params.value("scope", "");
+    const std::string object_name_val = resolved_params.value("object_name", "");
+    const bool explicit_uid = resolved_params.contains("object_uid");
+    auto* model = &plater->model();
+    ModelObject* target_object = nullptr;
+    int target_object_index = -1;
+    int target_instance_index = -1;
+    int target_plate_index = -1;
+    if (explicit_uid) {
+        if (scope_val == "global")
+            return {{"success", false}, {"error_code", "INVALID_OBJECT_SCOPE"},
+                    {"message", "object_uid cannot be used with global scope."}};
+        json error;
+        if (!ObjectTarget::ResolveUID(*model, resolved_params, target_object_index, error) ||
+            !ObjectTarget::ResolveInstance(*plater, target_object_index, resolved_params,
+                                          target_instance_index, target_plate_index, error))
+            return error;
+        target_object = model->objects[target_object_index];
+    } else if (!flush_only && scope_val != "global") {
+        if (!object_name_val.empty()) {
+            for (size_t i = 0; i < model->objects.size(); ++i) {
+                if (model->objects[i] && model->objects[i]->name == object_name_val) {
+                    target_object_index = static_cast<int>(i);
+                    break;
+                }
             }
         }
-        // Mirror the smart-support linkage applied later: changing support_type
-        // implicitly enables support. Reflect it here so support_type and its
-        // dependent fields aren't wrongly judged as disabled.
-        if (resolved_params.contains("support_type") && !resolved_params.contains("enable_support")) {
-            try { cfg_copy.set_deserialize_strict("enable_support", "1"); } catch (...) {}
+        if (target_object_index < 0)
+            target_object_index = plater->get_selection().get_object_idx();
+        if (target_object_index >= 0 && target_object_index < static_cast<int>(model->objects.size())) {
+            target_object = model->objects[target_object_index];
+            if (target_object) {
+                json instance_params = json::object();
+                const int selected_instance = plater->get_selection().get_object_idx() == target_object_index
+                    ? plater->get_selection().get_instance_idx() : -1;
+                if (selected_instance >= 0) instance_params["instance_index"] = selected_instance;
+                json error;
+                if (!ObjectTarget::ResolveInstance(*plater, target_object_index, instance_params,
+                                                  target_instance_index, target_plate_index, error))
+                    return error;
+            }
         }
-        ConfigManipulation probe(
-            /*load_config*/    []() {},
-            /*cb_toggle_field*/[&disabled_keys](const std::string& opt_key, bool toggle, int /*opt_index*/) {
-                if (!toggle) disabled_keys.insert(opt_key);
-                else         disabled_keys.erase(opt_key);
-            },
-            /*cb_toggle_line*/ [](const std::string&, bool) {},
-            /*cb_value_change*/[](const std::string&, const boost::any&) {},
-            /*local_config*/   nullptr,
-            /*msg_dlg_parent*/ nullptr);
-        try {
-            probe.toggle_print_fff_options(&cfg_copy, /*is_global_config*/ true);
-        } catch (...) {
-            // If linkage evaluation fails for any reason, fall back to "no
-            // restrictions" so we never wrongly block a legitimate edit.
-            disabled_keys.clear();
+    }
+    const bool apply_to_object = target_object != nullptr;
+    if (!flush_only && scope_val == "object" && !target_object)
+        return {{"success", false}, {"error_code", "RECOMMENDATION_OBJECT_NOT_FOUND"},
+                {"message", "No target object is available for object parameters."}};
+
+    DynamicPrintConfig inherited_config = bundle->full_config();
+    if (apply_to_object && target_plate_index >= 0) {
+        if (auto* plate = plater->get_partplate_list().get_plate(target_plate_index))
+            inherited_config.apply(*plate->config());
+    }
+    std::vector<std::string> reset_keys;
+    if (resolved_params.contains("reset_keys")) {
+        if (!explicit_uid || !apply_to_object || !resolved_params["reset_keys"].is_array())
+            return {{"success", false}, {"error_code", "INVALID_RESET_KEYS"},
+                    {"message", "reset_keys requires an explicit object_uid and an array of process keys."}};
+        std::unordered_set<std::string> seen_reset_keys;
+        for (const auto& key_json : resolved_params["reset_keys"]) {
+            if (!key_json.is_string())
+                return {{"success", false}, {"error_code", "INVALID_RESET_KEYS"}, {"message", "reset_keys must contain strings."}};
+            const auto key = key_json.get<std::string>();
+            if (kMetaKeys.count(key) || !print_config_def.has(key) ||
+                !bundle->prints.get_edited_preset().config.has(key) || resolved_params.contains(key))
+                return {{"success", false}, {"error_code", "INVALID_RESET_KEYS"},
+                        {"message", "Only process overrides can be reset, and a key cannot be set and reset together."}, {"key", key}};
+            if (seen_reset_keys.insert(key).second) reset_keys.push_back(key);
         }
     }
 
-    // Helper: a key is editable unless the linkage rules marked it disabled.
+    // Check the caller's proof on the UI thread immediately before mutation.
+    // A model may have changed between the recommendation/read and this callback.
+    if (resolved_params.contains("expected_values") || resolved_params.contains("expected_overrides")) {
+        if (!explicit_uid || !apply_to_object)
+            return {{"success", false}, {"error_code", "INVALID_OBJECT_PROOF"},
+                    {"message", "Object parameter proofs require an explicit object_uid."}};
+        DynamicPrintConfig current_effective = inherited_config;
+        current_effective.apply(target_object->config.get());
+        json error;
+        if (!ObjectTarget::ValidateProof(resolved_params,
+                [&](const std::string& key) {
+                    return ObjectTarget::SerializeEffectiveValue(key == kFlushMultiplier
+                        ? bundle->project_config.option(key) : current_effective.option(key));
+                },
+                [&](const std::string& key) {
+                    const auto* actual = key == kFlushMultiplier ? nullptr : target_object->config.option(key);
+                    return json{{"exists", actual != nullptr}, {"value", actual ? json(actual->serialize()) : json(nullptr)}};
+                }, error))
+            return error;
+    }
+
+    DynamicPrintConfig effective_config = inherited_config;
+    if (apply_to_object) effective_config.apply(target_object->config.get());
+    for (const auto& key : reset_keys) {
+        if (const auto* inherited_value = inherited_config.option(key))
+            effective_config.set_key_value(key, inherited_value->clone());
+        else
+            effective_config.erase(key);
+    }
+    const json applicability = EvaluateConfigApplicability(effective_config, proposed_patch,
+                                                          flush_only || !apply_to_object, true);
+    if (!applicability.value("success", false)) return applicability;
+    // Preserve legacy per-item warnings for invalid apply values. Recommendation
+    // callers enforce the stricter read-only applicability partition beforehand.
+    std::unordered_set<std::string> disabled_keys;
+    for (const auto& item : applicability["blocked_keys"])
+        disabled_keys.insert(item["key"].get<std::string>());
     auto is_field_editable = [&](const std::string& key) -> bool {
         return disabled_keys.find(key) == disabled_keys.end();
     };
@@ -671,9 +1088,9 @@ json SlicerBridge::DoApplyConfig(const json& params)
             auto& baseline = object->ai_recommendation;
             for (const auto& [key, value] : accepted_recommendations) {
                 // A global edit does not apply through an existing object/plate override.
-                if (global && object->config.has(key)) continue;
                 bool plate_override = false;
-                if (global) {
+                if (global && key != kFlushMultiplier) {
+                    if (object->config.has(key)) continue;
                     for (auto* plate : plater->get_partplate_list().get_plate_list()) {
                         const auto objects = plate->get_objects_on_this_plate();
                         if (std::find(objects.begin(), objects.end(), object) != objects.end() && plate->config()->has(key))
@@ -685,56 +1102,30 @@ json SlicerBridge::DoApplyConfig(const json& params)
         } catch (...) { BOOST_LOG_TRIVIAL(warning) << "[AIRecommendation] cannot save applied baseline"; }
     };
 
-    // ---- Per-object parameter path ----
-    // Apply to object config when:
-    // 1. Explicitly requested via scope=="object" or object_name, OR
-    // 2. An object is currently selected in the UI
-    // When no object is selected, always write to the global preset.
-    const std::string scope_val = resolved_params.value("scope", "");
-    const std::string object_name_val = resolved_params.value("object_name", "");
-    const std::string object_uid_val = resolved_params.value("object_uid", "");
-
-    // Determine target object
-    auto* model = plater ? &plater->model() : nullptr;
-    ModelObject* target_object = nullptr;
-
-    if (model && scope_val != "global") {
-        if (!object_uid_val.empty()) {
-            for (auto* obj : model->objects) {
-                if (obj && std::to_string(obj->id().id) == object_uid_val) {
-                    target_object = obj;
-                    break;
-                }
-            }
-        } else if (!object_name_val.empty()) {
-            // Explicit object name — find it
-            for (auto* obj : model->objects) {
-                if (!obj) continue;
-                if (obj->name == object_name_val) { target_object = obj; break; }
-                const wxString wx_obj = wxString::FromUTF8(obj->name.c_str());
-                const wxString wx_tgt = wxString::FromUTF8(object_name_val.c_str());
-                if (wx_obj == wx_tgt) { target_object = obj; break; }
+    // Consume the project key only after the whole request and object proof have passed validation.
+    // The remaining parameters keep their original scope, including in a mixed request.
+    if (auto it = resolved_params.find(kFlushMultiplier); it != resolved_params.end()) {
+        if (!is_field_editable(kFlushMultiplier)) {
+            record_blocked(kFlushMultiplier);
+        } else {
+            try {
+                changes.push_back(ApplyProjectFlushMultiplier(*bundle, *plater, *it));
+                ++applied;
+                accept_recommendation(kFlushMultiplier, bundle->project_config.option(kFlushMultiplier));
+            } catch (const std::exception& e) {
+                // Do not apply the rest of a mixed request if the project value is invalid.
+                return {{"success", false}, {"message", std::string("Failed to set flush_multiplier: ") + e.what()}};
             }
         }
-        // Only fall back to selected object — do NOT auto-target the sole scene object.
-        // When nothing is selected the intent is global preset modification.
-        if (!target_object && object_uid_val.empty()) {
-            const int obj_idx = plater->get_selection().get_object_idx();
-            if (obj_idx >= 0 && obj_idx < (int)model->objects.size())
-                target_object = model->objects[obj_idx];
-        }
+        resolved_params.erase(it);
     }
 
-    // A recommendation tied to a model must never fall back to a different
-    // selection or the global preset after that model has been deleted.
-    if (scope_val != "global" && !object_uid_val.empty() && !target_object)
-        return {{"success", false}, {"error_code", "RECOMMENDATION_OBJECT_NOT_FOUND"},
-                {"message", "The recommended object no longer exists. Please recommend again."}};
-
-    const bool apply_to_object = target_object != nullptr &&
-        (scope_val == "object" || !object_name_val.empty() || target_object != nullptr);
-
-    if (apply_to_object) {
+    if (apply_to_object && !flush_only) {
+        const auto project_changes = changes.size();
+        if (project_changes && !accepted_recommendations.empty()) {
+            for (auto* object : model->objects) bind_recommendation(object, true);
+            accepted_recommendations.clear();
+        }
         BOOST_LOG_TRIVIAL(info)
             << "[SlicerBridge] DoApplyConfig per-object:"
             << " target=" << (target_object ? target_object->name : "(null)")
@@ -746,8 +1137,30 @@ json SlicerBridge::DoApplyConfig(const json& params)
         // Model undo restores object config and attribution together. Global preset edits
         // retain their existing undo behavior; do not create a metadata-only undo command.
         std::unique_ptr<Plater::TakeSnapshot> recommendation_snapshot;
-        if (!recommend_id.empty())
+        if (explicit_uid || !recommend_id.empty() || !reset_keys.empty())
             recommendation_snapshot = std::make_unique<Plater::TakeSnapshot>(plater, std::string("Apply Recommended Parameters"));
+        json before_overrides = json::object();
+        auto capture_before_override = [&](const std::string& key) {
+            const auto* before = target_object->config.option(key);
+            before_overrides[key] = {{"exists", before != nullptr},
+                                     {"value", before ? json(before->serialize()) : json(nullptr)}};
+        };
+        // Removing a validated override is allowed even when its inherited field
+        // is disabled; it restores that field's existing native inheritance.
+        for (const auto& key : reset_keys) {
+            capture_before_override(key);
+            const auto* before = target_object->config.option(key);
+            if (!before) continue;
+            const std::string old_value = ObjectTarget::SerializeEffectiveValue(before);
+            const std::string new_value = ObjectTarget::SerializeEffectiveValue(inherited_config.option(key));
+            target_object->config.erase(key);
+            target_object->ai_recommendation.values.erase(key);
+            if (target_object->ai_recommendation.values.empty())
+                target_object->ai_recommendation = AIRecommendationBaseline();
+            changes.push_back({{"key", key}, {"old_value", old_value}, {"new_value", new_value},
+                               {"override_removed", true}});
+            ++applied;
+        }
 
         for (auto& [key, value] : resolved_params.items()) {
             if (kMetaKeys.count(key)) continue;
@@ -779,8 +1192,8 @@ json SlicerBridge::DoApplyConfig(const json& params)
                     const ConfigOption* old_opt = target_object->config.option(key);
                     if (old_opt)
                         old_val = old_opt->serialize();
-                    else
-                        old_val = get_current_value(key);
+                    else if (const auto* inherited_value = inherited_config.option(key))
+                        old_val = inherited_value->serialize();
                 }
 
                 DynamicPrintConfig tmp;
@@ -788,11 +1201,13 @@ json SlicerBridge::DoApplyConfig(const json& params)
                 const ConfigOption* new_opt = tmp.option(key);
                 if (!new_opt) continue;
 
+                const bool had_override = target_object->config.has(key);
+                capture_before_override(key);
                 target_object->config.set_key_value(key, new_opt->clone());
                 std::string new_val = target_object->config.option(key)->serialize();
                 accept_recommendation(key, target_object->config.option(key));
 
-                if (new_val != old_val) {
+                if (new_val != old_val || !had_override) {
                     changes.push_back({{"key", key}, {"old_value", old_val}, {"new_value", new_val}});
                     ++applied;
                 }
@@ -804,7 +1219,9 @@ json SlicerBridge::DoApplyConfig(const json& params)
         }
 
         bind_recommendation(target_object, false);
-        if (!changes.empty()) {
+        if (project_changes)
+            plater->on_config_change(bundle->full_config());
+        if (changes.size() > project_changes) {
             wxGetApp().obj_list()->object_config_options_changed({target_object, nullptr});
             wxGetApp().plater()->update();
             // 刷新参数面板，使 UI 立即显示新的对象参数
@@ -838,7 +1255,11 @@ json SlicerBridge::DoApplyConfig(const json& params)
             : format(_u8L("%1% config keys applied"), applied);
         result["changes"] = changes;
         result["scope"] = "object";
+        result["object_uid"] = std::to_string(target_object->id().id);
         result["object_name"] = target_object->name;
+        result["instance_index"] = target_instance_index;
+        result["plate_index"] = target_plate_index;
+        result["before_overrides"] = std::move(before_overrides);
         if (!blocked_keys.empty())
             result["blocked_keys"] = blocked_keys;
         if (!warnings.empty())
@@ -860,50 +1281,6 @@ json SlicerBridge::DoApplyConfig(const json& params)
         if (!is_field_editable(key)) {
             record_blocked(key);
             continue;
-        }
-
-        // ---- Special case: flush_multiplier lives in project_config, not in any preset ----
-        if (key == "flush_multiplier") {
-            try {
-                float new_fval = 0.f;
-                if (value.is_number_float())        new_fval = static_cast<float>(value.get<double>());
-                else if (value.is_number_integer()) new_fval = static_cast<float>(value.get<int>());
-                else if (value.is_string())         new_fval = std::stof(value.get<std::string>());
-                else { warnings.push_back("flush_multiplier: unsupported value type"); continue; }
-
-                auto& project_config = bundle->project_config;
-                ConfigOptionFloat* opt = project_config.option<ConfigOptionFloat>("flush_multiplier");
-                if (!opt) { warnings.push_back("flush_multiplier: option not found in project_config"); continue; }
-
-                const float old_fval = opt->getFloat();
-                opt->set(new ConfigOptionFloat(new_fval));
-                accept_recommendation(key, opt);
-                bundle->save_flush_multiplier(*wxGetApp().app_config);
-                wxGetApp().preset_bundle->export_selections(*wxGetApp().app_config);
-                plater->update_project_dirty_from_presets();
-
-                // Always record the change so the frontend diff card shows old→new,
-                // even when old == new (user explicitly requested this value).
-                // Use old_value/new_value to match the ActionResultCard field names.
-                const std::string old_str = [old_fval]() {
-                    std::ostringstream ss;
-                    ss << old_fval;
-                    return ss.str();
-                }();
-                const std::string new_str = [new_fval]() {
-                    std::ostringstream ss;
-                    ss << new_fval;
-                    return ss.str();
-                }();
-                changes.push_back({{"key", key}, {"old_value", old_str}, {"new_value", new_str}});
-                ++applied;
-                BOOST_LOG_TRIVIAL(info)
-                    << "[SlicerBridge] flush_multiplier set via project_config: "
-                    << old_fval << " -> " << new_fval;
-            } catch (const std::exception& e) {
-                warnings.push_back(std::string("Failed to set flush_multiplier: ") + e.what());
-            }
-            continue;  // handled, skip normal preset path
         }
 
         std::string old_val = get_current_value(key);
@@ -1015,6 +1392,7 @@ json SlicerBridge::DoApplyConfig(const json& params)
         ? _u8L("Config already up to date")
         : format(_u8L("%1% config keys applied"), changes.size());
     result["changes"] = changes;
+    if (flush_only) result["scope"] = "global";
     if (!blocked_keys.empty())
         result["blocked_keys"] = blocked_keys;
     if (!warnings.empty())
@@ -1022,7 +1400,7 @@ json SlicerBridge::DoApplyConfig(const json& params)
     return result;
 }
 
-json SlicerBridge::BuildPanelNameMap()
+json SlicerBridge::BuildPanelNameMap(std::unordered_map<std::string, std::string>* process_pages)
 {
     // key -> { group_en, group_loc, line_loc }
     //
@@ -1039,6 +1417,7 @@ json SlicerBridge::BuildPanelNameMap()
         if (!tab) return;
         for (const auto& page : tab->get_pages()) {
             if (!page) continue;
+            const std::string page_name = page->title().utf8_string();
             for (const auto& og : page->m_optgroups) {
                 if (!og) continue;
                 const std::string group_en  = og->title.utf8_string();
@@ -1050,6 +1429,9 @@ json SlicerBridge::BuildPanelNameMap()
                     // multiple options (otherwise it duplicates the option name).
                     const bool line_adds_context = opts.size() > 1 && !line.label.IsEmpty();
                     for (const auto& opt : opts) {
+                        // Indexed controls share one schema key but keep their individual labels.
+                        if (process_pages && type == Preset::TYPE_PRINT && !page_name.empty())
+                            process_pages->try_emplace(opt.opt.opt_key, page_name);
                         const std::string& k = opt.opt_id;
                         if (k.empty() || map.contains(k)) continue;
                         json entry;
@@ -1120,7 +1502,8 @@ json SlicerBridge::BuildConfigSchemaArray()
     // Recover each parameter's real user-facing group/line name (e.g. "线宽",
     // "桥接") from the professional-panel layout — this lives in the GUI layout,
     // not in ConfigOptionDef.
-    const json panel_names = BuildPanelNameMap();
+    std::unordered_map<std::string, std::string> process_pages;
+    const json panel_names = BuildPanelNameMap(&process_pages);
 
     json options_arr = json::array();
 
@@ -1212,9 +1595,14 @@ json SlicerBridge::BuildConfigSchemaArray()
             item["label_localized"] = label_loc;
 
         item["type"]     = type_to_string(def.type);
-        item["category"] = def.category.empty() ? "Other" : def.category;
-        // process | filament | printer — consumed by the agent's param domain guard.
-        item["param_class"] = classify_param(key);
+        const auto param_class = classify_param(key);
+        item["param_class"] = param_class;
+        // Native object menus also use def.category for visibility. Group AI rows by the process page.
+        const auto page = process_pages.find(key);
+        if (param_class == "process" && page != process_pages.end())
+            item["category"] = page->second;
+        else
+            item["category"] = def.category.empty() ? "Other" : def.category;
         if (!def.tooltip.empty())
             item["tooltip"] = def.tooltip;
         if (!def.sidetext.empty())
@@ -1300,7 +1688,7 @@ json SlicerBridge::BuildConfigSchemaArray()
         if (cat == "Strength") return 1;
         if (cat == "Speed")    return 2;
         if (cat == "Support")  return 3;
-        if (cat == "Material") return 4;
+        if (cat == "Multimaterial" || cat == "Material") return 4;
         if (cat == "Other" || cat == "Others") return 5;
         return 100;
     };
@@ -1361,23 +1749,103 @@ bool SlicerBridge::ExportConfigSchemaToFile(const std::string& utf8_path,
 
 json SlicerBridge::DoGetConfigOptions(const json& params)
 {
-    std::string filter_category = params.value("category", "");
+    // Both native bridge and tool callers can correlate every success/failure.
+    const auto finish = [&](json result) {
+        if (params.is_object() && params.contains("request_id")) result["request_id"] = params["request_id"];
+        return result;
+    };
+    try {
+        if (params.is_object() && params.contains("a2a_plan"))
+            return finish(ProcessA2APlan(params, DoCaptureA2ARecommendationInput({{"protocol", "a2a"}, {"scope", "global"},
+                {"include_images", false}, {"plate_index", params.value("plate_index", -1)}}), false));
+        if (!params.is_object())
+            return finish({{"success", false}, {"error_code", "INVALID_CONFIG_OPTIONS_ARGS"},
+                           {"message", "get_config_options expects an object."}});
+        if (params.contains("proposed_patch")) {
+            const auto& patch = params["proposed_patch"];
+            if (!patch.is_object())
+                return finish({{"success", false}, {"error_code", "INVALID_PROPOSED_PATCH"},
+                               {"message", "proposed_patch must be an object of parameter values."}});
+            if (params.contains("scope") && !params["scope"].is_string())
+                return finish({{"success", false}, {"error_code", "INVALID_CONFIG_SCOPE"},
+                               {"message", "scope must be global or object."}});
+            const std::string scope = params.value("scope", std::string("global"));
+            if (scope != "global" && scope != "object")
+                return finish({{"success", false}, {"error_code", "INVALID_CONFIG_SCOPE"},
+                               {"message", "scope must be global or object."}});
+            if (scope == "global" && (params.contains("object_uid") || params.contains("instance_index")))
+                return finish({{"success", false}, {"error_code", "INVALID_OBJECT_SCOPE"},
+                               {"message", "Object identity cannot be used with global scope."}});
+            auto* bundle = wxGetApp().preset_bundle;
+            if (!bundle)
+                return finish({{"success", false}, {"error_code", "CONFIG_APPLICABILITY_CONTEXT_UNAVAILABLE"},
+                               {"message", "PresetBundle is not available for parameter preflight."}});
+            DynamicPrintConfig effective = bundle->full_config();
+            json applicability = {{"version", 1}, {"scope", scope}};
+            if (scope == "global" && params.contains("plate_index")) {
+                auto* plater = wxGetApp().plater();
+                if (!plater || !params["plate_index"].is_number_integer())
+                    return finish({{"success", false}, {"message", "Invalid target plate"}});
+                const int index = params["plate_index"].get<int>();
+                auto* plate = index >= 0 ? plater->get_partplate_list().get_plate(index) : nullptr;
+                if (!plate) return finish({{"success", false}, {"message", "The target plate no longer exists"}});
+                // The plate is analysis provenance; global preflight uses the process preset.
+                applicability["plate_index"] = index;
+            }
 
-    json options_arr = BuildConfigSchemaArray();
-
-    // Apply category filter if specified (post-build to keep BuildConfigSchemaArray pure)
-    if (!filter_category.empty()) {
-        json filtered = json::array();
-        for (auto& item : options_arr) {
-            if (item.value("category", "") == filter_category)
-                filtered.push_back(std::move(item));
+            if (scope == "object") {
+                auto* plater = wxGetApp().plater();
+                if (!plater)
+                    return finish({{"success", false}, {"error_code", "CONFIG_APPLICABILITY_CONTEXT_UNAVAILABLE"},
+                                   {"message", "Plater is not available for object parameter preflight."}});
+                int object_index = -1, instance_index = -1, plate_index = -1;
+                json error;
+                if (!ObjectTarget::ResolveUID(plater->model(), params, object_index, error) ||
+                    !ObjectTarget::ResolveInstance(*plater, object_index, params, instance_index, plate_index, error))
+                    return finish(error);
+                const auto* object = plater->model().objects[object_index];
+                if (plate_index >= 0) {
+                    auto* plate = plater->get_partplate_list().get_plate(plate_index);
+                    if (!plate)
+                        return finish({{"success", false}, {"error_code", "CONFIG_APPLICABILITY_CONTEXT_UNAVAILABLE"},
+                                       {"message", "The target object's plate configuration is unavailable."}});
+                    effective.apply(*plate->config());
+                }
+                effective.apply(object->config.get());
+                applicability["object_uid"] = std::to_string(object->id().id);
+                applicability["instance_index"] = instance_index;
+                applicability["plate_index"] = plate_index;
+            }
+            // The evaluator owns a copy. No selection, live option, snapshot,
+            // recommendation sequence or dirty state is touched by preflight.
+            const auto evaluation = EvaluateConfigApplicability(effective, patch, scope == "global", false);
+            if (!evaluation.value("success", false)) return finish(evaluation);
+            for (const auto* field : {"valid_keys", "blocked_keys", "invalid_keys"})
+                applicability[field] = evaluation[field];
+            // Avoid sending/replacing the entire UI metadata cache on each check.
+            return finish({{"success", true}, {"applicability", applicability}});
         }
-        options_arr = std::move(filtered);
-    }
 
-    return {{"success", true},
-            {"message", std::to_string(options_arr.size()) + " config options"},
-            {"options", options_arr}};
+        const std::string filter_category = params.value("category", std::string());
+        json options_arr = BuildConfigSchemaArray();
+        if (!filter_category.empty()) {
+            json filtered = json::array();
+            for (auto& item : options_arr) {
+                if (item.value("category", "") == filter_category)
+                    filtered.push_back(std::move(item));
+            }
+            options_arr = std::move(filtered);
+        }
+        return finish({{"success", true},
+                       {"message", std::to_string(options_arr.size()) + " config options"},
+                       {"options", options_arr}});
+    } catch (const std::exception& e) {
+        return finish({{"success", false}, {"error_code", "CONFIG_APPLICABILITY_FAILED"},
+                       {"message", std::string("Unable to read config options: ") + e.what()}});
+    } catch (...) {
+        return finish({{"success", false}, {"error_code", "CONFIG_APPLICABILITY_FAILED"},
+                       {"message", "Unable to read config options."}});
+    }
 }
 
 

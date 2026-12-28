@@ -3,6 +3,8 @@
 
 #include <string>
 #include <unordered_map>
+#include <vector>
+#include <nlohmann/json_fwd.hpp>
 #include "GUI_Utils.hpp"
 #include <wx/dialog.h>
 #include <wx/font.h>
@@ -13,6 +15,7 @@
 #include <wx/statline.h>
 #include "Widgets/Button.hpp"
 #include "Widgets/CheckBox.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "Widgets/TextInput.hpp"
 #include "BBLStatusBar.hpp"
 #include "BBLStatusBarSend.hpp"
@@ -21,51 +24,30 @@
 class wxBoxSizer;
 class wxCheckBox;
 class wxStaticBitmap;
-
-enum ButtonSizeType{
-	ButtonSizeNormal = 0,
-	ButtonSizeMiddle = 1,
-	ButtonSizeLong	 = 2,
-};
-
-#define MSG_DIALOG_BUTTON_SIZE wxSize(FromDIP(58), FromDIP(24))
-#define MSG_DIALOG_MIDDLE_BUTTON_SIZE wxSize(FromDIP(76), FromDIP(24))
-#define MSG_DIALOG_LONG_BUTTON_SIZE wxSize(FromDIP(90), FromDIP(24))
-#define MSG_DIALOG_LONGER_BUTTON_SIZE wxSize(FromDIP(120), FromDIP(24))
-
+class wxStaticText;
 
 namespace Slic3r {
+struct LegacyK3LocalConflict;
 namespace GUI {
 
-struct ButtonData
-{
-    ButtonSizeType type;
-	Button * button;
-};
-
-class MsgButton
-{
-public:
-    wxString id;
-    ButtonData *buttondata;
-};
-
-WX_DECLARE_HASH_MAP(wxString, MsgButton *, wxStringHash, wxStringEqual, MsgButtonsHash);
+bool choose_legacy_k3_process_values(wxWindow *parent, const std::vector<LegacyK3LocalConflict> &conflicts,
+                                     std::vector<size_t> &choices);
 
 // A message / query dialog with a bitmap on the left and any content on the right
 // with buttons underneath.
-struct MsgDialog : DPIDialog
+struct MsgDialog : StyledDialog
 {
 	MsgDialog(MsgDialog &&) = delete;
 	MsgDialog(const MsgDialog &) = delete;
 	MsgDialog &operator=(MsgDialog &&) = delete;
 	MsgDialog &operator=(const MsgDialog &) = delete;
-	virtual ~MsgDialog();
+	~MsgDialog() override = default;
 
 	void show_dsa_button(wxString const & title = {});
 	bool get_checkbox_state();
 	virtual void on_dpi_changed(const wxRect& suggested_rect);
 	void SetButtonLabel(wxWindowID btn_id, const wxString& label, bool set_focus = false);
+    void add_diagnostic_action(const nlohmann::json& diagnostic);
 
 protected:
 	enum {
@@ -85,13 +67,18 @@ protected:
 	Button* get_button(wxWindowID btn_id);
 	void apply_style(long style);
 	void finalize();
+    Button* m_ask_ai_button{nullptr};
 
 	wxFont boldfont;
 	wxBoxSizer *content_sizer;
 	wxBoxSizer *btn_sizer;
 	wxBoxSizer *m_dsa_sizer;
 	wxStaticBitmap *logo;
-    MsgButtonsHash  m_buttons;
+    wxPanel* m_footer;
+    std::vector<Button*> m_buttons;
+    std::string m_icon;
+    void set_message_icon(long style);
+    void resize_action(Button& button);
 	CheckBox* m_checkbox_dsa{nullptr};
 };
 
@@ -131,7 +118,6 @@ public:
 
 wxString get_wraped_wxString(const wxString& text_in, size_t line_len = 80);
 
-#if 1
 // Generic static line, used intead of wxStaticLine
 //class StaticLine: public wxTextCtrl
 //{
@@ -324,46 +310,36 @@ protected:
     void apply_style(long style);
 };
 
-#else
-// just a wrapper for wxStaticLine to use the same code on all platforms
-class StaticLine : public wxStaticLine
+class StyledConfirmDialog : public StyledDialog
 {
 public:
-	StaticLine(wxWindow* parent,
-		wxWindowID id = wxID_ANY,
-		const wxPoint& pos = wxDefaultPosition,
-		const wxSize& size = wxDefaultSize,
-		long style = wxLI_HORIZONTAL,
-		const wxString& name = wxString::FromAscii(wxStaticLineNameStr))
-		: wxStaticLine(parent, id, pos, size, style, name) {}
-	~StaticLine() {}
-};
-// just a wrapper to wxMessageBox to use the same code on all platforms
-class MessageDialog : public wxMessageDialog
-{
-public:
-	MessageDialog(wxWindow* parent,
-		const wxString& message,
-		const wxString& caption = wxEmptyString,
-		long style = wxOK)
-    : wxMessageDialog(parent, message, caption, style) {}
-	~MessageDialog() {}
+    enum class Presentation { Default, NeutralChoice, Restart };
+
+    StyledConfirmDialog(wxWindow* parent, const wxString& title, const wxString& message,
+                        long style, bool remember_choice = false,
+                        const wxString& yes_label = wxEmptyString, const wxString& no_label = wxEmptyString,
+                        Presentation presentation = Presentation::Default);
+    bool remembers_choice() const;
+
+protected:
+    void on_dpi_changed(const wxRect& suggested_rect) override;
+
+private:
+    const Presentation m_presentation;
+    const wxString m_prompt;
+    const std::string m_icon;
+    wxStaticBitmap* m_logo = nullptr;
+    wxStaticText* m_message = nullptr;
+    CheckBox* m_remember = nullptr;
+    std::vector<Button*> m_actions;
 };
 
-// just a wrapper to wxRichMessageBox to use the same code on all platforms
-class RichMessageDialog : public wxRichMessageDialog
+class SaveProjectConfirmDialog final : public StyledConfirmDialog
 {
 public:
-	RichMessageDialog(wxWindow* parent,
-		const wxString& message,
-		const wxString& caption = wxEmptyString,
-		long style = wxOK)
-    : wxRichMessageDialog(parent, message, caption, style) {
-		this->SetEscapeId(wxID_CANCEL);
-	}
-	~RichMessageDialog() {}
+    explicit SaveProjectConfirmDialog(wxWindow* parent, long buttons = wxYES_NO | wxCANCEL,
+                                      bool remember_choice = false);
 };
-#endif
 
 // Generic info dialog, used for displaying exceptions
 class InfoDialog : public MsgDialog
@@ -396,18 +372,10 @@ private:
     wxString msg;
 };
 
-class DeleteConfirmDialog : public DPIDialog
+class DeleteConfirmDialog final : public MsgDialog
 {
 public:
-    DeleteConfirmDialog(wxWindow *parent, const wxString &title, const wxString &msg);
-    ~DeleteConfirmDialog();
-    virtual void on_dpi_changed(const wxRect &suggested_rect);
-
-private:
-    wxString      msg;
-    Button *      m_del_btn    = nullptr;
-    Button *      m_cancel_btn = nullptr;
-    wxStaticText *m_msg_text   = nullptr;
+    DeleteConfirmDialog(wxWindow* parent, const wxString& title, const wxString& message);
 };
 
 class Newer3mfVersionDialog : public DPIDialog

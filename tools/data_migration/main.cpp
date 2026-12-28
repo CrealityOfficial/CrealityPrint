@@ -10,6 +10,8 @@ int run(int argc, const char* const* argv)
         Slic3r::DataMigration::Options o;
         o.target = std::filesystem::u8path(argv[1]); o.resources = std::filesystem::u8path(argv[2]);
         o.application_version = argv[3]; o.alpha = argc == 5 && std::string(argv[4]) == "alpha";
+        const auto directory = o.target.filename().u8string();
+        o.data_version = directory.substr(0, directory.find(' ')); // initialize() validates the full channel suffix.
         o.validate_preset = Slic3r::DataMigration::validate_preset_readonly;
         const auto result = Slic3r::DataMigration::initialize(o);
         std::cout << "migrated=" << result.migrated << " source_version=" << result.source_version

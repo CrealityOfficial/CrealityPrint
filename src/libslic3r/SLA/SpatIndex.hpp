@@ -82,6 +82,7 @@ public:
 
     enum QueryType { qtIntersects, qtWithin };
 
+    void query(const BoundingBox&, QueryType qt, std::vector<BoxIndexEl>& output);
     std::vector<BoxIndexEl> query(const BoundingBox&, QueryType qt);
     
     // For testing

@@ -625,6 +625,9 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
     // create context
     McContext context = MC_NULL_HANDLE;
     McResult  err     = mcCreateContext(&context, 0);
+    if (err != MC_NO_ERROR)
+        return false;
+    std::unique_ptr<McContext_T, decltype(&mcReleaseContext)> context_guard(context, &mcReleaseContext);
     // add debug callback according to https://cutdigital.github.io/mcut.site/tutorials/debugging/
     mcDebugMessageCallback(context, mcDebugOutput, nullptr);
     mcDebugMessageControl(
@@ -650,7 +653,6 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
 
     if (srcMesh.vertexCoordsArray.empty() && (boolean_opts == "UNION" || boolean_opts == "B_NOT_A")) {
         srcMesh = cutMesh;
-        mcReleaseContext(context);
         if (progress_cb) {
             progress_cb(100.0f);
         }
@@ -672,7 +674,6 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
     }
     if (err != MC_NO_ERROR) {
         BOOST_LOG_TRIVIAL(debug) << "MCUT mcDispatch fails! err=" << err;
-        mcReleaseContext(context);
         if (boolean_opts == "UNION") {
             merge_mcut_meshes(srcMesh, cutMesh);
             if (progress_cb) {
@@ -684,15 +685,14 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
     }
 
     // query the number of available connected component
-    uint32_t numConnComps;
+    uint32_t numConnComps = 0;
     err = mcGetConnectedComponents(context, MC_CONNECTED_COMPONENT_TYPE_FRAGMENT, 0, NULL, &numConnComps);
     if (progress_cb) {
         progress_cb(20.0f);
     }
     if (err != MC_NO_ERROR || numConnComps==0) {
         BOOST_LOG_TRIVIAL(debug) << "MCUT mcGetConnectedComponents fails! err=" << err << ", numConnComps" << numConnComps;
-        mcReleaseContext(context);
-        if (numConnComps == 0 && boolean_opts == "UNION") {
+        if (err == MC_NO_ERROR && numConnComps == 0 && boolean_opts == "UNION") {
             merge_mcut_meshes(srcMesh, cutMesh);
             if (progress_cb) {
                 progress_cb(100.0f);
@@ -704,22 +704,30 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
 
     std::vector<McConnectedComponent> connectedComponents(numConnComps, MC_NULL_HANDLE);
     err = mcGetConnectedComponents(context, MC_CONNECTED_COMPONENT_TYPE_FRAGMENT, (uint32_t) connectedComponents.size(), connectedComponents.data(), NULL);
+    if (err != MC_NO_ERROR)
+        return false;
     if (progress_cb) {
         progress_cb(30.0f);
     }
     McutMesh outMesh;
     int N_vertices = 0;
     // traversal of all connected components
-    for (int n = 0; n < numConnComps; ++n) {
+    for (uint32_t n = 0; n < numConnComps; ++n) {
         if (cancel_cb && cancel_cb()) {
             return false;
         }
         // query the data of each connected component from MCUT
         McConnectedComponent connComp = connectedComponents[n];
+        if (connComp == MC_NULL_HANDLE)
+            return false;
 
         // query the vertices
         McSize numBytes                  = 0;
         err                               = mcGetConnectedComponentData(context, connComp, MC_CONNECTED_COMPONENT_DATA_VERTEX_DOUBLE, 0, NULL, &numBytes);
+        const size_t vertex_bytes = 3 * sizeof(double);
+        if (err != MC_NO_ERROR || numBytes == 0 || numBytes % vertex_bytes != 0 ||
+            numBytes / vertex_bytes > size_t(std::numeric_limits<int>::max() - N_vertices))
+            return false;
 
         const float sub_progress = 60.0 * n / numConnComps;
         const float temp_progress = 30.0f + sub_progress;
@@ -729,7 +737,9 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
 
         uint32_t            ccVertexCount = (uint32_t) (numBytes / (sizeof(double) * 3));
         std::vector<double> ccVertices((uint64_t) ccVertexCount * 3u, 0);
-        err = mcGetConnectedComponentData(context, connComp, MC_CONNECTED_COMPONENT_DATA_VERTEX_DOUBLE, numBytes, (void *) ccVertices.data(), NULL);
+        err = mcGetConnectedComponentData(context, connComp, MC_CONNECTED_COMPONENT_DATA_VERTEX_DOUBLE, numBytes, ccVertices.data(), NULL);
+        if (err != MC_NO_ERROR || !std::all_of(ccVertices.begin(), ccVertices.end(), [](double v) { return std::isfinite(v); }))
+            return false;
 
         if (progress_cb) {
             progress_cb(temp_progress + 60.0 / numConnComps * 0.2f);
@@ -738,6 +748,9 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
         // query the faces
         numBytes = 0;
         err      = mcGetConnectedComponentData(context, connComp, MC_CONNECTED_COMPONENT_DATA_FACE_TRIANGULATION, 0, NULL, &numBytes);
+        if (err != MC_NO_ERROR || numBytes == 0 || numBytes % (3 * sizeof(uint32_t)) != 0 ||
+            numBytes / sizeof(uint32_t) > size_t(std::numeric_limits<int>::max()) - outMesh.faceIndicesArray.size())
+            return false;
 
         if (progress_cb) {
             progress_cb(temp_progress + 60.0 / numConnComps * 0.3f);
@@ -745,6 +758,8 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
 
         std::vector<uint32_t> ccFaceIndices(numBytes / sizeof(uint32_t), 0);
         err = mcGetConnectedComponentData(context, connComp, MC_CONNECTED_COMPONENT_DATA_FACE_TRIANGULATION, numBytes, ccFaceIndices.data(), NULL);
+        if (err != MC_NO_ERROR)
+            return false;
 
         if (progress_cb) {
             progress_cb(temp_progress + 60.0 / numConnComps * 0.4f);
@@ -757,6 +772,8 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
         // Here we show, how to know when connected components, pertain particular boolean operations.
         McPatchLocation patchLocation = (McPatchLocation) 0;
         err                           = mcGetConnectedComponentData(context, connComp, MC_CONNECTED_COMPONENT_DATA_PATCH_LOCATION, sizeof(McPatchLocation), &patchLocation, NULL);
+        if (err != MC_NO_ERROR)
+            return false;
 
         if (progress_cb) {
             progress_cb(temp_progress + 60.0 / numConnComps * 0.5f);
@@ -764,6 +781,8 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
 
         McFragmentLocation fragmentLocation = (McFragmentLocation) 0;
         err = mcGetConnectedComponentData(context, connComp, MC_CONNECTED_COMPONENT_DATA_FRAGMENT_LOCATION, sizeof(McFragmentLocation), &fragmentLocation, NULL);
+        if (err != MC_NO_ERROR)
+            return false;
 
         if (progress_cb) {
             progress_cb(temp_progress + 60.0 / numConnComps * 0.6f);
@@ -773,6 +792,8 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
 
         // add offset to face index
         for (size_t i = 0; i < ccFaceIndices.size(); i++) {
+            if (ccFaceIndices[i] >= ccVertexCount)
+                return false;
             ccFaceIndices[i] += N_vertices;
         }
 
@@ -810,8 +831,6 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
 
     // free connected component data
     err = mcReleaseConnectedComponents(context, 0, NULL);
-    // destroy context
-    err = mcReleaseContext(context);
 
     srcMesh = outMesh;
     if (progress_cb) {
@@ -890,6 +909,63 @@ bool do_boolean(McutMesh& srcMesh, const McutMesh& cutMesh, const std::string& b
         BOOST_LOG_TRIVIAL(error) << "check error:" << e.what();
         return false;
     }
+}
+
+bool subtract_volume(TriangleMesh &source, const TriangleMesh &cutter,
+                     const BooleanCancelCB &cancel_cb, const BooleanProgressCB &progress_cb)
+{
+    if (cancel_cb && cancel_cb())
+        return false;
+    if (source.empty() || cutter.empty())
+        return true;
+
+    const auto source_box = source.bounding_box();
+    const auto cutter_box = cutter.bounding_box();
+    if (!source_box.intersects(cutter_box))
+        return true;
+
+    // A no-intersection result from MCUT does not distinguish disjoint solids from
+    // containment. Use solid subtraction for possible containment and nested shells.
+    const bool single_shells = source.stats().number_of_parts == 1 && cutter.stats().number_of_parts == 1;
+    const bool possible_containment = source_box.contains(cutter_box) || cutter_box.contains(source_box);
+    const bool closed_inputs = source.stats().manifold() && cutter.stats().manifold();
+    if (single_shells && (!possible_containment || !closed_inputs)) {
+        auto a = triangle_mesh_to_mcut(source.its);
+        auto b = triangle_mesh_to_mcut(cutter.its);
+        if (do_boolean_single(*a, *b, "A_NOT_B", cancel_cb, progress_cb)) {
+            if (cancel_cb && cancel_cb())
+                return false;
+            auto cut = mcut_to_triangle_mesh(*a);
+            if (cut.empty())
+                return false;
+            if (cut.volume() < 0)
+                cut.flip_triangles();
+            source = std::move(cut);
+            return true;
+        }
+    }
+
+    if (!closed_inputs || (cancel_cb && cancel_cb()))
+        return false;
+
+    auto a = cgal::triangle_mesh_to_cgal(source);
+    auto b = cgal::triangle_mesh_to_cgal(cutter);
+    // Surface_mesh::add_face may reject faces in a non-manifold polygon soup.
+    // Never subtract a silently truncated mesh. CGAL also requires non-self-intersecting solids.
+    auto solid = [](cgal::CGALMesh &mesh, const TriangleMesh &input) {
+        cgal::CGALProc::remove_isolated_vertices(mesh.m);
+        return mesh.m.number_of_faces() == input.its.indices.size() &&
+               CGAL::is_valid_polygon_mesh(mesh.m) && CGAL::is_closed(mesh.m) &&
+               !cgal::does_self_intersect(mesh) && cgal::does_bound_a_volume(mesh);
+    };
+    if (!solid(*a, source) || !solid(*b, cutter) || (cancel_cb && cancel_cb()))
+        return false;
+
+    cgal::minus(*a, *b);
+    if (cancel_cb && cancel_cb())
+        return false;
+    source = cgal::cgal_to_triangle_mesh(*a);
+    return true;
 }
 
 // Legacy overload kept for ABI compatibility with older callers that expect

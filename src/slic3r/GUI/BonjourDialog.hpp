@@ -2,6 +2,7 @@
 #define slic3r_BonjourDialog_hpp_
 
 #include <cstddef>
+#include "Widgets/DialogWindow.hpp"
 #include <memory>
 
 #include <boost/asio/ip/address.hpp>
@@ -11,7 +12,7 @@
 
 #include "libslic3r/PrintConfig.hpp"
 
-class wxListView;
+class wxDataViewListCtrl;
 class wxStaticText;
 class wxTimer;
 class wxTimerEvent;
@@ -24,7 +25,7 @@ class BonjourReplyEvent;
 class ReplySet;
 
 
-class BonjourDialog: public wxDialog
+class BonjourDialog: public Slic3r::GUI::DialogWindow
 {
 public:
 	BonjourDialog(wxWindow *parent, Slic3r::PrinterTechnology);
@@ -37,7 +38,7 @@ public:
 	bool show_and_lookup();
 	wxString get_selected() const;
 private:
-	wxListView *list;
+	wxDataViewListCtrl *list;
 	std::unique_ptr<ReplySet> replies;
 	wxStaticText *label;
 	std::shared_ptr<Bonjour> bonjour;
@@ -50,7 +51,7 @@ private:
     void on_timer_process();
 };
 
-class IPListDialog : public wxDialog
+class IPListDialog : public Slic3r::GUI::DialogWindow
 {
 public:
 	IPListDialog(wxWindow* parent, const wxString& hostname, const std::vector<boost::asio::ip::address>& ips, size_t& selected_index);
@@ -62,7 +63,7 @@ public:
 
 	virtual void EndModal(int retCode) wxOVERRIDE;
 private:
-	wxListView*		m_list;
+	wxDataViewListCtrl*		m_list;
 	size_t&			m_selected_index;
 };
 

@@ -1,4 +1,5 @@
 #include "ImageSwitchButton.hpp"
+#include "ControlAppearance.hpp"
 #include "Label.hpp"
 #include "StaticBox.hpp"
 #include "../wxExtensions.hpp"
@@ -120,7 +121,7 @@ void ImageSwitchButton::render(wxDC& dc)
 	}
 	pt.x = (size.x - textSize.x) / 2;
 	dc.SetFont(GetFont());
-    if (!IsEnabled())
+    if (!Slic3r::GUI::enabled_for_paint(*this))
         dc.SetTextForeground(text_color.colorForStates(StateColor::Disabled));
     else
         dc.SetTextForeground(text_color.colorForStates(states));
@@ -278,7 +279,7 @@ void FanSwitchButton::render(wxDC& dc)
 
     pt.x = (size.x - textSize.x) / 2;
     dc.SetFont(GetFont());
-    if (!IsEnabled())
+    if (!Slic3r::GUI::enabled_for_paint(*this))
         dc.SetTextForeground(text_color.colorForStates(StateColor::Disabled));
     else
         dc.SetTextForeground(text_color.colorForStates(states));
@@ -308,7 +309,7 @@ void FanSwitchButton::render(wxDC& dc)
     auto speed = wxString::Format("%d%%", m_speed);
 
     dc.SetFont(GetFont());
-    if (!IsEnabled())
+    if (!Slic3r::GUI::enabled_for_paint(*this))
         dc.SetTextForeground(text_color.colorForStates(StateColor::Disabled));
     else
         dc.SetTextForeground(text_color.colorForStates(states));

@@ -3,10 +3,11 @@
 #define slic3r_DesktopIntegrationDialog_hpp_
 
 #include <wx/dialog.h>
+#include "Widgets/DialogWindow.hpp"
 
 namespace Slic3r {
 namespace GUI {
-class DesktopIntegrationDialog : public wxDialog
+class DesktopIntegrationDialog : public DialogWindow
 {
 public:
 	DesktopIntegrationDialog(wxWindow *parent);

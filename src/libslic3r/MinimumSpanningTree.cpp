@@ -58,63 +58,51 @@ auto MinimumSpanningTree::prim(std::vector<Point> vertices) const -> AdjacencyGr
     const auto root = std::min_element(vertices_list.begin(), vertices_list.end(), point_less);
     std::iter_swap(vertices_list.begin(), root);
 
-    std::unordered_map<const Point*, coordf_t> smallest_distance;    //The shortest distance to the current tree.
-    std::unordered_map<const Point*, const Point*> smallest_distance_to; //Which point the shortest distance goes towards.
-    smallest_distance.reserve(vertices_list.size());
-    smallest_distance_to.reserve(vertices_list.size());
-    for (size_t vertex_index = 1; vertex_index < vertices_list.size(); vertex_index++)
-    {
-        const auto& vert = vertices_list[vertex_index];
-        smallest_distance[&vert] = vsize2_with_unscale(vert - vertices_list[0]);
-        smallest_distance_to[&vert] = &vertices_list[0];
+    // Candidate state is indexed by vertices_list, not by point-address hash tables.
+    std::vector<coordf_t> smallest_distance(vertices_list.size());
+    std::vector<size_t> smallest_distance_to(vertices_list.size(), 0);
+    std::vector<size_t> active;
+    active.reserve(vertices_list.size() - 1);
+    for (size_t vertex_index = 1; vertex_index < vertices_list.size(); ++vertex_index) {
+        smallest_distance[vertex_index] = vsize2_with_unscale(vertices_list[vertex_index] - vertices_list[0]);
+        active.push_back(vertex_index);
     }
 
-    while (result.size() < vertices_list.size()) //All of the vertices need to be in the tree at the end.
-    {
-        //Choose the closest vertex to connect to that is not yet in the tree.
-        //This search is O(V) right now, which can be made down to O(log(V)). This reduces the overall time complexity from O(V*V) to O(V*log(E)).
-        //However that requires an implementation of a heap that supports the decreaseKey operation, which is not in the std library.
-        //TODO: Implement this?
-        using MapValue = std::pair<const Point*, coordf_t>;
-        const auto closest = std::min_element(smallest_distance.begin(), smallest_distance.end(),
-                                              [](const MapValue& a, const MapValue& b) {
-                                                  if (a.second != b.second)
-                                                      return a.second < b.second;
-                                                  return point_less(*a.first, *b.first);
-                                              });
-
-        //Add this point to the graph and remove it from the candidates.
-        const Point* closest_point = closest->first;
-        const Point other_end = *smallest_distance_to[closest_point];
-        if (result.find(*closest_point) == result.end())
-        {
+    while (result.size() < vertices_list.size()) {
+        const auto closest = std::min_element(active.begin(), active.end(), [&](size_t a, size_t b) {
+            if (smallest_distance[a] != smallest_distance[b])
+                return smallest_distance[a] < smallest_distance[b];
+            return point_less(vertices_list[a], vertices_list[b]);
+        });
+        const size_t closest_index = *closest;
+        const Point* closest_point = &vertices_list[closest_index];
+        const Point other_end = vertices_list[smallest_distance_to[closest_index]];
+        if (result.find(*closest_point) == result.end()) {
             result[*closest_point] = std::vector<Edge>();
         }
         result[*closest_point].push_back({*closest_point, other_end});
-        if (result.find(other_end) == result.end())
-        {
+        if (result.find(other_end) == result.end()) {
             result[other_end] = std::vector<Edge>();
         }
         result[other_end].push_back({other_end, *closest_point});
-        smallest_distance.erase(closest_point); //Remove it so we don't check for these points again.
-        smallest_distance_to.erase(closest_point);
+        // Selection uses the complete (distance, coordinate) ordering, so swapping
+        // the last active index into this slot cannot change the next chosen edge.
+        *closest = active.back();
+        active.pop_back();
 
-        //Update the distances of all points that are not in the graph.
-        for (std::pair<const Point*, coordf_t> point_and_distance : smallest_distance)
-        {
-            const coordf_t new_distance = vsize2_with_unscale(*closest_point - *point_and_distance.first);
-            const coordf_t old_distance = point_and_distance.second;
-            const Point* old_parent = smallest_distance_to[point_and_distance.first];
+        for (size_t vertex_index : active) {
+            const coordf_t new_distance = vsize2_with_unscale(*closest_point - vertices_list[vertex_index]);
+            const coordf_t old_distance = smallest_distance[vertex_index];
+            const Point* old_parent = &vertices_list[smallest_distance_to[vertex_index]];
             if (new_distance < old_distance ||
-                (new_distance == old_distance && point_less(*closest_point, *old_parent)))
-            {
-                smallest_distance[point_and_distance.first] = new_distance;
-                smallest_distance_to[point_and_distance.first] = closest_point;
+                (new_distance == old_distance && point_less(*closest_point, *old_parent))) {
+                smallest_distance[vertex_index] = new_distance;
+                smallest_distance_to[vertex_index] = closest_index;
             }
         }
     }
-
     return result;
+
 }
 
 std::vector<Point> MinimumSpanningTree::adjacent_nodes(Point node) const

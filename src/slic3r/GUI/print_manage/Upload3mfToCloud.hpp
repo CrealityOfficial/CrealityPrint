@@ -145,6 +145,8 @@ private:
     wxScrolledWindow*                    m_scrolledWindow;
 
 public:
+    static void OpenCurrentProjectUpload(wxWindow* parent);
+
 	Upload3mfToCloudDialog(Plater* plater = nullptr);
     ~Upload3mfToCloudDialog();
 

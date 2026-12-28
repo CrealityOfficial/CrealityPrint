@@ -1,4 +1,5 @@
 #include <catch2/catch.hpp>
+#include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/FDM/WipeTowerTiming.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/Print.hpp"

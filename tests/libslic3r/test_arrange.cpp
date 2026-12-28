@@ -3,8 +3,54 @@
 #include "libslic3r/Arrange.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Geometry.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/ModelInstance.hpp"
+#include "libslic3r/ModelObject.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 
 using namespace Slic3r;
+
+TEST_CASE("Plate membership distinguishes a diagonal near miss from a real crossing", "[Arrange][Plate]")
+{
+    const BoundingBoxf3 plate(Vec3d(0, -312, 0), Vec3d(260, -52, 300));
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(585, 40, 40), ModelVolumeType::MODEL_PART, false, false);
+    ModelInstance *instance = object->add_instance();
+    instance->set_rotation(Z, -PI / 4.);
+
+    // The bounding box overlaps the lower left corner by about 11 mm in Y.
+    instance->set_offset(Vec3d(-287.7, -329.31, 0));
+    const auto outside = object->instance_convex_hull_bounding_box(instance);
+    REQUIRE(plate.intersects(outside));
+    REQUIRE_FALSE(instance->intersects_plate(plate, outside));
+
+    // Moving the same part across the corner must keep it on the plate for validation,
+    // even though neither end of the part lies on the plate.
+    instance->set_offset(Vec3d(-170, -132, 0));
+    const auto crossing = object->instance_convex_hull_bounding_box(instance);
+    REQUIRE_FALSE(plate.contains(crossing));
+    REQUIRE(instance->intersects_plate(plate, crossing));
+}
+
+TEST_CASE("Plate membership preserves height and edge checks", "[Arrange][Plate]")
+{
+    const BoundingBoxf3 plate(Vec3d(0, 0, 0), Vec3d(260, 260, 300));
+    Model model;
+    ModelObject *object = model.add_object();
+    object->add_volume(make_cube(20, 20, 20), ModelVolumeType::MODEL_PART, false, false);
+    ModelInstance *instance = object->add_instance();
+    auto intersects = [&](const Vec3d &offset) {
+        instance->set_offset(offset);
+        return instance->intersects_plate(plate, object->instance_convex_hull_bounding_box(instance));
+    };
+
+    REQUIRE(intersects(Vec3d(20, 20, 0)));
+    REQUIRE(intersects(Vec3d(-10, 20, 0)));
+    REQUIRE(intersects(Vec3d(20, 20, 290)));
+    REQUIRE_FALSE(intersects(Vec3d(20, 20, 310)));
+    REQUIRE_FALSE(intersects(Vec3d(-30, 20, 0)));
+}
 
 TEST_CASE("CR-30 arrangement centers objects across the belt", "[Arrange][CR-30]")
 {
@@ -44,6 +90,111 @@ arrangement::ArrangePolygon grid_rectangle(double x, double y, double w, double 
     item.bed_idx = 0;
     return item;
 }
+}
+
+TEST_CASE("NFP keeps a dense plate around a rotated wipe tower", "[Arrange][18800]")
+{
+    auto cube = grid_rectangle(-13, -13, 26, 26);
+    cube.inflation = scaled(1.);
+    cube.height = 26.;
+    cube.extrude_ids = {2, 1, 4};
+    cube.filament_temp_type = 1;
+    // Reproduce the two tower envelopes observed in the affected and current builds.
+    size_t count = 58;
+    auto tower = grid_rectangle(-9.24495, -9.24495, 59.98991, 66.98991);
+    SECTION("Original 58 cubes") {}
+    SECTION("64 cubes with the smaller tower") {
+        count = 64;
+        tower = grid_rectangle(-9.24495, -9.24495, 55.48991, 62.48991);
+    }
+    tower.is_virt_object = tower.is_wipe_tower = true;
+    tower.rotation = M_PI / 3.;
+    tower.translation = scaled(Vec2d(137., 97.));
+    tower.inflation = scaled(1.);
+    const auto bed = grid_rectangle(1, 1, 258, 258).poly.contour;
+    arrangement::ArrangeParams params;
+    params.parallel = false;
+    params.progressind = [](unsigned, std::string) {};
+    arrangement::ArrangePolygons items(count, cube);
+    arrangement::arrange(items, {tower}, bed.points, params);
+
+    // Match the fixed polygon used by arrange(): offset in local coordinates,
+    // apply the fixed-item inset and then transform into plate coordinates.
+    auto obstacle = offset_ex(tower.poly, double(tower.inflation + scaled(-2. * EPSILON)), ClipperLib::jtSquare);
+    for (auto& poly : obstacle) {
+        poly.rotate(tower.rotation);
+        poly.translate(tower.translation);
+    }
+    ExPolygons placed;
+    for (const auto& item : items) {
+        CAPTURE(count, item.itemid, item.translation.x(), item.translation.y());
+        REQUIRE(item.bed_idx == 0);
+        const auto shape = offset_ex(item.transformed_poly(), double(item.inflation), ClipperLib::jtSquare);
+        REQUIRE(diff_ex(shape, Polygons{bed}).empty());
+        REQUIRE(intersection_ex(shape, obstacle).empty());
+        REQUIRE(intersection_ex(shape, placed).empty());
+        placed.insert(placed.end(), shape.begin(), shape.end());
+    }
+}
+
+TEST_CASE("NFP distinguishes a bed-edge contact from an overlap", "[Arrange][18800]")
+{
+    const auto bed = grid_rectangle(0, 0, 60, 60).poly.contour;
+    auto fixed = grid_rectangle(0, 0, 40, 60);
+    // Compensate the fixed-item inset so the remaining strip is exactly 20 mm.
+    fixed.inflation = -scaled(-2. * EPSILON);
+    fixed.extrude_ids = {1};
+    auto cube = grid_rectangle(0, 0, 20, 20);
+    // Build the gap in integer coordinates to avoid independent mm truncation.
+    const coord_t gap = get_extents(bed).max.x() - get_extents(fixed.poly).max.x();
+    for (Point& p : cube.poly.contour.points)
+        if (p.x() > 0)
+            p.x() = gap;
+    cube.extrude_ids = {1};
+    arrangement::ArrangeParams params;
+    params.parallel = false;
+    params.do_final_align = false;
+    params.progressind = [](unsigned, std::string) {};
+    arrangement::ArrangePolygons obstacles{fixed};
+    bool fits = true;
+    SECTION("Exact contact") {}
+    SECTION("The only free point is between two fixed models on the same edge") {
+        auto bottom = grid_rectangle(42, 0, 13, 20);
+        auto top = grid_rectangle(42, 40, 13, 20);
+        for (Point& p : top.poly.contour.points)
+            if (p.y() < get_extents(bed).max.y())
+                p.y() = 2 * get_extents(bottom.poly).max.y();
+        bottom.inflation = top.inflation = fixed.inflation;
+        bottom.extrude_ids = top.extrude_ids = {1};
+        obstacles.push_back(bottom);
+        obstacles.push_back(top);
+    }
+    SECTION("One coordinate unit too wide") {
+        for (Point& p : cube.poly.contour.points)
+            if (p.x() > 0)
+                ++p.x();
+        fits = false;
+    }
+    SECTION("Material grouping still rejects the placement") {
+        params.allow_multi_materials_on_same_plate = false;
+        cube.extrude_ids = {2};
+        fits = false;
+    }
+    SECTION("Sequential clearance is handled separately") {
+        params.is_seq_print = true;
+        fits = false;
+    }
+    arrangement::ArrangePolygons items{cube};
+    arrangement::arrange(items, obstacles, bed.points, params);
+    CAPTURE(gap, get_extents(cube.poly).size().x(), params.is_seq_print, params.allow_multi_materials_on_same_plate);
+    REQUIRE((items.front().bed_idx == 0) == fits);
+    if (fits) {
+        const auto shape = items.front().transformed_poly();
+        REQUIRE(get_extents(shape).min.x() == get_extents(fixed.poly).max.x());
+        REQUIRE(diff_ex(ExPolygons{shape}, Polygons{bed}).empty());
+        for (const auto& obstacle : obstacles)
+            REQUIRE(intersection_ex(ExPolygons{shape}, ExPolygons{obstacle.poly}).empty());
+    }
 }
 
 TEST_CASE("Dense bed filling avoids models and rotated tower envelopes", "[Arrange][FillBed]")

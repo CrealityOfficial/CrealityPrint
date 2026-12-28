@@ -561,7 +561,7 @@ AuFile::~AuFile() {}
 void AuFile::msw_rescale() 
 { 
     m_file_cover     = ScalableBitmap(this, "auxiliary_cover", 40);
-    m_file_edit_mask = ScalableBitmap(this, "auxiliary_edit_mask", FromDIP(30));
+    m_file_edit_mask = ScalableBitmap(this, "auxiliary_edit_mask", bitmap_px_cnt(30, this));
     m_file_delete    = ScalableBitmap(this, "auxiliary_delete", 20);
 
     if (m_type == MODEL_PICTURE) {

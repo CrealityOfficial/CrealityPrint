@@ -175,7 +175,7 @@ public:
     PathologicalLineProbe(const PathologicalLineProbe&) = delete;
     PathologicalLineProbe& operator=(const PathologicalLineProbe&) = delete;
 
-    void consume_line(std::string line);
+    void consume_line(const std::string& line);
     void finish_input();
     PathologicalProbeResult wait_result(
         const std::function<void()>& cancel = {});

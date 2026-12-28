@@ -1,6 +1,10 @@
 #include "TabCtrl.hpp"
+#include "Label.hpp"
+#include "../GUI.hpp"
 
+#include <algorithm>
 #include <wx/dc.h>
+#include <wx/fontenum.h>
 
 wxDEFINE_EVENT( wxEVT_TAB_SEL_CHANGING, wxCommandEvent );
 wxDEFINE_EVENT( wxEVT_TAB_SEL_CHANGED, wxCommandEvent );
@@ -22,12 +26,79 @@ END_EVENT_TABLE()
 #define TAB_BUTTON_PADDING_Y 2
 #define TAB_BUTTON_PADDING TAB_BUTTON_PADDING_X, TAB_BUTTON_PADDING_Y
 
+namespace {
+
+constexpr int tab_label_size = 14;
+constexpr int tab_line_height = 22;
+constexpr int tab_text_gap = 36;
+constexpr int tab_padding = 4;
+constexpr int tab_underline_gap = 3;
+constexpr int tab_underline_height = 2;
+
+wxFont preset_tab_font(const wxWindow& window)
+{
+    wxFont font = Label::Body_14;
+    static const bool has_noto = wxFontEnumerator::IsValidFacename("Noto Sans SC");
+    if (has_noto)
+        font.SetFaceName("Noto Sans SC");
+    font.SetWeight(wxFONTWEIGHT_NORMAL);
+#if defined(__WXMSW__) || defined(__WXGTK__)
+    font.SetFractionalPointSize(tab_label_size * 72.0 / 96.0);
+#ifdef __WXMSW__
+    font.WXAdjustToPPI(window.GetDPI());
+#endif
+#else
+    font.SetPixelSize(wxSize(0, window.FromDIP(tab_label_size)));
+#endif
+    return font;
+}
+
+int preferred_tab_gap(const wxWindow& window)
+{
+    return window.FromDIP(tab_text_gap) - 2 * window.FromDIP(tab_padding);
+}
+
+class PresetTabSizer final : public wxBoxSizer
+{
+public:
+    explicit PresetTabSizer(TabCtrl& tabs) : wxBoxSizer(wxHORIZONTAL), m_tabs(tabs) {}
+
+    void RepositionChildren(const wxSize&) override
+    {
+        const auto size = GetSize();
+        const int gap_count = std::max(0, static_cast<int>(GetItemCount()) - 1);
+        const int preferred_gap = preferred_tab_gap(m_tabs);
+        int remaining_preferred = m_tabs.GetPreferredTabWidth() - gap_count * preferred_gap;
+        const int gap = gap_count > 0 ? std::clamp((size.x - remaining_preferred) / gap_count, 0, preferred_gap) : 0;
+        int remaining_width = std::clamp(size.x - gap_count * gap, 0, remaining_preferred);
+
+        const int label_height = std::min(size.y, m_tabs.FromDIP(tab_line_height));
+        const int underline_space = m_tabs.FromDIP(tab_underline_gap) + m_tabs.FromDIP(tab_underline_height);
+        const int spare_height = size.y - label_height;
+        wxPoint position = GetPosition() + wxPoint(0, std::max(0, std::min(spare_height / 2, spare_height - underline_space)));
+        for (auto* item : GetChildren()) {
+            const int preferred = item->GetProportion();
+            const int width = remaining_preferred > 0 ? remaining_width * preferred / remaining_preferred : 0;
+            item->SetDimension(position, wxSize(width, label_height));
+            position.x += width + gap;
+            remaining_width -= width;
+            remaining_preferred -= preferred;
+        }
+    }
+
+private:
+    TabCtrl& m_tabs;
+};
+
+} // namespace
+
 TabCtrl::TabCtrl(wxWindow *      parent,
                    wxWindowID      id,
                    const wxPoint & pos,
                    const wxSize &  size,
-                   long            style)
-    : StaticBox(parent, id, pos, size, style)
+                   long            style,
+                   bool            horizontal_tabs)
+    : StaticBox(parent, id, pos, size, style), m_horizontal_tabs(horizontal_tabs)
 {
 #if 0
     radius = 5;
@@ -36,8 +107,14 @@ TabCtrl::TabCtrl(wxWindow *      parent,
 #endif
     border_width = 0;
     SetBorderColor(0xcecece);
-    sizer = new wxBoxSizer(wxVERTICAL);
-    sizer->AddSpacer(10);
+    if (m_horizontal_tabs) {
+        sizer = new PresetTabSizer(*this);
+        SetCornerRadius(0);
+        SetFont(preset_tab_font(*this));
+    } else {
+        sizer = new wxBoxSizer(wxVERTICAL);
+        sizer->AddSpacer(10);
+    }
     SetSizer(sizer);
     Bind(wxEVT_COMMAND_BUTTON_CLICKED, &TabCtrl::buttonClicked, this);
     //wxString reason;
@@ -88,18 +165,43 @@ void TabCtrl::Unselect()
     SelectItem(-1);
 }
 
+void TabCtrl::updateHorizontalTabWidth(Button& button)
+{
+    const int padding = FromDIP(tab_padding);
+    button.SetPaddingSize(wxSize(padding, 0));
+    button.wxWindow::SetMinSize(wxSize(0, FromDIP(tab_line_height)));
+    sizer->GetItem(&button)->SetProportion(std::max(1, button.GetTextExtent(button.GetLabel()).x + 2 * padding));
+}
+
+int TabCtrl::GetPreferredTabWidth() const
+{
+    int width = 0;
+    for (const auto* tab : sizer->GetChildren())
+        width += tab->GetProportion();
+    if (m_horizontal_tabs && sizer->GetItemCount() > 1)
+        width += (static_cast<int>(sizer->GetItemCount()) - 1) * preferred_tab_gap(*this);
+    return width;
+}
+
 void TabCtrl::Rescale()
 {
-    for (auto & b : btns)
-        b->Rescale();
+    if (m_horizontal_tabs) {
+        SetFont(preset_tab_font(*this));
+        return;
+    }
+    for (auto* button : btns)
+        button->Rescale();
 }
 
 bool TabCtrl::SetFont(wxFont const& font)
 {
     StaticBox::SetFont(font);
     bold = font.Bold();
-    for (size_t i = 0; i < btns.size(); ++i)
-        btns[i]->SetFont(i == sel ? bold : font);
+    for (size_t i = 0; i < btns.size(); ++i) {
+        btns[i]->SetFont(i == sel && !m_horizontal_tabs ? bold : font);
+        if (m_horizontal_tabs)
+            updateHorizontalTabWidth(*btns[i]);
+    }
     return true;
 }
 
@@ -121,6 +223,14 @@ int TabCtrl::AppendItem(const wxString &item,
     btn->SetCornerRadius(0);
     btn->SetPaddingSize({TAB_BUTTON_PADDING});
     btns.push_back(btn);
+    if (m_horizontal_tabs) {
+        btn->UseToolbarButtonFeedback();
+        btn->SetToolTip(item);
+        sizer->Add(btn, 1);
+        SetItemTextColour(btns.size() - 1, nullptr);
+        updateHorizontalTabWidth(*btn);
+        return btns.size() - 1;
+    }
     if (btns.size() > 1)
         sizer->GetItem(sizer->GetItemCount() - 1)->SetMinSize({0, 0});
     //sizer->Add(btn, wxSizerFlags().Center().Border(wxALL, 0));
@@ -138,7 +248,8 @@ bool TabCtrl::DeleteItem(int item)
 void TabCtrl::DeleteAllItems()
 {
     sizer->Clear(true);
-    sizer->AddSpacer(10);
+    if (!m_horizontal_tabs)
+        sizer->AddSpacer(10);
     btns.clear();
     if (sel >= 0) {
         sel = -1;
@@ -157,6 +268,10 @@ void TabCtrl::SetItemText(unsigned int item, wxString const &value)
 {
     if (item >= btns.size()) return;
     btns[item]->SetLabel(value);
+    if (m_horizontal_tabs) {
+        btns[item]->SetToolTip(value);
+        updateHorizontalTabWidth(*btns[item]);
+    }
 }
 
 bool TabCtrl::GetItemBold(unsigned int item) const
@@ -168,8 +283,10 @@ bool TabCtrl::GetItemBold(unsigned int item) const
 void TabCtrl::SetItemBold(unsigned int item, bool bold)
 {
     if (item >= btns.size()) return;
-    btns[item]->SetFont(bold ? this->bold : GetFont());
+    btns[item]->SetFont(bold && !m_horizontal_tabs ? this->bold : GetFont());
     btns[item]->Rescale();
+    if (m_horizontal_tabs)
+        btns[item]->wxWindow::SetMinSize(wxSize(0, FromDIP(tab_line_height)));
 }
 
 void* TabCtrl::GetItemData(unsigned int item) const
@@ -191,10 +308,20 @@ void TabCtrl::AssignImageList(wxImageList* imageList)
     images = imageList;
 }
 
-void TabCtrl::SetItemTextColour(unsigned int item, const StateColor &col)
+void TabCtrl::SetItemTextColour(unsigned int item, const wxColour* modified_colour)
 {
-    if (item >= btns.size()) return;
-    btns[item]->SetTextColor(col);
+    if (item >= btns.size())
+        return;
+
+    if (modified_colour) {
+        btns[item]->SetTextColor(*modified_colour);
+    } else {
+        const wxColour inactive(m_horizontal_tabs ? "#686D79" : "#CBCBCC");
+        const wxColour active(m_horizontal_tabs ? "#20232D" : "#000000");
+        btns[item]->SetTextColor(StateColor(
+            std::make_pair(inactive, static_cast<int>(StateColor::NotChecked)),
+            std::make_pair(active, static_cast<int>(StateColor::Normal))));
+    }
 }
 
 int TabCtrl::GetFirstVisibleItem() const
@@ -302,6 +429,18 @@ void TabCtrl::doRender(wxDC& dc)
 {
     wxSize size = GetSize();
     int states = state_handler.states();
+    if (m_horizontal_tabs) {
+        Slic3r::GUI::paint_settings_panel_background(dc, *this);
+        if (sel >= 0 && sel < int(btns.size())) {
+            const wxRect rect = btns[sel]->GetRect();
+            const int width = std::min(rect.width, GetTextExtent(btns[sel]->GetLabel()).x);
+            dc.SetPen(*wxTRANSPARENT_PEN);
+            dc.SetBrush(wxBrush(wxColour("#1FCA63")));
+            dc.DrawRectangle(rect.x + (rect.width - width) / 2, rect.y + rect.height + FromDIP(tab_underline_gap),
+                width, FromDIP(tab_underline_height));
+        }
+        return;
+    }
     if (sel < 0) { return; }
 
     auto x1 = btns[sel]->GetPosition().x;

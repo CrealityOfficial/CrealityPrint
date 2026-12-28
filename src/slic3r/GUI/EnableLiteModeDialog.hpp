@@ -15,7 +15,7 @@ namespace Slic3r { namespace GUI {
 wxDECLARE_EVENT(EVT_LITE_MODE_CONFIRM, wxCommandEvent);
 wxDECLARE_EVENT(EVT_LITE_MODE_CANCEL, wxCommandEvent);
 
-class EnableLiteModeDialog : public DPIDialog
+class EnableLiteModeDialog : public DPIWebDialog
 {
 public:
     enum ButtonStyle {

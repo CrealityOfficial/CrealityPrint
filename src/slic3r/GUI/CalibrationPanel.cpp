@@ -3,6 +3,7 @@
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
 #include "CalibrationPanel.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "I18N.hpp"
 #include "slic3r/GUI//Widgets/AMSControl.hpp"
 #include "slic3r/GUI//Widgets/SideTools.hpp"
@@ -202,7 +203,7 @@ SelectMObjectPopup::SelectMObjectPopup(wxWindow* parent)
 
 
 
-    m_scrolledWindow = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, SELECT_MACHINE_LIST_SIZE, wxHSCROLL | wxVSCROLL);
+    m_scrolledWindow = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, SELECT_MACHINE_LIST_SIZE, wxHSCROLL | wxVSCROLL);
     m_scrolledWindow->SetBackgroundColour(*wxWHITE);
     m_scrolledWindow->SetMinSize(SELECT_MACHINE_LIST_SIZE);
     m_scrolledWindow->SetScrollRate(0, 5);
@@ -215,7 +216,7 @@ SelectMObjectPopup::SelectMObjectPopup(wxWindow* parent)
     m_sizxer_scrolledWindow->Add(m_sizer_my_devices, 0, wxEXPAND, 0);
 
 
-    m_sizer_main->Add(m_scrolledWindow, 0, wxALL | wxEXPAND, FromDIP(2));
+    m_sizer_main->Add(DialogStyle::ScrollArea(*m_scrolledWindow), 0, wxALL | wxEXPAND, FromDIP(2));
 
     SetSizer(m_sizer_main);
     Layout();
