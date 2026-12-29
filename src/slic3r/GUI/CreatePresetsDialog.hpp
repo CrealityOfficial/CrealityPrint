@@ -12,7 +12,10 @@
 #include "Widgets/ComboBox.hpp"
 #include "miniz.h"
 #include "ParamsDialog.hpp"
+#include "PrinterCreationCatalog.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include <nlohmann/json.hpp>
+#include <array>
 
 namespace Slic3r { 
 namespace GUI {
@@ -94,7 +97,7 @@ private:
 
 };
 
-class CreatePrinterPresetDialog : public DPIDialog
+class CreatePrinterPresetDialog : public StyledDialog
 {
 public:
     CreatePrinterPresetDialog(wxWindow *parent,int iType = 0);
@@ -152,18 +155,20 @@ protected:
     wxBoxSizer *create_hot_bed_stl_item(wxWindow *parent);
     wxBoxSizer *create_hot_bed_svg_item(wxWindow *parent);
     wxBoxSizer *create_max_print_height_item(wxWindow *parent);
-    wxBoxSizer *create_page1_btns_item(wxWindow *parent);
+    wxPanel *create_footer();
+    void fit_current_page();
+    void update_action_sizes();
     //Improt Presets Page2
     void create_printer_page2(wxWindow *parent);
     wxBoxSizer *create_printer_preset_item(wxWindow *parent);
     wxBoxSizer *create_presets_item(wxWindow *parent);
     wxBoxSizer *create_presets_template_item(wxWindow *parent);
-    wxBoxSizer *create_page2_btns_item(wxWindow *parent);
 
     void show_page1();
     void show_page2();
 
 /**********************************************************    Data Interaction    *******************************************************/
+    std::string   selected_printer_model() const;
     bool          data_init();
     void          set_current_visible_printer();
     void          select_curr_radiobox(std::vector<std::pair<RadioBox *, wxString>> &radiobox_list, int btn_idx);
@@ -209,10 +214,9 @@ private:
     Preset *                                           m_printer_preset                 = nullptr;
     wxStaticBitmap *                                   m_step_1                         = nullptr;
     wxStaticBitmap *                                   m_step_2                         = nullptr;
-    Button *                                           m_button_OK                      = nullptr;
+    Button *                                           m_next_button                    = nullptr;
     Button *                                           m_button_create                  = nullptr;
-    Button *                                           m_button_page1_cancel            = nullptr;
-    Button *                                           m_button_page2_cancel            = nullptr;
+    Button *                                           m_cancel_button                  = nullptr;
     Button *                                           m_button_page2_back              = nullptr;
     Button *                                           m_button_bed_stl                 = nullptr;
     Button *                                           m_button_bed_svg                 = nullptr;
@@ -220,13 +224,14 @@ private:
     wxPanel *                                          m_page2                          = nullptr;
     wxScrolledWindow *                                 m_scrolled_preset_window         = nullptr;
     wxBoxSizer *                                       m_scrooled_preset_sizer          = nullptr;
+    std::vector<PrinterCreationCategory>               m_printer_categories;
     ComboBox *                                         m_select_vendor                  = nullptr;
     ComboBox *                                         m_select_model                   = nullptr;
     ComboBox *                                         m_select_printer                 = nullptr;
     ::CheckBox *                                             m_can_not_find_vendor_combox     = nullptr;
     wxStaticText *                                     m_can_not_find_vendor_text       = nullptr;
-    wxTextCtrl *                                       m_custom_vendor_text_ctrl        = nullptr;
-    wxTextCtrl *                                       m_custom_model_text_ctrl         = nullptr;
+    TextInput *                                        m_custom_vendor_text_ctrl        = nullptr;
+    TextInput *                                        m_custom_model_text_ctrl         = nullptr;
     ComboBox *                                         m_nozzle_diameter                = nullptr;
     ComboBox *                                         m_printer_vendor                 = nullptr;
     ComboBox *                                         m_printer_model                  = nullptr;
@@ -284,12 +289,14 @@ class ExportCheckbox : public wxPanel
 {
 public:
     ExportCheckbox(wxWindow* parent, Preset* preset);
+    void wrapName(int width);
     ::CheckBox* checkbox = nullptr;
     int     getProportion() { return proportion; }
     Preset* preset     = nullptr;
     int     proportion = 1;
 
 private:
+    wxStaticText* m_name = nullptr;
     static int s_proportion;
 };
 class ParamCheckbox : public wxPanel
@@ -340,7 +347,7 @@ public:
             lstTreeLineDataNode.clear();
         }
         wxBoxSizer*                    sizer    = nullptr;
-        wxPanel*                       panel    = nullptr;
+        wxStaticText*                  label    = nullptr;
         ::CheckBox*                    checkbox = nullptr;
         wxString                       name     = "";
         bool                           isExpanded = true;
@@ -392,7 +399,6 @@ private:
     STPresets                              m_stFilamentPresets;
     STPresets                              m_stProcessPresets;
     wxStaticText*                          m_pSttText        = nullptr;
-    wxBoxSizer*                            m_bkBoxSizer      = nullptr;
     wxScrolledWindow*                      m_scrolledWindow  = nullptr;
     wxBoxSizer*                            m_mainBoxSizer    = nullptr;
     bool                                   m_isAllShowed     = true;
@@ -415,7 +421,7 @@ public:
 
     wxScrolledWindow*    m_scrolledWindow  = nullptr;
 private:
-    wxBoxSizer*          m_mainBoxSizer    = nullptr;
+    void layoutPresets();
     wxBoxSizer*          m_midDataBoxSizer = nullptr;
     struct STListNode
     {
@@ -493,6 +499,7 @@ private:
     wxBoxSizer* createRightContent(wxWindow* parent);
     wxBoxSizer* createMidPresets(wxWindow* parent);
     wxBoxSizer* create_right_export_context(wxWindow* parent);
+    void        setActivePresetType(int index);
     void        onBtnPrinterClicked();
     void        onBtnFilamentClicked();
     void        onBtnProcessClicked();
@@ -500,14 +507,7 @@ private:
     ExportCase  archivePresetToFile();
 
 private:
-    struct STPresets
-    {
-        Button*   pBtnPresets = nullptr;
-        bool      bClicked           = false;
-    };
-    STPresets                  m_stPrinterPresets;
-    STPresets                  m_stFilamentPresets;
-    STPresets                  m_stProcessPresets;
+    std::array<Button*, 3>     m_presetButtons{};
     ExportMidPanel*            m_exportMidPanel      = nullptr;
     ExportRightPanel*          m_exportRightPanel    = nullptr;
     int                        m_index               = -1;
@@ -591,6 +591,7 @@ public:
     
     wxPanel *get_preset_tree_panel() { return m_preset_tree_panel; }
     std::shared_ptr<Preset> get_need_edit_preset() { return m_need_edit_preset; }
+    const std::string& get_selected_printer() const { return m_selected_printer; }
     void     set_printer_name(const std::string &printer_name) { m_selected_printer = printer_name; }
     void     set_need_delete_preset_index(int need_delete_preset_index) { m_need_delete_preset_index = need_delete_preset_index; }
     void     set_need_edit_preset_index(int need_edit_preset_index) { m_need_edit_preset_index = need_edit_preset_index; }

@@ -26,7 +26,7 @@ protected:
 
     void render_triangles(const Selection &selection) const override;
 
-    void show_tooltip_information(float caption_max, float x, float y);
+    void show_tooltip_information();
 
     void tool_changed(wchar_t old_tool, wchar_t new_tool);
 

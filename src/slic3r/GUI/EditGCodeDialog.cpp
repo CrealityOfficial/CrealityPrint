@@ -1,13 +1,19 @@
 #include "EditGCodeDialog.hpp"
+#include "Widgets/DialogScroll.hpp"
 
 #include <vector>
 #include <string>
 
 #include <wx/sizer.h>
+#include <wx/scrolwin.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
 #include <wx/button.h>
 #include <wx/wupdlock.h>
+#include <wx/dcbuffer.h>
+#include <wx/display.h>
+#include <wx/graphics.h>
+#include <wx/panel.h>
 
 #include "GUI.hpp"
 #include "GUI_App.hpp"
@@ -18,14 +24,13 @@
 #include "BitmapCache.hpp"
 #include "ExtraRenderers.hpp"
 #include "MsgDialog.hpp"
+#include "Widgets/Label.hpp"
+#include "Widgets/TextInput.hpp"
 #include "Plater.hpp"
 
 #include "libslic3r/PlaceholderParser.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/Print.hpp"
-
-#define BTN_GAP  FromDIP(20)
-#define BTN_SIZE wxSize(FromDIP(58), FromDIP(24))
 
 namespace Slic3r {
 namespace GUI {
@@ -34,93 +39,180 @@ namespace GUI {
 //          EditGCodeDialog
 //------------------------------------------
 
-EditGCodeDialog::EditGCodeDialog(wxWindow* parent, const std::string& key, const std::string& value) :
-    DPIDialog(parent, wxID_ANY, format_wxstr(_L("Edit Custom G-code (%1%)"), key), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE/* | wxRESIZE_BORDER*/)
+namespace {
+class PlaceholderHelpLabel final : public ::Label
 {
-    SetFont(wxGetApp().normal_font());
-    SetBackgroundColour(*wxWHITE);
-    wxGetApp().UpdateDarkUI(this);
-    wxGetApp().UpdateDlgDarkUI(this);
+public:
+    using ::Label::Label;
 
-    int border = 10;
-    int em = em_unit();
-
-    wxStaticText* label_top = new wxStaticText(this, wxID_ANY, _L("Built-in placeholders (Double click item to add to G-code)") + ":");
-
-    auto* grid_sizer = new wxFlexGridSizer(1, 3, 5, 15);
-    grid_sizer->SetFlexibleDirection(wxBOTH);
-
-    auto* param_sizer = new wxBoxSizer(wxVERTICAL);
-
-    m_search_bar = new wxSearchCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
-    m_search_bar->ShowSearchButton(true);
-    m_search_bar->ShowCancelButton(true);
-    m_search_bar->SetDescriptiveText(_L("Search gcode placeholders"));
-    m_search_bar->SetForegroundColour(*wxBLACK);
-    wxGetApp().UpdateDarkUI(m_search_bar);
-
-    m_search_bar->Bind(wxEVT_SET_FOCUS, [this](wxFocusEvent&) {
-//        this->on_search_update();
-    });
-    m_search_bar->Bind(wxEVT_COMMAND_TEXT_UPDATED, [this](wxCommandEvent&) {
-        this->on_search_update();
-    });
-
-    param_sizer->Add(m_search_bar, 0, wxEXPAND | wxALL, border);
-
-    m_params_list = new ParamsViewCtrl(this, wxSize(em * 45, em * 70));
-    m_params_list->SetFont(wxGetApp().code_font());
-    wxGetApp().UpdateDarkUI(m_params_list);
-    param_sizer->Add(m_params_list, 0, wxEXPAND | wxALL, border);
-
-    m_add_btn = new ScalableButton(this, wxID_ANY, "add_copies");
-    m_add_btn->SetToolTip(_L("Add selected placeholder to G-code"));
-
-    m_gcode_editor = new wxTextCtrl(this, wxID_ANY, from_u8(value), wxDefaultPosition, wxSize(em * 75, em * 70), wxTE_MULTILINE
-#ifdef _WIN32
-    | wxBORDER_SIMPLE
+#ifdef __WXMSW__
+protected:
+    wxSize DoGetBestClientSize() const override
+    {
+        // wxMSW pads static text by one pixel. With two labels in a line-scrolled
+        // viewport that pixel leaves the previous line's descenders visible.
+        wxSize size = ::Label::DoGetBestClientSize();
+        const int line = GetCharHeight();
+        if (line > 1 && size.y % line == 1)
+            --size.y;
+        return size;
+    }
 #endif
-    );
-    m_gcode_editor->SetFont(wxGetApp().code_font());
+};
+
+// Keep the editable text and the data view native. Only their surrounding
+// frames are drawn, so the caret, selection and glyphs use the monitor DPI.
+wxPanel* editor_pane(wxWindow* parent)
+{
+    auto* pane = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                             wxTAB_TRAVERSAL | wxCLIP_CHILDREN | wxFULL_REPAINT_ON_RESIZE | wxBORDER_NONE);
+    pane->SetBackgroundStyle(wxBG_STYLE_PAINT);
+    pane->Bind(wxEVT_PAINT, [pane](wxPaintEvent&) {
+        wxAutoBufferedPaintDC dc(pane);
+        dc.SetBackground(wxBrush(DialogStyle::Surface()));
+        dc.Clear();
+        if (auto gc = std::unique_ptr<wxGraphicsContext>(wxGraphicsContext::Create(dc))) {
+            const auto size = pane->GetClientSize();
+            const int line = pane->FromDIP(1);
+            gc->SetPen(wxPen(DialogStyle::Divider(), line));
+            gc->SetBrush(wxBrush(DialogStyle::Chrome()));
+            gc->DrawRoundedRectangle(line * 0.5, line * 0.5, size.x - line, size.y - line, pane->FromDIP(5));
+        }
+    });
+    pane->SetSizer(new wxBoxSizer(wxVERTICAL));
+    return pane;
+}
+}
+
+EditGCodeDialog::EditGCodeDialog(wxWindow* parent, const std::string& key, const std::string& value)
+    : DPIDialog(parent, wxID_ANY, format_wxstr(_L("Edit Custom G-code (%1%)"), key),
+                wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+{
+    SetFont(::Label::Body_14);
+    SetBackgroundColour(DialogStyle::Surface());
+    SetForegroundColour(DialogStyle::Text());
+
+    const int margin = FromDIP(16);
+    const int gap = FromDIP(10);
+    auto* content = new wxBoxSizer(wxVERTICAL);
+    auto* heading = new wxStaticText(this, wxID_ANY, _L("Built-in placeholders (Double click item to add to G-code)"));
+    heading->SetFont(::Label::Body_14);
+    content->Add(heading, 0, wxEXPAND | wxLEFT | wxTOP | wxRIGHT, margin);
+
+    auto* columns = new wxBoxSizer(wxHORIZONTAL);
+    auto* placeholders = new wxBoxSizer(wxVERTICAL);
+    m_search_bar = new TextInput(this, wxEmptyString);
+    m_search_bar->SetMinSize(FromDIP(wxSize(180, 30)));
+    auto* search = m_search_bar->GetTextCtrl();
+    const wxString hint = _L("Search gcode placeholders");
+    search->SetName(hint);
+#ifdef __WXMSW__
+    // Windows uses a fixed grey for cue banners, even on our dark surface.
+    // Leave the live editor (including IME composition) entirely native.
+    search->Bind(wxEVT_PAINT, [search, hint](wxPaintEvent& e) {
+        if (search->HasFocus() || !search->IsEmpty()) {
+            e.Skip();
+            return;
+        }
+        wxPaintDC dc(search);
+        dc.SetBackground(wxBrush(search->GetBackgroundColour()));
+        dc.Clear();
+        dc.SetFont(search->GetFont());
+        dc.SetTextForeground(wxColour(wxGetApp().dark_mode() ? "#A8B2C0" : "#657181"));
+        wxRect bounds = search->GetClientRect();
+        bounds.Deflate(search->FromDIP(4), 0);
+        dc.DrawLabel(wxControl::Ellipsize(hint, dc, wxELLIPSIZE_END, std::max(1, bounds.width)),
+                     bounds, wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL);
+    });
+    const auto refresh_hint = [search](wxFocusEvent& e) {
+        if (search->IsEmpty())
+            search->Refresh(false);
+        e.Skip();
+    };
+    search->Bind(wxEVT_SET_FOCUS, refresh_hint);
+    search->Bind(wxEVT_KILL_FOCUS, refresh_hint);
+#else
+    search->SetHint(hint);
+#endif
+    search->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { on_search_update(); });
+    m_search_bar->Bind(wxEVT_LEFT_DOWN, [this, search](wxMouseEvent& e) {
+        if (!search->IsEmpty() && e.GetX() >= m_search_bar->GetClientSize().x - FromDIP(26))
+            search->Clear();
+        search->SetFocus();
+    });
+    search->Bind(wxEVT_CHAR_HOOK, [search](wxKeyEvent& e) {
+        if (e.GetKeyCode() == WXK_ESCAPE && !search->IsEmpty())
+            search->Clear();
+        else
+            e.Skip();
+    });
+    placeholders->Add(m_search_bar, 0, wxEXPAND | wxBOTTOM, gap);
+
+    auto* tree_pane = editor_pane(this);
+    m_params_list = new ParamsViewCtrl(tree_pane, wxDefaultSize);
+    m_params_list->SetMinSize(FromDIP(wxSize(180, 128)));
+    tree_pane->GetSizer()->Add(DialogStyle::ScrollArea(*m_params_list, true), 1, wxEXPAND | wxALL, FromDIP(6));
+    placeholders->Add(tree_pane, 1, wxEXPAND);
+    columns->Add(placeholders, 3, wxEXPAND);
+
+    m_add_btn = new Button(this, wxEmptyString, "add_copies", 0, 16);
+    m_add_btn->SetToolTip(_L("Add selected placeholder to G-code"));
+    m_add_btn->SetName(_L("Add selected placeholder to G-code"));
+    m_add_btn->SetPaddingSize(wxSize(0, 0));
+    m_add_btn->SetMinSize(FromDIP(wxSize(30, 30)));
+    DialogStyle::StyleAction(*m_add_btn);
+    columns->Add(m_add_btn, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, gap);
+
+    auto* code_pane = editor_pane(this);
+    m_gcode_editor = DialogStyle::MultilineText(code_pane, from_u8(value));
+    m_gcode_editor->SetMinSize(FromDIP(wxSize(240, 140)));
     m_gcode_editor->SetInsertionPointEnd();
-    wxGetApp().UpdateDarkUI(m_gcode_editor);
+    code_pane->GetSizer()->Add(DialogStyle::ScrollArea(*m_gcode_editor), 1, wxEXPAND | wxALL, FromDIP(8));
+    columns->Add(code_pane, 5, wxEXPAND);
+    content->Add(columns, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, margin);
+    // Some descriptions are several paragraphs long. Keep them scrollable
+    // independently of the code and placeholder tree, even on a small screen.
+    m_help = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxBORDER_NONE);
+    m_help->SetSizer(new wxBoxSizer(wxVERTICAL));
+    m_help->Bind(wxEVT_SIZE, [help = m_help](wxSizeEvent& e) {
+        // The labels rewrap during the default size handler, after wxScrolledWindow
+        // has already measured its virtual height. Recalculate with the new lines.
+        help->Scroll(0, 0);
+        help->CallAfter([help] { help->FitInside(); });
+        e.Skip();
+    });
+    m_param_label = new PlaceholderHelpLabel(m_help, ::Label::Head_14, wxEmptyString, LB_AUTO_WRAP);
+    m_param_description = new PlaceholderHelpLabel(m_help, ::Label::Body_14, wxEmptyString, LB_AUTO_WRAP);
+    for (auto* text : {m_param_label, m_param_description}) {
+        text->SetMinSize(wxSize(0, -1));
+        m_help->GetSizer()->Add(text, 0, wxEXPAND);
+    }
+    content->Add(DialogStyle::ScrollArea(*m_help), 0, wxEXPAND | wxALL, margin);
 
-    grid_sizer->Add(param_sizer,  1, wxEXPAND);
-    grid_sizer->Add(m_add_btn,      0, wxTOP, m_params_list->GetSize().y/2);
-    grid_sizer->Add(m_gcode_editor, 2, wxEXPAND);
+    auto* ok = AddConfirmFooter(*content, _L("OK"));
+    ok->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
+    SetEscapeId(wxID_CANCEL);
+    SetDefaultItem(ok);
+    SetDialogContentSizer(content, true, HeaderSize::Compact);
+    update_appearance();
 
-    grid_sizer->AddGrowableRow(0, 1);
-    grid_sizer->AddGrowableCol(0, 1);
-    grid_sizer->AddGrowableCol(2, 1);
-
-    m_param_label = new wxStaticText(this, wxID_ANY, _L("Select placeholder"));
-    m_param_label->SetFont(wxGetApp().bold_font());
-
-    m_param_description = new wxStaticText(this, wxID_ANY, wxEmptyString);
-
-    //Orca: use custom buttons
-    auto btn_sizer = create_btn_sizer(wxOK | wxCANCEL);
-    for(auto btn : m_button_list)
-        wxGetApp().UpdateDarkUI(btn.second);
-
-    wxBoxSizer* topSizer = new wxBoxSizer(wxVERTICAL);
-
-    topSizer->Add(label_top           , 0, wxEXPAND | wxLEFT | wxTOP | wxRIGHT, border);
-    topSizer->Add(grid_sizer          , 1, wxEXPAND | wxLEFT | wxTOP | wxRIGHT, border);
-    topSizer->Add(m_param_label       , 0, wxEXPAND | wxLEFT | wxTOP | wxRIGHT, border);
-    topSizer->Add(m_param_description , 0, wxEXPAND | wxLEFT | wxTOP | wxRIGHT, border);
-    topSizer->Add(btn_sizer                , 0, wxEXPAND | wxALL, border);
-
-    SetSizer(topSizer);
-    topSizer->SetSizeHints(this);
-
-    this->Fit();
-    this->Layout();
-
-    this->CenterOnScreen();
+    const wxDisplay display(parent ? parent : this);
+    wxSize size = FromDIP(wxSize(1080, 696));
+    if (display.IsOk()) {
+        const auto available = display.GetClientArea().GetSize();
+        size.DecTo(wxSize(available.x - 2 * margin, available.y - 2 * margin));
+    }
+    wxSize minimum = FromDIP(wxSize(660, 440));
+    minimum.DecTo(size);
+    SetMinSize(minimum);
+    SetSize(size);
+    Layout();
+    CentreOnParent();
 
     init_params_list(key);
     bind_list_and_button();
+    update_selection();
+    m_gcode_editor->SetFocus();
 }
 
 EditGCodeDialog::~EditGCodeDialog()
@@ -137,11 +229,26 @@ std::string EditGCodeDialog::get_edited_gcode() const
 
 void EditGCodeDialog::on_search_update()
 {
-    wxString   search_text = m_search_bar->GetValue().Lower();
+    const wxString search_text = m_search_bar->GetTextCtrl()->GetValue().Lower();
+    wxWindowUpdateLocker lock(m_params_list);
+#ifdef __WXMSW__
+    m_params_list->GetMainWindow()->UnsetToolTip();
+#endif
+    const bool has_search = !search_text.empty();
+    if (m_has_search != has_search) {
+        m_has_search = has_search;
+        update_search_icon();
+    }
     if (search_text.empty())
         m_params_list->model->FinishSearch();
     else
         m_params_list->model->RefreshSearch(search_text);
+    // Reloading can leave a data view scrolled past the last match, with no
+    // selection-change event. Start the new result set at its first group.
+    wxDataViewItemArray groups;
+    if (m_params_list->model->GetChildren(wxDataViewItem(), groups))
+        m_params_list->EnsureVisible(groups[0]);
+    update_selection();
 }
 
 static ParamType get_type(const std::string& opt_key, const ConfigOptionDef& opt_def)
@@ -330,7 +437,12 @@ void EditGCodeDialog::add_selected_value_to_gcode()
     m_gcode_editor->SetFocus();
 }
 
-void EditGCodeDialog::selection_changed(wxDataViewEvent& evt)
+void EditGCodeDialog::selection_changed(wxDataViewEvent&)
+{
+    update_selection();
+}
+
+void EditGCodeDialog::update_selection()
 {
     wxString label;
     wxString description;
@@ -380,22 +492,36 @@ void EditGCodeDialog::selection_changed(wxDataViewEvent& evt)
                 if (!def->is_scalar())
                     type_str += "[]";
 
-                label = (!def || (def->full_label.empty() && def->label.empty()) ) ? format_wxstr("%1%\n(%2%)", opt_key, type_str) :
+                label = (!def || (def->full_label.empty() && def->label.empty()) ) ? format_wxstr("%1%  (%2%)", opt_key, type_str) :
                         (!def->full_label.empty() && !def->label.empty() ) ?
-                                                                                    format_wxstr("%1% > %2%\n(%3%)", _(def->full_label), _(def->label), type_str) :
-                                                                                    format_wxstr("%1%\n(%2%)", def->label.empty() ? _(def->full_label) : _(def->label), type_str);
+                                                                                    format_wxstr("%1% > %2%  (%3%)", _(def->full_label), _(def->label), type_str) :
+                                                                                    format_wxstr("%1%  (%2%)", def->label.empty() ? _(def->full_label) : _(def->label), type_str);
 
                 if (def)
-                    description = get_wraped_wxString(_(def->tooltip), 120);
+                    description = _(def->tooltip);
             }
             else
                 label = "Undef optptr";
     }
 
-    m_param_label->SetLabel(label);
-    m_param_description->SetLabel(description);
+    // Keep the exact insertion text accessible even with a narrow or deeply indented tree.
+    const wxString placeholder = m_params_list->GetSelectedValue();
+    if (!placeholder.empty() && !label.Contains(placeholder))
+        label = placeholder + L"  \u2014  " + label;
 
+    m_add_btn->Enable(!opt_key.empty());
+    m_help->Scroll(0, 0);
+    m_param_label->SetLabelText(label.empty() ? _L("Select placeholder") : label);
+    m_param_description->SetLabelText(description);
+    m_param_description->Show(!description.empty());
+    const int line = m_param_description->GetCharHeight();
+    m_help->SetScrollRate(0, line);
+    m_help->SetMinSize(wxSize(0, m_param_label->GetCharHeight() + (description.empty() ? 0 : 3 * line)));
     Layout();
+    m_help->FitInside();
+    const auto item = m_params_list->GetSelection();
+    if (item.IsOk())
+        m_params_list->EnsureVisible(item);
 }
 
 void EditGCodeDialog::bind_list_and_button()
@@ -411,111 +537,57 @@ void EditGCodeDialog::bind_list_and_button()
     });
 }
 
-void EditGCodeDialog::on_dpi_changed(const wxRect&suggested_rect)
+void EditGCodeDialog::update_search_icon()
 {
-    const int& em = em_unit();
+    const auto clear_icon = wxGetApp().dark_mode() ? "preset_editor_close_dark" : "preset_editor_close_light";
+    m_search_bar->SetTrailingIcon(m_has_search ? wxString(clear_icon) : wxString(), 14);
+}
 
-    //Orca: use custom buttons
-    for (auto button_item : m_button_list)
-    {
-        if (button_item.first == wxOK) {
-            button_item.second->SetMinSize(BTN_SIZE);
-            button_item.second->SetCornerRadius(FromDIP(12));
-        }
-        if (button_item.first == wxCANCEL) {
-            button_item.second->SetMinSize(BTN_SIZE);
-            button_item.second->SetCornerRadius(FromDIP(12));
-        }
+void EditGCodeDialog::update_appearance()
+{
+    const bool dark = wxGetApp().dark_mode();
+    SetBackgroundColour(DialogStyle::Surface());
+    SetForegroundColour(DialogStyle::Text());
+    m_search_bar->SetIcon(dark ? "search" : "search_light");
+    update_search_icon();
+#ifdef __WXMSW__
+    m_search_bar->GetTextCtrl()->SetMargins(FromDIP(4));
+#endif
+
+    // CJK labels need the same UI font as the rest of the dialog. Reserve
+    // the fixed-pitch font for the code itself.
+    m_params_list->SetFont(::Label::Body_14);
+    m_params_list->SetRowHeight(FromDIP(26));
+    auto code_font = wxGetApp().code_font();
+#ifdef __WXMSW__
+    code_font.SetFaceName("Consolas");
+    code_font.WXAdjustToPPI(GetDPI());
+#endif
+    m_gcode_editor->SetFont(code_font);
+    for (wxWindow* field : {static_cast<wxWindow*>(m_params_list), static_cast<wxWindow*>(m_gcode_editor)}) {
+        field->GetParent()->SetBackgroundColour(DialogStyle::Chrome());
+        field->SetBackgroundColour(DialogStyle::Chrome());
+        field->SetForegroundColour(DialogStyle::Text());
     }
+    m_help->SetBackgroundColour(DialogStyle::Surface());
+    for (auto* text : {m_param_label, m_param_description}) {
+        text->SetBackgroundColour(DialogStyle::Surface());
+        text->SetForegroundColour(DialogStyle::Text());
+    }
+    m_add_btn->Rescale();
+    RefreshDialogChrome();
+}
 
-    const wxSize& size = wxSize(45 * em, 35 * em);
-    SetMinSize(size);
-
-    Fit();
-    Refresh();
+void EditGCodeDialog::on_dpi_changed(const wxRect&)
+{
+    update_appearance();
+    update_selection();
 }
 
 void EditGCodeDialog::on_sys_color_changed()
 {
-    m_add_btn->msw_rescale();
+    update_appearance();
 }
-
-//Orca
-wxBoxSizer* EditGCodeDialog::create_btn_sizer(long flags)
-{
-    auto btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-    btn_sizer->AddStretchSpacer();
-
-    StateColor ok_btn_bg(
-        std::pair<wxColour, int>(wxColour(0, 137, 123), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal)
-    );
-
-    StateColor ok_btn_bd(
-        std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal)
-    );
-
-    StateColor ok_btn_text(
-        std::pair<wxColour, int>(wxColour(255, 255, 254), StateColor::Normal)
-    );
-
-    StateColor cancel_btn_bg(
-        std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal)
-    );
-
-    StateColor cancel_btn_bd_(
-        std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Normal)
-    );
-
-    StateColor cancel_btn_text(
-        std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Normal)
-    );
-
-
-    StateColor calc_btn_bg(
-        std::pair<wxColour, int>(wxColour(0, 137, 123), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal)
-    );
-
-    StateColor calc_btn_bd(
-        std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal)
-    );
-
-    StateColor calc_btn_text(
-        std::pair<wxColour, int>(wxColour(255, 255, 254), StateColor::Normal)
-    );
-
-    if (flags & wxOK) {
-        Button* ok_btn = new Button(this, _L("OK"));
-        ok_btn->SetMinSize(BTN_SIZE);
-        ok_btn->SetCornerRadius(FromDIP(12));
-        ok_btn->SetBackgroundColor(ok_btn_bg);
-        ok_btn->SetBorderColor(ok_btn_bd);
-        ok_btn->SetTextColor(ok_btn_text);
-        ok_btn->SetFocus();
-        ok_btn->SetId(wxID_OK);
-        btn_sizer->Add(ok_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, BTN_GAP);
-        m_button_list[wxOK] = ok_btn;
-    }
-    if (flags & wxCANCEL) {
-        Button* cancel_btn = new Button(this, _L("Cancel"));
-        cancel_btn->SetMinSize(BTN_SIZE);
-        cancel_btn->SetCornerRadius(FromDIP(12));
-        cancel_btn->SetBackgroundColor(cancel_btn_bg);
-        cancel_btn->SetBorderColor(cancel_btn_bd_);
-        cancel_btn->SetTextColor(cancel_btn_text);
-        cancel_btn->SetId(wxID_CANCEL);
-        btn_sizer->Add(cancel_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, BTN_GAP / 2);
-        m_button_list[wxCANCEL] = cancel_btn;
-    }
-
-    return btn_sizer;
-}
-
 
 const std::map<ParamType, std::string> ParamsInfo {
 //    Type                      BitmapName
@@ -534,7 +606,8 @@ static void make_bold(wxString& str)
 static void highlight(wxString& str)
 {
 #if defined(SUPPORTS_MARKUP) && !defined(__APPLE__)
-    str = format_wxstr("<span bgcolor=\"#009688\">%1%</span>", str);
+    str = format_wxstr(wxGetApp().dark_mode() ? "<span bgcolor=\"#225C40\">%1%</span>" :
+                                                 "<span bgcolor=\"#BDF3D2\">%1%</span>", str);
 #endif
 }
 
@@ -899,15 +972,9 @@ wxString     ParamsModel::GetColumnType(unsigned int col) const {
 // ----------------------------------------------------------------------------
 
 ParamsViewCtrl::ParamsViewCtrl(wxWindow *parent, wxSize size)
-    : wxDataViewCtrl(parent, wxID_ANY, wxDefaultPosition, size, wxDV_SINGLE | wxDV_NO_HEADER// | wxDV_ROW_LINES
-#ifdef _WIN32
-        | wxBORDER_SIMPLE
-#endif
-    ),
+    : wxDataViewCtrl(parent, wxID_ANY, wxDefaultPosition, size, wxDV_SINGLE | wxDV_NO_HEADER | wxBORDER_NONE),
     m_em_unit(em_unit(parent))
 {
-    wxGetApp().UpdateDVCDarkUI(this);
-
     model = new ParamsModel();
     this->AssociateModel(model);
     model->SetAssociatedControl(this);
@@ -923,6 +990,18 @@ ParamsViewCtrl::ParamsViewCtrl(wxWindow *parent, wxSize size)
 #endif //__linux__
     this->AppendColumn(column);
     this->SetExpanderColumn(column);
+#ifdef __WXMSW__
+    auto* rows = GetMainWindow();
+    rows->Bind(wxEVT_MOTION, [this, rows](wxMouseEvent& event) {
+        wxDataViewItem item;
+        wxDataViewColumn* column = nullptr;
+        HitTest(ScreenToClient(rows->ClientToScreen(event.GetPosition())), item, column);
+        const wxString value = GetValue(item);
+        if (value != rows->GetToolTipText())
+            rows->SetToolTip(value);
+        event.Skip();
+    });
+#endif
 }
 
 wxDataViewItem ParamsViewCtrl::AppendGroup(const wxString& group_name, const std::string& icon_name)

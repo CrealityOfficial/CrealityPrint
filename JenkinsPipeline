@@ -359,6 +359,20 @@ if errorlevel 1 exit /b 1
             }
         }
 
+        stage('Sign AI calculation worker') {
+            steps {
+                bat '''
+@echo off
+rem Sign the install source so NSIS, ZIP and Squirrel include the signed worker.
+set "WORKER_PATH=%WORKSPACE%\\%BUILD_DIR%\\ai_parameter_recommendation\\native\\%BUILD_TYPE%\\ai_parameter_calculation_worker.exe"
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%WORKSPACE%\\scripts\\sign_windows_file.ps1" ^
+    -FilePath "%WORKER_PATH%" ^
+    -SignServiceUrl "%WINDOWS_SIGN_SERVICE_URL%"
+if errorlevel 1 exit /b 1
+'''
+            }
+        }
+
         stage('Package NSIS') {
             steps {
                 bat """

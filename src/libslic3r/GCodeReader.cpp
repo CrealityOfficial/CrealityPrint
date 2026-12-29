@@ -227,6 +227,59 @@ bool GCodeReader::parse_file_raw(const std::string &filename, raw_line_callback_
         [](size_t){});
 }
 
+template<typename ParseLineCallback, typename LineEndCallback>
+bool GCodeReader::parse_export_text_raw_internal(const std::string &text, ParseLineCallback callback, LineEndCallback line_end_callback)
+{
+    m_parsing = true;
+    size_t begin = 0;
+    while (begin < text.size()) {
+        size_t end = text.find_first_of("\r\n", begin);
+        if (end == std::string::npos)
+            end = text.size();
+        callback(text.data() + begin, text.data() + end);
+        if (!m_parsing)
+            return true;
+        size_t next = end;
+        if (next < text.size() && text[next] == '\r') {
+            ++next;
+            // Match parse_file_raw_internal: CRLF across a read-block boundary
+            // delivers an empty line callback before consuming the LF.
+            constexpr size_t file_read_block_size = 65536 * 10;
+            if (next < text.size() && text[next] == '\n' && next % file_read_block_size == 0) {
+                callback(text.data() + next, text.data() + next);
+                if (!m_parsing)
+                    return true;
+            }
+        }
+        if (next < text.size() && text[next] == '\n')
+            line_end_callback(++next);
+        begin = next;
+    }
+    return true;
+}
+
+bool GCodeReader::parse_export_text_raw(const std::string &text, raw_line_callback_t callback)
+{
+    return parse_export_text_raw_internal(text,
+        [this, &callback](const char *begin, const char *end) { callback(*this, begin, end); },
+        [](size_t) {});
+}
+
+bool GCodeReader::parse_export_text(const std::string &text, callback_t callback, std::vector<size_t> &lines_ends)
+{
+    lines_ends.clear();
+    GCodeLine line;
+    return parse_export_text_raw_internal(text,
+        [this, &line, &callback](const char *begin, const char *end) {
+            line.reset();
+            begin = skip_whitespaces(begin);
+            if (begin < end && std::toupper(static_cast<unsigned char>(*begin)) == 'N')
+                begin = skip_word(begin);
+            begin = skip_whitespaces(begin);
+            parse_line(begin, end, line, callback);
+        }, [&lines_ends](size_t offset) { lines_ends.push_back(offset); });
+}
+
 bool GCodeReader::GCodeLine::has(char axis) const
 {
     const char *c = m_raw.c_str();

@@ -15,7 +15,7 @@ namespace Slic3r { namespace GUI {
 wxDECLARE_EVENT(EVT_PRIVACY_UPDATE_CONFIRM, wxCommandEvent);
 wxDECLARE_EVENT(EVT_PRIVACY_UPDATE_CANCEL, wxCommandEvent);
 
-class PrivacyUpdateDialog : public DPIDialog
+class PrivacyUpdateDialog : public DPIWebDialog
 {
 public:
     enum ButtonStyle {

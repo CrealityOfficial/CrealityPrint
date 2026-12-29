@@ -1,12 +1,18 @@
 #include "../GCode.hpp"
+#include <sstream>
 #include "../GCodeReader.hpp"
+#include "../Exception.hpp"
 #include "CoolingBuffer.hpp"
+#include "FloatingShellCooling.hpp"
 #include "libslic3r/Geometry/ArcWelder.hpp"
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/log/trivial.hpp>
 #include <iostream>
 #include <iterator>
+#include <cstring>
+#include <string_view>
+#include <utility>
 #include <float.h>
 #include <limits>
 #include <numeric>
@@ -14,6 +20,8 @@
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 
 #if 0
     #define DEBUG
@@ -69,6 +77,9 @@ enum class LayerStartFan { Normal, Overhang, SupportInterface };
 constexpr unsigned int automatic_fan_marker_types =
     CoolingLine::TYPE_OVERHANG_FAN_START | CoolingLine::TYPE_OVERHANG_FAN_END |
     CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_START | CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_END;
+constexpr unsigned int forced_fan_marker_types =
+    CoolingLine::TYPE_FORCE_RESUME_FAN | CoolingLine::TYPE_FORCE_FAN_ON_TOOL_CHANGE |
+    CoolingLine::TYPE_FORCE_FAN_AFTER_TOOL_CHANGE;
 
 // Only defer the layer's normal fan command across known layer preparation moves.
 // Read raw lines as extrusion moves may be folded into an earlier speed-setting line.
@@ -169,8 +180,7 @@ static std::unordered_set<const CoolingLine*> collect_disabled_overhang_fan_mark
         } else if (line->type & (CoolingLine::TYPE_CUSTOM_FAN_CONTROL_BEGIN | CoolingLine::TYPE_CUSTOM_FAN_CONTROL_END)) {
             events.push_back({line->line_start, OverhangFanEvent::Type::CustomFanBoundary, nullptr, 0., 0.});
         } else if (is_in_marker_span(line->line_start) &&
-                   (line->type & (CoolingLine::TYPE_SET_TOOL | CoolingLine::TYPE_FORCE_RESUME_FAN |
-                                  CoolingLine::TYPE_FORCE_FAN_ON_TOOL_CHANGE |
+                   (line->type & (CoolingLine::TYPE_SET_TOOL | forced_fan_marker_types | CoolingLine::TYPE_EXECUTION_SEGMENT |
                                   CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_START | CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_END))) {
             events.push_back({line->line_start, OverhangFanEvent::Type::Boundary, nullptr, 0., 0.});
         }
@@ -326,21 +336,16 @@ static std::optional<MotionZToken> motion_z_token(std::string_view line)
     return std::nullopt;
 }
 
-// Strip explicit Z0 tokens to avoid resetting Z when previous Z is valid.
-static std::string sanitize_z0_tokens(const std::string& line)
+// Cooling and the final compaction pass both receive lines without the LF.
+static std::string_view without_trailing_cr(std::string_view line)
 {
-    const auto z = motion_z_token(line);
-    if (!z || std::abs(z->value) >= GCodeFormatter::XYZ_EPSILON ||
-        s_last_nonzero_z <= GCodeFormatter::XYZ_EPSILON)
-        return line;
-    std::string result = line;
-    result.erase(z->offset, z->length);
-    return result;
+    if (!line.empty() && line.back() == '\r')
+        line.remove_suffix(1);
+    return line;
 }
 
-static std::string sanitize_buffer_z(const std::string& gcode_buffer)
+static std::string finalize_cooling_buffer(std::string buffer)
 {
-    std::string buffer = gcode_buffer;
     if (s_force_z_on_next_xy_move && s_forced_z_value > GCodeFormatter::XYZ_EPSILON) {
         GCodeG1Formatter z_formatter;
         z_formatter.emit_axis('Z', s_forced_z_value, GCodeFormatter::XYZF_EXPORT_DIGITS);
@@ -384,36 +389,56 @@ static std::string sanitize_buffer_z(const std::string& gcode_buffer)
         }
     }
 
-    // ZAA lines are copied byte-for-byte. Ordinary lines retain the existing Z0 cleanup.
-    std::string result;
-    result.reserve(buffer.size());
+    // Compact only after a deletion. Keep the input size and line offsets fixed
+    // until all original lines have been consumed; writes never overtake reads.
+    const size_t input_size = buffer.size();
     size_t start = 0;
+    size_t written = 0;
+    std::string scratch;
     double last_z = (s_last_nonzero_z > GCodeFormatter::XYZ_EPSILON) ? s_last_nonzero_z : 0.0;
     ZaaIntervalTracker interval;
-    while (start < buffer.size()) {
+    while (start < input_size) {
         size_t end = buffer.find('\n', start);
         if (end == std::string::npos)
-            end = buffer.size();
+            end = input_size;
 
         const std::string_view raw_line(buffer.data() + start, end - start);
+        const std::string_view marker_line = without_trailing_cr(raw_line);
+        if (marker_line == FloatingShellCooling::start || marker_line == FloatingShellCooling::end) {
+            // The cooling calculation has consumed this private line, including its speed-block boundary.
+            start = end < input_size ? end + 1 : input_size;
+            continue;
+        }
         const ZaaIntervalMarker marker = interval.consume_line(raw_line);
         const bool zaa_preserved = marker != ZaaIntervalMarker::None || interval.inside();
-        std::string line = zaa_preserved ? std::string(raw_line) : sanitize_z0_tokens(std::string(raw_line));
-
-        // Track the commanded Z even when the protected source line is not sanitized.
-        const auto z = motion_z_token(line);
+        auto z = motion_z_token(raw_line);
+        std::string_view output_line = raw_line;
+        // Preserve the original predicate (including non-finite values) and
+        // use the pre-scan global Z, not the locally accumulated last_z.
+        if (!zaa_preserved && z &&
+            !(std::abs(z->value) >= GCodeFormatter::XYZ_EPSILON ||
+              s_last_nonzero_z <= GCodeFormatter::XYZ_EPSILON)) {
+            scratch.assign(raw_line.data(), raw_line.size());
+            scratch.erase(z->offset, z->length);
+            output_line = scratch;
+            // Another Z token may become the first token after deletion.
+            z = motion_z_token(output_line);
+        }
         if (z && z->value > GCodeFormatter::XYZ_EPSILON)
             last_z = z->value;
 
-        result.append(line);
-        if (end < buffer.size())
-            result.push_back('\n');
-        start = end + 1;
+        if (!output_line.empty() && (written != start || output_line.data() != raw_line.data()))
+            std::memmove(buffer.data() + written, output_line.data(), output_line.size());
+        written += output_line.size();
+        if (end < input_size)
+            buffer[written++] = '\n';
+        start = end < input_size ? end + 1 : input_size;
     }
     interval.finish_layer();
+    buffer.resize(written);
     if (last_z > GCodeFormatter::XYZ_EPSILON)
         s_last_nonzero_z = float(last_z);
-    return result;
+    return buffer;
 }
 
 GCodeEditor::GCodeEditor(GCode &gcodegen) : m_config(gcodegen.config()), m_toolchange_prefix(gcodegen.writer().toolchange_prefix()), m_current_extruder(0)
@@ -620,6 +645,7 @@ float new_feedrate_to_reach_time_stretch(
     for (size_t iter = 0; iter < max_iter; ++ iter) {
         double nomin = 0;
         double denom = time_stretch;
+        float smallest_eligible_feedrate = std::numeric_limits<float>::infinity();
         for (auto it = it_begin; it != it_end; ++ it) {
 			assert((*it)->slow_down_min_speed < min_feedrate + EPSILON);
 			for (size_t i = 0; i < (*it)->n_lines_adjustable; ++i) {
@@ -627,6 +653,7 @@ float new_feedrate_to_reach_time_stretch(
                 if (line.adjustable(additional_slowdown_features) && line.feedrate > min_feedrate) {
                     nomin += (double) line.adjustable_time * (double) line.feedrate;
                     denom += (double) line.adjustable_time;
+                    smallest_eligible_feedrate = std::min(smallest_eligible_feedrate, line.feedrate);
                 }
             }
         }
@@ -637,18 +664,10 @@ float new_feedrate_to_reach_time_stretch(
         assert(new_feedrate > min_feedrate - EPSILON);
         if (new_feedrate < min_feedrate + EPSILON)
             goto finished;
-        for (auto it = it_begin; it != it_end; ++ it)
-			for (size_t i = 0; i < (*it)->n_lines_adjustable; ++i) {
-				const CoolingLine &line = (*it)->lines[i];
-                if (line.adjustable(additional_slowdown_features) && line.feedrate > min_feedrate && line.feedrate < new_feedrate)
-                    // Some of the line segments taken into account in the calculation of nomin / denom are now slower than new_feedrate, 
-                    // which makes the new_feedrate lower than it should be.
-                    // Re-run the calculation with a new min_feedrate limit, so that the segments with current feedrate lower than new_feedrate
-                    // are not taken into account.
-                    goto not_finished_yet;
-            }
-        goto finished;
-not_finished_yet:
+        // The old second scan asked whether any eligible speed is below the
+        // new threshold. Its minimum answers that without changing sum order.
+        if (!(smallest_eligible_feedrate < new_feedrate))
+            goto finished;
         min_feedrate = new_feedrate;
     }
     // Failed to find the new feedrate for the time_stretch.
@@ -701,7 +720,7 @@ std::string GCodeEditor::process_layer(std::string&&                        gcod
         // and one object layer.
         // record parse gcode info to per_extruder_adjustments
         per_extruder_adjustments = this->parse_layer_gcode(m_gcode, m_current_pos, object_label, spiral_vase, layer_id > 0);
-        out                      = m_gcode;
+        out.swap(m_gcode);
         // This stage owns m_current_pos. Publish the final height with the
         // parsed layer before a subsequent layer replaces the position vector.
         layer_end_z = m_current_pos[AxisIdx::Z];
@@ -752,16 +771,21 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
     bool        append_wall_ptr       = false;
     bool        append_inner_wall_ptr = false;
     float       current_path_width    = 0.f;
+    bool        execution_segment_seen = false;
+    bool        execution_bed_contact = false;
     bool        floating_shell_slowdown = false;
 
     std::pair<int, int> node_pos;
     int                 line_idx = -1;
+    std::string         sline;
+    std::vector<float>  new_pos;
     for (; *line_start != 0; line_start = line_end) 
     {
         while (*line_end != '\n' && *line_end != 0)
             ++ line_end;
         // sline will not contain the trailing '\n'.
-        std::string sline(line_start, line_end);
+        sline.assign(line_start, line_end);
+        const std::string_view marker_line = without_trailing_cr(sline);
         const ZaaIntervalMarker zaa_marker = zaa_interval.consume_line(sline);
         const bool zaa_protected = zaa_interval.inside() && zaa_marker == ZaaIntervalMarker::None;
         // CoolingLine will contain the trailing '\n'.
@@ -788,17 +812,18 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
             cooling_node_id = std::stoi(sub);
         } else if (boost::starts_with(sline, ";WIDTH:")) {
             fast_float::from_chars(sline.data() + 7, sline.data() + sline.size(), current_path_width);
-        } else if (boost::starts_with(sline, "; Slow Down Start")) {
+        // Preserve the legacy user-visible markers when processing custom G-code.
+        } else if (marker_line == FloatingShellCooling::start || boost::starts_with(sline, "; Slow Down Start")) {
             floating_shell_slowdown = true;
             active_speed_modifier = size_t(-1);
-        } else if (boost::starts_with(sline, "; Slow Down End")) {
+        } else if (marker_line == FloatingShellCooling::end || boost::starts_with(sline, "; Slow Down End")) {
             floating_shell_slowdown = false;
         }
 
             if (line.type) {
                 // G0, G1 or G92
                 // Parse the G-code line.
-                std::vector<float> new_pos(current_pos);
+                new_pos.assign(current_pos.begin(), current_pos.end());
                 const char *c = sline.data() + 3;
             for (;;) {
                 // Skip whitespaces.
@@ -874,7 +899,8 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
             
             // ORCA: Dont slowdown external perimeters for layer time works by not marking the external perimeter as adjustable, 
             // hence the slowdown algorithm ignores it.
-            if (boost::contains(sline, ";_EXTRUDE_SET_SPEED") && ! wipe && adjust_external) {
+            if (boost::contains(sline, ";_EXTRUDE_SET_SPEED") && !wipe && adjust_external &&
+                !(execution_segment_seen && execution_bed_contact)) {
                 if (floating_shell_slowdown) {
                     // Keep the selected floating-shell speed; still strip the private speed marker.
                     line.type |= CoolingLine::TYPE_ADJUSTABLE_EMPTY;
@@ -889,7 +915,8 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
             if (external_perimeter) {
                 line.type |= CoolingLine::TYPE_EXTERNAL_PERIMETER;
                 line.perimeter_index = 0;
-                if (line.type & CoolingLine::TYPE_ADJUSTABLE && join_z_smooth && !spiral_vase) {
+                if (line.type & CoolingLine::TYPE_ADJUSTABLE && join_z_smooth && !spiral_vase &&
+                    !(execution_segment_seen && execution_bed_contact)) {
                     // BBS: collect outwall info
                     mark_node_pos(append_wall_ptr, line_idx, node_pos, object_label, cooling_node_id, object_id, adjustment);
                 }
@@ -1016,11 +1043,24 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
                     line.type = 0;
                 }
             }
-            current_pos = std::move(new_pos);
+            current_pos.swap(new_pos);
             if (m_config.use_relative_e_distances.value && !m_config.z_direction_outwall_speed_continuous.value) {
                 // Reset extruder accumulator.
                 current_pos[AxisIdx::E] = 0.f;
             }
+        } else if (boost::starts_with(sline, ";_K3_EXECUTION_SEGMENT ")) {
+            std::istringstream marker(sline.substr(sizeof(";_K3_EXECUTION_SEGMENT ") - 1));
+            int bed_contact = 0;
+            std::string trailing;
+            if (!(marker >> line.execution_filament >> line.execution_material_layer >> bed_contact) ||
+                line.execution_material_layer < -1 || (bed_contact != 0 && bed_contact != 1) ||
+                (marker >> trailing) || line.execution_filament != current_extruder)
+                throw Slic3r::InvalidArgument("Invalid prepared-execution cooling marker or tool binding.");
+            line.type = CoolingLine::TYPE_EXECUTION_SEGMENT;
+            line.execution_bed_contact = bed_contact != 0;
+            execution_segment_seen = true;
+            execution_bed_contact = line.execution_bed_contact;
+            active_speed_modifier = size_t(-1);
         } else if (boost::starts_with(sline, ";_EXTRUDE_END")) {
             line.type = CoolingLine::TYPE_EXTRUDE_END;
             if (active_speed_modifier != size_t(-1)) {
@@ -1099,6 +1139,8 @@ std::vector<PerExtruderAdjustments> GCodeEditor::parse_layer_gcode(
             line.type = CoolingLine::TYPE_FORCE_RESUME_FAN;
         } else if (boost::starts_with(sline, ";_FORCE_FAN_SPEED_ON_TOOL_CHANGE")) {
             line.type = CoolingLine::TYPE_FORCE_FAN_ON_TOOL_CHANGE;
+        } else if (boost::starts_with(sline, ";_FORCE_FAN_SPEED_AFTER_TOOL_CHANGE")) {
+            line.type = CoolingLine::TYPE_FORCE_FAN_AFTER_TOOL_CHANGE;
         }
         if (line.type != 0)
             adjustment->lines.emplace_back(std::move(line));
@@ -1327,6 +1369,120 @@ float CoolingBuffer::calculate_layer_slowdown(std::vector<PerExtruderAdjustments
 
 // Apply slow down over G-code lines stored in per_extruder_adjustments, enable fan if needed.
 // Returns the adjusted G-code.
+GCodeEditor::LayerRewritePlan GCodeEditor::prepare_layer_rewrite(
+    const std::string& gcode, const std::vector<PerExtruderAdjustments>& adjustments, bool allow_parallel)
+{
+    LayerRewritePlan plan;
+    if (gcode.empty())
+        return plan;
+    size_t count = 0;
+    for (const auto& adj : adjustments)
+        count += adj.lines.size();
+    plan.lines.reserve(count);
+    for (const auto& adj : adjustments)
+        for (const auto& line : adj.lines)
+            plan.lines.push_back(&line);
+    std::sort(plan.lines.begin(), plan.lines.end(),
+        [](const CoolingLine* a, const CoolingLine* b) { return a->line_start < b->line_start; });
+    plan.disabled_markers = collect_disabled_overhang_fan_markers(plan.lines);
+    // Each worker owns its sparse records and text arena. Line pointers are
+    // read-only until all workers join; line_index always refers to plan.lines.
+    const auto prepare_range = [&](size_t begin, size_t end, LayerRewritePlan& destination) {
+        std::string comment_scratch;
+        for (size_t i = begin; i < end; ++i) {
+        const CoolingLine* line = plan.lines[i];
+        if (!(line->type & (CoolingLine::TYPE_ADJUSTABLE | CoolingLine::TYPE_EXTERNAL_PERIMETER |
+                           CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER | CoolingLine::TYPE_WIPE | CoolingLine::TYPE_HAS_F)))
+            continue;
+        const std::string_view raw(gcode.data() + line->line_start, line->line_end - line->line_start);
+        const size_t semicolon = raw.find(';');
+        const size_t end = semicolon == std::string_view::npos ? line->line_end : line->line_start + semicolon;
+        const size_t local_f = raw.find(" F", 2);
+        if (local_f == std::string_view::npos)
+            continue;
+        const size_t f = line->line_start + local_f;
+        if (f + 2 >= end)
+            continue;
+        if (!(line->type & CoolingLine::TYPE_EXTERNAL_PERIMETER) &&
+            (line->type & (CoolingLine::TYPE_INTERNAL_PERIMETER | CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER)) &&
+            !line->perimeter_index.has_value())
+            continue;
+        destination.text.emplace_back();
+        PreparedLineText& text = destination.text.back();
+        text.line_index = i;
+        text.payload_offset = destination.text_storage.size();
+        text.comment_offset = end;
+        text.feedrate_offset = f + 2;
+        text.feedrate = line->slowdown ? int(floor(60. * line->feedrate + 0.5)) : atoi(gcode.c_str() + f + 2);
+        if (line->slowdown) {
+            char buffer[64];
+            sprintf(buffer, "%d", text.feedrate);
+            text.formatted_feedrate_size = static_cast<unsigned char>(std::strlen(buffer));
+            destination.text_storage.append(buffer, text.formatted_feedrate_size);
+        }
+        if (end < line->line_end &&
+            (line->type & (CoolingLine::TYPE_ADJUSTABLE | CoolingLine::TYPE_ADJUSTABLE_EMPTY |
+             CoolingLine::TYPE_EXTERNAL_PERIMETER | CoolingLine::TYPE_INTERNAL_PERIMETER |
+             CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER | CoolingLine::TYPE_WIPE | CoolingLine::TYPE_LARGE_RANGE))) {
+            comment_scratch.assign(gcode.data() + end, gcode.data() + line->line_end);
+            std::string& comment = comment_scratch;
+            boost::replace_all(comment, ";_EXTRUDE_SET_SPEED", "");
+            if (line->type & CoolingLine::TYPE_EXTERNAL_PERIMETER)
+                boost::replace_all(comment, ";_EXTERNAL_PERIMETER", "");
+            else if (line->type & CoolingLine::TYPE_INTERNAL_PERIMETER || line->type & CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER) {
+                assert(line->perimeter_index.has_value());
+                boost::replace_all(comment, ";_INTERNAL_PERIMETER" + std::to_string(*line->perimeter_index), "");
+            }
+
+            if (line->type & CoolingLine::TYPE_WIPE)
+                boost::replace_all(comment, ";_WIPE", "");
+            if (line->type & CoolingLine::TYPE_LARGE_RANGE)
+                boost::replace_all(comment, ";_LARGE_RANGE", "");
+            text.comment_size = comment.size();
+            destination.text_storage.append(comment);
+        } else if (end < line->line_end) {
+            text.comment_size = line->line_end - end;
+            destination.text_storage.append(gcode.data() + end, text.comment_size);
+        }
+        }
+    };
+    // Existing layer-parallel callers use the default false. Only the ordered
+    // writer may fan out a large, otherwise unprepared block.
+    constexpr size_t min_parallel_bytes = 512 * 1024;
+    constexpr size_t min_parallel_lines = 8192;
+    constexpr size_t lines_per_task = 4096;
+    if (!allow_parallel || gcode.size() < min_parallel_bytes || plan.lines.size() < min_parallel_lines) {
+        prepare_range(0, plan.lines.size(), plan);
+    } else {
+        const size_t task_count = std::min(size_t(8), plan.lines.size() / lines_per_task);
+        const size_t chunk_size = (plan.lines.size() + task_count - 1) / task_count;
+        std::vector<LayerRewritePlan> partial(task_count);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, task_count, 1),
+            [&](const tbb::blocked_range<size_t>& range) {
+                for (size_t task = range.begin(); task != range.end(); ++task)
+                    prepare_range(task * chunk_size,
+                        std::min(plan.lines.size(), (task + 1) * chunk_size), partial[task]);
+            });
+        size_t record_count = 0;
+        size_t byte_count = 0;
+        for (const auto& part : partial) {
+            record_count += part.text.size();
+            byte_count += part.text_storage.size();
+        }
+        plan.text.reserve(record_count);
+        plan.text_storage.reserve(byte_count);
+        for (auto& part : partial) {
+            const size_t base = plan.text_storage.size();
+            for (PreparedLineText text : part.text) {
+                text.payload_offset += base;
+                plan.text.push_back(text);
+            }
+            plan.text_storage.append(part.text_storage);
+        }
+    }
+    return plan;
+}
+
 std::string GCodeEditor::write_layer_gcode(
     // Source G-code for the current layer.
     const std::string                      &gcode,
@@ -1337,24 +1493,44 @@ std::string GCodeEditor::write_layer_gcode(
     // Per extruder list of G-code lines and their cool down attributes.
     std::vector<PerExtruderAdjustments>    &per_extruder_adjustments,
     // Final position captured by the parsing stage for this specific layer.
-    float                                   layer_end_z)
+    float                                   layer_end_z,
+    const LayerRewritePlan*                 prepared)
 {
     if (gcode.empty())
         return gcode;
 
+    std::optional<LayerRewritePlan> local_prepared;
+    if (prepared == nullptr && gcode.size() >= 512 * 1024) {
+        size_t line_count = 0;
+        for (const auto& adjustment : per_extruder_adjustments)
+            line_count += adjustment.lines.size();
+        if (line_count >= 8192) {
+            local_prepared.emplace(prepare_layer_rewrite(gcode, per_extruder_adjustments, true));
+            prepared = &*local_prepared;
+        }
+    }
+
     // First sort the adjustment lines by of multiple extruders by their position in the source G-code.
-    std::vector<const CoolingLine*> lines;
-    {
+    std::vector<const CoolingLine*> local_lines;
+    if (prepared == nullptr) {
         size_t n_lines = 0;
         for (const PerExtruderAdjustments &adj : per_extruder_adjustments)
             n_lines += adj.lines.size();
-        lines.reserve(n_lines);
+        local_lines.reserve(n_lines);
         for (const PerExtruderAdjustments &adj : per_extruder_adjustments)
             for (const CoolingLine &line : adj.lines)
-                lines.emplace_back(&line);
-        std::sort(lines.begin(), lines.end(), [](const CoolingLine *ln1, const CoolingLine *ln2) { return ln1->line_start < ln2->line_start; } );
+                local_lines.emplace_back(&line);
+        std::sort(local_lines.begin(), local_lines.end(), [](const CoolingLine *ln1, const CoolingLine *ln2) { return ln1->line_start < ln2->line_start; } );
     }
-    const std::unordered_set<const CoolingLine*> disabled_overhang_fan_markers = collect_disabled_overhang_fan_markers(lines);
+    const auto& lines = prepared ? prepared->lines : local_lines;
+    const auto local_disabled_markers = prepared ? std::unordered_set<const CoolingLine*>() : collect_disabled_overhang_fan_markers(lines);
+    const auto& disabled_overhang_fan_markers = prepared ? prepared->disabled_markers : local_disabled_markers;
+    const bool execution_cooling = std::any_of(lines.begin(), lines.end(), [](const CoolingLine *line) {
+        return (line->type & CoolingLine::TYPE_EXECUTION_SEGMENT) != 0;
+    });
+    int execution_material_layer = -1;
+    bool execution_bed_contact = false;
+    bool execution_fans_allowed = true;
     // Second generate the adjusted G-code.
     std::string new_gcode;
     new_gcode.reserve(gcode.size() * 2);
@@ -1364,13 +1540,15 @@ std::string GCodeEditor::write_layer_gcode(
     int  supp_interface_fan_speed = 0;
 
 #define EXTRUDER_CONFIG(OPT) m_config.OPT.get_at(m_current_extruder)
-    const bool limit_height_fan = layer_end_z >= EXTRUDER_CONFIG(cool_cds_fan_start_at_height);
+    bool limit_height_fan = layer_end_z >= EXTRUDER_CONFIG(cool_cds_fan_start_at_height);
 
     const bool starts_in_custom_fan_control = m_custom_fan_control_depth != 0;
     bool need_set_cds_fan = false;
     auto change_extruder_set_fan = [this, layer_id, layer_time, &new_gcode, &overhang_fan_control, &overhang_fan_speed,
                                    &supp_interface_fan_control, &supp_interface_fan_speed, &limit_height_fan,
-                                   &gcode, &lines, &disabled_overhang_fan_markers](bool immediately_apply, bool force_apply, bool check_layer_start = false) {
+                                   &gcode, &lines, &disabled_overhang_fan_markers, execution_cooling,
+                                   &execution_material_layer, &execution_bed_contact, &execution_fans_allowed]
+                                  (bool immediately_apply, bool force_apply, bool check_layer_start = false) {
 
         float fan_min_speed = EXTRUDER_CONFIG(fan_min_speed);
         float fan_speed_new = EXTRUDER_CONFIG(reduce_fan_stop_start_freq) ? fan_min_speed : 0;
@@ -1386,7 +1564,11 @@ std::string GCodeEditor::write_layer_gcode(
             // so there will be a zero fan speed at least at the 1st layer.
             close_fan_the_first_x_layers = 1;
         }
-        if (int(layer_id) >= close_fan_the_first_x_layers) {
+        const int cooling_layer = !execution_cooling ? int(layer_id) : execution_bed_contact ? 0 :
+            execution_material_layer >= 0 ? execution_material_layer :
+            std::max(close_fan_the_first_x_layers, full_fan_speed_layer);
+        execution_fans_allowed = cooling_layer >= close_fan_the_first_x_layers;
+        if (execution_fans_allowed) {
             float   fan_max_speed             = EXTRUDER_CONFIG(fan_max_speed);
             float slow_down_layer_time = float(EXTRUDER_CONFIG(slow_down_layer_time));
             float fan_cooling_layer_time      = float(EXTRUDER_CONFIG(fan_cooling_layer_time));
@@ -1405,9 +1587,9 @@ std::string GCodeEditor::write_layer_gcode(
                 }
             //}
             overhang_fan_speed   = EXTRUDER_CONFIG(overhang_fan_speed);
-            if (int(layer_id) >= close_fan_the_first_x_layers && int(layer_id) + 1 < full_fan_speed_layer) {
+            if (cooling_layer >= close_fan_the_first_x_layers && cooling_layer < full_fan_speed_layer - 1) {
                 // Ramp up the fan speed from close_fan_the_first_x_layers to full_fan_speed_layer.
-                float factor = float(int(layer_id + 1) - close_fan_the_first_x_layers) / float(full_fan_speed_layer - close_fan_the_first_x_layers);
+                float factor = float(cooling_layer + 1 - close_fan_the_first_x_layers) / float(full_fan_speed_layer - close_fan_the_first_x_layers);
                 fan_speed_new    = std::clamp(int(float(fan_speed_new) * factor + 0.5f), 0, 255);
                 overhang_fan_speed = std::clamp(int(float(overhang_fan_speed) * factor + 0.5f), 0, 255);
             }
@@ -1444,14 +1626,15 @@ std::string GCodeEditor::write_layer_gcode(
             // Keep the normal target for leaving the special region without changing the applied speed.
             // The existing marker handler owns the override value, priority and output position.
             m_fan_speed = fan_speed_new;
-        } else if (fan_speed_new != m_fan_speed) {
+        } else if (fan_speed_new != m_fan_speed || (force_apply && immediately_apply)) {
             m_fan_speed = fan_speed_new;
             m_current_fan_speed = fan_speed_new;
-            if (immediately_apply)
-                new_gcode  += GCodeWriter::set_fan(m_config.gcode_flavor, m_fan_speed);
-        } else if (force_apply && immediately_apply) {
-            m_current_fan_speed = m_fan_speed;
-            new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, m_fan_speed);
+            if (immediately_apply) {
+                std::string command = GCodeWriter::set_fan(m_config.gcode_flavor, m_fan_speed);
+                if (force_apply && FanMover::enabled(m_config, execution_cooling))
+                    command.insert(command.find('\n'), FanMover::toolchange_fan_marker);
+                new_gcode += command;
+            }
         }
         if (!defer_part_fan && m_fan_speed != m_current_fan_speed)
         {
@@ -1460,7 +1643,12 @@ std::string GCodeEditor::write_layer_gcode(
            
         }
         //BBS
-        if (!EXTRUDER_CONFIG(enable_special_area_additional_cooling_fan) && limit_height_fan)
+        if (execution_cooling && !limit_height_fan)
+            additional_fan_speed_new = 0;
+        if (execution_cooling && execution_fans_allowed && limit_height_fan &&
+            EXTRUDER_CONFIG(enable_special_area_additional_cooling_fan) && m_additional_fan_count > 0)
+            additional_fan_speed_new = EXTRUDER_CONFIG(cool_special_cds_fan_speed);
+        if ((!EXTRUDER_CONFIG(enable_special_area_additional_cooling_fan) && limit_height_fan) || execution_cooling)
         {
             if (additional_fan_speed_new != m_additional_fan_speed) {
                 m_additional_fan_speed = additional_fan_speed_new;
@@ -1478,7 +1666,9 @@ std::string GCodeEditor::write_layer_gcode(
 
     const char         *pos               = gcode.c_str();
     int                 current_feedrate  = 0;
-    change_extruder_set_fan(true, false, true);
+    // Prepared segments apply their own material phase at their exact boundary.
+    if (!execution_cooling)
+        change_extruder_set_fan(true, false, true);
 
     // Orca: Reduce set fan commands by deferring the GCodeWriter::set_fan calls. Inspired by SuperSlicer
     // define fan_speed_change_requests and initialize it with all possible types fan speed change requests
@@ -1492,10 +1682,20 @@ std::string GCodeEditor::write_layer_gcode(
     }
     bool need_set_fan = false;
     bool force_fan_on_next_toolchange = false;
+    bool force_fan_at_execution_segment = false;
+    bool execution_segment_ready = false;
     bool have_type_overhang = false;
+    bool execution_group_overhang = false;
     const CoolingLine* line_waiting_for_split = nullptr;
+    size_t prepared_text_index = 0;
+    std::string comment_scratch;
     for (auto line_it = lines.begin(); line_it != lines.end(); ++line_it) {
         const CoolingLine *line = *line_it;
+        const size_t line_index = size_t(line_it - lines.begin());
+        const PreparedLineText* text = nullptr;
+        if (prepared && prepared_text_index < prepared->text.size() &&
+            prepared->text[prepared_text_index].line_index == line_index)
+            text = &prepared->text[prepared_text_index++];
         const char *line_start  = gcode.c_str() + line->line_start;
         const char *line_end    = gcode.c_str() + line->line_end;
         if (line_start > pos) {
@@ -1560,7 +1760,22 @@ std::string GCodeEditor::write_layer_gcode(
             }
         }
 
-        if (line->type & CoolingLine::TYPE_CUSTOM_FAN_CONTROL_BEGIN) {
+        if (line->type & CoolingLine::TYPE_EXECUTION_SEGMENT) {
+            if (line->execution_filament != m_current_extruder)
+                throw Slic3r::InvalidArgument("Prepared-execution fan marker does not match the active tool.");
+            // FanMover consumes this barrier after it has flushed earlier paths.
+            new_gcode.append(line_start, line_end - line_start);
+            execution_material_layer = line->execution_material_layer;
+            execution_bed_contact = line->execution_bed_contact;
+            limit_height_fan = layer_end_z >= EXTRUDER_CONFIG(cool_cds_fan_start_at_height);
+            for (auto &request : fan_speed_change_requests) request.second = false;
+            need_set_fan = false;
+            have_type_overhang = false;
+            change_extruder_set_fan(true, force_fan_at_execution_segment);
+            force_fan_at_execution_segment = false;
+            execution_segment_ready = true;
+            // The final fan stage consumes the retained boundary marker.
+        } else if (line->type & CoolingLine::TYPE_CUSTOM_FAN_CONTROL_BEGIN) {
             if (m_custom_fan_control_depth++ == 0) {
                 m_custom_fan_snapshot = {};
                 m_custom_fan_snapshot.speed = m_current_fan_speed;
@@ -1591,8 +1806,7 @@ std::string GCodeEditor::write_layer_gcode(
             }
             new_gcode.append(line_start, line_end - line_start);
         } else if (m_custom_fan_control_depth != 0 &&
-                   (line->type & (automatic_fan_marker_types | CoolingLine::TYPE_FORCE_RESUME_FAN |
-                                  CoolingLine::TYPE_FORCE_FAN_ON_TOOL_CHANGE))) {
+                   (line->type & (automatic_fan_marker_types | forced_fan_marker_types))) {
             // Consume automatic requests inside the block; keep user M106 text.
         } else if (!disabled_overhang_fan_markers.empty() && disabled_overhang_fan_markers.find(line) != disabled_overhang_fan_markers.end() &&
                    !((line->type & CoolingLine::TYPE_OVERHANG_FAN_END) && m_custom_fan_snapshot.overhang &&
@@ -1611,10 +1825,18 @@ std::string GCodeEditor::write_layer_gcode(
                     else
                         m_custom_fan_snapshot.pending = false;
                     m_current_extruder = new_extruder;
-                    change_extruder_set_fan(true, force_apply_fan);
-                } else if (force_apply_fan) {
+                    if (execution_cooling) {
+                        execution_segment_ready = false;
+                        m_additional_fan_count = 0;
+                        execution_group_overhang = false;
+                    }
+                    if (!execution_cooling)
+                        change_extruder_set_fan(true, force_apply_fan);
+                } else if (force_apply_fan && !execution_cooling) {
                     change_extruder_set_fan(true, true);
                 }
+                if (execution_cooling)
+                    force_fan_at_execution_segment |= force_apply_fan;
             }
             new_gcode.append(line_start, line_end - line_start);
         } else if (line->type & CoolingLine::TYPE_OVERHANG_FAN_START) {
@@ -1623,6 +1845,10 @@ std::string GCodeEditor::write_layer_gcode(
             else
                 m_custom_fan_snapshot.overhang = false;
             have_type_overhang = true;
+            if (execution_cooling && execution_fans_allowed) {
+                execution_group_overhang = true;
+                m_additional_fan_count = MAX_ADDITIONAL_LAYES;
+            }
             if (overhang_fan_control && !fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START]) {
                 need_set_fan = true;
                 fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START] = true;
@@ -1652,6 +1878,9 @@ std::string GCodeEditor::write_layer_gcode(
             }
             need_set_fan = true;
         } else if (line->type & CoolingLine::TYPE_FORCE_RESUME_FAN) {
+            if (execution_cooling && !execution_segment_ready) {
+                force_fan_at_execution_segment = true;
+            } else {
             // check if any fan speed change request is active
             if (m_fan_speed != -1 /*&& !std::any_of(fan_speed_change_requests.begin(), fan_speed_change_requests.end(), [](const std::pair<int, bool>& p) { return p.second; })*/){
                 fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN] = true;
@@ -1659,31 +1888,56 @@ std::string GCodeEditor::write_layer_gcode(
             }
             if (m_additional_fan_speed != -1 && m_config.auxiliary_fan.value && limit_height_fan)
                 new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed);
+            }
         } else if (line->type & CoolingLine::TYPE_FORCE_FAN_ON_TOOL_CHANGE) {
             // M106 controls a global fan. Do not restore the previous filament immediately before Tn;
             // force the target filament's state when the tool change marker is consumed instead.
             m_custom_fan_snapshot.pending = false;
             force_fan_on_next_toolchange = true;
-        }
-        else if (line->type & CoolingLine::TYPE_EXTRUDE_END) {
+        } else if (line->type & CoolingLine::TYPE_FORCE_FAN_AFTER_TOOL_CHANGE) {
+            // The retained T already selected the incoming filament. Force its
+            // target here so FanMover keeps even an unchanged speed after T.
+            m_custom_fan_snapshot.pending = false;
+            if (execution_cooling && !execution_segment_ready)
+                force_fan_at_execution_segment = true;
+            else
+                change_extruder_set_fan(true, true);
+        } else if (line->type & CoolingLine::TYPE_EXTRUDE_END) {
             // Just remove this comment.
         } else if (line->type & (CoolingLine::TYPE_ADJUSTABLE | CoolingLine::TYPE_EXTERNAL_PERIMETER | CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER | CoolingLine::TYPE_WIPE | CoolingLine::TYPE_HAS_F)) {
             // Find the start of a comment, or roll to the end of line.
-            const char *end = line_start;
-            for (; end < line_end && *end != ';'; ++ end);
+            const char *end = text ? gcode.c_str() + text->comment_offset : line_start;
+            if (!text)
+                for (; end < line_end && *end != ';'; ++ end);
             // Find the 'F' word.
-            const char *fpos            = strstr(line_start + 2, " F") + 2;
+            const char *fpos            = text ? gcode.c_str() + text->feedrate_offset : strstr(line_start + 2, " F") + 2;
             int         new_feedrate    = current_feedrate;
             // Modify the F word of the current G-code line.
             bool        modify          = false;
             // Remove the F word from the current G-code line.
             bool        remove          = false;
             assert(fpos != nullptr);
-            new_feedrate = line->slowdown ? int(floor(60. * line->feedrate + 0.5)) : atoi(fpos);
-            if (new_feedrate == current_feedrate) {
+            new_feedrate = text ? text->feedrate : (line->slowdown ? int(floor(60. * line->feedrate + 0.5)) : atoi(fpos));
+            // M5001 can change both position and feedrate without updating our
+            // motion state. Never deduplicate the absolute return after a shot.
+            if (end < line_end && without_trailing_cr(std::string_view(end, line_end - end - 1)) == FanMover::timelapse_return_marker) {
+                new_gcode.append(line_start, end - line_start);
+                if (FanMover::enabled(m_config, execution_cooling))
+                    new_gcode += FanMover::timelapse_return_marker;
+                new_gcode += '\n';
+                current_feedrate = new_feedrate;
+                end = line_end;
+            } else if (new_feedrate == current_feedrate) {
                 // No need to change the F value.
-                if ((line->type & (CoolingLine::TYPE_ADJUSTABLE | CoolingLine::TYPE_EXTERNAL_PERIMETER | CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER | CoolingLine::TYPE_WIPE)) ||
-                    line->length() == 0.)
+                // A custom tool-change may use an E mode different from the
+                // global profile. The editor's estimated zero length cannot
+                // prove that an explicit E command is physically empty (two
+                // equal relative E values are two real purge moves). Preserve
+                // every extrusion-axis command; remove only its redundant F.
+                const bool has_extrusion_axis = std::find(line_start + 2, end, 'E') != end;
+                if (!has_extrusion_axis &&
+                    ((line->type & (CoolingLine::TYPE_ADJUSTABLE | CoolingLine::TYPE_EXTERNAL_PERIMETER | CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER | CoolingLine::TYPE_WIPE)) ||
+                     line->length() == 0.))
                     // Feedrate does not change and this line does not move the print head. Skip the complete G-code line including the G-code comment.
                     end = line_end;
                 else
@@ -1703,9 +1957,14 @@ std::string GCodeEditor::write_layer_gcode(
                     // Replace the feedrate.
                     new_gcode.append(line_start, fpos - line_start);
                     current_feedrate = new_feedrate;
-                    char buf[64];
-                    sprintf(buf, "%d", int(current_feedrate));
-                    new_gcode += buf;
+                    if (text) {
+                        new_gcode.append(prepared->text_storage.data() + text->payload_offset,
+                                         text->formatted_feedrate_size);
+                    } else {
+                        char buf[64];
+                        sprintf(buf, "%d", int(current_feedrate));
+                        new_gcode += buf;
+                    }
                 } else {
                     // Remove the feedrate word.
                     const char *f = fpos;
@@ -1733,10 +1992,14 @@ std::string GCodeEditor::write_layer_gcode(
             }
             // Process the rest of the line.
             if (end < line_end) {
-                if (line->type & (CoolingLine::TYPE_ADJUSTABLE | CoolingLine::TYPE_ADJUSTABLE_EMPTY | CoolingLine::TYPE_EXTERNAL_PERIMETER | CoolingLine::TYPE_INTERNAL_PERIMETER | CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER |
+                if (text) {
+                    new_gcode.append(prepared->text_storage.data() + text->payload_offset + text->formatted_feedrate_size,
+                                     text->comment_size);
+                } else if (line->type & (CoolingLine::TYPE_ADJUSTABLE | CoolingLine::TYPE_ADJUSTABLE_EMPTY | CoolingLine::TYPE_EXTERNAL_PERIMETER | CoolingLine::TYPE_INTERNAL_PERIMETER | CoolingLine::TYPE_FIRST_INTERNAL_PERIMETER |
                                   CoolingLine::TYPE_WIPE | CoolingLine::TYPE_LARGE_RANGE)) {
                     // Process comments, remove ";_EXTRUDE_SET_SPEED", ";_EXTERNAL_PERIMETER", ";_WIPE"
-                    std::string comment(end, line_end);
+                    comment_scratch.assign(end, line_end);
+                    std::string& comment = comment_scratch;
                     boost::replace_all(comment, ";_EXTRUDE_SET_SPEED", "");
                     if (line->type & CoolingLine::TYPE_EXTERNAL_PERIMETER)
                         boost::replace_all(comment, ";_EXTERNAL_PERIMETER", "");
@@ -1767,7 +2030,8 @@ std::string GCodeEditor::write_layer_gcode(
         }
 
 
-        if (m_custom_fan_control_depth == 0 && EXTRUDER_CONFIG(enable_special_area_additional_cooling_fan))
+        if (m_custom_fan_control_depth == 0 && EXTRUDER_CONFIG(enable_special_area_additional_cooling_fan) &&
+            (!execution_cooling || execution_fans_allowed))
         {
             if (have_type_overhang && limit_height_fan)
             {
@@ -1782,6 +2046,11 @@ std::string GCodeEditor::write_layer_gcode(
             }
         }
 
+        if (execution_cooling && need_set_cds_fan) {
+            // A later segment must not prepend its fan setting over a bed path.
+            new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed);
+            need_set_cds_fan = false;
+        }
         if (m_custom_fan_snapshot.pending && m_custom_fan_snapshot.region_changed) {
             // END, a new region request and FORCE_RESUME may arrive in different
             // chunks. Carry the new request forward, not the old entry override.
@@ -1840,9 +2109,10 @@ std::string GCodeEditor::write_layer_gcode(
     if (pos < gcode_end)
         new_gcode.append(pos, gcode_end - pos);
 
-    if (m_custom_fan_control_depth == 0 && EXTRUDER_CONFIG(enable_special_area_additional_cooling_fan))
+    if (m_custom_fan_control_depth == 0 && EXTRUDER_CONFIG(enable_special_area_additional_cooling_fan) &&
+        (!execution_cooling || execution_fans_allowed))
     {
-        if (have_type_overhang)
+        if (execution_cooling ? execution_group_overhang : have_type_overhang)
         {
             m_additional_fan_count = MAX_ADDITIONAL_LAYES;
         }
@@ -1869,7 +2139,7 @@ std::string GCodeEditor::write_layer_gcode(
         std::string _gcode = GCodeWriter::set_additional_fan(m_additional_fan_speed);
         // A chunk may begin inside a template and end after it. In that case,
         // prepending would place this automatic command back inside the block.
-        if (starts_in_custom_fan_control)
+        if (starts_in_custom_fan_control || execution_cooling)
             new_gcode += _gcode;
         else
             new_gcode = _gcode + new_gcode;
@@ -1877,7 +2147,7 @@ std::string GCodeEditor::write_layer_gcode(
     }
 
 #undef EXTRUDER_CONFIG
-    return m_custom_fan_output.process(sanitize_buffer_z(new_gcode), m_config.gcode_flavor);
+    return m_custom_fan_output.process(finalize_cooling_buffer(std::move(new_gcode)), m_config.gcode_flavor);
 }
 #undef MAX_ADDITIONAL_LAYES
 } // namespace Slic3r

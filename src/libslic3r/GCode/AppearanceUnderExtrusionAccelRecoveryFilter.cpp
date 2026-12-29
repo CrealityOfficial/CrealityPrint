@@ -54,14 +54,14 @@ static inline bool is_ascii_alpha(char c)
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-static std::vector<std::string> split_lines_keep_newline(const std::string& gcode)
+static std::vector<std::string_view> split_lines_keep_newline(std::string_view gcode)
 {
-    std::vector<std::string> out;
+    std::vector<std::string_view> out;
     out.reserve(std::count(gcode.begin(), gcode.end(), '\n') + 1);
     std::size_t start = 0;
     while (start < gcode.size()) {
         const auto pos = gcode.find('\n', start);
-        if (pos == std::string::npos) {
+        if (pos == std::string_view::npos) {
             out.emplace_back(gcode.substr(start));
             break;
         }
@@ -154,7 +154,7 @@ static bool try_parse_extrusion_role_marker(std::string_view raw_line, Extrusion
     return out_role != erNone;
 }
 
-static std::string strip_feedrate_from_motion_cmd(const std::string& raw_line)
+static std::string strip_feedrate_from_motion_cmd(std::string_view raw_line)
 {
     // Keep newline as-is.
     std::string_view line(raw_line);
@@ -174,19 +174,19 @@ static std::string strip_feedrate_from_motion_cmd(const std::string& raw_line)
     // Parse a motion command prefix like "G1" even if it is immediately followed by parameters (e.g. "G1F6000").
     std::string_view sv = trim_left(main);
     if (sv.empty())
-        return raw_line;
+        return std::string(raw_line);
     if (sv.front() != 'G' && sv.front() != 'g')
-        return raw_line;
+        return std::string(raw_line);
     std::size_t p = 1;
     if (p >= sv.size() || !is_ascii_digit(sv[p]))
-        return raw_line;
+        return std::string(raw_line);
     unsigned int gcode = 0;
     while (p < sv.size() && is_ascii_digit(sv[p])) {
         gcode = gcode * 10u + static_cast<unsigned int>(sv[p] - '0');
         ++p;
     }
     if (!(gcode == 0u || gcode == 1u || gcode == 2u || gcode == 3u))
-        return raw_line;
+        return std::string(raw_line);
 
     std::string_view cmd  = sv.substr(0, p);
     std::string_view rest = sv.substr(p);
@@ -205,7 +205,7 @@ static std::string strip_feedrate_from_motion_cmd(const std::string& raw_line)
 
         const char axis = rest[i];
         if (!is_ascii_alpha(axis))
-            return raw_line;
+            return std::string(raw_line);
         ++i;
 
         while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t'))
@@ -224,7 +224,7 @@ static std::string strip_feedrate_from_motion_cmd(const std::string& raw_line)
         std::string_view value = rest.substr(value_start, i - value_start);
         value                  = trim(value);
         if (value.empty())
-            return raw_line;
+            return std::string(raw_line);
 
         if (axis == 'F' || axis == 'f') {
             removed_f = true;
@@ -239,7 +239,7 @@ static std::string strip_feedrate_from_motion_cmd(const std::string& raw_line)
     }
 
     if (!removed_f)
-        return raw_line;
+        return std::string(raw_line);
 
     // If it was a pure feedrate command (e.g. "G1 F..." or "G1F..."), drop it (but keep comment-only line if any).
     if (kept.size() == 1) {
@@ -358,7 +358,7 @@ static bool is_pure_feedrate_motion_cmd(std::string_view raw_line)
     return has_f && !has_other;
 }
 
-static size_t extend_safe_begin_line(const std::vector<std::string>& lines, const std::vector<bool>& zaa_lines, size_t defect_line)
+static size_t extend_safe_begin_line(const std::vector<std::string_view>& lines, const std::vector<bool>& zaa_lines, size_t defect_line)
 {
     // Include any immediately preceding "pure feedrate" commands (often emitted by cooling) and any blank/comment-only
     // lines between them and the first L_safe motion line.
@@ -366,7 +366,7 @@ static size_t extend_safe_begin_line(const std::vector<std::string>& lines, cons
     while (begin > 0) {
         if (zaa_lines[begin - 1])
             break;
-        const std::string& prev = lines[begin - 1];
+        const std::string_view prev = lines[begin - 1];
         if (is_blank_or_comment_only_line(prev) || is_pure_feedrate_motion_cmd(prev))
             --begin;
         else
@@ -842,7 +842,8 @@ std::string AppearanceUnderExtrusionAccelRecoveryFilter::apply_to_gcode_layer(st
 
 
     // Parse lines and build motion list.
-    std::vector<std::string> lines = split_lines_keep_newline(gcode);
+    // Local views borrow gcode, which stays unchanged until all reads finish.
+    const std::vector<std::string_view> lines = split_lines_keep_newline(gcode);
     std::vector<int>         line_to_motion(lines.size(), -1);
     std::vector<bool>        zaa_lines(lines.size(), false);
     std::vector<Motion>      motions;
@@ -853,7 +854,7 @@ std::string AppearanceUnderExtrusionAccelRecoveryFilter::apply_to_gcode_layer(st
     parser.apply_config(config);
 
     for (size_t li = 0; li < lines.size(); ++li) {
-        const std::string& raw = lines[li];
+        const std::string_view raw = lines[li];
         const ZaaIntervalMarker zaa_marker = zaa_interval.consume_line(raw);
         if (zaa_marker != ZaaIntervalMarker::None)
             ++zaa_epoch;
@@ -889,7 +890,7 @@ std::string AppearanceUnderExtrusionAccelRecoveryFilter::apply_to_gcode_layer(st
         }
 
         // Parse G-code axes for motion / G92, update state positions for length estimation.
-        parser.parse_line(raw, [&](GCodeReader&, const GCodeReader::GCodeLine& line) {
+        auto parse_motion = [&](GCodeReader&, const GCodeReader::GCodeLine& line) {
             const std::string_view lcmd = line.cmd();
 
             if (lcmd == "G92") {
@@ -1011,7 +1012,11 @@ std::string AppearanceUnderExtrusionAccelRecoveryFilter::apply_to_gcode_layer(st
             state.pos = end;
             if (line.has(E))
                 state.e_abs = e_end;
-        });
+        };
+        // Each view ends at LF or the original string terminator. Keep a fresh
+        // line object and the Reader callback-before-coordinate-update order.
+        GCodeReader::GCodeLine parsed_line;
+        parser.parse_line(raw.data(), raw.data() + raw.size(), parsed_line, parse_motion);
     }
 
     if (motions.empty())
@@ -1402,7 +1407,7 @@ std::string AppearanceUnderExtrusionAccelRecoveryFilter::apply_to_gcode_layer(st
         if (safe_plan_of_line[li] >= 0)
             out += strip_feedrate_from_motion_cmd(lines[li]);
         else
-            out += lines[li];
+            out.append(lines[li].data(), lines[li].size());
 
         // After-line insertions (recover-at-end).
         for (const LineAction& a : after[li]) {

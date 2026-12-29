@@ -13,7 +13,7 @@
 #include <boost/optional.hpp>
 
 #include <wx/frame.h>
-#include <wx/dialog.h>
+#include "Widgets/DialogWindow.hpp"
 #include <wx/event.h>
 #include <wx/filedlg.h>
 #include <wx/gdicmn.h>
@@ -106,11 +106,28 @@ wxDECLARE_EVENT(EVT_DPI_CHANGED_SLICER, DpiChangedEvent);
 
 extern std::deque<wxDialog*> dialogStack;
 
+// Modeless startup prompts must respect the same policy as modal dialogs.
+inline bool automation_suppresses_dialogs()
+{
+#ifdef _WIN32
+    if (BLCompareTestFlow::enabled())
+        return true;
+#if AUTOMATION_TOOL
+    if (AutomationMgr::enabled())
+        return true;
+#endif
+    return Test::enable_test && Test::Visitor().call_cmd("is_ban_dialog", "") == "y";
+#else
+    return false;
+#endif
+}
+
 template<class P> class DPIAware : public P
 {
 public:
     DPIAware(wxWindow *parent, wxWindowID id, const wxString &title, const wxPoint &pos=wxDefaultPosition,
-        const wxSize &size=wxDefaultSize, long style=wxDEFAULT_FRAME_STYLE, const wxString &name=wxFrameNameStr)
+        const wxSize &size=wxDefaultSize, long style=std::is_same<DialogWindow, P>::value ? wxDEFAULT_DIALOG_STYLE : wxDEFAULT_FRAME_STYLE,
+        const wxString &name=wxFrameNameStr)
         : P(parent, id, title, pos, size, style, name)
     {
         int dpi = get_dpi_for_window(this);
@@ -203,7 +220,7 @@ public:
                 
         });
 
-        if (std::is_same<wxDialog, P>::value) {
+        if (std::is_base_of<wxDialog, P>::value) {
             this->Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
                 if (e.GetKeyCode() == WXK_ESCAPE) {
                     //if (this->IsModal())
@@ -237,21 +254,8 @@ public:
     
     int ShowModal()
     {
-#ifdef _WIN32
-        if (BLCompareTestFlow::enabled()){
+        if (automation_suppresses_dialogs())
             return 0;
-        }
-#if AUTOMATION_TOOL
-        // When running automation or performance tests, skip dialogs to avoid blocking
-        if (AutomationMgr::enabled()) {
-            return 0;
-        }
-#endif // AUTOMATION_TOOL
-        if (Test::enable_test) {
-            if (Test::Visitor().call_cmd("is_ban_dialog", "") == "y")
-                return 0;
-        }
-#endif
         dialogStack.push_front(this);
         int r = wxDialog::ShowModal();
         dialogStack.pop_front();
@@ -350,7 +354,10 @@ private:
 };
 
 typedef DPIAware<wxFrame> DPIFrame;
-typedef DPIAware<wxDialog> DPIDialog;
+typedef DPIAware<DialogWindow> DPIDialog;
+// Browser hosts keep the original native frame, event loop and DPI handling,
+// even when their WebView is created lazily or fails to initialize.
+using DPIWebDialog = DPIAware<wxDialog>;
 
 
 class EventGuard

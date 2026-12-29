@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <sstream>
+#include <wx/display.h>
 #include "libslic3r/FlushVolCalc.hpp"
 #include "WipeTowerDialog.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "BitmapCache.hpp"
 #include "OfficialFilamentColorDialog.hpp"
 #include "GUI.hpp"
@@ -11,6 +13,7 @@
 #include "libslic3r/Color.hpp"
 #include "Widgets/Button.hpp"
 #include "Widgets/ComboBox.hpp"
+#include "Widgets/TextInput.hpp"
 #include "slic3r/Utils/ColorSpaceConvert.hpp"
 #include "MainFrame.hpp"
 #include "libslic3r/Config.hpp"
@@ -21,22 +24,17 @@ using namespace Slic3r::GUI;
 
 int scale(const int val) { return val * Slic3r::GUI::wxGetApp().em_unit() / 10; }
 int ITEM_WIDTH() { return scale(30); }
-static const wxColour g_text_color = wxColour(107, 107, 107, 255);
+static wxColour wiping_hint_colour()
+{
+    return wxGetApp().dark_mode() ? wxColour("#B2BAC6") : wxColour("#566170");
+}
 
 static constexpr int wiping_swatch_dip = 20;
 #define WIPING_ICON_SIZE        FromDIP(wxSize(wiping_swatch_dip, wiping_swatch_dip))
-#define TABLE_BORDER            FromDIP(28)
+#define TABLE_BORDER            FromDIP(8)
 #define HEADER_VERT_PADDING     FromDIP(10)
-#define HEADER_BEG_PADDING      FromDIP(32)
-#define ICON_GAP                FromDIP(40)
-#define HEADER_END_PADDING      FromDIP(24)
 #define ROW_VERT_PADDING        FromDIP(4)
-#define ROW_BEG_PADDING         FromDIP(18)
-#define EDIT_BOXES_GAP          FromDIP(30)
-#define ROW_END_PADDING         FromDIP(21)
-#define BTN_SIZE                wxSize(FromDIP(58), FromDIP(24))
-#define BTN_GAP                 FromDIP(20)
-#define TEXT_BEG_PADDING        FromDIP(30)
+#define TEXT_BEG_PADDING        FromDIP(8)
 #define MAX_FLUSH_VALUE         9999
 #define MIN_WIPING_DIALOG_WIDTH FromDIP(300)
 #define TIP_MESSAGES_PADDING    FromDIP(8)
@@ -104,7 +102,7 @@ static void set_wiping_color_bitmap(wxStaticBitmap* icon, const std::string& col
 }
 
 RammingDialog::RammingDialog(wxWindow* parent,const std::string& parameters)
-: wxDialog(parent, wxID_ANY, _(L("Ramming customization")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE/* | wxRESIZE_BORDER*/)
+: Slic3r::GUI::DialogWindow(parent, wxID_ANY, _(L("Ramming customization")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE/* | wxRESIZE_BORDER*/)
 {
     update_ui(this);
     m_panel_ramming  = new RammingPanel(this,parameters);
@@ -263,154 +261,51 @@ std::string RammingPanel::get_parameters()
 static const float g_min_flush_multiplier = 0.f;
 static const float g_max_flush_multiplier = 3.f;
 
-wxBoxSizer* WipingDialog::create_btn_sizer(long flags)
+wxBoxSizer* WipingPanel::create_calc_btn_sizer(wxWindow* parent)
 {
-    auto btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-    btn_sizer->AddStretchSpacer();
-
-    StateColor ok_btn_bg(
-        std::pair<wxColour, int>(wxColour(23, 204, 95), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(23, 204, 95,0.9 * 255 ), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(23, 204, 95), StateColor::Normal)
-    );
-
-    StateColor ok_btn_bd(
-        std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal)
-    );
-
-    StateColor ok_btn_text(
-        std::pair<wxColour, int>(wxColour(255, 255, 254), StateColor::Normal)
-    );
-
-    StateColor cancel_btn_bg(
-        std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(255, 255, 255), StateColor::Normal)
-    );
-
-    StateColor cancel_btn_bd_(
-        std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Normal)
-    );
-
-    StateColor cancel_btn_text(
-        std::pair<wxColour, int>(wxColour(38, 46, 48), StateColor::Normal)
-    );
-
-
-    StateColor calc_btn_bg(
-        std::pair<wxColour, int>(wxColour(0, 137, 123), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal)
-    );
-    
-    StateColor calc_btn_bd(
-        std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal)
-    );
-    
-    StateColor calc_btn_text(
-        std::pair<wxColour, int>(wxColour(255, 255, 254), StateColor::Normal)
-    );
-
-    if (flags & wxRESET) {
-        Button *calc_btn = new Button(this, _L("Auto-Calc"));
-        calc_btn->SetMinSize(wxSize(FromDIP(75), FromDIP(24)));
-        calc_btn->SetCornerRadius(FromDIP(12));
-        calc_btn->SetBackgroundColor(calc_btn_bg);
-        calc_btn->SetBorderColor(calc_btn_bd);
-        calc_btn->SetTextColor(calc_btn_text);
-        calc_btn->SetFocus();
-        calc_btn->SetId(wxID_RESET);
-        btn_sizer->Add(calc_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, BTN_GAP);
-        m_button_list[wxRESET] = calc_btn;
-    }
-    if (flags & wxOK) {
-        Button* ok_btn = new Button(this, _L("OK"));
-        ok_btn->SetMinSize(wxSize(FromDIP(75), FromDIP(24)));
-        ok_btn->SetCornerRadius(FromDIP(12));
-        ok_btn->SetBackgroundColor(ok_btn_bg);
-        ok_btn->SetBorderColor(ok_btn_bd);
-        ok_btn->SetTextColor(ok_btn_text);
-        ok_btn->SetFocus();
-        ok_btn->SetId(wxID_OK);
-        
-        btn_sizer->Add(ok_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, BTN_GAP);
-
-        m_button_list[wxOK] = ok_btn;
-    }
-    if (flags & wxCANCEL) {
-        Button* cancel_btn = new Button(this, _L("Cancel"));
-        cancel_btn->SetMinSize(BTN_SIZE);
-        cancel_btn->SetCornerRadius(FromDIP(12));
-        cancel_btn->SetBackgroundColor(cancel_btn_bg);
-        cancel_btn->SetBorderColor(cancel_btn_bd_);
-        cancel_btn->SetTextColor(cancel_btn_text);
-        cancel_btn->SetId(wxID_CANCEL);
-        btn_sizer->Add(cancel_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, BTN_GAP);
-        m_button_list[wxCANCEL] = cancel_btn;
-    }
-
-    return btn_sizer;
-
+    auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+    auto* calculate = new Button(parent, _L("Re-calculate"));
+    DialogStyle::StyleAction(*calculate);
+    calculate->SetPaddingSize(FromDIP(wxSize(10, 0)));
+    calculate->SetMinSize(FromDIP(wxSize(72, 26)));
+    calculate->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { calc_flushing_volumes(); });
+    buttons->Add(calculate);
+    return buttons;
 }
 
-wxBoxSizer* WipingPanel::create_calc_btn_sizer(wxWindow* parent) {
-    auto btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-    StateColor calc_btn_bg(
-        std::pair<wxColour, int>(wxColour(23, 204, 95), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(23, 204, 95, 0.9 * 255), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(23, 204, 95), StateColor::Normal)
-    );
-
-    StateColor calc_btn_bd(
-        std::pair<wxColour, int>(wxColour(23, 204, 95), StateColor::Normal)
-    );
-
-    StateColor calc_btn_text(
-        std::pair<wxColour, int>(wxColour(255, 255, 254), StateColor::Normal)
-    );
-
-    Button* calc_btn = new Button(parent, _L("Re-calculate"));
-    calc_btn->SetFont(Label::Body_13);
-    calc_btn->SetMinSize(wxSize(FromDIP(75), FromDIP(24)));
-    calc_btn->SetCornerRadius(FromDIP(12));
-    calc_btn->SetBackgroundColor(calc_btn_bg);
-    calc_btn->SetBorderColor(calc_btn_bd);
-    calc_btn->SetTextColor(calc_btn_text);
-    calc_btn->SetFocus();
-
-    btn_sizer->Add(calc_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, BTN_GAP);
-    calc_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { calc_flushing_volumes(); });
-
-    return btn_sizer;
-}
-void WipingDialog::on_dpi_changed(const wxRect &suggested_rect)
+void WipingDialog::on_dpi_changed(const wxRect&)
 {
-    for (auto button_item : m_button_list) 
-    {
-        if (button_item.first == wxRESET) 
-        {
-            button_item.second->SetMinSize(wxSize(FromDIP(75), FromDIP(24)));
-            button_item.second->SetCornerRadius(FromDIP(12));
-        }
-        if (button_item.first == wxOK) {
-            button_item.second->SetMinSize(BTN_SIZE);
-            button_item.second->SetCornerRadius(FromDIP(12));
-        }
-        if (button_item.first == wxCANCEL) {
-            button_item.second->SetMinSize(BTN_SIZE);
-            button_item.second->SetCornerRadius(FromDIP(12));
-        }
+    if (!m_panel_wiping)
+        return;
+    RefreshDialogChrome();
+    if (m_nozzle_choice) {
+        int width = FromDIP(240);
+        for (const auto& nozzle : m_nozzle_data)
+            width = std::max(width, m_nozzle_choice->GetTextExtent(nozzle.label).x + FromDIP(44));
+        m_nozzle_choice->SetMinSize(wxSize(std::min(width, FromDIP(320)), FromDIP(28)));
     }
     m_panel_wiping->msw_rescale();
-    this->Refresh();
-};
+    m_scroll->SetScrollRate(FromDIP(16), FromDIP(16));
+    m_scroll->SetMinSize(wxSize(1, 1));
+    const wxSize available = wxDisplay(this).GetClientArea().GetSize() - FromDIP(wxSize(40, 40));
+    const wxSize fixed = GetSizer()->CalcMin();
+    const wxSize content = m_panel_wiping->GetSizer()->CalcMin();
+    m_panel_wiping->SetMinSize(content);
+    const int width = std::max(1, available.x);
+    const int height = std::max(1, available.y - fixed.y + 1);
+    m_scroll->SetMinSize(wxSize(std::min(width, content.x + (content.y > height ? FromDIP(20) : 0)),
+                                 std::min(height, content.y + (content.x > width ? FromDIP(20) : 0))));
+    Fit();
+    Layout();
+    m_scroll->FitInside();
+}
 
 bool WipingDialog::commit_current_nozzle()
 {
     if (m_panel_wiping == nullptr || m_current_nozzle_id >= m_nozzle_data.size())
         return false;
 
-    std::vector<float> matrix = m_panel_wiping->read_matrix_values();
+    auto matrix = m_panel_wiping->read_matrix_values();
     if (matrix.size() != m_nozzle_data[m_current_nozzle_id].matrix.size())
         return false;
 
@@ -431,44 +326,31 @@ bool WipingDialog::switch_nozzle(size_t nozzle_id)
     return true;
 }
 
-// Parent dialog for purging volume adjustments - it fathers WipingPanel widget (that contains all controls) and a button to toggle simple/advanced mode:
 WipingDialog::WipingDialog(wxWindow* parent, const std::vector<WipingNozzleData>& nozzle_data,
-    const std::vector<float>& extruders, const std::vector<std::string>& extruder_colours, float flush_multiplier)
-    : DPIDialog(parent ? parent : static_cast<wxWindow *>(wxGetApp().mainframe),
-                wxID_ANY,
-                _(L("Flushing volumes for filament change")),
-                wxDefaultPosition,
-                wxDefaultSize,
-                wxDEFAULT_DIALOG_STYLE /* | wxRESIZE_BORDER*/),
+    const std::vector<float>& extruders, const std::vector<std::string>& extruder_colours, double flush_multiplier)
+    : StyledDialog(parent ? parent : static_cast<wxWindow*>(wxGetApp().mainframe), wxID_ANY,
+                   _(L("Flushing volumes for filament change")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE),
       m_nozzle_data(nozzle_data)
 {
     std::string icon_path = (boost::format("%1%/images/Creative3DTitle.ico") % Slic3r::resources_dir()).str();
     SetIcon(wxIcon(Slic3r::encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
 
-    auto m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-
-    this->SetBackgroundColour(*wxWHITE);
-    this->SetMinSize(wxSize(MIN_WIPING_DIALOG_WIDTH, -1));
-
-    auto main_sizer = new wxBoxSizer(wxVERTICAL);
-    main_sizer->Add(m_line_top, 0, wxEXPAND, 0);
-
     if (m_nozzle_data.empty()) {
         BOOST_LOG_TRIVIAL(error) << "[WipingDialog] No nozzle matrix data.";
+        CallAfter([this] { if (IsModal()) EndModal(wxID_CANCEL); });
         return;
     }
 
+    auto* main_sizer = new wxBoxSizer(wxVERTICAL);
     if (m_nozzle_data.size() > 1) {
         auto nozzle_sizer = new wxBoxSizer(wxHORIZONTAL);
         auto nozzle_label = new wxStaticText(this, wxID_ANY, _L("Nozzle"));
         m_nozzle_choice = new ComboBox(this, wxID_ANY, wxEmptyString, wxDefaultPosition,
-                                       wxSize(FromDIP(180), -1), 0, nullptr, wxCB_READONLY);
+                                       wxDefaultSize, 0, nullptr, wxCB_READONLY);
         for (const WipingNozzleData& data : m_nozzle_data)
             m_nozzle_choice->Append(data.label);
         m_nozzle_choice->SetSelection(0);
-        update_ui(nozzle_label);
-        update_ui(m_nozzle_choice);
+        nozzle_label->SetForegroundColour(DialogStyle::Text());
         nozzle_sizer->Add(nozzle_label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
         nozzle_sizer->Add(m_nozzle_choice, 0, wxALIGN_CENTER_VERTICAL);
         main_sizer->Add(nozzle_sizer, 0, wxLEFT | wxRIGHT | wxTOP, TEXT_BEG_PADDING);
@@ -482,64 +364,44 @@ WipingDialog::WipingDialog(wxWindow* parent, const std::vector<WipingNozzleData>
 
     const WipingNozzleData& first_nozzle = m_nozzle_data.front();
     const unsigned int filament_count = unsigned(extruder_colours.size());
-    m_panel_wiping = new WipingPanel(this, first_nozzle.matrix, extruders, extruder_colours, filament_count, nullptr,
-                                     first_nozzle.min_flush_volumes, first_nozzle.nozzle_volume, flush_multiplier);
-    
-    // set min sizer width according to extruders count
-    auto sizer_width = int((filament_count + 2.8) * ITEM_WIDTH());
-    sizer_width = sizer_width > MIN_WIPING_DIALOG_WIDTH ? sizer_width : MIN_WIPING_DIALOG_WIDTH;
-    main_sizer->SetMinSize(wxSize(sizer_width, -1));
-    main_sizer->Add(m_panel_wiping, 1, wxEXPAND | wxALL, 0);
+    m_scroll = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxHSCROLL | wxVSCROLL | wxBORDER_NONE);
+    m_scroll->SetBackgroundColour(DialogStyle::Surface());
+    m_panel_wiping = new WipingPanel(m_scroll, first_nozzle, extruders, extruder_colours, filament_count, nullptr,
+                                     flush_multiplier);
 
-    auto btn_sizer = create_btn_sizer(wxOK | wxCANCEL);
-    main_sizer->Add(btn_sizer, 0, wxBOTTOM | wxRIGHT | wxEXPAND, BTN_GAP);
-    SetSizer(main_sizer);
-    main_sizer->SetSizeHints(this);
-
-    if (this->FindWindowById(wxID_OK, this)) {
-        this->FindWindowById(wxID_OK, this)->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {                 // if OK button is clicked..
-            if (!commit_current_nozzle())
-                return;
-            m_output_matrix.clear();
-            for (const WipingNozzleData& data : m_nozzle_data)
-                m_output_matrix.insert(m_output_matrix.end(), data.matrix.begin(), data.matrix.end());
-            m_output_extruders = m_panel_wiping->read_extruders_values(); // so they can be recovered later by calling get_...()
-            EndModal(wxID_OK);
-            }, wxID_OK);
-    }
-    if (this->FindWindowById(wxID_CANCEL, this)) {
-        update_ui(static_cast<wxButton*>(this->FindWindowById(wxID_CANCEL, this)));
-        this->FindWindowById(wxID_CANCEL, this)->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxCANCEL); });
-
-    }
-
-    /*
-    if (this->FindWindowById(wxID_RESET, this)) {
-        this->FindWindowById(wxID_RESET, this)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { m_panel_wiping->calc_flushing_volumes(); });
-    }
-    */
-
-    this->Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) { EndModal(wxCANCEL); });
-    this->Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
-        if (e.GetKeyCode() == WXK_ESCAPE) {
-            if (this->IsModal())
-                this->EndModal(wxID_CANCEL);
-            else 
-                this->Close();
-        }
-        else
-            e.Skip();
-        });
-
-    wxGetApp().UpdateDlgDarkUI(this);
+    auto* content = new wxBoxSizer(wxVERTICAL);
+    content->Add(m_panel_wiping, 1, wxEXPAND);
+    m_scroll->SetSizer(content);
+    main_sizer->Add(DialogStyle::ScrollArea(*m_scroll, true), 1, wxEXPAND);
+    auto* confirm = AddConfirmFooter(*main_sizer, _L("OK"));
+    SetDialogContentSizer(main_sizer, true);
+    confirm->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (!commit_current_nozzle())
+            return;
+        m_output_matrix.clear();
+        for (const WipingNozzleData& data : m_nozzle_data)
+            m_output_matrix.insert(m_output_matrix.end(), data.matrix.begin(), data.matrix.end());
+        m_output_extruders = m_panel_wiping->read_extruders_values();
+        EndModal(wxID_OK);
+    });
+    on_dpi_changed(wxRect());
+    CenterOnParent();
 }
 
-void WipingPanel::create_panels(wxWindow* parent, const int num) {
-    for (size_t i = 0; i < num; i++)
-    {
-        wxPanel* panel = new wxPanel(parent);
-        panel->SetBackgroundColour(i % 2 == 0 ? *wxWHITE : wxColour(238, 238, 238));
-        auto sizer = new wxBoxSizer(wxHORIZONTAL);
+int WipingPanel::column_width()
+{
+    wxClientDC dc(this);
+    dc.SetFont(Label::Body_13);
+    return std::max(FromDIP(52), dc.GetTextExtent("9999").x + FromDIP(16));
+}
+
+void WipingPanel::layout_matrix_rows(const std::vector<wxPanel*>& rows)
+{
+    const int num = static_cast<int>(rows.size());
+    for (int i = 0; i < num; ++i) {
+        wxPanel* panel = rows[i];
+        panel->SetBackgroundColour(i % 2 == 0 ? DialogStyle::Surface() : DialogStyle::Sidebar());
+        auto* sizer = new wxGridSizer(num + 1, 0, 0);
         panel->SetSizer(sizer);
 
         // A static bitmap, not a wxButton: on GTK a button this small is no larger than the theme's padding
@@ -583,17 +445,15 @@ void WipingPanel::create_panels(wxWindow* parent, const int num) {
                                    << ", icon_ptr=" << (void*)icon;
         icon_list2.push_back(icon);
 
-        sizer->AddSpacer(ROW_BEG_PADDING);
-        sizer->Add(icon, 0, wxALIGN_CENTER_VERTICAL | wxTOP | wxBOTTOM, ROW_VERT_PADDING);
-
+        const int column = column_width();
+        sizer->Add(icon, 0, wxALIGN_CENTER | wxTOP | wxBOTTOM, ROW_VERT_PADDING);
         for (int j = 0; j < num; ++j) {
-            edit_boxes[j][i]->Reparent(panel);
             edit_boxes[j][i]->SetBackgroundColour(panel->GetBackgroundColour());
             edit_boxes[j][i]->SetFont(::Label::Body_13);
-            sizer->AddSpacer(j == 0 ? EDIT_BOXES_GAP - FromDIP(2) : EDIT_BOXES_GAP);
-            sizer->Add(edit_boxes[j][i], 0, wxALIGN_CENTER_VERTICAL, 0);
+            edit_boxes[j][i]->SetForegroundColour(DialogStyle::Text());
+            edit_boxes[j][i]->SetMinSize(wxSize(column, -1));
+            sizer->Add(edit_boxes[j][i], 0, wxALIGN_CENTER);
         }
-        sizer->AddSpacer(ROW_END_PADDING);
 
         m_sizer_advanced->Add(panel, 0, wxRIGHT | wxLEFT | wxEXPAND, TABLE_BORDER);
         panel->Layout();
@@ -601,11 +461,13 @@ void WipingPanel::create_panels(wxWindow* parent, const int num) {
 }
 
 // This panel contains all control widgets for both simple and advanced mode (these reside in separate sizers)
-WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, const std::vector<float>& extruders,
+WipingPanel::WipingPanel(wxWindow* parent, const WipingNozzleData& data, const std::vector<float>& extruders,
     const std::vector<std::string>& extruder_colours, unsigned int filament_count, Button* calc_button,
-    const std::vector<int>& extra_flush_volume, int nozzle_volume, float flush_multiplier)
+    double flush_multiplier)
 : wxPanel(parent,wxID_ANY, wxDefaultPosition, wxDefaultSize/*,wxBORDER_RAISED*/)
-,m_matrix(matrix), m_min_flush_volume(extra_flush_volume), m_max_flush_volume(Slic3r::g_max_flush_volume)
+, m_min_flush_volume(data.shared ? data.shared->minimum : data.min_flush_volumes)
+, m_max_flush_volume(Slic3r::g_max_flush_volume)
+, m_matrix(data.matrix), m_shared(data.shared), m_initial_multiplier(flush_multiplier)
 {
     m_number_of_extruders = filament_count;
 
@@ -614,7 +476,8 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
         Slic3r::decode_color(color, rgb);
         m_colours.push_back(wxColor(rgb.r_uchar(), rgb.g_uchar(), rgb.b_uchar()));
     }
-    auto sizer_width = int(m_number_of_extruders * ITEM_WIDTH() + (m_number_of_extruders + 1) * HEADER_BEG_PADDING);
+    SetBackgroundColour(DialogStyle::Surface());
+    auto sizer_width = int(m_number_of_extruders + 1) * column_width();
     sizer_width = sizer_width > MIN_WIPING_DIALOG_WIDTH ? sizer_width : MIN_WIPING_DIALOG_WIDTH;
     // Create two switched panels with their own sizers
     m_sizer_simple          = new wxBoxSizer(wxVERTICAL);
@@ -623,30 +486,30 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
     m_page_advanced			= new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
     m_page_simple->SetSizer(m_sizer_simple);
     m_page_advanced->SetSizer(m_sizer_advanced);
-    m_page_advanced->SetBackgroundColour(*wxWHITE);
-
-    update_ui(m_page_simple);
-    update_ui(m_page_advanced);
+    m_page_advanced->SetBackgroundColour(DialogStyle::Surface());
+    m_page_simple->SetBackgroundColour(DialogStyle::Surface());
 
     auto gridsizer_simple   = new wxGridSizer(3, 5, 10);
     m_gridsizer_advanced = new wxGridSizer(m_number_of_extruders + 1, 5, 1);
 
-    // First create controls for advanced mode and assign them to m_page_advanced:
-    for (unsigned int i = 0; i < m_number_of_extruders; ++i) {
-        edit_boxes.push_back(std::vector<wxTextCtrl*>(0));
+    // GTK reparenting invalidates the entire matrix for every cell. Create
+    // editors under their final row, preserving edit_boxes[to][from].
+    std::vector<wxPanel*> rows;
+    rows.reserve(m_number_of_extruders);
+    for (unsigned int from = 0; from < m_number_of_extruders; ++from)
+        rows.push_back(new wxPanel(m_page_advanced));
 
+    edit_boxes.resize(m_number_of_extruders);
+    for (unsigned int i = 0; i < m_number_of_extruders; ++i) {
+        edit_boxes[i].reserve(m_number_of_extruders);
         for (unsigned int j = 0; j < m_number_of_extruders; ++j) {
-#ifdef _WIN32
-            wxTextCtrl* text = new wxTextCtrl(m_page_advanced, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(ITEM_WIDTH(), -1), wxTE_CENTER | wxBORDER_NONE | wxTE_PROCESS_ENTER);
-            update_ui(text);
-            edit_boxes.back().push_back(text);
-#elif __linux__
-            wxTextCtrl* text = new wxTextCtrl(m_page_advanced, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(ITEM_WIDTH(), -1), wxTE_CENTER | wxBORDER_NONE | wxTE_PROCESS_ENTER);
-            update_ui(text);
-            edit_boxes.back().push_back(text);
+#if defined(_WIN32) || defined(__linux__)
+            auto* text = new wxTextCtrl(rows[j], wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                        wxSize(ITEM_WIDTH(), -1), wxTE_CENTER | wxBORDER_NONE | wxTE_PROCESS_ENTER);
 #else
-            edit_boxes.back().push_back(new wxTextCtrl(m_page_advanced, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(ITEM_WIDTH(), -1)));
+            auto* text = new wxTextCtrl(rows[j], wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(ITEM_WIDTH(), -1));
 #endif
+            edit_boxes[i].push_back(text);
             if (i == j) {
                 edit_boxes[i][j]->SetValue(wxString("0"));
                 edit_boxes[i][j]->SetEditable(false);
@@ -654,7 +517,8 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
                 edit_boxes[i][j]->Bind(wxEVT_SET_FOCUS, [this](wxFocusEvent&) {});
             }
             else {
-                edit_boxes[i][j]->SetValue(wxString("") << int(m_matrix[m_number_of_extruders * j + i] * flush_multiplier));
+                if (!m_shared)
+                    edit_boxes[i][j]->SetValue(wxString("") << int(m_matrix[m_number_of_extruders * j + i] * flush_multiplier));
 
                 edit_boxes[i][j]->Bind(wxEVT_TEXT, [this, i, j](wxCommandEvent& e) {
                     wxString str = edit_boxes[i][j]->GetValue();
@@ -666,12 +530,18 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
                     else if (value < 0) {
                         edit_boxes[i][j]->SetValue(wxString("0"));
                     }
+                    else if (m_shared && get_flush_multiplier() > 0.) {
+                        // Programmatic refreshes use ChangeValue, so only a user edit
+                        // converts a displayed integer back to a raw volume.
+                        m_matrix[m_number_of_extruders * j + i] = value / get_flush_multiplier();
+                    }
                     });
 
                 auto on_apply_text_modify = [this, i, j](wxEvent &e) {
                     wxString str   = edit_boxes[i][j]->GetValue();
                     int      value = wxAtoi(str);
-                    m_matrix[m_number_of_extruders * j + i] = value / get_flush_multiplier();
+                    if (!m_shared && get_flush_multiplier() > 0.)
+                        m_matrix[m_number_of_extruders * j + i] = value / get_flush_multiplier();
                     this->update_warning_texts();
                     e.Skip();
                 };
@@ -683,36 +553,50 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
     }
 
     // BBS
-    m_sizer_advanced->AddSpacer(FromDIP(10));
+    m_sizer_advanced->AddSpacer(FromDIP(8));
+    const bool pending_columns = m_shared &&
+        std::find(m_shared->type_minimum.begin(), m_shared->type_minimum.end(), -1) != m_shared->type_minimum.end();
     auto tip_message_panel = new wxPanel(m_page_advanced, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
-    tip_message_panel->SetBackgroundColour(wxColour(238, 238, 238));
+    tip_message_panel->SetBackgroundColour(DialogStyle::Sidebar());
     auto message_sizer = new wxBoxSizer(wxVERTICAL);
     tip_message_panel->SetSizer(message_sizer);
     {
         wxString message = _L("CrealityPrint would re-calculate your flushing volumes everytime the filaments color changed.");
+        if (data.merge_on_edit)
+            message = _L("Editing or recalculating this table and clicking OK will merge different saved flushing volumes using the current filament grouping.");
+        if (pending_columns) {
+            if (data.merge_on_edit)
+                message += " ";
+            else
+                message.clear();
+            message += _L("Recalculation keeps the current values for unassigned filaments until grouping is confirmed.");
+        }
         m_tip_message_label = new Label(tip_message_panel, wxEmptyString);
         wxClientDC dc(tip_message_panel);
         wxString multiline_message;
-        m_tip_message_label->split_lines(dc, sizer_width, message, multiline_message);
+        dc.SetFont(Label::Body_13);
+        m_tip_message_label->SetForegroundColour(DialogStyle::Text());
+        m_tip_message_label->split_lines(dc, sizer_width - 2 * TIP_MESSAGES_PADDING, message, multiline_message);
         m_tip_message_label->SetLabel(multiline_message);
         m_tip_message_label->SetFont(Label::Body_13);
         message_sizer->Add(m_tip_message_label, 0, wxEXPAND | wxALL, TIP_MESSAGES_PADDING);
     }
     m_sizer_advanced->Add(tip_message_panel, 0, wxEXPAND | wxRIGHT | wxLEFT, TABLE_BORDER);
     bool is_show = wxGetApp().app_config->get("auto_calculate") == "true" || wxGetApp().app_config->get("auto_calculate_when_filament_change") == "true";
+    is_show = is_show || data.merge_on_edit || pending_columns;
     tip_message_panel->Show(is_show);
-    m_sizer_advanced->AddSpacer(FromDIP(10));
+    if (is_show)
+        m_sizer_advanced->AddSpacer(FromDIP(8));
     auto calc_btn_sizer = create_calc_btn_sizer(m_page_advanced);
-    m_sizer_advanced->Add(calc_btn_sizer, 0, wxEXPAND | wxLEFT, FromDIP(30));
-    
-    //m_sizer_advanced->AddSpacer(FromDIP(10));
-    m_sizer_advanced->AddSpacer(FromDIP(5));
+    m_sizer_advanced->Add(calc_btn_sizer, 0, wxEXPAND | wxLEFT, TABLE_BORDER);
+    m_sizer_advanced->AddSpacer(FromDIP(8));
     header_line_panel = new wxPanel(m_page_advanced, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL);
-    header_line_panel->SetBackgroundColour(wxColour(238, 238, 238));
-    auto header_line_sizer = new wxBoxSizer(wxHORIZONTAL);
+    header_line_panel->SetBackgroundColour(DialogStyle::Chrome());
+    header_line_panel->SetForegroundColour(DialogStyle::Text());
+    auto* header_line_sizer = new wxGridSizer(m_number_of_extruders + 1, 0, 0);
     header_line_panel->SetSizer(header_line_sizer);
 
-    header_line_sizer->AddSpacer(HEADER_BEG_PADDING);
+    header_line_sizer->Add(0, 0); // From / To corner
     BOOST_LOG_TRIVIAL(warning) <<__FUNCTION__ <<  " m_number_of_extruders=" << m_number_of_extruders << " m_colours.size=" << m_colours.size();
     boost::log::core::get()->flush();
 
@@ -756,22 +640,20 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
                                    << ", icon_ptr=" << (void*)icon;
         icon_list1.push_back(icon);
         
-        header_line_sizer->AddSpacer(ICON_GAP);
-        header_line_sizer->Add(icon, 0, wxALIGN_CENTER_VERTICAL | wxTOP | wxBOTTOM, HEADER_VERT_PADDING);
+        header_line_sizer->Add(icon, 0, wxALIGN_CENTER | wxTOP | wxBOTTOM, HEADER_VERT_PADDING);
     }
-    header_line_sizer->AddSpacer(HEADER_END_PADDING);
     
     m_sizer_advanced->Add(header_line_panel, 0, wxEXPAND | wxRIGHT | wxLEFT, TABLE_BORDER);
     
-    create_panels(m_page_advanced, m_number_of_extruders);
+    layout_matrix_rows(rows);
     boost::log::core::get()->flush();
 
-    //m_sizer_advanced->AddSpacer(BTN_SIZE.y);
+    m_sizer_advanced->AddSpacer(FromDIP(8));
 
     // BBS: for tunning flush volumes
     {
         auto multi_desc_label = new wxStaticText(m_page_advanced, wxID_ANY, _(L("Flushing volume (mm³) for each filament pair.")), wxDefaultPosition, wxDefaultSize, 0);
-        multi_desc_label->SetForegroundColour(g_text_color);
+        multi_desc_label->SetForegroundColour(wiping_hint_colour());
         m_sizer_advanced->Add(multi_desc_label, 0, wxEXPAND | wxLEFT, TEXT_BEG_PADDING);
         wxFont multi_desc_label_font = multi_desc_label->GetFont();
         multi_desc_label_font.SetPointSize(10);
@@ -779,20 +661,26 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
 
         wxString min_flush_str = wxString::Format(_L("Suggestion: Flushing Volume in range [%d, %d]"),*std::min_element(m_min_flush_volume.begin(), m_min_flush_volume.end()), m_max_flush_volume);
         m_min_flush_label = new wxStaticText(m_page_advanced, wxID_ANY, min_flush_str, wxDefaultPosition, wxDefaultSize, 0);
-        m_min_flush_label->SetForegroundColour(g_text_color);
+        m_min_flush_label->SetForegroundColour(wiping_hint_colour());
         m_sizer_advanced->Add(m_min_flush_label, 0, wxEXPAND | wxLEFT, TEXT_BEG_PADDING);
         wxFont m_min_flush_label_font = m_min_flush_label->GetFont();
         m_min_flush_label_font.SetPointSize(10);
         m_min_flush_label->SetFont(m_min_flush_label_font);
         auto& printer_config    =  wxGetApp().preset_bundle->printers.get_edited_preset().config;
-        m_type_flush_volume    = nozzle_volume * 3;
+        m_type_flush_volume = data.nozzle_volume * 3;
+        if (m_shared)
+            m_type_flush_volume = std::max(0, *std::min_element(m_shared->type_minimum.begin(), m_shared->type_minimum.end()));
         wxString type_flush_str = wxString::Format(_L("Suggestion: Flushing between different types of filament> %d"), m_type_flush_volume);
         m_type_flush_label      = new wxStaticText(m_page_advanced, wxID_ANY, type_flush_str, wxDefaultPosition, wxDefaultSize, 0);
-        m_type_flush_label->SetForegroundColour(g_text_color);
+        m_type_flush_label->SetForegroundColour(wiping_hint_colour());
         m_sizer_advanced->Add(m_type_flush_label, 0, wxEXPAND | wxLEFT, TEXT_BEG_PADDING);
         wxFont m_type_flush_label_font = m_type_flush_label->GetFont();
         m_type_flush_label_font.SetPointSize(10);
         m_type_flush_label->SetFont(m_type_flush_label_font);
+        if (pending_columns) {
+            m_min_flush_label->Hide();
+            m_type_flush_label->Hide();
+        }
 
         auto on_apply_text_modify = [this](wxEvent& e) {
             wxString str = m_flush_multiplier_ebox->GetValue();
@@ -805,6 +693,11 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
                     _L("Warning"), wxICON_WARNING | wxOK);
                 dlg.ShowModal();
             }
+            if (m_shared) {
+                refresh_shared_matrix();
+                e.Skip();
+                return;
+            }
             for (unsigned int i = 0; i < m_number_of_extruders; ++i) {
                 for (unsigned int j = 0; j < m_number_of_extruders; ++j) {
                     edit_boxes[i][j]->SetValue(to_string(int(m_matrix[m_number_of_extruders * j + i] * multiplier)));
@@ -815,31 +708,32 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
             e.Skip();
         };
 
-        m_sizer_advanced->AddSpacer(10);
-
         wxBoxSizer* param_sizer = new wxBoxSizer(wxHORIZONTAL);
         wxStaticText* flush_multiplier_title = new wxStaticText(m_page_advanced, wxID_ANY, _L("Multiplier"));
+        flush_multiplier_title->SetForegroundColour(DialogStyle::Text());
         param_sizer->Add(flush_multiplier_title, 0, wxALIGN_CENTER | wxALL, 0);
         wxFont flush_multiplier_title_font = flush_multiplier_title->GetFont();
         flush_multiplier_title_font.SetPointSize(10);
         flush_multiplier_title->SetFont(flush_multiplier_title_font);
-        param_sizer->AddSpacer(FromDIP(5));
-        m_flush_multiplier_ebox = new wxTextCtrl(m_page_advanced, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(FromDIP(50), -1), wxTE_PROCESS_ENTER);
-        m_flush_multiplier_ebox->SetValue(wxString::Format(("%.2f"), flush_multiplier));
+        param_sizer->AddSpacer(FromDIP(8));
+        auto* multiplier_input = new TextInput(m_page_advanced, wxString::Format("%.2f", flush_multiplier),
+                                               wxEmptyString, wxEmptyString, wxDefaultPosition,
+                                               FromDIP(wxSize(88, 28)), wxTE_CENTRE | wxTE_PROCESS_ENTER);
+        m_flush_multiplier_ebox = multiplier_input->GetTextCtrl();
         m_flush_multiplier_ebox->SetValidator(wxTextValidator(wxFILTER_NUMERIC));
         // Set the text colour like the matrix boxes do. Left at the theme default, a dark GTK theme gives
         // white (#FFFFFF), which the dialog's dark-mode pass then maps as a window background to #4B4B4D,
         // the dialog's own grey, and the value disappears.
         m_flush_multiplier_ebox->SetForegroundColour(StateColor::darkModeColorFor(*wxBLACK));
-        param_sizer->Add(m_flush_multiplier_ebox, 0, wxALIGN_CENTER | wxALL, 0);
-        param_sizer->AddSpacer(FromDIP(5));
+        param_sizer->Add(multiplier_input, 0, wxALIGN_CENTER_VERTICAL);
+        param_sizer->AddSpacer(FromDIP(8));
         m_btn_reset = new ScalableButton(m_page_advanced, wxID_ANY, false ? "undo" : "undo", wxEmptyString,
-                                           wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER, true, FromDIP(14));
+                                           wxDefaultSize, wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER, true, bitmap_px_cnt(14, this));
         m_btn_reset->SetToolTip(_L("Reset"));
         m_btn_reset->Bind(wxEVT_LEFT_DOWN, ([this,on_apply_text_modify](auto& e) { on_set_sys_value(); on_apply_text_modify(e);}));
         param_sizer->Add(m_btn_reset, 0, wxALIGN_CENTER | wxALL, 0);
         param_sizer->AddStretchSpacer(1);
-        m_sizer_advanced->Add(param_sizer, 0, wxEXPAND | wxLEFT, TEXT_BEG_PADDING);
+        m_sizer_advanced->Add(param_sizer, 0, wxEXPAND | wxALL, TEXT_BEG_PADDING);
 
         m_flush_multiplier_ebox->Bind(wxEVT_TEXT_ENTER, on_apply_text_modify);
         m_flush_multiplier_ebox->Bind(wxEVT_KILL_FOCUS, on_apply_text_modify);
@@ -856,7 +750,10 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
        
     }
     
-    this->update_warning_texts();
+    if (m_shared)
+        refresh_shared_matrix();
+    else
+        this->update_warning_texts();
 
     m_page_advanced->Hide(); 
 
@@ -927,13 +824,14 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
     
     header_line_panel->Bind(wxEVT_PAINT, [this](wxPaintEvent&) {
         wxPaintDC dc(header_line_panel);
+        dc.SetTextForeground(DialogStyle::Text());
         wxString from_text = _L("From");
         wxString to_text = _L("To");
         wxSize from_text_size = dc.GetTextExtent(from_text);
         wxSize to_text_size = dc.GetTextExtent(to_text);
 
         int base_y = (header_line_panel->GetSize().y - from_text_size.y - to_text_size.y) / 2;
-        int vol_width = ROW_BEG_PADDING + EDIT_BOXES_GAP / 2 + WIPING_ICON_SIZE.x;
+        const int vol_width = header_line_panel->GetClientSize().x / int(m_number_of_extruders + 1);
         int base_x = (vol_width - from_text_size.x - to_text_size.x) / 2;
 
         // draw from text
@@ -951,7 +849,7 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
         int p1_y = base_y;
         int p2_x = base_x + from_text_size.x + from_text_size.y;
         int p2_y = base_y + from_text_size.y + to_text_size.y;
-        dc.SetPen(wxPen(wxColour(172, 172, 172, 1)));
+        dc.SetPen(wxPen(DialogStyle::Divider()));
         dc.DrawLine(p1_x, p1_y, p2_x, p2_y);
     });
     wxFont basic_font = header_line_panel->GetFont();
@@ -959,7 +857,22 @@ WipingPanel::WipingPanel(wxWindow* parent, const std::vector<float>& matrix, con
     header_line_panel->SetFont(basic_font);
 }
 
-bool WipingPanel::load_matrix(const std::vector<float>& matrix, const std::vector<int>& extra_flush_volume, int nozzle_volume)
+void WipingPanel::refresh_shared_matrix()
+{
+    const double multiplier = get_flush_multiplier();
+    for (size_t to = 0; to < m_number_of_extruders; ++to)
+        for (size_t from = 0; from < m_number_of_extruders; ++from) {
+            if (from == to)
+                continue;
+            auto* box = edit_boxes[to][from];
+            const double value = m_matrix[from * m_number_of_extruders + to] * multiplier;
+            box->ChangeValue(wxString::Format("%d", int(std::min(double(MAX_FLUSH_VALUE), value + 1e-7))));
+            box->SetEditable(multiplier > 0.);
+        }
+    update_warning_texts();
+}
+
+bool WipingPanel::load_matrix(const std::vector<double>& matrix, const std::vector<int>& extra_flush_volume, int nozzle_volume)
 {
     const size_t matrix_size = size_t(m_number_of_extruders) * m_number_of_extruders;
     if (matrix.size() != matrix_size || extra_flush_volume.size() < m_number_of_extruders)
@@ -1039,8 +952,8 @@ void WipingPanel::update_reset_button()
 
 void WipingPanel::update_warning_texts()
 {
-    static const wxColour g_warning_color = *wxRED;
-    static const wxColour g_normal_color = *wxBLACK;
+    const wxColour g_warning_color = wxGetApp().dark_mode() ? wxColour("#FF8A84") : wxColour("#C9362F");
+    const wxColour g_normal_color = DialogStyle::Text();
 
     wxString multi_str = m_flush_multiplier_ebox->GetValue();
     float multiplier = wxAtof(multi_str);
@@ -1055,8 +968,10 @@ void WipingPanel::update_warning_texts()
             bool     isDiffType    = isDifferentFilament(i,j);
             wxString str = text_box->GetValue();
             int actual_volume = wxAtoi(str);
-            bool     diffFilament = isDiffType && actual_volume < m_type_flush_volume;
-            bool     flushScope    = actual_volume < m_min_flush_volume[i] || actual_volume > m_max_flush_volume;
+            const int type_minimum = m_shared ? m_shared->type_minimum[i] : m_type_flush_volume;
+            const int minimum = m_shared ? m_min_flush_volume[j * m_number_of_extruders + i] : m_min_flush_volume[i];
+            bool     diffFilament = isDiffType && actual_volume < type_minimum;
+            bool     flushScope    = actual_volume < minimum || actual_volume > m_max_flush_volume;
             if (diffFilament)
                     has_diff_type_flush = true;
             if (flushScope)
@@ -1069,7 +984,7 @@ void WipingPanel::update_warning_texts()
             }
             else {
                 if (text_box->GetForegroundColour() != g_normal_color) {
-                    text_box->SetForegroundColour(StateColor::darkModeColorFor(g_normal_color));
+                    text_box->SetForegroundColour(g_normal_color);
                     text_box->Refresh();
                 }
             }
@@ -1081,16 +996,16 @@ void WipingPanel::update_warning_texts()
         m_min_flush_label->SetForegroundColour(g_warning_color);
         m_min_flush_label->Refresh();
     }
-    else if (!has_exception_flush && m_min_flush_label->GetForegroundColour() != g_text_color) {
-        m_min_flush_label->SetForegroundColour(g_text_color);
+    else if (!has_exception_flush && m_min_flush_label->GetForegroundColour() != wiping_hint_colour()) {
+        m_min_flush_label->SetForegroundColour(wiping_hint_colour());
         m_min_flush_label->Refresh();
     }
 
      if (has_diff_type_flush && m_type_flush_label->GetForegroundColour() != g_warning_color) {
         m_type_flush_label->SetForegroundColour(g_warning_color);
          m_type_flush_label->Refresh();
-     } else if (!has_diff_type_flush && m_type_flush_label->GetForegroundColour() != g_text_color) {
-         m_type_flush_label->SetForegroundColour(g_text_color);
+     } else if (!has_diff_type_flush && m_type_flush_label->GetForegroundColour() != wiping_hint_colour()) {
+         m_type_flush_label->SetForegroundColour(wiping_hint_colour());
          m_type_flush_label->Refresh();
     }
     update_reset_button();
@@ -1101,6 +1016,16 @@ void WipingPanel::update_warning_texts()
 
 void WipingPanel::calc_flushing_volumes()
 {
+    if (m_shared) {
+        for (size_t i = 0; i < m_matrix.size(); ++i) {
+            if (m_shared->type_minimum[i % m_number_of_extruders] >= 0) {
+                m_matrix[i] = m_shared->matrix[i];
+                m_recalculated = true;
+            }
+        }
+        refresh_shared_matrix();
+        return;
+    }
     auto& ams_multi_color_filament = wxGetApp().preset_bundle->ams_multi_color_filment;
     std::vector<std::vector<wxColour>> multi_colors;
 
@@ -1164,6 +1089,10 @@ void WipingPanel::calc_flushing_volumes()
 
 void WipingPanel::msw_rescale()
 {
+    const int width = column_width();
+    for (const auto& column : edit_boxes)
+        for (auto* cell : column)
+            cell->SetMinSize(wxSize(width, -1));
     for (unsigned int i = 0; i < icon_list1.size(); ++i) {
         const std::string color = m_colours[i].GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
         set_wiping_color_bitmap(icon_list1[i], color, i);
@@ -1174,10 +1103,12 @@ void WipingPanel::msw_rescale()
 }
 
 // Reads values from the (advanced) wiping matrix:
-std::vector<float> WipingPanel::read_matrix_values() {
+std::vector<double> WipingPanel::read_matrix_values() {
+    if (m_shared)
+        return m_matrix;
     if (!m_advanced)
         fill_in_matrix();
-    std::vector<float> output;
+    std::vector<double> output;
     for (unsigned int i=0;i<m_number_of_extruders;++i) {
         for (unsigned int j=0;j<m_number_of_extruders;++j) {
             double val = 0.;

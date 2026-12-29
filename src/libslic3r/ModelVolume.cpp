@@ -36,12 +36,22 @@ void ModelVolume::reset_extra_facets()
     this->supported_facets.reset();
     this->seam_facets.reset();
     this->mmu_segmentation_facets.reset();
+    this->clear_gpu_paint_legacy_baselines();
     this->fuzzy_skin_facets.reset();
 }
 
 bool ModelVolume::set_mesh_keep_paint(TriangleMesh &&mesh_in,
                                       const std::function<void(int, const char *)> &progress,
                                       const std::function<bool()> &cancel)
+{
+    return this->set_mesh_keep_paint(std::move(mesh_in), progress, cancel,
+                                     PaintReprojectRefinement::LegacyAdaptive);
+}
+
+bool ModelVolume::set_mesh_keep_paint(TriangleMesh &&mesh_in,
+                                      const std::function<void(int, const char *)> &progress,
+                                      const std::function<bool()> &cancel,
+                                      PaintReprojectRefinement refinement)
 {
     FacetsAnnotation supported;
     FacetsAnnotation seam;
@@ -58,7 +68,7 @@ bool ModelVolume::set_mesh_keep_paint(TriangleMesh &&mesh_in,
             this->mesh(), this->supported_facets, this->seam_facets,
             this->mmu_segmentation_facets, this->fuzzy_skin_facets,
             mesh_in, Transform3d::Identity(), supported, seam, mmu, fuzzy,
-            progress, cancel, &dst_world_matrix))
+            progress, cancel, &dst_world_matrix, refinement))
         return false;
 
     this->set_mesh(std::move(mesh_in));
@@ -126,14 +136,8 @@ bool ModelVolume::is_splittable() const
 }
 
 // BBS
-std::vector<int> ModelVolume::get_extruders() const
+std::vector<int> ModelVolume::get_mmu_segmentation_extruders() const
 {
-    if (m_type == ModelVolumeType::INVALID
-        || m_type == ModelVolumeType::NEGATIVE_VOLUME
-        || m_type == ModelVolumeType::SUPPORT_BLOCKER
-        || m_type == ModelVolumeType::SUPPORT_ENFORCER)
-        return std::vector<int>();
-
     if (mmu_segmentation_facets.timestamp() != mmuseg_ts) {
         mmuseg_extruders.clear();
         mmuseg_ts = mmu_segmentation_facets.timestamp();
@@ -160,7 +164,18 @@ std::vector<int> ModelVolume::get_extruders() const
         }
     }
 
-    std::vector<int> volume_extruders = mmuseg_extruders;
+    return mmuseg_extruders;
+}
+
+std::vector<int> ModelVolume::get_extruders() const
+{
+    if (m_type == ModelVolumeType::INVALID
+        || m_type == ModelVolumeType::NEGATIVE_VOLUME
+        || m_type == ModelVolumeType::SUPPORT_BLOCKER
+        || m_type == ModelVolumeType::SUPPORT_ENFORCER)
+        return std::vector<int>();
+
+    std::vector<int> volume_extruders = get_mmu_segmentation_extruders();
 
     int volume_extruder_id = this->extruder_id();
     if (volume_extruder_id > 0)
@@ -169,12 +184,31 @@ std::vector<int> ModelVolume::get_extruders() const
     return volume_extruders;
 }
 
-void ModelVolume::update_extruder_count(size_t extruder_count)
+bool ModelVolume::mmu_palette_append_preserves_annotation(
+    const SurfacePaintPhysicalPaletteAppend& palette_append) const noexcept
 {
+    if (!palette_append.valid())
+        return false;
+    const auto& annotation = mmu_segmentation_facets;
+    const int volume_extruder = extruder_id();
+    return (volume_extruder <= 0 || size_t(volume_extruder) <= palette_append.old_physical_count) &&
+        surface_paint_palette_append_preserves_states(palette_append, annotation.empty(),
+            annotation.get_data().used_states, size_t(EnforcerBlockerType::ExtruderMax) + 1u);
+}
+
+void ModelVolume::update_extruder_count(size_t extruder_count,
+    const SurfacePaintPhysicalPaletteAppend& palette_append)
+{
+    if (extruder_count == palette_append.new_physical_count &&
+        mmu_palette_append_preserves_annotation(palette_append))
+        return;
     std::vector<int> used_extruders = get_extruders();
     for (int extruder_id : used_extruders) {
         if (extruder_id > extruder_count) {
+            const auto before = mmu_segmentation_facets.timestamp();
             mmu_segmentation_facets.set_enforcer_block_type_limit(*this, (EnforcerBlockerType)extruder_count);
+            if (mmu_segmentation_facets.timestamp() != before)
+                gpu_paint_legacy_baseline(SurfacePaintAnnotationTarget::MmuSegmentation) = {};
             break;
         }
     }
@@ -184,19 +218,33 @@ void ModelVolume::update_extruder_count_when_delete_filament(size_t extruder_cou
     std::vector<int> used_extruders = get_extruders();
     for (int extruder_id : used_extruders) {
         if (extruder_id >= filament_id) {
+            const auto before = mmu_segmentation_facets.timestamp();
             mmu_segmentation_facets.set_enforcer_block_type_limit(*this, (EnforcerBlockerType)(extruder_count),
                 (EnforcerBlockerType)(filament_id),
                 (EnforcerBlockerType)(replace_filament_id));
+            if (mmu_segmentation_facets.timestamp() != before)
+                gpu_paint_legacy_baseline(SurfacePaintAnnotationTarget::MmuSegmentation) = {};
             break;
         }
     }
 }
 
-void ModelVolume::remap_mmu_painting_states(const std::vector<unsigned int>& remap)
+void ModelVolume::remap_mmu_painting_states(const std::vector<unsigned int>& remap,
+    const SurfacePaintPhysicalPaletteAppend& palette_append)
 {
+    // Recheck the actual map as well as its producer context. An identity map
+    // alone cannot preserve illegal IDs outside its range.
+    const auto checked_append = surface_paint_physical_palette_append(
+        palette_append.old_physical_count, palette_append.new_physical_count,
+        0u, 0u, false, remap);
+    if (mmu_palette_append_preserves_annotation(checked_append))
+        return;
     if (remap.empty() || mmu_segmentation_facets.empty())
         return;
+    const auto before = mmu_segmentation_facets.timestamp();
     mmu_segmentation_facets.remap_states(*this, remap);
+    if (mmu_segmentation_facets.timestamp() != before)
+        gpu_paint_legacy_baseline(SurfacePaintAnnotationTarget::MmuSegmentation) = {};
 }
 
 void ModelVolume::center_geometry_after_creation(bool update_source_offset)
@@ -420,11 +468,14 @@ size_t ModelVolume::split(unsigned int max_extruders)
             this->invalidate_convex_hull_2d();
             // Assign a new unique ID, so that a new GLVolume will be generated.
             this->set_new_unique_id();
+            // A split creates new logical parts even though the first result reuses this object.
+            this->ensure_part_guid(true);
             // reset the source to disable reload from disk
             this->source = ModelVolume::Source();
 
             // BBS: reset facet annotations
             this->mmu_segmentation_facets.reset();
+            this->surface_color_data.clear();
             this->exterior_facets.reset();
             this->supported_facets.reset();
             this->seam_facets.reset();
@@ -493,6 +544,7 @@ void ModelVolume::assign_new_unique_ids_recursive()
     supported_facets.set_new_unique_id();
     seam_facets.set_new_unique_id();
     mmu_segmentation_facets.set_new_unique_id();
+    surface_color_data.set_new_unique_id();
     fuzzy_skin_facets.set_new_unique_id();
 }
 
@@ -662,6 +714,7 @@ bool FacetsAnnotation::set(const TriangleSelector& selector)
     TriangleSelector::TriangleSplittingData sel_map = selector.serialize();
     if (sel_map != m_data) {
         m_data = std::move(sel_map);
+        m_encoded_publication_lease.reset();
         this->touch();
         return true;
     }
@@ -670,6 +723,12 @@ bool FacetsAnnotation::set(const TriangleSelector& selector)
 
 void FacetsAnnotation::reset()
 {
+    if (m_encoded_publication_lease.value) {
+        // clear() retains capacity. Retire admitted backing before returning
+        // its capacity reservation to a waiting Page producer.
+        m_data = TriangleSelector::TriangleSplittingData{};
+        m_encoded_publication_lease.reset();
+    }
     m_data.triangles_to_split.clear();
     m_data.reset_used_states();
     m_data.bitstream.clear();
@@ -688,6 +747,8 @@ std::string FacetsAnnotation::get_triangle_as_string(int triangle_idx) const
     if (triangle_it != m_data.triangles_to_split.end() && triangle_it->triangle_idx == triangle_idx) {
         int offset = triangle_it->bitstream_start_idx;
         int end    = ++triangle_it == m_data.triangles_to_split.end() ? int(m_data.bitstream.size()) : triangle_it->bitstream_start_idx;
+        out.resize(size_t(end - offset) / 4u);
+        size_t output_idx = out.size();
         while (offset < end) {
             int next_code = 0;
             for (int i = 3; i >= 0; --i) {
@@ -698,7 +759,8 @@ std::string FacetsAnnotation::get_triangle_as_string(int triangle_idx) const
 
             assert(next_code >= 0 && next_code <= 15);
             char digit = next_code < 10 ? next_code + '0' : (next_code - 10) + 'A';
-            out.insert(out.begin(), digit);
+            // Preserve the reversed legacy nibble order without shifting the entire string per digit.
+            out[--output_idx] = digit;
         }
     }
     return out;

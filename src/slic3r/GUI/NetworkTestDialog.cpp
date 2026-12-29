@@ -1,4 +1,5 @@
 #include "NetworkTestDialog.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "I18N.hpp"
 
 #include "libslic3r/Utils.hpp"
@@ -182,8 +183,8 @@ wxBoxSizer* NetworkTestDialog::create_result_sizer(wxWindow* parent)
 	text_result->Wrap(-1);
 	sizer->Add(text_result, 0, wxALL, 5);
 
-	txt_log = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_MULTILINE);
-	sizer->Add(txt_log, 1, wxALL | wxEXPAND, 5);
+	txt_log = DialogStyle::MultilineText(this, wxEmptyString);
+	sizer->Add(DialogStyle::ScrollArea(*txt_log), 1, wxALL | wxEXPAND, 5);
 	return sizer;
 }
 

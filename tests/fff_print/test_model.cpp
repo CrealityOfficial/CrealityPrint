@@ -2,7 +2,11 @@
 
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/ModelObject.hpp"
+#include "libslic3r/ModelVolume.hpp"
 #include "libslic3r/ModelArrange.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Utils.hpp"
 
 #include <boost/nowide/cstdio.hpp>
 #include <boost/filesystem.hpp>
@@ -21,6 +25,8 @@ SCENARIO("Model construction", "[Model]") {
 
         WHEN("Model object is added") {
             Slic3r::ModelObject *model_object = model.add_object();
+            // Imported GUI objects are assigned to the first physical filament.
+            model_object->config.set_key_value("extruder", new ConfigOptionInt(1));
             THEN("Model object list == 1") {
                 REQUIRE(model.objects.size() == 1);
             }
@@ -49,12 +55,17 @@ SCENARIO("Model construction", "[Model]") {
 				print.set_status_silent();
 				print.apply(model, config);
 				print.process();
-				boost::filesystem::path temp = boost::filesystem::unique_path();
-                print.export_gcode(temp.string(), nullptr, nullptr);
+                const boost::filesystem::path temp = boost::filesystem::temp_directory_path() /
+                    boost::filesystem::unique_path("c3dslicer-model-%%%%-%%%%-%%%%.gcode");
+                ScopeGuard cleanup([&temp]() {
+                    boost::nowide::remove(temp.string().c_str());
+                    boost::nowide::remove((temp.string() + ".tmp").c_str());
+                });
+                GCodeProcessorResult result;
+                print.export_gcode(temp.string(), &result, nullptr);
                 REQUIRE(boost::filesystem::exists(temp));
 				REQUIRE(boost::filesystem::is_regular_file(temp));
 				REQUIRE(boost::filesystem::file_size(temp) > 0);
-				boost::nowide::remove(temp.string().c_str());
 			}
         }
     }

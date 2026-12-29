@@ -10,6 +10,11 @@
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/Geometry/ConvexHull.hpp"
+#include "libslic3r/PaintProfiling.hpp"
+#include "libslic3r/SurfacePaint/SurfacePaintHostMemory.hpp"
+#ifdef _WIN32
+#include <psapi.h>
+#endif
 
 #include <boost/filesystem/operations.hpp>
 #include <boost/algorithm/string/predicate.hpp>
@@ -27,6 +32,72 @@
 
 namespace Slic3r {
 namespace GUI {
+
+namespace {
+
+template<class Log> void append_scene_process_memory(Log& log)
+{
+    uint64_t working_set = 0u, private_commit = 0u;
+    bool process_valid = false;
+#ifdef _WIN32
+    // Read-only query; resolve dynamically to avoid a new psapi link dependency.
+    using Query = BOOL (WINAPI*)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    static const auto query = reinterpret_cast<Query>(::GetProcAddress(
+        ::GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo"));
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (query && query(::GetCurrentProcess(), reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&counters), sizeof(counters))) {
+        process_valid = true;
+        working_set = counters.WorkingSetSize;
+        private_commit = counters.PrivateUsage;
+    }
+#endif
+    const auto machine = surface_paint_query_host_memory();
+    log << " process_memory_valid=" << int(process_valid)
+        << " process_working_set_bytes=" << working_set
+        << " process_private_commit_bytes=" << private_commit
+        << " system_available_valid=" << int(machine.available_valid)
+        << " system_available_bytes=" << machine.available_bytes;
+}
+
+// Allocation/transfer transitions only, never per-frame render polling. A
+// RenderData identity is correlated to a volume/color by the scene-stage log.
+void log_glmodel_memory(const char* boundary, const GLModel::RenderData& owner) noexcept
+{
+    if (!PaintProfiling::enabled()) return;
+    try {
+        const auto& data = owner.geometry;
+        const uint64_t vertices = owner.vertices_count != 0u ? owner.vertices_count : data.vertices_count();
+        const uint64_t indices = owner.indices_count != 0u ? owner.indices_count : data.indices_count();
+        const uint64_t vertex_bytes = vertices * GLModel::Geometry::vertex_stride_bytes(data.format);
+        const uint64_t index_bytes = indices * GLModel::Geometry::index_stride_bytes(data);
+        // Tiny texture/UI quads create fresh upload lifetimes every frame.
+        // Keep model memory transitions without querying/logging each helper.
+        // Use the original uint32 index width so eligibility stays unchanged
+        // when send_to_gpu compresses indices and releases CPU vectors.
+        constexpr uint64_t min_diagnostic_payload_bytes = uint64_t(1) << 20u;
+        const uint64_t diagnostic_logical_payload_bytes =
+            vertex_bytes + indices * sizeof(unsigned int);
+        if (diagnostic_logical_payload_bytes < min_diagnostic_payload_bytes) return;
+        PaintProfiling::log_info([&](auto& log) {
+            log << "phase=gpu_paint_glmodel_memory boundary=" << boundary
+                << " render_data_id=" << reinterpret_cast<uintptr_t>(&owner)
+                << " vertex_count=" << vertices << " index_count=" << indices
+                << " vertex_stride_bytes=" << GLModel::Geometry::vertex_stride_bytes(data.format)
+                << " index_stride_bytes=" << GLModel::Geometry::index_stride_bytes(data)
+                << " cpu_vertex_size_bytes=" << uint64_t(data.vertices.size()) * sizeof(float)
+                << " cpu_vertex_capacity_bytes=" << uint64_t(data.vertices.capacity()) * sizeof(float)
+                << " cpu_index_size_bytes=" << uint64_t(data.indices.size()) * sizeof(unsigned int)
+                << " cpu_index_capacity_bytes=" << uint64_t(data.indices.capacity()) * sizeof(unsigned int)
+                << " vbo_id=" << owner.vbo_id << " ibo_id=" << owner.ibo_id
+                << " vbo_requested_bytes=" << (owner.vbo_id != 0u ? vertex_bytes : 0u)
+                << " ibo_requested_bytes=" << (owner.ibo_id != 0u ? index_bytes : 0u);
+            append_scene_process_memory(log);
+            log << " scope=one_render_data accounting_domains_overlap=1 driver_residency_unmeasured=1";
+        });
+    } catch (...) {}
+}
+} // namespace
 
 #if ENABLE_SMOOTH_NORMALS
 static void smooth_normals_corner(const TriangleMesh& mesh, std::vector<stl_normal>& normals)
@@ -111,6 +182,21 @@ void GLModel::Geometry::add_vertex(const Vec3f& position, const Vec3f& normal, c
     vertices.emplace_back(normal.z());
     vertices.emplace_back(tex_coord.x());
     vertices.emplace_back(tex_coord.y());
+}
+
+void GLModel::Geometry::add_vertex(const Vec3f& position, const Vec3f& normal, const ColorRGBA& color)
+{
+    assert(format.vertex_layout == EVertexLayout::P3N3C4);
+    vertices.emplace_back(position.x());
+    vertices.emplace_back(position.y());
+    vertices.emplace_back(position.z());
+    vertices.emplace_back(normal.x());
+    vertices.emplace_back(normal.y());
+    vertices.emplace_back(normal.z());
+    vertices.emplace_back(color.r());
+    vertices.emplace_back(color.g());
+    vertices.emplace_back(color.b());
+    vertices.emplace_back(color.a());
 }
 
 void GLModel::Geometry::add_vertex(const Vec4f& position)
@@ -208,6 +294,23 @@ Vec2f GLModel::Geometry::extract_tex_coord_2(size_t id) const
     return { *(start + 0), *(start + 1) };
 }
 
+ColorRGBA GLModel::Geometry::extract_color_4(size_t id) const
+{
+    const size_t c_stride = color_stride_floats(format);
+    if (c_stride != 4) {
+        assert(false);
+        return ColorRGBA::BLACK();
+    }
+
+    if (vertices_count() <= id) {
+        assert(false);
+        return ColorRGBA::BLACK();
+    }
+
+    const float* start = &vertices[id * vertex_stride_floats(format) + color_offset_floats(format)];
+    return { *(start + 0), *(start + 1), *(start + 2), *(start + 3) };
+}
+
 void GLModel::Geometry::set_vertex(size_t id, const Vec3f& position, const Vec3f& normal)
 {
     assert(format.vertex_layout == EVertexLayout::P3N3);
@@ -275,6 +378,7 @@ size_t GLModel::Geometry::vertex_stride_floats(const Format& format)
     case EVertexLayout::P3T2:   { return 5; }
     case EVertexLayout::P3N3:   { return 6; }
     case EVertexLayout::P3N3T2: { return 8; }
+    case EVertexLayout::P3N3C4: { return 10; }
     case EVertexLayout::P4:     { return 4; }
     default:                    { assert(false); return 0; }
     };
@@ -289,7 +393,8 @@ size_t GLModel::Geometry::position_stride_floats(const Format& format)
     case EVertexLayout::P3:
     case EVertexLayout::P3T2:
     case EVertexLayout::P3N3:
-    case EVertexLayout::P3N3T2: { return 3; }
+    case EVertexLayout::P3N3T2:
+    case EVertexLayout::P3N3C4: { return 3; }
     case EVertexLayout::P4:     { return 4; }
     default:                    { assert(false); return 0; }
     };
@@ -305,6 +410,7 @@ size_t GLModel::Geometry::position_offset_floats(const Format& format)
     case EVertexLayout::P3T2:
     case EVertexLayout::P3N3:
     case EVertexLayout::P3N3T2:
+    case EVertexLayout::P3N3C4:
     case EVertexLayout::P4:   { return 0; }
     default:                  { assert(false); return 0; }
     };
@@ -315,7 +421,8 @@ size_t GLModel::Geometry::normal_stride_floats(const Format& format)
     switch (format.vertex_layout)
     {
     case EVertexLayout::P3N3:
-    case EVertexLayout::P3N3T2: { return 3; }
+    case EVertexLayout::P3N3T2:
+    case EVertexLayout::P3N3C4: { return 3; }
     default:                    { assert(false); return 0; }
     };
 }
@@ -325,7 +432,8 @@ size_t GLModel::Geometry::normal_offset_floats(const Format& format)
     switch (format.vertex_layout)
     {
     case EVertexLayout::P3N3:
-    case EVertexLayout::P3N3T2: { return 3; }
+    case EVertexLayout::P3N3T2:
+    case EVertexLayout::P3N3C4: { return 3; }
     default:                    { assert(false); return 0; }
     };
 }
@@ -352,6 +460,24 @@ size_t GLModel::Geometry::tex_coord_offset_floats(const Format& format)
     };
 }
 
+size_t GLModel::Geometry::color_stride_floats(const Format& format)
+{
+    switch (format.vertex_layout)
+    {
+    case EVertexLayout::P3N3C4: { return 4; }
+    default:                    { assert(false); return 0; }
+    };
+}
+
+size_t GLModel::Geometry::color_offset_floats(const Format& format)
+{
+    switch (format.vertex_layout)
+    {
+    case EVertexLayout::P3N3C4: { return 6; }
+    default:                    { assert(false); return 0; }
+    };
+}
+
 size_t GLModel::Geometry::index_stride_bytes(const Geometry& data)
 {
     switch (data.index_type)
@@ -373,6 +499,7 @@ bool GLModel::Geometry::has_position(const Format& format)
     case EVertexLayout::P3T2:
     case EVertexLayout::P3N3:
     case EVertexLayout::P3N3T2:
+    case EVertexLayout::P3N3C4:
     case EVertexLayout::P4:   { return true; }
     default:                  { assert(false); return false; }
     };
@@ -388,7 +515,8 @@ bool GLModel::Geometry::has_normal(const Format& format)
     case EVertexLayout::P3T2:
     case EVertexLayout::P4:     { return false; }
     case EVertexLayout::P3N3:
-    case EVertexLayout::P3N3T2: { return true; }
+    case EVertexLayout::P3N3T2:
+    case EVertexLayout::P3N3C4: { return true; }
     default:                    { assert(false); return false; }
     };
 }
@@ -403,6 +531,23 @@ bool GLModel::Geometry::has_tex_coord(const Format& format)
     case EVertexLayout::P2:
     case EVertexLayout::P3:
     case EVertexLayout::P3N3:
+    case EVertexLayout::P3N3C4:
+    case EVertexLayout::P4:     { return false; }
+    default:                    { assert(false); return false; }
+    };
+}
+
+bool GLModel::Geometry::has_color(const Format& format)
+{
+    switch (format.vertex_layout)
+    {
+    case EVertexLayout::P3N3C4: { return true; }
+    case EVertexLayout::P2:
+    case EVertexLayout::P2T2:
+    case EVertexLayout::P3:
+    case EVertexLayout::P3T2:
+    case EVertexLayout::P3N3:
+    case EVertexLayout::P3N3T2:
     case EVertexLayout::P4:     { return false; }
     default:                    { assert(false); return false; }
     };
@@ -531,6 +676,7 @@ void GLModel::init_from(const indexed_triangle_set& its)
     // the three-times-larger expanded render buffer.
     for (const stl_vertex& vertex : its.vertices)
         data.m_bounding_box.merge(vertex.cast<double>());
+    log_glmodel_memory("its_cpu_ready", *m_render_data);
 }
 
 void GLModel::init_from(const Polygons& polygons, float z)
@@ -666,12 +812,14 @@ void GLModel::render(const std::pair<size_t, size_t>& range)
     const bool position = Geometry::has_position(data.format);
     const bool normal = Geometry::has_normal(data.format);
     const bool tex_coord = Geometry::has_tex_coord(data.format);
+    const bool vertex_color = Geometry::has_color(data.format);
 
     glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_render_data->vbo_id));
 
     int position_id = -1;
     int normal_id = -1;
     int tex_coord_id = -1;
+    int color_id = -1;
 
     if (position) {
         position_id = shader->get_attrib_location("v_position");
@@ -694,6 +842,13 @@ void GLModel::render(const std::pair<size_t, size_t>& range)
             glsafe(::glEnableVertexAttribArray(tex_coord_id));
         }
     }
+    if (vertex_color) {
+        color_id = shader->get_attrib_location("v_color");
+        if (color_id != -1) {
+            glsafe(::glVertexAttribPointer(color_id, Geometry::color_stride_floats(data.format), GL_FLOAT, GL_FALSE, vertex_stride_bytes, (const void*)Geometry::color_offset_bytes(data.format)));
+            glsafe(::glEnableVertexAttribArray(color_id));
+        }
+    }
 
     shader->set_uniform("uniform_color", this->color);
 
@@ -701,6 +856,8 @@ void GLModel::render(const std::pair<size_t, size_t>& range)
     glsafe(::glDrawElements(mode, range.second - range.first, index_type, (const void*)(range.first * Geometry::index_stride_bytes(data))));
     glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
 
+    if (color_id != -1)
+        glsafe(::glDisableVertexAttribArray(color_id));
     if (tex_coord_id != -1)
         glsafe(::glDisableVertexAttribArray(tex_coord_id));
     if (normal_id != -1)
@@ -1070,13 +1227,17 @@ bool GLModel::send_to_gpu()
         return false;
     }
 
+    log_glmodel_memory("upload_before", *m_render_data);
+
     // vertices
     glsafe(::glGenBuffers(1, &m_render_data->vbo_id));
     glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_render_data->vbo_id));
     glsafe(::glBufferData(GL_ARRAY_BUFFER, data.vertices_size_bytes(), data.vertices.data(), GL_STATIC_DRAW));
     glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
     m_render_data->vertices_count = vertices_count();
+    log_glmodel_memory("vertex_uploaded_cpu_live", *m_render_data);
     data.vertices = std::vector<float>();
+    log_glmodel_memory("vertex_cpu_released", *m_render_data);
 
     // indices
     glsafe(::glGenBuffers(1, &m_render_data->ibo_id));
@@ -1108,7 +1269,9 @@ bool GLModel::send_to_gpu()
         glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
     }
     m_render_data->indices_count = indices_count;
+    log_glmodel_memory("index_uploaded_cpu_live", *m_render_data);
     data.indices = std::vector<unsigned int>();
+    log_glmodel_memory("upload_cpu_released", *m_render_data);
 
     return true;
 }

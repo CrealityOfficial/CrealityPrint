@@ -11,10 +11,12 @@ namespace Slic3r {
 class GCode;
 class Layer;
 class Point;
+class PrintObject;
 
 class AvoidCrossingPerimeters
 {
 public:
+    void reset_layer_cache() { m_cached_lslices_layer = nullptr; }
     // Routing around the objects vs. inside a single object.
     void        use_external_mp(bool use = true) { m_use_external_mp = use; };
     void        use_external_mp_once()  { m_use_external_mp_once = true; }
@@ -24,6 +26,12 @@ public:
     void        reset_once_modifiers()  { m_use_external_mp_once = false; m_disabled_once = false; }
 
     void        init_layer(const Layer &layer);
+    // Owned by the immutable execution input. Empty restores the live Print scene.
+    void        set_external_objects(std::vector<const PrintObject *> objects)
+    {
+        m_external_objects = std::move(objects);
+        m_external.clear();
+    }
 
     Polyline    travel_to(const GCode& gcodegen, const Point& point)
     {
@@ -59,6 +67,8 @@ private:
     bool           m_disabled_once { true };
 
     // Lslices offseted by half an external perimeter width. Used for detection if line or polyline is inside of any polygon.
+    const Layer*             m_cached_lslices_layer = nullptr;
+    float                    m_cached_perimeter_offset = 0.f;
     ExPolygons               m_lslices_offset;
     std::vector<BoundingBox> m_lslices_offset_bboxes;
     // Used for detection of line or polyline is inside of any polygon.
@@ -67,6 +77,7 @@ private:
     Boundary m_internal;
     // Store all needed data for travels outside object
     Boundary m_external;
+    std::vector<const PrintObject *> m_external_objects;
 };
 
 } // namespace Slic3r

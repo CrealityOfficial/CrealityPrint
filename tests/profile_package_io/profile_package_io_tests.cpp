@@ -22,6 +22,32 @@ static void write(const fs::path& path, const std::string& text)
     output.close();
 }
 
+static void test_bed_defaults()
+{
+    const std::vector<std::string> supported = {"Cool Plate", "High Temp Plate", "Textured PEI Plate"};
+    const json old_model = {{"type", "machine_model"}, {"name", "Creality K2 Pro"},
+                            {"model_id", "Creality_K2_Pro"}, {"default_bed_type", "Cool Plate"},
+                            {"nozzle_diameter", "0.8;0.6;0.4;0.2"}};
+    json expected = old_model;
+    expected["default_bed_type"] = "Textured PEI Plate";
+
+    for (const char* previous : {"High Temp Plate", "Cool Plate", "Textured PEI Plate"}) {
+        json model = old_model;
+        model["default_bed_type"] = previous;
+        json machine = {{"curr_bed_type", "Textured PEI Plate"}, {"support_multi_bed_types", "1"}};
+        apply_package_bed_type(model, machine, supported);
+        require(model == expected, "New and existing models must use the package bed default");
+        require(machine == json{{"support_multi_bed_types", "1"}}, "Only the model owns the bed default");
+    }
+
+    for (json machine : {json::object(), json{{"curr_bed_type", ""}}, json{{"curr_bed_type", nullptr}},
+                         json{{"curr_bed_type", "Unknown Plate"}}, json{{"curr_bed_type", 1}}}) {
+        json model = expected;
+        apply_package_bed_type(model, machine, supported);
+        require(model == expected && machine.empty(), "Invalid or missing values must preserve the model default");
+    }
+}
+
 int main()
 {
     const auto root = fs::temp_directory_path() /
@@ -31,6 +57,7 @@ int main()
     const auto target = root / fs::u8path(u8"机型_model.json");
     int result = 0;
     try {
+        test_bed_defaults();
         const json model = {{"type", "machine_model"}, {"name", "Example"}};
         require(!migrate_machine_model(legacy, target), "Missing legacy file must not migrate");
         require(!matches(legacy, model), "Missing cache must need a write");

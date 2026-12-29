@@ -81,7 +81,10 @@ public:
         SlicingNeedSupportOn,
         SlicingEmptyGcodeLayers,
         SlicingGcodeOverlap,
-        SlicingSupportGcodeExceedBed
+        SlicingSupportGcodeExceedBed,
+        SlicingTextureMappingGeometryFallback,
+        SlicingDoubleWallCoverage,
+        SlicingFilamentCompatibility
     };
 
     typedef size_t TimeStamp;
@@ -180,26 +183,12 @@ public:
         std::scoped_lock<std::mutex> lock(mtx);
         // If canceled, throw before changing the step state.
         throw_if_canceled();
-#ifndef NDEBUG
-// The following test is not necessarily valid after the background processing thread
-// is stopped with throw_if_canceled(), as the CanceledException is not being catched
-// by the Print or PrintObject to update m_step_active or m_state[...].state.
-// This should not be a problem as long as the caller calls set_started() / set_done() /
-// active_step_add_warning() consistently. From the robustness point of view it would be
-// be better to catch CanceledException and do the updates. From the performance point of view,
-// the current implementation is optimal.
-//
-//        assert(m_step_active == -1);
-//        for (int i = 0; i < int(COUNT); ++ i)
-//            assert(m_state[i].state != STARTED);
-#endif // NDEBUG
         if (m_state[step].state == DONE)
             return false;
         PrintStateBase::StateWithWarnings &state = m_state[step];
         state.state = STARTED;
         state.timestamp = ++ g_last_timestamp;
         state.mark_warnings_non_current();
-        m_step_active = static_cast<int>(step);
         return true;
     }
 
@@ -214,11 +203,9 @@ public:
         // If canceled, throw before changing the step state.
         throw_if_canceled();
         assert(m_state[step].state == STARTED);
-        assert(m_step_active == static_cast<int>(step));
         PrintStateBase::StateWithWarnings &state = m_state[step];
         state.state = DONE;
         state.timestamp = ++ g_last_timestamp;
-        m_step_active = -1;
         // Remove all non-current warnings.
     	auto it = std::remove_if(state.warnings.begin(), state.warnings.end(), [](const auto &w) { return ! w.current; });
     	bool update_warning_ui = false;
@@ -253,7 +240,6 @@ public:
             // Now the worker thread should be stopped, therefore it cannot write into the warnings field.
             // It is safe to modify it.
             state.mark_warnings_non_current();
-            m_step_active = -1;
         }
         return invalidated;
     }
@@ -284,7 +270,6 @@ public:
             // It is safe to modify the warnings.
             for (StepTypeIterator it = step_begin; it != step_end; ++ it)
                 m_state[*it].mark_warnings_non_current();
-            m_step_active = -1;
         }
         return invalidated;
     }
@@ -310,7 +295,6 @@ public:
             // It is safe to modify the warnings.
             for (size_t i = 0; i < COUNT; ++ i)
                 m_state[i].mark_warnings_non_current();
-            m_step_active = -1;
         }
         return invalidated;
     }
@@ -329,19 +313,15 @@ public:
         }
     }
 
-    // Update list of warnings of the current milestone with a new warning.
-    // The warning may already exist in the list, marked as current or not current.
-    // If it already exists, mark it as current.
-    // Return value:
-    // 		Current milestone (StepType).
-    // 		bool indicates whether the UI has to be updated or not.
-    std::pair<StepType, bool> active_step_add_warning(PrintStateBase::WarningLevel warning_level, const std::string &message, int message_id, const std::string &opt_key, std::mutex &mtx)
+    // Return whether the UI needs to update the warnings for this step.
+    bool step_add_warning(StepType step, PrintStateBase::WarningLevel warning_level, const std::string &message,
+                          int message_id, const std::string &opt_key, std::mutex &mtx)
     {
         std::scoped_lock<std::mutex> lock(mtx);
-        assert(m_step_active != -1);
-        StateWithWarnings &state = m_state[m_step_active];
-        assert(state.state == STARTED);
-        std::pair<StepType, bool> retval(static_cast<StepType>(m_step_active), true);
+        const size_t index = static_cast<size_t>(step);
+        if (index >= COUNT || m_state[index].state != STARTED)
+            return false;
+        StateWithWarnings &state = m_state[index];
         // Does a warning of the same level and message or message_id exist already?
         auto it = (message_id == 0) ?
             std::find_if(state.warnings.begin(), state.warnings.end(), [&message](const auto &w) { return w.message_id == 0 && w.message == message; }) :
@@ -357,19 +337,15 @@ public:
             it->current = true;
         } else if (it->current)
             // Yes, and it is current. Don't update UI.
-            retval.second = false;
+            return false;
         else
             // Yes, but it is not current. Mark it as current.
             it->current = true;
-        return retval;
+        return true;
     }
 
 private:
     StateWithWarnings   m_state[COUNT];
-    // Active class StepType or -1 if none is active.
-    // If the background processing is canceled, m_step_active may not be resetted
-    // to -1, see the comment in this->set_started().
-    int                 m_step_active = -1;
 };
 
 class PrintBase;
@@ -503,7 +479,9 @@ public:
             UPDATE_PRINT_OBJECT_STEP_WARNINGS   = 1 << 5,
             // Identifies full pathological-segment protection progress without
             // coupling GUI behavior to localized display text.
-            PATHOLOGICAL_PROTECTION_PROGRESS    = 1 << 6
+            PATHOLOGICAL_PROTECTION_PROGRESS    = 1 << 6,
+            // Information shown after slicing, without requesting an export decision.
+            SLICING_INFORMATION                 = 1 << 7
         };
         // Bitmap of FlagBits
         unsigned int    flags;
@@ -512,6 +490,8 @@ public:
         ObjectID        warning_object_id;
         // For which Print or PrintObject step a new warning is being issued?
         int             warning_step { -1 };
+        // Transient generation for rejecting queued compatibility warnings after apply().
+        int             print_config_generation { -1 };
 
         PrintStateBase::SlicingNotificationType  message_type {PrintStateBase::SlicingDefaultNotification};
         PrintStateBase::WarningLevel  warning_level {PrintStateBase::WarningLevel::NON_CRITICAL};
@@ -640,18 +620,12 @@ public:
 	PrintStateBase::StateWithTimeStamp step_state_with_timestamp(PrintStepEnum step) const { return m_state.state_with_timestamp(step, this->state_mutex()); }
     PrintStateBase::StateWithWarnings  step_state_with_warnings(PrintStepEnum step) const { return m_state.state_with_warnings(step, this->state_mutex()); }
 
-        // Add a slicing warning to the active Print step and send a status notification.
-    // This method could be called multiple times between this->set_started() and this->set_done().
-    void active_step_add_warning(PrintStateBase::WarningLevel            warning_level,
-                                 const std::string&                      message,
-                                 PrintStateBase::SlicingNotificationType message_id = PrintStateBase::SlicingDefaultNotification,
-                                 const std::string&                      opt_key = {})
+    void step_add_warning(PrintStepEnum step, PrintStateBase::WarningLevel warning_level, const std::string &message,
+                          PrintStateBase::SlicingNotificationType message_id = PrintStateBase::SlicingDefaultNotification,
+                          const std::string &opt_key = {})
     {
-        std::pair<PrintStepEnum, bool> active_step = m_state.active_step_add_warning(warning_level, message, (int) message_id, opt_key,
-                                                                                     this->state_mutex());
-        if (active_step.second)
-            // Update UI.
-            this->status_update_warnings(static_cast<int>(active_step.first), warning_level, message, nullptr, message_id);
+        if (m_state.step_add_warning(step, warning_level, message, static_cast<int>(message_id), opt_key, this->state_mutex()))
+            this->status_update_warnings(static_cast<int>(step), warning_level, message, nullptr, message_id);
     }
 
 protected:
@@ -664,6 +638,9 @@ protected:
 	}
     bool            invalidate_step(PrintStepEnum step)
 		{ return m_state.invalidate(step, this->cancel_callback()); }
+    // Caller must already own the export task; never call asynchronously from the UI.
+    bool            invalidate_step_without_cancel(PrintStepEnum step)
+        { return m_state.invalidate(step, []() {}); }
     template<typename StepTypeIterator>
     bool            invalidate_steps(StepTypeIterator step_begin, StepTypeIterator step_end)
         { return m_state.invalidate_multiple(step_begin, step_end, this->cancel_callback()); }
@@ -716,10 +693,18 @@ protected:
         { return m_state.invalidate_multiple(il.begin(), il.end(), PrintObjectBase::cancel_callback(m_print)); }
     bool            invalidate_all_steps()
         { return m_state.invalidate_all(PrintObjectBase::cancel_callback(m_print)); }
-    bool            invalidate_steps_without_cancel(std::initializer_list<PrintObjectStepEnum> steps)
-        { return m_state.invalidate_multiple(steps.begin(), steps.end(), [](){}); }
     bool            invalidate_all_steps_without_cancel()
         { return m_state.invalidate_all([](){}); }
+    // A slicing worker may replace already-generated paths during an internal
+    // density/skin replan. Invalidate ONLY their downstream object milestones,
+    // without invoking the normal cancel callback on that same worker and without
+    // propagating through PrintObject::invalidate_step into the active print plan.
+    // This helper owns the state lock; callers must not already hold that mutex.
+    bool            invalidate_steps_without_cancel(std::initializer_list<PrintObjectStepEnum> steps)
+    {
+        std::lock_guard<std::mutex> lock(PrintObjectBase::state_mutex(m_print));
+        return this->invalidate_steps_without_cancel_unguarded(steps);
+    }
 
     void reset_all_steps() { m_state.reset_all_state(); }
 
@@ -728,20 +713,22 @@ protected:
     bool            is_step_started_unguarded(PrintObjectStepEnum step) const { return m_state.is_started_unguarded(step); }
     bool            is_step_done_unguarded(PrintObjectStepEnum step) const { return m_state.is_done_unguarded(step); }
 
-    // Add a slicing warning to the active PrintObject step and send a status notification.
-    // This method could be called multiple times between this->set_started() and this->set_done().
-    void            active_step_add_warning(PrintStateBase::WarningLevel warning_level, const std::string &message,
-                        PrintStateBase::SlicingNotificationType message_id = PrintStateBase::SlicingDefaultNotification,
-                        const std::string &opt_key = {}) {
-        std::pair<PrintObjectStepEnum, bool> active_step = m_state.active_step_add_warning(warning_level, message,(int) message_id, opt_key, PrintObjectBase::state_mutex(m_print));
-    	if (active_step.second)
-    		this->status_update_warnings(m_print, static_cast<int>(active_step.first), warning_level, message, message_id);
+    void step_add_warning(PrintObjectStepEnum step, PrintStateBase::WarningLevel warning_level, const std::string &message,
+                          PrintStateBase::SlicingNotificationType message_id = PrintStateBase::SlicingDefaultNotification,
+                          const std::string &opt_key = {})
+    {
+        if (m_state.step_add_warning(step, warning_level, message, static_cast<int>(message_id), opt_key, PrintObjectBase::state_mutex(m_print)))
+            this->status_update_warnings(m_print, static_cast<int>(step), warning_level, message, message_id);
     }
 
 protected:
     // If the background processing stop was requested, throw CanceledException.
     // To be called by the worker thread and its sub-threads (mostly launched on the TBB thread pool) regularly.
     void            throw_if_canceled() { if (m_print->canceled()) throw CanceledException(); }
+
+    // Caller already owns the state mutex; do not cancel the active slicing worker.
+    bool invalidate_steps_without_cancel_unguarded(std::initializer_list<PrintObjectStepEnum> steps)
+        { return m_state.invalidate_multiple(steps.begin(), steps.end(), [](){}); }
 
     friend PrintType;
     PrintType                               *m_print;

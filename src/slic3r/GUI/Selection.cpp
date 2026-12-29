@@ -1,5 +1,6 @@
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/ArrangeGrid.hpp"
+#include "libslic3r/AssemblyModelSupport.hpp"
 #include "Selection.hpp"
 
 #include "3DScene.hpp"
@@ -164,6 +165,50 @@ int Selection::query_real_volume_idx_from_other_view(unsigned int object_idx, un
         }
     }
     return -1;
+}
+
+int Selection::query_real_volume_idx_by_part_guid(const std::string& part_guid, unsigned int instance_idx)
+{
+    if (part_guid.empty() || m_model == nullptr)
+        return -1;
+
+    int fallback = -1;
+    for (int i = 0; i < int(m_volumes->size()); ++i) {
+        const GLVolume* volume = (*m_volumes)[i];
+        if (volume == nullptr || volume->object_idx() < 0 || volume->volume_idx() < 0 ||
+            volume->object_idx() >= int(m_model->objects.size()))
+            continue;
+        const ModelObject* object = m_model->objects[volume->object_idx()];
+        if (object == nullptr || volume->volume_idx() >= int(object->volumes.size()))
+            continue;
+        const ModelVolume* model_volume = object->volumes[volume->volume_idx()];
+        if (model_volume == nullptr ||
+            (model_volume->part_guid() != part_guid && model_volume->assembly_src_guid() != part_guid))
+            continue;
+        if (unsigned(volume->instance_idx()) == instance_idx)
+            return i;
+        if (fallback < 0)
+            fallback = i;
+    }
+    return fallback;
+}
+
+int Selection::query_real_volume_idx_from_other_model_volume(const GLVolume* source_volume,
+                                                              const Model& source_model,
+                                                              bool use_assembly_src_guid)
+{
+    if (source_volume == nullptr || source_volume->object_idx() < 0 || source_volume->volume_idx() < 0 ||
+        source_volume->object_idx() >= int(source_model.objects.size()))
+        return -1;
+    const ModelObject* object = source_model.objects[source_volume->object_idx()];
+    if (object == nullptr || source_volume->volume_idx() >= int(object->volumes.size()))
+        return -1;
+    const ModelVolume* volume = object->volumes[source_volume->volume_idx()];
+    if (volume == nullptr)
+        return -1;
+    const std::string& guid = use_assembly_src_guid && !volume->assembly_src_guid().empty() ?
+                                  volume->assembly_src_guid() : volume->part_guid();
+    return query_real_volume_idx_by_part_guid(guid, unsigned(source_volume->instance_idx()));
 }
 
 void Selection::add(unsigned int volume_idx, bool as_single_selection, bool check_for_already_contained)
@@ -411,6 +456,23 @@ void Selection::remove_volumes(EMode mode, const std::vector<unsigned int>& volu
 
     update_type();
     this->set_bounding_boxes_dirty();
+}
+
+ModelVolume* Selection::get_selected_single_volume(int& out_object_idx, int& out_volume_idx)
+{
+    if (is_single_volume() || is_single_modifier()) {
+        const GLVolume* gl_volume = get_volume(*get_volume_idxs().begin());
+        if (gl_volume == nullptr)
+            return nullptr;
+        out_object_idx = gl_volume->object_idx();
+        out_volume_idx = gl_volume->volume_idx();
+        if (out_object_idx >= 0 && out_object_idx < static_cast<int>(get_model()->objects.size())) {
+            ModelObject* object = get_model()->objects[out_object_idx];
+            if (object != nullptr && out_volume_idx >= 0 && out_volume_idx < static_cast<int>(object->volumes.size()))
+                return object->volumes[out_volume_idx];
+        }
+    }
+    return nullptr;
 }
 
 void Selection::add_curr_plate()
@@ -2292,7 +2354,7 @@ void Selection::calculate_model_object_clone_preview_offsets(int numbers)
                                                                                     extra_offset);
             }
 
-            // 如果当前找到的空单元格不足，则沿着 boundingbox 周围一圈一圈扩展
+            // 如果当前找到的空单元格不足，则沿着 boundingbox 周围一圈一圈扩�?
             if (object_plate_idx >= 0 && all_empty_cells.size() < numbers) {
                 BoundingBoxf3 object_plate_bbox = object_plate->get_build_volume();
                 auto expanded_cells = wxGetApp().plater()->canvas3D()->get_expand_cells(Vec2f(start_point.x(), start_point.y()),
@@ -2714,6 +2776,7 @@ void Selection::paste_objects_from_checkerboard_layout()
     ModelInstance* source_instance = selected_object->instances[std::max(get_instance_idx(), 0)];
 
     wxGetApp().plater()->take_snapshot((_u8L("CheckerboardArrange")));
+    m_model->set_assembly_pos(selected_object);
 
     std::vector<size_t> object_idxs;
 
@@ -2723,15 +2786,8 @@ void Selection::paste_objects_from_checkerboard_layout()
         //const ModelObject* src_object = src_objects[i];
         ModelObject* dst_object = m_model->add_object(*selected_object);
         dst_object->clear_instances();
-        dst_object->add_instance(*source_instance);
-
-        for (ModelInstance* inst : dst_object->instances) {
-            inst->set_offset(m_clone_offsets[0][k].cast<double>());
-
-            //BBS init asssmble transformation
-            Geometry::Transformation t = inst->get_transformation();
-            inst->set_assemble_transformation(t);
-        }
+        dst_object->add_instance(*source_instance)->set_offset(m_clone_offsets[0][k].cast<double>());
+        place_prepare_copy_in_assembly(*m_model, *dst_object);
 
         object_idxs.push_back(m_model->objects.size() - 1);
 
@@ -2741,14 +2797,7 @@ void Selection::paste_objects_from_checkerboard_layout()
 
     }
 
-    {
-        ModelInstance* inst = source_instance;
-        inst->set_offset(m_clone_offsets[0][0].cast<double>());
-
-        //BBS init asssmble transformation
-        Geometry::Transformation t = inst->get_transformation();
-        inst->set_assemble_transformation(t);
-    }
+    source_instance->set_offset(m_clone_offsets[0][0].cast<double>());
 
     wxGetApp().obj_list()->paste_objects_into_list(object_idxs);
 
@@ -2853,13 +2902,9 @@ void Selection::paste_objects_from_clipboard_and_set_offsets()
 
             ModelObject* dst_object = m_model->add_object(*src_object);
 
-            for (ModelInstance* inst : dst_object->instances) {
+            for (ModelInstance* inst : dst_object->instances)
                 inst->set_offset(m_clone_offsets[obj_idx][k].cast<double>());
-
-                //BBS init asssmble transformation
-                Geometry::Transformation t = inst->get_transformation();
-                inst->set_assemble_transformation(t);
-            }
+            place_prepare_copy_in_assembly(*m_model, *dst_object);
 
             object_idxs.push_back(m_model->objects.size() - 1);
 
@@ -4222,11 +4267,7 @@ void Selection::paste_objects_from_clipboard()
         if (!source_is_sunk)
             dst_object->ensure_on_bed();
 
-        for (ModelInstance* inst : dst_object->instances) {
-            //BBS init asssmble transformation
-            Geometry::Transformation t = inst->get_transformation();
-            inst->set_assemble_transformation(t);
-        }
+        place_prepare_copy_in_assembly(*m_model, *dst_object);
 
         object_idxs.push_back(m_model->objects.size() - 1);
 #ifdef _DEBUG

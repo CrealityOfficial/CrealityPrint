@@ -19,6 +19,7 @@
 
 #include <vector>
 #include <algorithm>
+#include <cmath>
 #include <thread>
 
 #define STB_DXT_IMPLEMENTATION
@@ -168,7 +169,7 @@ bool GLTexture::load_from_png_svg_file(
     return false;
 }
 
-bool GLTexture::load_from_png_file_half(const std::string& filename,
+bool GLTexture::load_from_file_half(const std::string& filename,
                                         int half_top,
                                         bool  use_mipmaps,
                                         ECompressionType   compression_type,
@@ -181,6 +182,9 @@ bool GLTexture::load_from_png_file_half(const std::string& filename,
 
     if (!boost::filesystem::exists(filename))
         return false;
+
+    if (boost::algorithm::iends_with(filename, ".svg"))
+        return load_from_svg(filename, use_mipmaps, compression_type != ECompressionType::None, apply_anisotropy, 0, 0, true);
 
     if (boost::algorithm::iends_with(filename, ".png"))
     {
@@ -229,20 +233,24 @@ bool GLTexture::load_from_png_file_half(const std::string& filename,
         return false;
 }
 
-bool GLTexture::load_from_png_file(const std::string& filename, bool use_mipmaps, ECompressionType compression_type, bool apply_anisotropy)
+bool GLTexture::load_from_png_file(const std::string& filename, bool use_mipmaps, ECompressionType compression_type, bool apply_anisotropy,
+                                   wxRect* visible_bounds)
 {
     reset();
+    if (visible_bounds)
+        *visible_bounds = wxRect();
 
     if (!boost::filesystem::exists(filename))
         return false;
 
     if (boost::algorithm::iends_with(filename, ".png"))
-        return load_from_png(filename, use_mipmaps, compression_type, apply_anisotropy);
+        return load_from_png(filename, use_mipmaps, compression_type, apply_anisotropy, nullptr, visible_bounds);
     else
         return false;
 }
 
-bool GLTexture::load_from_svg_file(const std::string& filename, bool use_mipmaps, bool compress, bool apply_anisotropy, unsigned int max_size_px)
+bool GLTexture::load_from_svg_file(const std::string& filename, bool use_mipmaps, bool compress, bool apply_anisotropy,
+                                   unsigned int max_size_px, unsigned int target_height_px)
 {
     reset();
 
@@ -250,12 +258,31 @@ bool GLTexture::load_from_svg_file(const std::string& filename, bool use_mipmaps
         return false;
 
     if (boost::algorithm::iends_with(filename, ".svg"))
-        return load_from_svg(filename, use_mipmaps, compress, apply_anisotropy, max_size_px);
+        return load_from_svg(filename, use_mipmaps, compress, apply_anisotropy, max_size_px, target_height_px);
     else
         return false;
 }
 
-bool GLTexture::load_from_raw_data(std::vector<unsigned char> data, unsigned int w, unsigned int h, bool apply_anisotropy)
+void GLTexture::copy_framebuffer_region(int x, int y, int width, int height)
+{
+    if (m_id == 0)
+        glsafe(::glGenTextures(1, &m_id));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, m_id));
+    if (width != m_width || height != m_height) {
+        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+        m_width = width;
+        m_height = height;
+    }
+    glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, width, height));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+}
+
+bool GLTexture::load_from_raw_data(const std::vector<unsigned char>& data, unsigned int w, unsigned int h,
+                                   bool apply_anisotropy, bool use_mipmaps)
 {
     m_width = w;
     m_height = h;
@@ -279,7 +306,7 @@ bool GLTexture::load_from_raw_data(std::vector<unsigned char> data, unsigned int
 
     glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)m_width, (GLsizei)m_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, (const void*)data.data()));
 
-    bool use_mipmaps = true;
+
     if (use_mipmaps) {
         // we manually generate mipmaps because glGenerateMipmap() function is not reliable on all graphics cards
         int lod_w = m_width;
@@ -550,7 +577,10 @@ bool GLTexture::load_from_svg_files_as_sprites_array(const std::vector<std::stri
     const std::vector<std::string>& border_filenames,
     const std::vector<std::pair<int, bool>>& states,
     unsigned int                             sprite_size_px,
-    bool                                     compress)
+    bool                                     compress,
+    const wxColour&                          neutral_tint,
+    const wxColour&                          disabled_tint,
+    float                                    svg_viewport)
 {
     reset();
 
@@ -594,11 +624,12 @@ bool GLTexture::load_from_svg_files_as_sprites_array(const std::vector<std::stri
     const unsigned char pressed_color[3] = { 255, 255, 255 };
     const unsigned char hover_color[3] = { 255, 255, 255 };
     const unsigned char normal_color[3] = { 43, 52, 54 };
-    const unsigned char disable_color[3] = { 200, 200, 200 };
     const unsigned char pressed_color_dark[3] = { 60, 60, 65 };
     const unsigned char hover_color_dark[3] = { 60, 60, 65 };
     const unsigned char normal_color_dark[3] = { 182, 182, 182 };
-    const unsigned char disable_color_dark[3] = { 76, 76, 85 };
+    // Keep the theme disabled ink at 50% opacity, including antialiased edges.
+    const wxColour disabled = disabled_tint.IsOk() ? disabled_tint :
+        (wxGetApp().dark_mode() ? wxColour(124, 135, 148, 128) : wxColour(145, 153, 166, 128));
 
     NSVGrasterizer* rast = nsvgCreateRasterizer();
     if (rast == nullptr) {
@@ -658,13 +689,41 @@ bool GLTexture::load_from_svg_files_as_sprites_array(const std::vector<std::stri
         if (image == nullptr)
             continue;
 
-        float scale = (float) sprite_size_px / std::max(image->width, image->height);
-        
-        // offset by 1 to leave the first pixel empty (both in x and y)
-        nsvgRasterize(rast, image, 1, 1, scale,
+        const float side = std::max(image->width, image->height);
+        float viewport = side;
+        if (svg_viewport > 0.0f && svg_viewport < side) {
+            // Crop only symmetric padding. Keep tall glyphs such as AUTO intact.
+            float padding = 0.5f * (side - svg_viewport);
+            for (const NSVGshape* shape = image->shapes; shape && padding > 0.0f; shape = shape->next) {
+                const float* bounds = shape->bounds;
+                const float inset = std::min({bounds[0], bounds[1], side - bounds[2], side - bounds[3]});
+                const float stroke = shape->stroke.type == NSVG_PAINT_NONE ? 0.0f : 0.5f * shape->strokeWidth;
+                padding = std::min(padding, std::floor(inset - stroke));
+            }
+            viewport -= 2.0f * std::max(0.0f, padding);
+        }
+        const float scale = sprite_size_px / viewport;
+        // Leave one pixel for the leading gutter in the sprite atlas.
+        const float origin = 1.0f - 0.5f * (side - viewport) * scale;
+        nsvgRasterize(rast, image, origin, origin, scale,
                       sprite_data.data(), sprite_size_px, sprite_size_px,
                       sprite_stride);
 
+
+        if (neutral_tint.IsOk()) {
+            // Tint neutral icon strokes before compositing their state backgrounds.
+            // Preserve colored indicators, such as modified process settings.
+            for (int i = 0; i < sprite_n_pixels; ++i) {
+                const int offset = i * 4;
+                const int r = sprite_data[offset], g = sprite_data[offset + 1], b = sprite_data[offset + 2];
+                if (sprite_data[offset + 3] != 0 &&
+                    std::max(r, std::max(g, b)) - std::min(r, std::min(g, b)) <= 32) {
+                    sprite_data[offset] = neutral_tint.Red();
+                    sprite_data[offset + 1] = neutral_tint.Green();
+                    sprite_data[offset + 2] = neutral_tint.Blue();
+                }
+            }
+        }
 
         //Pressed_1
         ::memcpy((void*)pressed_data.data(), (const void*)border_press.data(), sprite_bytes);
@@ -726,17 +785,38 @@ bool GLTexture::load_from_svg_files_as_sprites_array(const std::vector<std::stri
             }
         }
 
-        //Disable
-        ::memcpy((void*)sprite_gray_only_data.data(), (const void*)border_disable.data(), sprite_bytes);
-        for (int i = 0; i < sprite_n_pixels; ++i) {
-            int offset = i * 4;
-            if (sprite_data.data()[offset + 0] != 0 ||
-                sprite_data.data()[offset + 1] != 0 ||
-                sprite_data.data()[offset + 2] != 0) {
-                sprite_gray_only_data.data()[offset + 0] = dark_mode ? disable_color_dark[0] : disable_color[0];
-                sprite_gray_only_data.data()[offset + 1] = dark_mode ? disable_color_dark[1] : disable_color[1];
-                sprite_gray_only_data.data()[offset + 2] = dark_mode ? disable_color_dark[2] : disable_color[2];
-                sprite_gray_only_data.data()[offset + 3] = sprite_data.data()[offset + 3];
+        for (int offset = 0; offset < sprite_bytes; offset += 4) {
+            const unsigned int coverage = std::max(sprite_data[offset + 3], border_disable[offset + 3]);
+            sprite_gray_only_data[offset]     = disabled.Red();
+            sprite_gray_only_data[offset + 1] = disabled.Green();
+            sprite_gray_only_data[offset + 2] = disabled.Blue();
+            sprite_gray_only_data[offset + 3] = (coverage * disabled.Alpha() + 127) / 255;
+        }
+
+        // Borderless tool buttons communicate hover and selection through the glyph.
+        if (border_filenames.empty()) {
+            for (int offset = 0; offset < sprite_bytes; offset += 4) {
+                const unsigned char alpha = sprite_data[offset + 3];
+                hover_data[offset] = 31;
+                hover_data[offset + 1] = 202;
+                hover_data[offset + 2] = 99;
+                // Add a soft lens highlight behind the hovered glyph.
+                const int pixel = offset / 4;
+                const float nx = (pixel % sprite_size_px_ex + 0.5f) / sprite_size_px;
+                const float ny = (pixel / sprite_size_px_ex + 0.5f) / sprite_size_px;
+                const float dx = (nx - 0.5f) * 2.15f, dy = (ny - 0.47f) * 2.35f;
+                const float glow = std::max(0.0f, 1.0f - dx * dx - dy * dy) * (1.0f - alpha / 255.0f) * 82.0f;
+                if (glow > 0.0f) {
+                    const float coverage = alpha + glow;
+                    hover_data[offset] = (31 * alpha + 146 * glow) / coverage;
+                    hover_data[offset + 1] = (202 * alpha + 229 * glow) / coverage;
+                    hover_data[offset + 2] = (99 * alpha + 210 * glow) / coverage;
+                }
+                hover_data[offset + 3] = static_cast<unsigned char>(alpha + glow);
+                pressed_data[offset] = 18;
+                pressed_data[offset + 1] = 166;
+                pressed_data[offset + 2] = 76;
+                pressed_data[offset + 3] = alpha;
             }
         }
 
@@ -771,6 +851,39 @@ bool GLTexture::load_from_svg_files_as_sprites_array(const std::vector<std::stri
             }
 
             ::memcpy((void*)output_data.data(), (const void*)src->data(), sprite_bytes);
+
+            // Main-toolbar states: hover fill, selected outline, pressed fill.
+            if (state.first >= 3 && state.first <= 5) {
+                output_data = sprite_data;
+                const float unit = sprite_size_px / (dark_mode ? 40.0f : 28.0f);
+                const float half = 0.5f * sprite_size_px;
+                const float radius = 5.0f * unit;
+                const bool hover = state.first == 3;
+                const float opacity = hover ? (dark_mode ? 0.06f : 0.04f) :
+                    state.first == 4 ? (dark_mode ? 0.50f : 0.65f) : (dark_mode ? 0.14f : 0.10f);
+                const unsigned char neutral = dark_mode ? 255 : 0;
+                const int tint[] = {hover ? neutral : 31, hover ? neutral : 202, hover ? neutral : 99};
+                for (unsigned y = 0; y < sprite_size_px; ++y) {
+                    for (unsigned x = 0; x < sprite_size_px; ++x) {
+                        const float dx = std::abs(x + 0.5f - half) - (half - radius);
+                        const float dy = std::abs(y + 0.5f - half) - (half - radius);
+                        const float d = std::hypot(std::max(dx, 0.f), std::max(dy, 0.f))
+                                      + std::min(std::max(dx, dy), 0.f) - radius;
+                        float coverage = std::clamp(0.5f - d, 0.f, 1.f);
+                        if (state.first == 4)
+                            coverage -= std::clamp(0.5f - d - unit, 0.f, 1.f);
+                        // Toolbar UVs skip the leading gutter on both axes.
+                        auto* pixel = &output_data[((y + 1) * sprite_size_px_ex + x + 1) * 4];
+                        const float ink = pixel[3] / 255.f;
+                        const float bg = coverage * (1.f - ink) * opacity;
+                        const float alpha = ink + bg;
+                        if (bg <= 0.f) continue;
+                        for (int c = 0; c < 3; ++c)
+                            pixel[c] = std::lround((pixel[c] * ink + tint[c] * bg) / alpha);
+                        pixel[3] = std::lround(alpha * 255.f);
+                    }
+                }
+            }
 
             int state_offset_px = sprite_offset_px + state_id * sprite_size_px_ex;
             for (int j = 0; j < (int)sprite_size_px_ex; ++j) {
@@ -825,12 +938,23 @@ bool GLTexture::load_from_svg_files_as_sprites_array(const std::vector<std::stri
 
 void GLTexture::reset(bool bReleaseByCaller)
 {
+    // A buffer texture owns both a texture name and its backing buffer.
+    // Deleting only the texture leaks the buffer on preview visibility changes.
+    if (m_buffer_id != UINT32_MAX) {
+        glsafe(::glDeleteBuffers(1, &m_buffer_id));
+        m_buffer_id = UINT32_MAX;
+    }
+    m_buffer_size = 0;
     if (!bReleaseByCaller) {
         if (m_id != INVAILD_ID)
             glsafe(::glDeleteTextures(1, &m_id));
+        if (m_buffer_id != UINT32_MAX)
+            glsafe(::glDeleteBuffers(1, &m_buffer_id));
     }
 
     m_id = INVAILD_ID;
+    m_buffer_id = UINT32_MAX;
+    m_buffer_size = 0;
     m_width = 0;
     m_height = 0;
     m_source = "";
@@ -846,7 +970,7 @@ bool GLTexture::generate_from_text_string(const std::string& text_str, wxFont &f
     return generate_from_text(text_str, font, background, foreground);
 }
 
-bool GLTexture::generate_from_text(const std::string &text_str, wxFont &font, wxColor background, wxColor foreground)
+bool GLTexture::generate_from_text(const std::string &text_str, wxFont &font, wxColor background, wxColor foreground, bool use_mipmaps)
 {
     if (text_str.empty())
     {
@@ -883,37 +1007,44 @@ bool GLTexture::generate_from_text(const std::string &text_str, wxFont &font, wx
 
     // Convert the bitmap into a linear data ready to be loaded into the GPU.
     wxImage image = bitmap.ConvertToImage();
+    if (!image.IsOk() || image.GetWidth() != m_width || image.GetHeight() != m_height)
+        return false;
 
-    // prepare buffer
-    std::vector<unsigned char> data(4 * m_width * m_height, 0);
-    const unsigned char* src = image.GetData();
-    /* for debug use
-    std::ofstream fout;
-    fout.open(text_str+std::to_string(m_width)+"_"+std::to_string(m_height)+".rgb", std::ios::out);
-    fout.write((const char*)src, 3 * m_width * m_height);
-    fout.close();*/
-    for (int h = 0; h < m_height; ++h) {
-        unsigned char* dst = data.data() + 4 * h * m_width;
-        for (int w = 0; w < m_width; ++w) {
+    std::vector<unsigned char> data(size_t(m_width) * m_height * 4);
+    glsafe(::glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
+    glsafe(::glGenTextures(1, &m_id));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, m_id));
+
+    const GLint format = !use_mipmaps && OpenGLManager::are_compressed_textures_supported()
+        ? GL_COMPRESSED_RGBA_S3TC_DXT5_EXT : GL_RGBA;
+    GLint level = 0;
+    for (;;) {
+        const int width = image.GetWidth();
+        const int height = image.GetHeight();
+        const unsigned char* src = image.GetData();
+        unsigned char* dst = data.data();
+        for (int i = 0; i < width * height; ++i) {
             *dst++ = foreground.Red();
             *dst++ = foreground.Green();
             *dst++ = foreground.Blue();
-            *dst++ = (unsigned char)std::min<int>(255, *src);
-            src += 3;
+            *dst++ = src[3 * i];
         }
-    }
+        glsafe(::glTexImage2D(GL_TEXTURE_2D, level, format, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data.data()));
+        if (!use_mipmaps || (width == 1 && height == 1))
+            break;
 
-    // sends buffer to gpu
-    glsafe(::glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
-    glsafe(::glGenTextures(1, &m_id));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, (GLuint)m_id));
-    if (OpenGLManager::are_compressed_textures_supported())
-        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, (GLsizei)m_width, (GLsizei)m_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, (const void*)data.data()));
-    else
-        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)m_width, (GLsizei)m_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, (const void*)data.data()));
+        // Average the glyph mask before tinting so thin strokes retain their coverage.
+        image = image.ShrinkBy(width > 1 ? 2 : 1, height > 1 ? 2 : 1);
+        ++level;
+    }
+    if (use_mipmaps) {
+        const GLfloat anisotropy = OpenGLManager::get_gl_info().get_max_anisotropy();
+        if (anisotropy > 1.0f)
+            glsafe(::glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, anisotropy));
+    }
     glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
-    glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
-    glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0));
+    glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, use_mipmaps ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR));
+    glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, level));
     glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
 
     return true;
@@ -1158,15 +1289,16 @@ void GLTexture::set_image(size_t tLevel, uint32_t tXOffset, uint32_t tYOffset, u
 
 bool GLTexture::set_buffer(const std::vector<float>& t_buffer)
 {
-    if (m_sampler_type != ESamplerType::SamplerBuffer) {
-        return false;
-    }
+    return set_buffer_range(t_buffer.size(), 0, t_buffer);
+}
 
-    const auto buffer_size = t_buffer.size() * sizeof(float);
-    if (buffer_size == 0) {
+bool GLTexture::set_buffer_range(size_t capacity_floats, size_t offset_floats, const std::vector<float>& data)
+{
+    if (m_sampler_type != ESamplerType::SamplerBuffer || data.empty() ||
+        offset_floats > capacity_floats || data.size() > capacity_floats - offset_floats)
         return false;
-    }
 
+    const size_t buffer_size = capacity_floats * sizeof(float);
     GLenum target = OpenGLManager::get_target(m_sampler_type);
 
     if (m_buffer_id == UINT32_MAX || buffer_size > m_buffer_size) {
@@ -1175,7 +1307,10 @@ bool GLTexture::set_buffer(const std::vector<float>& t_buffer)
         }
         glsafe(::glGenBuffers(1, &m_buffer_id));
         glsafe(::glBindBuffer(target, m_buffer_id));
-        glsafe(::glBufferData(target, buffer_size, t_buffer.data(), GL_DYNAMIC_DRAW));
+        const bool full_upload = data.size() == capacity_floats;
+        glsafe(::glBufferData(target, buffer_size, full_upload ? data.data() : nullptr, GL_DYNAMIC_DRAW));
+        if (!full_upload)
+            glsafe(::glBufferSubData(target, offset_floats * sizeof(float), data.size() * sizeof(float), data.data()));
         glsafe(::glBindBuffer(target, 0));
 
         glsafe(::glBindTexture(target, m_id));
@@ -1186,7 +1321,7 @@ bool GLTexture::set_buffer(const std::vector<float>& t_buffer)
     }
     else {
         glsafe(::glBindBuffer(target, m_buffer_id));
-        glsafe(::glBufferSubData(target, 0, buffer_size, t_buffer.data()));
+        glsafe(::glBufferSubData(target, offset_floats * sizeof(float), data.size() * sizeof(float), data.data()));
         glsafe(::glBindBuffer(target, 0));
     }
 
@@ -1265,7 +1400,8 @@ static bool to_squared_power_of_two(const std::string& filename, int max_size_px
     return ret;
 }
 
-bool GLTexture::load_from_png(const std::string& filename, bool use_mipmaps, ECompressionType compression_type, bool apply_anisotropy, wxImage* cache)
+bool GLTexture::load_from_png(const std::string& filename, bool use_mipmaps, ECompressionType compression_type, bool apply_anisotropy,
+                              wxImage* cache, wxRect* visible_bounds)
 {
     const bool compression_enabled = (compression_type != None) && OpenGLManager::are_compressed_textures_supported();
 
@@ -1325,6 +1461,25 @@ bool GLTexture::load_from_png(const std::string& filename, bool use_mipmaps, ECo
     }
 
     unsigned char* img_alpha = image.GetAlpha();
+
+    // Only callers that align images by their artwork need the alpha bounds.
+    // Measure once while the decoded pixels are still available.
+    if (visible_bounds && img_alpha) {
+        int left = m_width, top = m_height, right = -1, bottom = -1;
+        for (int y = 0; y < m_height; ++y) {
+            const unsigned char* row = img_alpha + y * m_width;
+            for (int x = 0; x < m_width; ++x) {
+                if (row[x] == 0)
+                    continue;
+                left   = std::min(left, x);
+                right  = std::max(right, x);
+                top    = std::min(top, y);
+                bottom = y;
+            }
+        }
+        if (right >= left)
+            *visible_bounds = wxRect(left, top, right - left + 1, bottom - top + 1);
+    }
 
     std::vector<unsigned char> data(n_pixels * 4, 0);
     for (int i = 0; i < n_pixels; ++i) {
@@ -1425,7 +1580,8 @@ bool GLTexture::load_from_png(const std::string& filename, bool use_mipmaps, ECo
     return true;
 }
 
-bool GLTexture::load_from_svg(const std::string& filename, bool use_mipmaps, bool compress, bool apply_anisotropy, unsigned int max_size_px)
+bool GLTexture::load_from_svg(const std::string& filename, bool use_mipmaps, bool compress, bool apply_anisotropy,
+                              unsigned int max_size_px, unsigned int target_height_px, bool bottom_half_only)
 {
     const bool compression_enabled = compress && OpenGLManager::are_compressed_textures_supported();
 
@@ -1440,10 +1596,14 @@ bool GLTexture::load_from_svg(const std::string& filename, bool use_mipmaps, boo
         GLint max_tex_size = OpenGLManager::get_gl_info().get_max_tex_size();
         max_size_px = (max_tex_size < 2048) ? max_tex_size : 2048;
     }
-    //float view_scale = wxGetApp().em_unit() / 10.0f;
-    const float scale = wxGetApp().em_unit() / 10.0f;
-    m_width = (int)(scale * image->width);
-    m_height = (int)(scale * image->height);
+    if (target_height_px > 0 && image->height > 0.0f) {
+        m_width = int(std::lround(target_height_px * image->width / image->height));
+        m_height = int(target_height_px);
+    } else {
+        const float scale = wxGetApp().em_unit() / 10.0f;
+        m_width = int(scale * image->width);
+        m_height = int(scale * image->height);
+    }
 
     if (use_mipmaps && compression_enabled && OpenGLManager::force_power_of_two_textures())
         to_squared_power_of_two(boost::filesystem::path(filename).filename().string(), max_size_px, m_width, m_height);
@@ -1480,7 +1640,12 @@ bool GLTexture::load_from_svg(const std::string& filename, bool use_mipmaps, boo
 
     // creates the temporary buffer only once, with max size, and reuse it for all the levels, if generating mipmaps
     std::vector<unsigned char> data(n_pixels * 4, 0);
-    nsvgRasterizeXY(rast, image, 0, 0, scale_w, scale_h, data.data(), m_width, m_height, m_width * 4);
+    auto rasterize = [&](int width, int height) {
+        nsvgRasterizeXY(rast, image, 0, 0, scale_w, scale_h, data.data(), width, height, width * 4);
+        if (bottom_half_only)
+            std::fill_n(data.begin(), width * (height / 2) * 4, 0);
+    };
+    rasterize(m_width, m_height);
 
     // sends data to gpu
     glsafe(::glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
@@ -1518,7 +1683,7 @@ bool GLTexture::load_from_svg(const std::string& filename, bool use_mipmaps, boo
 
             data.resize(lod_w * lod_h * 4);
 
-            nsvgRasterizeXY(rast, image, 0, 0, scale_w, scale_h, data.data(), lod_w, lod_h, lod_w * 4);
+            rasterize(lod_w, lod_h);
             if (compression_enabled) {
                 // initializes the texture on GPU
                 glsafe(::glTexImage2D(GL_TEXTURE_2D, level, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, (GLsizei)lod_w, (GLsizei)lod_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0));

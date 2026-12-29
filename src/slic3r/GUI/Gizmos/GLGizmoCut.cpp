@@ -1,5 +1,6 @@
 #include "GLGizmoCut.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Policy/Acceleration.hpp"
 #include "slic3r/GUI/AnalyticsDataUploadManager.hpp"
 
 #include <glad/gl.h>
@@ -12,6 +13,8 @@
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/Utils/UndoRedo.hpp"
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r/PaintProfiling.hpp"
+#include "libslic3r/PaintReproject.hpp"
 #include "libslic3r/TriangleMeshSlicer.hpp"
 
 #include "imgui/imgui_internal.h"
@@ -62,6 +65,13 @@ const float         UndefFloat = -999.f;
 const std::string   UndefLabel = " ";
 
 using namespace Geometry;
+
+static ModelObjectCutAttributes cut_preview_attributes(bool preserve_canonical_paint)
+{
+    return ModelObjectCutAttribute::KeepUpper | ModelObjectCutAttribute::KeepLower |
+           ModelObjectCutAttribute::KeepAsParts |
+           only_if(preserve_canonical_paint, ModelObjectCutAttribute::PreserveCanonicalPaint);
+}
 
 // Generates mesh for a line
 static GLModel::Geometry its_make_line(Vec3f beg_pos, Vec3f end_pos)
@@ -666,7 +676,8 @@ bool GLGizmoCut3D::render_slider_double_input(const std::string& label, float& v
 
 void GLGizmoCut3D::render_move_center_input(int axis)
 {
-    m_imgui->text(m_axis_names[axis]+":");
+    const ImVec4 color = axis == Z ? ImGui::GetToolPopupZLabelColor() : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    m_imgui->text_colored(color, m_axis_names[axis] + ":");
     ImGui::SameLine();
     ImGui::PushItemWidth(0.4f*m_control_width);
 
@@ -719,7 +730,7 @@ bool GLGizmoCut3D::render_reset_button(const std::string& label_id, const std::s
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.4f, 0.4f, 0.4f, 1.0f});
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, {0.4f, 0.4f, 0.4f, 1.0f});
 
-    const bool revert = m_imgui->button(wxString(ImGui::RevertBtn) + "##" + label_id);
+    const bool revert = m_parent.get_gizmos_manager().render_tool_reset_button(label_id.c_str());
 
     ImGui::PopStyleColor(3);
 
@@ -1316,6 +1327,31 @@ void GLGizmoCut3D::apply_color_clip_plane_colors()
 void GLGizmoCut3D::on_set_state()
 {
     if (m_state == On) {
+        m_preserve_canonical_paint = false;
+        const bool acceleration_enabled = gpu_paint_acceleration_enabled();
+        bool context_ready = false;
+        const char* capability = "disabled_by_master_switch";
+        if (acceleration_enabled) {
+            capability = "no_current_context";
+            try {
+                context_ready = m_parent.make_current_for_postinit();
+                if (context_ready) {
+                    GpuPaintAccelerationGate acceleration;
+                    m_preserve_canonical_paint = acceleration.available();
+                    capability = acceleration.reason();
+                }
+            } catch (...) {
+                // An unavailable probe keeps the existing CPU cut policy.
+                m_preserve_canonical_paint = false;
+                capability = "probe_exception";
+            }
+        }
+        PaintProfiling::log_info([&](auto& log) {
+            log << "phase=gpu_paint_cut_policy acceleration_enabled=" << acceleration_enabled
+                << " context_ready=" << context_ready << " capability=" << capability
+                << " selected_policy=" << (m_preserve_canonical_paint ? "canonical" : "cpu_adaptive")
+                << " frozen=1";
+        });
         m_parent.set_use_color_clip_plane(true);
 
         update_bb();
@@ -1332,6 +1368,7 @@ void GLGizmoCut3D::on_set_state()
         m_parent.request_extra_frame();
     }
     else {
+        m_preserve_canonical_paint = false;
         if (auto oc = m_c->object_clipper()) {
             oc->set_behavior(true, true, 0.);
             oc->release();
@@ -1966,10 +2003,10 @@ void GLGizmoCut3D::PartSelection::add_object(const ModelObject* object)
 }
 
 
-GLGizmoCut3D::PartSelection::PartSelection(const ModelObject* mo, const Transform3d& cut_matrix, int instance_idx_in, const Vec3d& center, const Vec3d& normal, const CommonGizmosDataObjects::ObjectClipper& oc)
+GLGizmoCut3D::PartSelection::PartSelection(const ModelObject* mo, const Transform3d& cut_matrix, int instance_idx_in, const Vec3d& center, const Vec3d& normal, const CommonGizmosDataObjects::ObjectClipper& oc, bool preserve_canonical_paint)
     : m_instance_idx(instance_idx_in)
 {
-    Cut cut(mo, instance_idx_in, cut_matrix);
+    Cut cut(mo, instance_idx_in, cut_matrix, cut_preview_attributes(preserve_canonical_paint));
     add_object(cut.perform_with_plane().front());
 
     const ModelVolumePtrs& volumes = model_object()->volumes;
@@ -2393,11 +2430,10 @@ void GLGizmoCut3D::render_connectors_input_window(CutConnectors &connectors, flo
         render_snap_specific_input(_u8L("Space"), _L("Space proportion related to radius"), m_snap_space_proportion, 0.3f, 10.f, 50.f);
     }
 
-    ImGui::Separator();
+    ImGui::ToolPopupFooterSeparator();
 
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 10.0f));
-    float get_cur_y = ImGui::GetContentRegionMax().y + ImGui::GetFrameHeight() + y;
-    show_tooltip_information(x, get_cur_y);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGuiWrapper::tool_popup_button_gap(6.0f), 10.0f));
+    show_tooltip_information();
 
     float f_scale = m_parent.get_gizmos_manager().get_layout_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f * f_scale));
@@ -2408,7 +2444,10 @@ void GLGizmoCut3D::render_connectors_input_window(CutConnectors &connectors, flo
         set_connectors_editing(false);
     }
 
-    ImGui::SameLine(m_label_width + m_editing_window_width - m_imgui->calc_text_size(_L("Cancel")).x - m_imgui->get_style_scaling() * 8);
+    if (ImGui::GetStyle().ToolPopupScale > 0.0f)
+        ImGui::SameLine();
+    else
+        ImGui::SameLine(m_label_width + m_editing_window_width - m_imgui->calc_text_size(_L("Cancel")).x - m_imgui->get_style_scaling() * 8);
 
     if (m_imgui->button(_L("Cancel"))) {
         reset_connectors();
@@ -2511,7 +2550,8 @@ void GLGizmoCut3D::process_contours()
 
     if (CutMode(m_mode) == CutMode::cutTongueAndGroove) {
         if (has_valid_groove()) {
-            Cut cut(model_objects[object_idx], instance_idx, get_cut_matrix(selection));
+            Cut cut(model_objects[object_idx], instance_idx, get_cut_matrix(selection),
+                    cut_preview_attributes(m_preserve_canonical_paint));
             const ModelObjectPtrs& new_objects = cut.perform_with_groove(m_groove, m_rotation_m, true);
             if (!new_objects.empty())
                 m_part_selection = PartSelection(new_objects.front(), instance_idx);
@@ -2519,7 +2559,7 @@ void GLGizmoCut3D::process_contours()
     }
     else {
         reset_cut_by_contours();
-        m_part_selection = PartSelection(model_objects[object_idx], get_cut_matrix(selection), instance_idx, m_plane_center, m_cut_normal, *m_c->object_clipper());
+        m_part_selection = PartSelection(model_objects[object_idx], get_cut_matrix(selection), instance_idx, m_plane_center, m_cut_normal, *m_c->object_clipper(), m_preserve_canonical_paint);
     }
 
     toggle_model_objects_visibility();
@@ -2853,11 +2893,10 @@ void GLGizmoCut3D::render_cut_plane_input_window(CutConnectors &connectors, floa
         m_imgui->disabled_end();
     }
 
-    ImGui::Separator();
+    ImGui::ToolPopupFooterSeparator();
 
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 10.0f));
-    float get_cur_y = ImGui::GetContentRegionMax().y + ImGui::GetFrameHeight() + y;
-    show_tooltip_information(x, get_cur_y);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGuiWrapper::tool_popup_button_gap(6.0f), 10.0f));
+    show_tooltip_information();
 
     float f_scale = m_parent.get_gizmos_manager().get_layout_scale();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 4.0f * f_scale));
@@ -3022,39 +3061,9 @@ void GLGizmoCut3D::on_render_input_window(float x, float y, float bottom_limit, 
         render_debug_input_window(x);
 }
 
-void GLGizmoCut3D::show_tooltip_information(float x, float y)
+void GLGizmoCut3D::show_tooltip_information()
 {
-    auto &shortcuts = m_connectors_editing ? m_shortcuts_connector : m_shortcuts_cut;
-
-    float                      caption_max = 0.f;
-    for (const auto &short_cut : shortcuts) {
-        caption_max = std::max(caption_max, m_imgui->calc_text_size(short_cut.first).x);
-    }
-
-    ImTextureID normal_id = m_parent.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_TOOLTIP);
-    ImTextureID hover_id  = m_parent.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_TOOLTIP_HOVER);
-
-    caption_max += m_imgui->calc_text_size(std::string_view{": "}).x + 35.f;
-
-    float  scale       = m_parent.get_scale();
-    ImVec2 button_size = ImVec2(25 * scale, 25 * scale); // ORCA: Use exact resolution will prevent blur on icon
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0, 0}); // ORCA: Dont add padding
-    ImGui::ImageButton3(normal_id, hover_id, button_size);
-
-    if (ImGui::IsItemHovered()) {
-        ImGui::BeginTooltip2(ImVec2(x, y));
-        auto draw_text_with_caption = [this, &caption_max](const wxString &caption, const wxString &text) {
-            m_imgui->text_colored(ImGuiWrapper::COL_ACTIVE, caption);
-            ImGui::SameLine(caption_max);
-            m_imgui->text_colored(ImGuiWrapper::COL_WINDOW_BG, text);
-        };
-
-        for (const auto &short_cut : shortcuts)
-            draw_text_with_caption(short_cut.first + ": ", short_cut.second);
-        ImGui::EndTooltip();
-    }
-    ImGui::PopStyleVar(2);
+    m_parent.get_gizmos_manager().render_shortcut_help(m_connectors_editing ? m_shortcuts_connector : m_shortcuts_cut);
 }
 
 bool GLGizmoCut3D::is_outside_of_cut_contour(size_t idx, const CutConnectors& connectors, const Vec3d cur_pos)
@@ -3415,12 +3424,19 @@ void GLGizmoCut3D::perform_cut(const Selection& selection)
 {
     if (!can_perform_cut())
         return;
+    // Repair and deactivation may reset the gizmo. Keep the policy used by all
+    // previews for this final cut, including an existing custom part selection.
+    const bool preserve_canonical_paint = m_preserve_canonical_paint;
     const int instance_idx = selection.get_instance_idx();
     const int object_idx = selection.get_object_idx();
 
     wxCHECK_RET(instance_idx >= 0 && object_idx >= 0, "GLGizmoCut: Invalid object selection");
 
     Plater* plater = wxGetApp().plater();
+    // A failed paint close may leave the exact Page retained after its gizmo
+    // slot was released. Gate before repair, reset, snapshots or mesh changes.
+    if (plater == nullptr || !plater->gpu_paint_legacy_annotation_consumer_admitted())
+        return;
     ModelObject* mo = plater->model().objects[object_idx];
     if (!mo)
         return;
@@ -3437,7 +3453,10 @@ void GLGizmoCut3D::perform_cut(const Selection& selection)
     Vec3d tmp_plane_center = m_plane_center;
     Transform3d tmp_rotation_m = m_rotation_m;
 
-    wxGetApp().plater()->check_object_need_repair(object_idx);
+    wxGetApp().plater()->check_object_need_repair(
+        object_idx, wxEmptyString,
+        preserve_canonical_paint ? PaintReprojectRefinement::PreserveCanonicalSource :
+                                   PaintReprojectRefinement::LegacyAdaptive);
 
     m_plane_center = tmp_plane_center;
     m_rotation_m = tmp_rotation_m;
@@ -3476,7 +3495,8 @@ void GLGizmoCut3D::perform_cut(const Selection& selection)
                                               only_if(m_rotate_upper, ModelObjectCutAttribute::FlipUpper) |
                                               only_if(m_rotate_lower, ModelObjectCutAttribute::FlipLower) |
                                               only_if(dowels_count > 0, ModelObjectCutAttribute::CreateDowels) |
-                                              only_if(!has_connectors && !cut_with_groove && cut_mo->cut_id.id().invalid(), ModelObjectCutAttribute::InvalidateCutInfo);
+                                              only_if(!has_connectors && !cut_with_groove && cut_mo->cut_id.id().invalid(), ModelObjectCutAttribute::InvalidateCutInfo) |
+                                              only_if(preserve_canonical_paint, ModelObjectCutAttribute::PreserveCanonicalPaint);
 
         // update cut_id for the cut object in respect to the attributes
         update_object_cut_id(cut_mo->cut_id, attributes, dowels_count);
@@ -3509,12 +3529,14 @@ void GLGizmoCut3D::perform_cut(const Selection& selection)
                         // model_name     failing reason
                         std::vector<std::pair<std::string, std::string>> failed_models;
                         auto                                             plater = wxGetApp().plater();
-                        auto fix_and_update_progress = [this, plater](ModelObject *model_object, const int vol_idx, const string &model_name, ProgressDialog &progress_dlg,
+                        auto fix_and_update_progress = [this, plater, preserve_canonical_paint](ModelObject *model_object, const int vol_idx, const string &model_name, ProgressDialog &progress_dlg,
                                                                       std::vector<std::string> &succes_models, std::vector<std::pair<std::string, std::string>> &failed_models) {
                             wxString msg = _L("Repairing model object");
                             msg += ": " + from_u8(model_name) + "\n";
                             std::string res;
-                            if (!fix_model(*model_object, vol_idx, progress_dlg, msg, res)) return false;
+                            if (!fix_model(*model_object, vol_idx, progress_dlg, msg, res,
+                                           preserve_canonical_paint ? PaintReprojectRefinement::PreserveCanonicalSource :
+                                                                      PaintReprojectRefinement::LegacyAdaptive)) return false;
                             return true;
                         };
                         ProgressDialog progress_dlg(_L("Repairing model object"), "", 100, find_toplevel_parent(plater), wxPD_AUTO_HIDE | wxPD_APP_MODAL | wxPD_CAN_ABORT);

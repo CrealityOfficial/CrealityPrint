@@ -1,0 +1,13 @@
+{
+    "alias": "Generic PVA",
+    "compatible_printers": [
+        "Creality K3 0.6 nozzle"
+    ],
+    "filament_id": "00011",
+    "from": "system",
+    "inherits": "fdm_filament_pva_k3",
+    "instantiation": "true",
+    "name": "Generic PVA @Creality K3 0.6 nozzle",
+    "setting_id": "CPF-9e321cd496113beba836b7a6b64d8236",
+    "type": "filament"
+}

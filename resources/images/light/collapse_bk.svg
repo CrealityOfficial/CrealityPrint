@@ -1,7 +1,12 @@
-<svg 
- xmlns="http://www.w3.org/2000/svg"
- xmlns:xlink="http://www.w3.org/1999/xlink"
- width="12px" height="78px">
-<path fill-rule="evenodd"  fill="rgb(214, 214, 220)"
- d="M12.000,-0.000 L10.998,0.055 C10.998,0.055 10.998,0.674 10.998,0.941 C10.998,9.017 -0.001,13.691 -0.001,37.999 C-0.001,62.307 10.998,67.495 10.998,76.235 C10.998,76.501 10.998,77.044 10.998,77.044 L12.000,77.000 L12.000,-0.000 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="21" height="140" viewBox="0 0 21 140">
+  <defs>
+    <linearGradient id="fill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#FAFAFC"/>
+      <stop offset="1" stop-color="#F5F5F9"/>
+    </linearGradient>
+  </defs>
+  <!-- The middle 70 DIP form the visible handle. The rest is transparent hit area. -->
+  <path d="M21.5 35 C21.5 41 5 48 5 70 C5 92 21.5 99 21.5 105 Z" fill="url(#fill)"/>
+  <!-- Only stroke the exposed curve. The sidebar supplies the vertical edge. -->
+  <path d="M21.5 35.5 C21.5 41.5 5.5 48.5 5.5 70 C5.5 91.5 21.5 98.5 21.5 104.5" fill="none" stroke="#D6D9E2" stroke-opacity="0.75" stroke-width="1"/>
 </svg>

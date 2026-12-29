@@ -25,21 +25,11 @@ private:
     bool unproject_on_mesh(const Vec2d& mouse_pos, std::pair<Vec3f, Vec3f>& pos_and_normal);
     bool unproject_on_mesh2(const Vec2d& mouse_pos, std::pair<Vec3f, Vec3f>& pos_and_normal);
 
-    const float RenderPointScale = 1.f;
-
     class CacheEntry {
     public:
-        CacheEntry() :
-            brim_point(BrimPoint()),
-            selected(false),
-            normal(Vec3f(0, 0, 1)),
-            is_hover(false),
-            is_error(false)
-        {}
-
-        CacheEntry(const BrimPoint &point, bool sel = false, const Vec3f &norm = Vec3f(0, 0, 1), bool hover = false, bool error = false)
-            : brim_point(point), selected(sel), normal(norm), is_hover(hover), is_error(error)
-        {}
+        CacheEntry() = default;
+        explicit CacheEntry(const BrimPoint &point, bool hover = false)
+            : brim_point(point), is_hover(hover) {}
 
         bool operator==(const CacheEntry& rhs) const {
             return (brim_point == rhs.brim_point);
@@ -56,21 +46,21 @@ private:
         void set_empty() {
             brim_point = BrimPoint();
             selected = false;
-            normal.setZero();
             is_hover = false;
             is_error = false;
         }
 
         BrimPoint brim_point;
-        bool selected; // whether the point is selected
-        bool is_hover; // show mouse hover cylinder
-        bool is_error;
-        Vec3f normal;
+        bool selected = false;
+        bool is_hover = false;
+        bool is_error = false;
 
         template<class Archive>
         void serialize(Archive & ar)
         {
-            ar(brim_point, selected, normal);
+            // Older gizmo undo snapshots store a local normal after the selection flag.
+            Vec3f legacy_normal = Vec3f::UnitZ();
+            ar(brim_point, selected, legacy_normal);
         }
     };
 
@@ -107,7 +97,6 @@ private:
     mutable std::vector<CacheEntry> m_editing_cache; // a support point and whether it is currently selectedchanges or undo/redo
     std::map<int, CacheEntry> m_single_brim;
     ObjectID m_old_mo_id;
-    const Vec3d m_world_normal = {0, 0, 1};
     std::map<GLVolume*, std::shared_ptr<PickRaycaster>>   m_mesh_raycaster_map;
     GLVolume* m_last_hit_volume;
     std::optional<CacheEntry> render_hover_point;
@@ -161,7 +150,7 @@ protected:
     void on_start_dragging() override;
     void on_stop_dragging() override;
     void on_render_input_window(float x, float y, float bottom_limit, bool force_update_pos = false) override;
-    void show_tooltip_information(float x, float y);
+    void show_tooltip_information();
 
     std::string on_get_name() const override;
     bool on_is_activable() const override;
@@ -174,7 +163,7 @@ protected:
     void register_single_mesh_pick();
     //void update_single_mesh_pick(GLVolume* v);
     void reset_all_pick();
-    bool add_point_to_cache(Vec3f pos, float head_radius, bool selected, Vec3f normal);
+    bool add_point_to_cache(const Vec3f &pos, float head_radius);
     float get_brim_default_radius() const;
     ExPolygon make_polygon(BrimPoint point, const Geometry::Transformation &trsf);
     void find_single();

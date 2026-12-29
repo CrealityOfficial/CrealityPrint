@@ -162,7 +162,7 @@ class GLGizmoCut3D : public GLGizmoBase
     class PartSelection {
     public:
         PartSelection() = default;
-        PartSelection(const ModelObject* mo, const Transform3d& cut_matrix, int instance_idx, const Vec3d& center, const Vec3d& normal, const CommonGizmosDataObjects::ObjectClipper& oc);
+        PartSelection(const ModelObject* mo, const Transform3d& cut_matrix, int instance_idx, const Vec3d& center, const Vec3d& normal, const CommonGizmosDataObjects::ObjectClipper& oc, bool preserve_canonical_paint = false);
         PartSelection(const ModelObject* mo, int instance_idx_in);
         ~PartSelection() { m_model.clear_objects(); }
 
@@ -202,6 +202,10 @@ class GLGizmoCut3D : public GLGizmoBase
     };
 
     PartSelection m_part_selection;
+
+    // Sample once with this canvas current, then keep preview and final cut on
+    // the same subdivision policy until this Cut session is closed.
+    bool m_preserve_canonical_paint { false };
 
     std::vector<std::pair<wxString, wxString>> m_shortcuts_cut;
     std::vector<std::pair<wxString, wxString>> m_shortcuts_connector;
@@ -325,7 +329,7 @@ protected:
     void update_plane_model();
 
     void on_render_input_window(float x, float y, float bottom_limit, bool force_update_pos = false) override;
-    void show_tooltip_information(float x, float y);
+    void show_tooltip_information();
 
     bool wants_enter_leave_snapshots() const override       { return true; }
     std::string get_gizmo_entering_text() const override    { return _u8L("Entering Cut gizmo"); }

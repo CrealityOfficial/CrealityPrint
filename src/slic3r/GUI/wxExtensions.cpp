@@ -1,7 +1,9 @@
 #include "wxExtensions.hpp"
 #include "OfficialFilamentColorDialog.hpp"
+#include "FilamentSelection.hpp"
 
 #include <stdexcept>
+#include <cstdint>
 #include <cmath>
 
 #include <wx/gdicmn.h>
@@ -217,7 +219,8 @@ wxSize wxCheckListBoxComboPopup::GetAdjustedSize(int minWidth, int prefHeight, i
 
     wxComboCtrl* cmb = GetComboCtrl();
     if (cmb != nullptr) {
-        wxSize size = GetComboCtrl()->GetSize();
+        SetFont(cmb->GetFont());
+        wxSize size = cmb->GetSize();
 
         unsigned int count = GetCount();
         if (count > 0) {
@@ -410,6 +413,8 @@ int em_unit(wxWindow* win)
         Slic3r::GUI::DPIDialog* dlg = dynamic_cast<Slic3r::GUI::DPIDialog*>(toplevel);
         if (dlg)
             return dlg->em_unit();
+        if (auto* browser = dynamic_cast<Slic3r::GUI::DPIWebDialog*>(toplevel))
+            return browser->em_unit();
         Slic3r::GUI::DPIFrame* frame = dynamic_cast<Slic3r::GUI::DPIFrame*>(toplevel);
         if (frame)
             return frame->em_unit();
@@ -473,6 +478,23 @@ wxBitmap create_menu_bitmap(const std::string& bmp_name, wxWindow* owner)
 #endif
     return bitmap;
 }
+
+#ifdef __WXMSW__
+wxBitmap create_popup_menu_item_bitmap(const wxMenuItem& item, wxWindow& popup)
+{
+    if (!item.IsCheckable()) {
+        const auto resource = msw_menuitem_bitmaps.find(item.GetId());
+        if (resource != msw_menuitem_bitmaps.end()) {
+            // Rasterize the original asset at the popup DPI. Native menu
+            // bitmaps have already been reduced to 16 physical pixels.
+            return create_scaled_bitmap(resource->second, &popup, 16, false, {}, true);
+        }
+    }
+
+    const auto bundle = item.IsCheckable() ? item.GetBitmapBundle(item.IsChecked()) : item.GetBitmapBundle();
+    return bundle.IsOk() ? bundle.GetBitmapFor(&popup) : wxNullBitmap;
+}
+#endif
 
 // win is used to get a correct em_unit value
 // It's important for bitmaps of dialogs.
@@ -802,6 +824,28 @@ void apply_extruder_selector(Slic3r::GUI::BitmapComboBox** ctrl,
     }
     if (first_item.empty())
         (*ctrl)->Hide();    // to avoid unwanted rendering before layout (ExtruderSequenceDialog)
+
+    // Object selectors hide internal helpers but keep every original filament ID.
+    // Other uses of this generic selector retain the complete slot list below.
+    if (dynamic_cast<Slic3r::GUI::ObjectList*>(parent) != nullptr) {
+        if (!first_item.empty()) {
+            const int row = (*ctrl)->Append(_(first_item), *get_default_extruder_color_icon(parent, use_thin_icon));
+            (*ctrl)->SetClientData(row, nullptr); // Default is filament 0.
+        }
+        const auto* bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+        if (bundle != nullptr) {
+            for (unsigned int filament_id : Slic3r::GUI::user_visible_filament_ids(
+                     bundle->filament_presets.size(), bundle->mixed_filaments)) {
+                if (filament_id > icons.size())
+                    continue;
+                const int row = (*ctrl)->Append(wxString::Format("%u", filament_id), *icons[filament_id - 1]);
+                (*ctrl)->SetClientData(row, reinterpret_cast<void*>(static_cast<std::uintptr_t>(filament_id)));
+            }
+        }
+        if ((*ctrl)->GetCount() > 0)
+            (*ctrl)->SetSelection(0);
+        return;
+    }
 
     if (icons.empty() && !first_item.empty()) {
         (*ctrl)->Append(_(first_item), wxNullBitmap);

@@ -1,10 +1,11 @@
-ï»¿#ifndef __part_plate_hpp_
+#ifndef __part_plate_hpp_
 #define __part_plate_hpp_
 
 #include <functional>
 #include <vector>
 #include <set>
 #include <array>
+#include <map>
 #include <thread>
 #include <mutex>
 
@@ -89,6 +90,8 @@ public:
         , e_at_count 
     };
 
+    static constexpr bool is_side_action(int action) { return action >= e_at_close && action <= e_at_set; }
+
 private:
     PartPlateList* m_partplate_list {nullptr };
     Plater* m_plater; //Plater reference, not own it
@@ -108,6 +111,10 @@ private:
     bool m_locked;
     bool m_ready_for_slice;
     bool m_slice_result_valid;
+    // Only the native tower mesh from a successful slice may outlive the G-code.
+    PrintStateBase::TimeStamp m_native_tower_timestamp = 0;
+    // Session-only UI state for this plate, never restored from imported toolpaths.
+    bool m_slice_grouping_confirmed = false;
     bool m_apply_invalid {false};
     std::string m_validate_error_message;  // Store validation error message for analytics
     AIRecommendationMetrics m_ai_pending_metrics;
@@ -157,14 +164,20 @@ private:
     GLModel   m_center_mark_buffer;
     GLTexture m_center_mark_texture;
     PickingModel m_action_icon[e_at_count];
-    GLModel      m_plate_idx_icon; //åºå·
+    GLModel      m_plate_idx_icon; //ÐòºÅ
 
     std::string  m_name;
     GLModel      m_plate_name_icon;
     GLTexture    m_name_texture;
     GLTexture    m_name_texture_dark;
+    GLTexture    m_size_label_texture;
+    GLModel      m_size_label_model;
+    std::string  m_size_label_text;
+    bool         m_size_label_dark = false;
+    Vec2d        m_size_label_top_left = Vec2d::Zero();
+    double       m_size_label_height = 0.0;
     GLModel m_left_top;
-    GLModel m_right_top;
+    GLModel m_action_panel;
 
     float m_scale_factor{ 1.0f };
     GLUquadricObject* m_quadric;
@@ -186,7 +199,6 @@ private:
 
     void init();
     bool valid_instance(int obj_id, int instance_id);
-    void generate_print_polygon(ExPolygon &print_polygon);
     void generate_exclude_polygon(ExPolygon &exclude_polygon);
     void generate_logo_polygon(ExPolygon &logo_polygon);
     void calc_bounding_boxes() const;
@@ -200,10 +212,12 @@ private:
     void calc_vertex_for_name_background(int prew,int hight, GLModel &model);
 
     void calc_vertex_for_icons(int index, PickingModel& model, bool reverse_position_y = false);
-    void calc_vertex_for_icons_background( GLModel &buffer);
+    Vec2d action_panel_anchor() const;
+    void calc_vertex_for_icons_background();
 
-    void render_background(bool only_body = false);
+    void render_background();
     void render_logo(bool bottom, int verder);
+    void render_size_label(const Vec2d& top_left, double text_height);
     void render_logo_texture(GLTexture &logo_texture, GLModel &logo_buffer, bool bottom);
     void update_center_mark();
     void render_exclude_area();
@@ -225,6 +239,7 @@ private:
     void render_only_numbers(bool bottom);
     void register_raycasters_for_picking(GLCanvas3D& canvas);
     int picking_id_component(int idx) const;
+    std::set<int> printable_object_indices() const;
 
 public:
     static const unsigned int PLATE_BASE_ID = 255 * 255 * 253;
@@ -344,16 +359,26 @@ public:
     BoundingBoxf3 get_gcode_path_bounding_box();
 
     Vec3d get_origin() { return m_origin; }
+    std::shared_ptr<const WipeTowerPreview> outside_bed_tower_preview(const DynamicPrintConfig& config) const;
+    bool can_reuse_wipe_tower_preview(const DynamicPrintConfig& config) const;
+    bool can_keep_native_tower_preview(const DynamicPrintConfig& config) const;
+    bool discard_stale_native_tower_preview();
     WipeTowerPreviewInput wipe_tower_preview_input(const DynamicPrintConfig& config, int plate_extruder_size = 0, bool use_global_objects = false) const;
     WipeTowerPreview estimate_wipe_tower_preview(const DynamicPrintConfig& config, int plate_extruder_size = 0, bool use_global_objects = false) const;
     // Capture model/config on the caller's thread for execution by ArrangeJob.
     std::function<arrangement::ArrangePolygon()> prepare_wipe_tower_polygon(const DynamicPrintConfig& config, int plate_index,
                                                                            int plate_extruder_size, bool use_global_objects = false) const;
     arrangement::ArrangePolygon estimate_wipe_tower_polygon(const DynamicPrintConfig & config, int plate_index, int plate_extruder_size = 0, bool use_global_objects = false) const;
-    std::vector<int> get_extruders(bool conside_custom_gcode = false) const;
+    // PartPlate::get_extruders() returns logical runtime IDs (N physical + M
+    // FullSpectrum + T Texture). Physical-only consumers must use this view.
+    std::vector<int> get_potential_physical_extruders(bool conside_custom_gcode = false) const;
+    std::vector<int> get_potential_physical_extruders_without_support(bool conside_custom_gcode = false) const;
+    std::vector<int> get_extruders(bool conside_custom_gcode = false, bool printable_instances_only = false) const;
     std::vector<int> get_model_volume_extruders() const;
     std::vector<int> get_extruders_under_cli(bool conside_custom_gcode, DynamicPrintConfig& full_config) const;
     std::vector<int> get_extruders_without_support(bool conside_custom_gcode = false) const;
+    // Model assignments on printable instances of this plate, without support/tower/events.
+    std::vector<int> get_filament_constraint_model_extruders() const;
     std::vector<int> get_used_extruders();
 
     /* instance related operations*/
@@ -409,6 +434,10 @@ public:
 
     /*rendering related functions*/
     const Pointfs& get_shape() const { return m_shape; }
+    bool exclude_area_empty() const noexcept { return m_exclude_area.empty(); }
+    size_t exclude_area_point_count() const noexcept { return m_exclude_area.size(); }
+    size_t cached_exclude_area_box_count() const noexcept { return m_exclude_bounding_box.size(); }
+    bool cached_color_exclusion_enabled() const noexcept { return m_cache_is_multi_color; }
     bool set_shape(const Pointfs& shape, const Pointfs& exclude_areas, Vec2d position, float height_to_lid, float height_to_rod);
     bool contains(const Vec3d& point) const;
     bool contains(const GLVolume& v) const;
@@ -472,12 +501,18 @@ public:
     }
 
     //is slice result valid or not
+    void set_slice_grouping_confirmed(bool confirmed) { m_slice_grouping_confirmed = confirmed; }
+    bool slice_grouping_confirmed() const { return m_slice_grouping_confirmed; }
+
     bool is_slice_result_valid() const
     {
         return m_slice_result_valid;
     }
 
     bool is_slice_result_valid_and_loaded() const;
+
+    // A K3 tower overlap leaves a valid preview, but no printable artifact.
+    bool has_tower_overlap() const;
 
     //is slice result ready for print
     bool is_slice_result_ready_for_print() const
@@ -489,7 +524,7 @@ public:
             result = m_print ? (!m_print->has_critical_warning_status()) : false;
 
         if (result)
-            result = m_gcode_result ? (!m_gcode_result->toolpath_outside) : false;// && !m_gcode_result->conflict_result.has_value()  gcode conflict can also print
+            result = m_gcode_result && !m_gcode_result->toolpath_outside && !has_tower_overlap();
 
         return result;
     }
@@ -502,7 +537,7 @@ public:
         bool result = m_slice_result_valid;
 
         if (result)
-            result = m_gcode_result ? (!m_gcode_result->toolpath_outside) : false;// && !m_gcode_result->conflict_result.has_value()  gcode conflict can also print
+            result = m_gcode_result && !m_gcode_result->toolpath_outside && !has_tower_overlap();
 
         return result && has_printable_instances();
     }
@@ -558,6 +593,7 @@ public:
         std::vector<std::pair<int, int>>	instances_outside;
 
         ar(m_plate_index, m_name, m_print_index, m_origin, m_width, m_depth, m_height, m_locked, m_selected, m_ready_for_slice, m_slice_result_valid, m_apply_invalid, m_printable, m_tmp_gcode_path, objects_and_instances, instances_outside, m_config);
+        ar(m_native_tower_timestamp);
 
         for (std::vector<std::pair<int, int>>::iterator it = objects_and_instances.begin(); it != objects_and_instances.end(); ++it)
             obj_to_instance_set.insert(std::pair(it->first, it->second));
@@ -576,6 +612,7 @@ public:
             objects_and_instances.emplace_back(it->first, it->second);
 
         ar(m_plate_index, m_name, m_print_index, m_origin, m_width, m_depth, m_height, m_locked, m_selected, m_ready_for_slice, m_slice_result_valid, m_apply_invalid, m_printable, m_tmp_gcode_path, objects_and_instances, instances_outside, m_config);
+        ar(m_native_tower_timestamp);
     }
     /*template<class Archive> void serialize(Archive& ar)
     {
@@ -620,6 +657,8 @@ class PartPlateList : public ObjectBase
     int m_verder = 0;
     bool m_is_dark = false;
     GLTexture m_idx_textures[MAX_PLATE_COUNT];
+    std::map<std::string, GLTexture> m_plate_action_textures;
+    ThumbnailData m_thumbnail_assembly_view_data;
 
     void init();
     //compute the origin for printable plate with index i
@@ -739,6 +778,10 @@ public:
         return {bed_size.x() * 0.5, bed_size.y() * 0.02, 0.0f};
     }
 
+    ThumbnailData&       get_thumbnail_assembly_view_data() { return m_thumbnail_assembly_view_data; }
+    const ThumbnailData& get_thumbnail_assembly_view_data() const { return m_thumbnail_assembly_view_data; }
+    void                 reset_thumbnail_assembly_view_data() { m_thumbnail_assembly_view_data.reset(); }
+
     std::vector<PartPlate*>& get_plate_list() { return m_plate_list; };
 
     PartPlate* get_selected_plate();
@@ -751,8 +794,11 @@ public:
     Vec3d get_current_plate_origin() { return compute_origin(m_current_plate, m_plate_cols); }
     Vec2d get_current_shape_position() { return compute_shape_position(m_current_plate, m_plate_cols); }
     Pointfs get_exclude_area() { return m_exclude_areas; }
+    bool exclude_area_empty() const noexcept { return m_exclude_areas.empty(); }
+    size_t exclude_area_point_count() const noexcept { return m_exclude_areas.size(); }
 
     std::set<int> get_extruders(bool conside_custom_gcode = false) const;
+    std::set<int> get_potential_physical_extruders(bool conside_custom_gcode = false) const;
 
     //select plate
     int select_plate(int index);

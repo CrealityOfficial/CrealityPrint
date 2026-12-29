@@ -1,9 +1,17 @@
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdlib>
+#include <exception>
+#include <fstream>
+#include <map>
+#include <set>
 #include <limits>
 #include <sstream>
 #include <chrono>
 //#include "libslic3r/FlushVolCalc.hpp"
 #include "ObjColorDialog.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "BitmapCache.hpp"
 #include "GUI.hpp"
 #include "format.hpp"
@@ -15,6 +23,8 @@
 #include "MainFrame.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/MixedFilament.hpp"
+#include "libslic3r/PresetBundle.hpp"
 #include "BitmapComboBox.hpp"
 #include "Widgets/ComboBox.hpp"
 #include <wx/sizer.h>
@@ -35,7 +45,7 @@ const int COLOR_LABEL_WIDTH = 180;
 #define ICON_SIZE               wxSize(FromDIP(20), FromDIP(20))
 #define MIN_OBJCOLOR_DIALOG_WIDTH FromDIP(648)
 #define FIX_SCROLL_HEIGTH         FromDIP(492)
-#define BTN_SIZE                wxSize(FromDIP(104), FromDIP(32))
+#define BTN_SIZE                wxSize(FromDIP(72), FromDIP(26))
 #define BTN_GAP                 FromDIP(20)
 
 static void update_ui(wxWindow* window)
@@ -77,6 +87,7 @@ const  StateColor ok_btn_bg(std::pair<wxColour, int>(wxColour(0, 137, 123), Stat
 const StateColor  ok_btn_disable_bg(std::pair<wxColour, int>(wxColour(205, 201, 201), StateColor::Pressed),
                                    std::pair<wxColour, int>(wxColour(205, 201, 201), StateColor::Hovered),
                                    std::pair<wxColour, int>(wxColour(205, 201, 201), StateColor::Normal));
+
 wxBoxSizer* ObjColorDialog::create_btn_sizer(long flags)
 {
     auto btn_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -173,7 +184,7 @@ ObjColorDialog::ObjColorDialog(wxWindow *                      parent,
                                unsigned char &                 first_extruder_id)
     : DPIDialog(parent ? parent : static_cast<wxWindow *>(wxGetApp().mainframe),
                 wxID_ANY,
-                _(L("Obj file Import color")),
+                _(L("Import Model: Simplify Colors")),
                 wxDefaultPosition,
                 wxDefaultSize,
                 wxDEFAULT_DIALOG_STYLE /* | wxRESIZE_BORDER*/)
@@ -299,10 +310,10 @@ ObjColorPanel::ObjColorPanel(wxWindow *                       parent,
     this->SetMinSize(wxSize(FromDIP(680), FromDIP(716)));
     this->SetMaxSize(wxSize(FromDIP(680), FromDIP(716)));
 
-    wxString bgColor = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString bgColor2 = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
+    const wxColour bgColor = DialogStyle::Surface();
+    const wxColour bgColor2 = DialogStyle::Sidebar();
     wxString bgColor3 = wxGetApp().dark_mode() ? "#6C6E71" : "#D0D4DE";
-    wxString fgColor = wxGetApp().dark_mode() ? "#FFFFFF" : "#30373D";
+    const wxColour fgColor = DialogStyle::Text();
     wxString fgColor2 = wxGetApp().dark_mode() ? "#F0F0FF" : "#30373D";
     this->SetBackgroundColour(*wxWHITE);
 
@@ -560,8 +571,8 @@ ObjColorPanel::ObjColorPanel(wxWindow *                       parent,
     {
 
         //colors table
-        m_scrolledWindow = new wxScrolledWindow(panel,wxID_ANY,wxDefaultPosition,wxDefaultSize,wxSB_VERTICAL);
-        panelSizer->Add(m_scrolledWindow, 0, wxEXPAND | wxALL, FromDIP(5));
+        m_scrolledWindow = new DialogStyle::ScrollView(panel,wxID_ANY,wxDefaultPosition,wxDefaultSize,wxSB_VERTICAL);
+        panelSizer->Add(DialogStyle::ScrollArea(*m_scrolledWindow), 0, wxEXPAND | wxALL, FromDIP(5));
         draw_table();
         //buttons
         //wxBoxSizer *quick_set_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -759,10 +770,16 @@ ClusterMapping ObjColorPanel::combo_position_to_mapping(int combo_pos)
         m.id1 = 1;
         return m;
     }
-    // 新增物理
-    int new_order = combo_pos - (int)m_colours.size();
-    m.type = ClusterMappingType::NEW_PHYSICAL;
-    m.id1 = (unsigned char)new_order;
+    // 扩展预览项：新增物理（reset 时清空）。
+    const int rel = combo_pos - (int) m_colours.size(); // >= 1
+    if (rel <= (int) m_new_add_colors.size()) {
+        m.type = ClusterMappingType::NEW_PHYSICAL;
+        m.id1  = (unsigned char) rel;
+        return m;
+    }
+    // 越界（例如残留选中项已删除）：回退到物理 1，保证 paint_color 合法。
+    m.type = ClusterMappingType::PHYSICAL;
+    m.id1  = 1;
     return m;
 }
 
@@ -786,8 +803,8 @@ int ObjColorPanel::mapping_to_combo_position(const ClusterMapping &m)
         return 0;
     }
     case ClusterMappingType::NEW_PHYSICAL:
-        if (m.id1 >= 1 && (int)m.id1 <= (int)m_new_add_colors.size()) {
-            return (int)m_colours.size() + (int)m.id1;
+        if (m.id1 >= 1 && (int) m.id1 <= (int) m_new_add_colors.size()) {
+            return (int) m_colours.size() + (int) m.id1;
         }
         return 0;
     }
@@ -800,24 +817,21 @@ int ObjColorPanel::mapping_to_combo_position(const ClusterMapping &m)
 // 这些在 OK 时 add_custom_filament 后仍然能映射到正确的 paint_color。
 void ObjColorPanel::update_filament_ids()
 {
-    size_t num_physical_before = wxGetApp().preset_bundle->filament_presets.size();
-    size_t num_new            = m_new_add_colors.size();
+    auto *preset_bundle = wxGetApp().preset_bundle;
+    if (!preset_bundle) { return; }
 
-    if (m_is_add_filament) {
-        int target_count = (int)num_physical_before + (int)num_new;
-        wxGetApp().sidebar().add_filaments_batch(target_count, m_new_add_colors);
+    const size_t num_physical_before = preset_bundle->filament_presets.size();
+    const size_t num_new = m_new_add_colors.size();
+
+    // Append the colors required by the cluster mappings, even if the UI mode changed.
+    if (num_new > 0) {
+        const int target_count = int(num_physical_before + num_new);
+        if (!wxGetApp().sidebar().add_filaments_batch(target_count, m_new_add_colors))
+            return;
     }
 
     // OK 后物理数量 / 混合列表已经更新，使用最新数据计算 paint_color
-    size_t num_physical_after = wxGetApp().preset_bundle->filament_presets.size();
-
-    {
-        for (size_t i = 0; i < m_cluster_mappings.size(); i++) {
-            const char *tname = (m_cluster_mappings[i].type == ClusterMappingType::PHYSICAL) ? "P"
-                : (m_cluster_mappings[i].type == ClusterMappingType::MIXED_PAIR) ? "M"
-                : "N";
-        }
-    }
+    const size_t num_physical_after = preset_bundle->filament_presets.size();
 
     m_filament_ids.clear();
     m_filament_ids.reserve(m_input_colors_size);
@@ -854,16 +868,6 @@ void ObjColorPanel::update_filament_ids()
             }
         }
         m_filament_ids.emplace_back(paint_color);
-        if (label >= 0 && (size_t)label < m_cluster_mappings.size()) {
-            const ClusterMapping &mm = m_cluster_mappings[label];
-            const char *tname = (mm.type == ClusterMappingType::PHYSICAL) ? "PHYSICAL"
-                : (mm.type == ClusterMappingType::MIXED_PAIR) ? "MIXED_PAIR"
-                : "NEW_PHYSICAL";
-        } else {
-        }
-    }
-
-    {
     }
 
     if (!m_filament_ids.empty()) {
@@ -887,8 +891,8 @@ void ObjColorPanel::update_warning_text(const wxString& strTxt)
 wxBoxSizer *ObjColorPanel::create_approximate_match_btn_sizer(wxWindow *parent)
 {
     auto       btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-    wxString   bgColor   = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString   bgColor2  = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
+    const wxColour bgColor = DialogStyle::Surface();
+    const wxColour bgColor2 = DialogStyle::Sidebar();
     wxString   bgColor3  = wxGetApp().dark_mode() ? "#6C6E71" : "#D0D4DE";
     wxString   fgColor   = wxGetApp().dark_mode() ? "#1FCA63" : "#1FCA63";
     wxString   fgColor2  = wxGetApp().dark_mode() ? "#F0F0FF" : "#30373D";
@@ -924,8 +928,8 @@ wxBoxSizer *ObjColorPanel::create_approximate_match_btn_sizer(wxWindow *parent)
 wxBoxSizer *ObjColorPanel::create_add_btn_sizer(wxWindow *parent)
 {
     auto       btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-    wxString   bgColor   = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString   bgColor2  = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
+    const wxColour bgColor = DialogStyle::Surface();
+    const wxColour bgColor2 = DialogStyle::Sidebar();
     wxString   bgColor3  = wxGetApp().dark_mode() ? "#6C6E71" : "#D0D4DE";
     wxString   fgColor   = wxGetApp().dark_mode() ? "#1FCA63" : "#1FCA63";
     wxString   fgColor2  = wxGetApp().dark_mode() ? "#F0F0FF" : "#30373D";
@@ -961,8 +965,8 @@ wxBoxSizer *ObjColorPanel::create_add_btn_sizer(wxWindow *parent)
 wxBoxSizer *ObjColorPanel::create_reset_btn_sizer(wxWindow *parent)
 {
     auto       btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-    wxString   bgColor   = wxGetApp().dark_mode() ? "#313131" : "#FFFFFF";
-    wxString   bgColor2  = wxGetApp().dark_mode() ? "#2B2B2B" : "#EFF0F6";
+    const wxColour bgColor = DialogStyle::Surface();
+    const wxColour bgColor2 = DialogStyle::Sidebar();
     wxString   bgColor3  = wxGetApp().dark_mode() ? "#6C6E71" : "#D0D4DE";
     wxString   fgColor   = wxGetApp().dark_mode() ? "#1FCA63" : "#1FCA63";
     wxString   fgColor2  = wxGetApp().dark_mode() ? "#F0F0FF" : "#30373D";
@@ -1240,7 +1244,9 @@ void ObjColorPanel::draw_table()
         m_scrolledWindow->SetMinSize(wxSize(MIN_OBJCOLOR_DIALOG_WIDTH, totalHeight));
     }
     m_scrolledWindow->EnableScrolling(false, true);
-    m_scrolledWindow->ShowScrollbars(wxSHOW_SB_NEVER, wxSHOW_SB_DEFAULT);//wxSHOW_SB_ALWAYS
+#ifndef __WXMSW__
+    m_scrolledWindow->ShowScrollbars(wxSHOW_SB_NEVER, wxSHOW_SB_DEFAULT);
+#endif
     m_scrolledWindow->SetScrollRate(20, 20);
 }
 

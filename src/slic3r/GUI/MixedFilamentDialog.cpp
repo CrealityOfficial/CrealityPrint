@@ -1,7 +1,11 @@
 #include "MixedFilamentDialog.hpp"
+#include "Widgets/DialogRaster.hpp"
+#include "Widgets/ScrolledWindow.hpp"
 #include "GradientCurveEditor.hpp"
 
 #include <algorithm>
+#include <memory>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <functional>
@@ -18,14 +22,22 @@
 #include <wx/wrapsizer.h>
 #include <wx/tokenzr.h>
 #include <wx/display.h>
+#include <wx/gdicmn.h>
+#include <wx/timer.h>
+#include <wx/utils.h>
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
 
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/ColorDecomposeKM.hpp"
-#include "libslic3r/filament_mixer.h"
+#include "libslic3r/ColorDecomposeRecipe.hpp"
 #include "libslic3r/MixedFilament.hpp"
 #include "I18N.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
+#include "DoubleWallConfig.hpp"
+#include "ColorDecomposeSupport.hpp"
 #include "ConfigManipulation.hpp"
 #include "MsgDialog.hpp"
 #include "Plater.hpp"
@@ -42,6 +54,7 @@ namespace GUI {
 
 static constexpr int MAX_COMPONENTS = 3;
 static constexpr int MIN_COMPONENT_RATIO = 10;
+static constexpr int RECOMMENDATION_GAP = 6;
 
 // Lightweight self-painting label used for both dual-color and triple-color
 // ratio percentage display.  Hover shows a rounded-rect background; click
@@ -113,6 +126,39 @@ private:
     bool     m_hovered{false};
 };
 
+// A disabled action still highlights its border on hover. Native disabled
+// windows do not receive mouse enter/leave events on Windows, so only these
+// two controls track the pointer while disabled; click/keyboard input stays off.
+class InnerWallActionButton : public Button
+{
+public:
+    InnerWallActionButton(wxWindow* parent, const wxString& text)
+        : Button(parent, text), m_hover_timer(this)
+    {
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { update_hover(); }, m_hover_timer.GetId());
+    }
+
+    bool Enable(bool enable = true) override
+    {
+        const bool changed = Button::Enable(enable);
+        if (enable)
+            m_hover_timer.Stop();
+        else if (!m_hover_timer.IsRunning())
+            m_hover_timer.Start(80);
+        update_hover();
+        return changed;
+    }
+
+private:
+    void update_hover()
+    {
+        const bool hovered = IsShownOnScreen() && GetScreenRect().Contains(wxGetMousePosition());
+        state_handler.set_state(hovered ? StateHandler::Hovered : 0, StateHandler::Hovered);
+    }
+
+    wxTimer m_hover_timer;
+};
+
 static size_t mixed_filament_max_visible_items(wxWindow* window)
 {
     int display_index = window ? wxDisplay::GetFromWindow(window) : wxNOT_FOUND;
@@ -124,26 +170,98 @@ static size_t mixed_filament_max_visible_items(wxWindow* window)
     return static_cast<size_t>(std::clamp(work_height_dip / 75, 6, 15));
 }
 
-// Blend via the spectral K-M engine when EVERY component color matches a
-// measured base-color spectrum (official Hyper PLA base colors), so the
-// preview agrees with the K-M-based color-decompose recommendation;
-// arbitrary colors fall back to the polynomial mixer (filament_mixer).
+// Colour comparison that ignores the leading '#' and the letter case, so an
+// inner-wall candidate can be checked against the outer wall whatever notation
+// the project config and the mixed colours use.
+static std::string normalized_hex_value(const std::string& hex)
+{
+    std::string out;
+    out.reserve(hex.size());
+    for (char c : hex) {
+        if (c == '#')
+            continue;
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+static bool same_hex_color_value(const std::string& lhs, const std::string& rhs)
+{
+    const std::string a = normalized_hex_value(lhs);
+    return !a.empty() && a == normalized_hex_value(rhs);
+}
+
+// Combo item that opens the inner-wall mix builder. It never reaches
+// MixedFilamentResult: selecting it builds a mix and re-selects its row.
+// Temporary filament ID of a mix built inside the dialog. It is replaced by the
+// virtual ID of the appended row when the dialog is confirmed.
+static constexpr unsigned int kPendingInnerMixIdBase = 0x40000000u;
+
+// Resolve the product family before converting a shared display color (such as white).
+static std::string measured_filament_family(size_t index, const std::vector<std::string>& names)
+{
+    if (auto* bundle = wxGetApp().preset_bundle; bundle && index < bundle->filament_presets.size())
+        return filament_type_for_color_decompose(bundle->filaments.find_preset(bundle->filament_presets[index], false));
+    return index < names.size() ? names[index] : std::string();
+}
+
+static wxColour prediction_filament_color(unsigned int id,
+                                           const std::vector<std::string>& colors,
+                                           const std::vector<std::string>& names)
+{
+    if (id < 1 || id > colors.size())
+        return *wxBLACK;
+    return wxColour(BaseColorSpectra::spectral_color_hex(colors[id - 1],
+        measured_filament_family(id - 1, names)));
+}
+
+static std::string blend_mix_hex(const std::vector<unsigned int>& components,
+                                 const std::vector<int>& ratios,
+                                 const std::vector<std::string>& colors,
+                                  const std::vector<std::string>& names)
+{
+    std::vector<std::string> hex_colors;
+    std::vector<int>         weights;
+    for (size_t i = 0; i < components.size(); ++i) {
+        const unsigned int id = components[i];
+        if (id < 1 || id > colors.size())
+            continue;
+        hex_colors.push_back(prediction_filament_color(id, colors, names).GetAsString(wxC2S_HTML_SYNTAX).ToStdString());
+        const int ratio = (i < ratios.size()) ? ratios[i] : 1;
+        weights.push_back(100 * std::max(0, ratio));
+    }
+    if (hex_colors.empty())
+        return {};
+    return Slic3r::BaseColorSpectra::predict_color_multi(hex_colors, weights);
+}
+
+static bool same_mixed_recipe(const std::vector<unsigned int>& lhs_components,
+                              const std::vector<int>& lhs_ratios,
+                              const std::vector<unsigned int>& rhs_components,
+                              const std::vector<int>& rhs_ratios)
+{
+    if (lhs_components.size() != lhs_ratios.size() || rhs_components.size() != rhs_ratios.size() ||
+        lhs_components.size() != rhs_components.size() || lhs_components.empty())
+        return false;
+    std::vector<std::pair<unsigned int, int>> lhs, rhs;
+    for (size_t i = 0; i < lhs_components.size(); ++i) {
+        lhs.emplace_back(lhs_components[i], lhs_ratios[i]);
+        rhs.emplace_back(rhs_components[i], rhs_ratios[i]);
+    }
+    std::sort(lhs.begin(), lhs.end());
+    std::sort(rhs.begin(), rhs.end());
+    return lhs == rhs;
+}
+
+// Display prediction uses measured recipes first, then spectral K-M, then polynomial mixing.
 static wxColour blend_colors(const wxColour& a, const wxColour& b, double ratio_a)
 {
     const std::string hex_a = a.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
     const std::string hex_b = b.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
     const int wa = static_cast<int>(std::lround(ratio_a * 10000));
     const std::string mixed =
-        Slic3r::BaseColorSpectra::blend_color_multi_spectrum_first({hex_a, hex_b}, {wa, 10000 - wa});
-    if (!mixed.empty())
-        return wxColour(mixed);
-
-    unsigned char r, g, bl;
-    Slic3r::filament_mixer_lerp(a.Red(), a.Green(), a.Blue(),
-                                b.Red(), b.Green(), b.Blue(),
-                                static_cast<float>(1.0 - ratio_a),
-                                &r, &g, &bl);
-    return wxColour(r, g, bl);
+        Slic3r::BaseColorSpectra::predict_color_multi({hex_a, hex_b}, {wa, 10000 - wa});
+    return wxColour(mixed.empty() ? "#000000" : mixed);
 }
 
 static wxColour blend_n_colors(const std::vector<wxColour>& cols, const std::vector<double>& weights)
@@ -157,25 +275,58 @@ static wxColour blend_n_colors(const std::vector<wxColour>& cols, const std::vec
         // only relative magnitude matters.
         int_weights.push_back(static_cast<int>(std::lround(weights[i] * 10000)));
     }
-    const std::string hex = Slic3r::BaseColorSpectra::blend_color_multi_spectrum_first(hex_colors, int_weights);
+    const std::string hex = Slic3r::BaseColorSpectra::predict_color_multi(hex_colors, int_weights);
     return wxColour(hex.empty() ? "#000000" : hex);
 }
 
 // ---- Constructors ----
 
+// Defined next to the UI construction code; the dialog also repositions itself
+// on DPI changes, long before that point.
+static void place_over_parent(wxWindow* child, const wxWindow* parent);
+
 MixedFilamentDialog::MixedFilamentDialog(wxWindow* parent,
                                          const std::vector<std::string>& physical_colors,
                                          const std::vector<std::string>& physical_names,
-                                         const std::vector<std::string>& physical_types)
-    : DPIDialog(parent, wxID_ANY, _L("Add Mixed Filament"), wxDefaultPosition,
+                                         const std::vector<std::string>& physical_types,
+                                         size_t /*inner_wall_count*/,
+                                         const std::vector<std::string>& mixed_names,
+                                         const std::vector<std::string>& mixed_colors,
+                                         const std::vector<unsigned int>& mixed_virtual_ids,
+                                         unsigned int exclude_mixed_id,
+                                         bool inner_wall_mix_mode,
+                                         const std::vector<unsigned int>& mixed_inner_mix_ordinals,
+                                         unsigned int /*stored_inner_mix_count*/,
+                                         bool double_wall_mode)
+    : StyledDialog(parent, wxID_ANY, _L("Add Mixed Filament"), wxDefaultPosition,
                 wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
-    , m_edit_mode(false)
+    , m_double_wall_enabled(double_wall_mode && !inner_wall_mix_mode)
     , m_physical_colors(physical_colors)
     , m_physical_names(physical_names)
     , m_physical_types(physical_types)
+    , m_inner_wall_count(double_wall_mode && !inner_wall_mix_mode ? 1 : 0)
+    , m_mixed_names(mixed_names)
+    , m_mixed_colors(mixed_colors)
+    , m_mixed_virtual_ids(mixed_virtual_ids)
+    , m_mixed_inner_mix_ordinals(mixed_inner_mix_ordinals)
+    , m_exclude_mixed_id(exclude_mixed_id)
+    , m_inner_wall_mix_mode(inner_wall_mix_mode)
 {
-    m_result.components = {1, (physical_colors.size() >= 2) ? 2u : 1u};
-    m_result.ratios     = {50, 50};
+    if (m_double_wall_enabled)
+        SetTitle(_L("Add Inner/Outer Wall Mixed Filament"));
+    else if (m_inner_wall_mix_mode)
+        SetTitle(_L("Create Inner Wall Mixed Filament"));
+    if (m_double_wall_enabled) {
+        m_result.components = {0};
+        m_result.ratios = {100};
+        m_result.inner_wall_filaments = {0};
+    } else if (physical_colors.size() >= 2) {
+        m_result.components = {1, 2};
+        m_result.ratios     = {50, 50};
+    } else {
+        m_result.components = {physical_colors.empty() ? 0u : 1u};
+        m_result.ratios     = {100};
+    }
     build_ui();
     wxGetApp().UpdateDlgDarkUI(this);
 }
@@ -184,18 +335,41 @@ MixedFilamentDialog::MixedFilamentDialog(wxWindow* parent,
                                          const MixedFilamentResult& existing,
                                          const std::vector<std::string>& physical_colors,
                                          const std::vector<std::string>& physical_names,
-                                         const std::vector<std::string>& physical_types)
-    : DPIDialog(parent, wxID_ANY, _L("Edit Mixed Filament"), wxDefaultPosition,
+                                         const std::vector<std::string>& physical_types,
+                                         size_t /*inner_wall_count*/,
+                                         const std::vector<std::string>& mixed_names,
+                                         const std::vector<std::string>& mixed_colors,
+                                         const std::vector<unsigned int>& mixed_virtual_ids,
+                                         unsigned int exclude_mixed_id,
+                                         bool inner_wall_mix_mode,
+                                         const std::vector<unsigned int>& mixed_inner_mix_ordinals,
+                                         unsigned int /*stored_inner_mix_count*/,
+                                         bool double_wall_mode)
+    : StyledDialog(parent, wxID_ANY, _L("Edit Mixed Filament"), wxDefaultPosition,
                 wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
     , m_result(existing)
-    , m_edit_mode(true)
     , m_physical_colors(physical_colors)
     , m_physical_names(physical_names)
     , m_physical_types(physical_types)
+    , m_inner_wall_count(inner_wall_mix_mode ? 0 : 1)
+    , m_mixed_names(mixed_names)
+    , m_mixed_colors(mixed_colors)
+    , m_mixed_virtual_ids(mixed_virtual_ids)
+    , m_mixed_inner_mix_ordinals(mixed_inner_mix_ordinals)
+    , m_exclude_mixed_id(exclude_mixed_id)
+    , m_inner_wall_mix_mode(inner_wall_mix_mode)
 {
-    if (m_result.components.size() < 2) {
-        m_result.components = {1, (physical_colors.size() >= 2) ? 2u : 1u};
-        m_result.ratios     = {50, 50};
+    if (m_inner_wall_mix_mode)
+        SetTitle(_L("Edit Inner Wall Mixed Filament"));
+    if (m_result.components.empty()) {
+        const bool has_inner_wall = double_wall_mode ||
+            std::any_of(existing.inner_wall_filaments.begin(), existing.inner_wall_filaments.end(),
+                        [](unsigned int id) { return id != 0; });
+        m_result.components = {has_inner_wall || physical_colors.empty() ? 0u : 1u};
+        m_result.ratios     = {100};
+    } else if (m_result.components.size() == 1) {
+        m_result.ratios = {100};
+        m_result.gradient_enabled = false;
     }
     if (m_result.ratios.size() >= 3) {
         int sum = 0;
@@ -206,8 +380,73 @@ MixedFilamentDialog::MixedFilamentDialog(wxWindow* parent,
             m_tri_wz = (double)m_result.ratios[2] / sum;
         }
     }
+    // All inner walls share one recipe, regardless of the process wall count.
+    // Older rows may have separate entries: keep their first explicit choice
+    // in this draft, and only persist the shared recipe when the user confirms.
+    if (!m_inner_wall_mix_mode && m_result.inner_wall_filaments.size() > 1) {
+        const auto selected = std::find_if(m_result.inner_wall_filaments.begin(), m_result.inner_wall_filaments.end(),
+                                           [](unsigned int id) { return id != 0; });
+        const unsigned int shared_id = selected != m_result.inner_wall_filaments.end() ? *selected : 0;
+        m_result.inner_wall_filaments = {shared_id};
+    }
+    // Any explicit inner-wall reference selects the dedicated view, including a
+    // missing reference that the user must be able to replace.
+    m_stored_inner_walls = m_result.inner_wall_filaments;
+    m_double_wall_enabled = !m_inner_wall_mix_mode && (double_wall_mode ||
+        std::any_of(m_result.inner_wall_filaments.begin(), m_result.inner_wall_filaments.end(),
+                    [](unsigned int id) { return id != 0; }));
+    m_inner_wall_count = m_double_wall_enabled ? 1 : 0;
+    if (m_double_wall_enabled) {
+        SetTitle(_L("Edit Inner/Outer Wall Mixed Filament"));
+        m_result.components = {m_result.components.front()};
+        m_result.ratios = {100};
+        m_result.gradient_enabled = false;
+        m_result.per_part_gradient = false;
+        m_result.inner_wall_filaments.resize(1, 0);
+    } else {
+        m_result.inner_wall_filaments.clear();
+        if (m_inner_wall_mix_mode) {
+            m_result.gradient_enabled = false;
+            m_result.per_part_gradient = false;
+        }
+    }
     build_ui();
     wxGetApp().UpdateDlgDarkUI(this);
+}
+
+// Paint the controls as well as the dialog before handing over visibility.
+// Update() alone only flushes the top-level HWND on Windows.
+static void repaint_dialog_now(wxWindow* dialog)
+{
+#ifdef __WXMSW__
+    ::RedrawWindow(dialog->GetHandle(), nullptr, nullptr,
+                   RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+#else
+    dialog->Refresh(false);
+    dialog->Update();
+#endif
+}
+
+bool MixedFilamentDialog::Show(bool show)
+{
+    if (show == IsShown())
+        return false;
+
+    if (!show && m_replaced_dialog) {
+        // Restore underneath the editor before wxDialog hides it. The nested
+        // modal loop still owns activation and will re-enable the original view.
+        m_replaced_dialog->ShowWithoutActivating();
+        repaint_dialog_now(m_replaced_dialog);
+    }
+
+    const bool changed = StyledDialog::Show(show);
+    if (show && IsShown() && m_replaced_dialog) {
+        repaint_dialog_now(this);
+        // Keep the original modal loop alive while its view is covered.
+        // wxDialog::Show(false) would end that loop on Windows.
+        m_replaced_dialog->wxTopLevelWindow::Show(false);
+    }
+    return changed;
 }
 
 void MixedFilamentDialog::on_dpi_changed(const wxRect&)
@@ -240,13 +479,13 @@ void MixedFilamentDialog::on_dpi_changed(const wxRect&)
     }
 
     if (m_preview_canvas) {
-        const wxSize preview_size(FromDIP(100), FromDIP(100));
+        const wxSize preview_size = FromDIP(wxSize(100, 100));
         m_preview_canvas->SetMinSize(preview_size);
         m_preview_canvas->SetMaxSize(preview_size);
         m_preview_canvas->SetSize(preview_size);
     }
     if (m_summary_panel)
-        m_summary_panel->SetMinSize(wxSize(FromDIP(234), FromDIP(40)));
+        m_summary_panel->SetMinSize(wxSize(FromDIP(234), FromDIP(m_double_wall_enabled ? 58 : 40)));
     if (m_ratio_bar)
         m_ratio_bar->SetMinSize(wxSize(-1, FromDIP(27)));
     if (m_triangle_panel)
@@ -254,11 +493,18 @@ void MixedFilamentDialog::on_dpi_changed(const wxRect&)
     if (m_warning_panel)
         m_warning_panel->SetMinSize(wxSize(-1, FromDIP(48)));
     if (m_recommendation_scroll) {
-        m_recommendation_scroll->SetMinSize(wxSize(-1, FromDIP(116)));
-        m_recommendation_scroll->SetScrollRate(0, FromDIP(5));
+        m_recommendation_scroll->SetMinSize(wxSize(1, recommendation_view_height()));
+        m_recommendation_scroll->SetScrollRate(0, FromDIP(10));
     }
     if (m_curve_editor)
         m_curve_editor->SetMinSize(FromDIP(wxSize(260, 200)));
+    for (ComboBox* combo : m_combo_inner_walls) {
+        combo->SetMinSize(wxSize(FromDIP(166), FromDIP(24)));
+        combo->GetDropDown().SetMaxVisibleItems(max_visible_items);
+        combo->Rescale();
+    }
+    for (Button* button : m_btn_edit_inner_mix)
+        button->Rescale();
     if (m_chk_gradient)
         m_chk_gradient->Rescale();
     if (m_chk_per_part_gradient)
@@ -269,11 +515,11 @@ void MixedFilamentDialog::on_dpi_changed(const wxRect&)
     if (m_btn_remove_material)
         m_btn_remove_material->Rescale();
     if (m_btn_cancel) {
-        m_btn_cancel->SetMinSize(wxSize(FromDIP(72), FromDIP(28)));
+        m_btn_cancel->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
         m_btn_cancel->Rescale();
     }
     if (m_btn_ok) {
-        m_btn_ok->SetMinSize(wxSize(FromDIP(72), FromDIP(28)));
+        m_btn_ok->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
         m_btn_ok->Rescale();
     }
 
@@ -283,6 +529,8 @@ void MixedFilamentDialog::on_dpi_changed(const wxRect&)
     SetMinSize(wxDefaultSize);
     SetSize(compute_dialog_size());
     Layout();
+    if (m_inner_wall_mix_mode)
+        place_over_parent(this, m_replaced_dialog ? m_replaced_dialog : GetParent());
     Refresh();
 }
 
@@ -669,16 +917,85 @@ void MixedFilamentDialog::commit_ratio_editor_from_background(wxMouseEvent& e)
     e.Skip();
 }
 
+wxBitmap MixedFilamentDialog::make_swatch_bitmap(const std::string& hex_color, const wxString& label)
+{
+    int swatch_sz = FromDIP(16);
+    int pad_left  = FromDIP(2);
+    int pad_right = FromDIP(6);
+    // A multi-character label ("M1", "M12") needs a wider chip, otherwise the
+    // glyphs overflow the square.
+    int swatch_w = swatch_sz + (label.length() > 1 ? int(label.length() - 1) * FromDIP(7) : 0);
+    int bmp_w = pad_left + swatch_w + pad_right;
+    int bmp_h = swatch_sz;
+
+    wxColour col("#D9D9D9");
+    if (!hex_color.empty())
+        col = wxColour(hex_color);
+
+    return make_alpha_bitmap(bmp_w, bmp_h, [&](wxDC& dc) {
+        dc.SetBrush(wxBrush(col));
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.DrawRoundedRectangle(pad_left, 0, swatch_w, swatch_sz, FromDIP(2));
+
+        if (!wxGetApp().dark_mode() && col.Red() > 224 && col.Green() > 224 && col.Blue() > 224) {
+            dc.SetPen(wxPen(wxColour(130, 130, 128), 1));
+            dc.SetBrush(*wxTRANSPARENT_BRUSH);
+            dc.DrawRoundedRectangle(pad_left, 0, swatch_w, swatch_sz, FromDIP(2));
+        }
+        if (wxGetApp().dark_mode() && col.Red() < 45 && col.Green() < 45 && col.Blue() < 45) {
+            dc.SetPen(wxPen(wxColour(207, 207, 207), 1));
+            dc.SetBrush(*wxTRANSPARENT_BRUSH);
+            dc.DrawRoundedRectangle(pad_left, 0, swatch_w, swatch_sz, FromDIP(2));
+        }
+
+        if (!label.empty()) {
+            dc.SetFont(::Label::Body_13);
+            wxSize txt_sz = dc.GetTextExtent(label);
+            dc.SetTextForeground(col.GetLuminance() > 0.5 ? wxColour(50, 58, 61) : *wxWHITE);
+            dc.DrawText(label, pad_left + (swatch_w - txt_sz.GetWidth()) / 2,
+                        (swatch_sz - txt_sz.GetHeight()) / 2);
+        }
+    });
+}
+
 // ---- UI Construction ----
+
+// The inner-wall editor temporarily replaces the double-wall dialog. Keep its
+// top-left corner in the same place, adjusting only to fit the display work area.
+static void place_over_parent(wxWindow* child, const wxWindow* parent)
+{
+    if (!child || !parent)
+        return;
+
+    const wxRect parent_rect = parent->GetScreenRect();
+    const wxSize size        = child->GetSize();
+    // Work area of the display the parent lives on, so the editor never ends up
+    // behind the taskbar on a secondary monitor.
+    wxRect       area        = wxGetClientDisplayRect();
+    const int    display_idx = wxDisplay::GetFromWindow(parent);
+    if (display_idx != wxNOT_FOUND)
+        area = wxDisplay(display_idx).GetClientArea();
+
+    const int x = std::clamp(parent_rect.GetLeft(), area.GetLeft(),
+                            std::max(area.GetLeft(), area.GetRight() + 1 - size.x));
+    const int y = std::clamp(parent_rect.GetTop(), area.GetTop(),
+                            std::max(area.GetTop(), area.GetBottom() + 1 - size.y));
+
+    child->SetPosition(wxPoint(x, y));
+}
+
+MixedFilamentResult MixedFilamentDialog::get_result() const
+{
+    MixedFilamentResult result = m_result;
+    if (!m_double_wall_enabled)
+        result.inner_wall_filaments.clear();
+    return result;
+}
 
 void MixedFilamentDialog::build_ui()
 {
-    const wxColour mc_text     = StateColor::darkModeColorFor(wxColour("#262E30"));
-
-    // Dialog background: match system title bar color
-    const wxColour dlg_bg = wxGetApp().dark_mode() ? wxColour(42, 42, 46) : wxColour(230, 230, 230);
-    // Panel background: lighter gray
-    const wxColour panel_bg = wxGetApp().dark_mode() ? wxColour(58, 58, 62) : wxColour(255, 255, 255);
+    const wxColour dlg_bg = DialogStyle::Sidebar();
+    const wxColour panel_bg = DialogStyle::Surface();
 
     SetBackgroundColour(dlg_bg);
     SetSize(FromDIP(480), FromDIP(620));
@@ -695,7 +1012,7 @@ void MixedFilamentDialog::build_ui()
         dc.Clear();
         dc.SetBrush(wxBrush(panel_bg));
         dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, 8);
+        dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, upper_panel->FromDIP(8));
     });
     upper_panel->SetBackgroundColour(panel_bg);
     m_upper_panel = upper_panel;
@@ -705,13 +1022,21 @@ void MixedFilamentDialog::build_ui()
 
     auto* top_content_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    // Left side: material selection + gradient
+    // Both wall selectors occupy the same left column; the preview has its own
+    // fixed-width column on the right. Ordinary mixing has separate controls.
     m_right_sizer = new wxBoxSizer(wxVERTICAL);
     m_right_sizer->Add(create_material_selection(upper_panel), 0, wxEXPAND);
-    m_right_sizer->Add(create_gradient_section(upper_panel), 0, wxEXPAND | wxTOP, FromDIP(7));
-
-    m_triangle_sizer = create_triangle_picker(upper_panel);
-    m_right_sizer->Add(m_triangle_sizer, 0, wxEXPAND | wxTOP, FromDIP(4));
+    if (m_double_wall_enabled) {
+        m_inner_wall_sizer = create_inner_wall_selection(upper_panel);
+        m_right_sizer->Add(m_inner_wall_sizer, 0, wxEXPAND | wxTOP, FromDIP(12));
+    } else {
+        wxBoxSizer* gradient_section = create_gradient_section(upper_panel);
+        m_right_sizer->Add(gradient_section, 0, wxEXPAND | wxTOP, FromDIP(7));
+        if (m_inner_wall_mix_mode)
+            gradient_section->ShowItems(false);
+        m_triangle_sizer = create_triangle_picker(upper_panel);
+        m_right_sizer->Add(m_triangle_sizer, 0, wxEXPAND | wxTOP, FromDIP(4));
+    }
 
     top_content_sizer->Add(m_right_sizer, 1, wxTOP | wxLEFT | wxRIGHT, FromDIP(10));
 
@@ -720,21 +1045,23 @@ void MixedFilamentDialog::build_ui()
 
     upper_sizer->Add(top_content_sizer, 0, wxEXPAND);
 
-    // Ratio slider: 90% of panel width, left-aligned
-    m_ratio_sizer = create_ratio_slider(upper_panel);
-    auto* ratio_wrapper = new wxBoxSizer(wxHORIZONTAL);
-    ratio_wrapper->Add(m_ratio_sizer, 9, wxEXPAND);
-    ratio_wrapper->AddStretchSpacer(1);
-    upper_sizer->Add(ratio_wrapper, 0, wxEXPAND | wxLEFT | wxTOP, FromDIP(15));
+    if (!m_double_wall_enabled) {
+        m_ratio_sizer = create_ratio_slider(upper_panel);
+        auto* ratio_wrapper = new wxBoxSizer(wxHORIZONTAL);
+        ratio_wrapper->Add(m_ratio_sizer, 9, wxEXPAND);
+        ratio_wrapper->AddStretchSpacer(1);
+        upper_sizer->Add(ratio_wrapper, 0, wxEXPAND | wxLEFT | wxTOP, FromDIP(15));
+    }
 
     upper_sizer->AddSpacer(FromDIP(10));
 
     upper_panel->SetSizer(upper_sizer);
 
-    main_sizer->Add(upper_panel, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
+    main_sizer->Add(upper_panel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
 
     // ---- Lower panel (lighter background, rounded corners via paint) ----
     auto* lower_panel = new wxPanel(this, wxID_ANY);
+    m_recommendation_panel = lower_panel;
     lower_panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
     lower_panel->Bind(wxEVT_PAINT, [lower_panel, panel_bg, dlg_bg](wxPaintEvent&) {
         wxPaintDC dc(lower_panel);
@@ -743,7 +1070,7 @@ void MixedFilamentDialog::build_ui()
         dc.Clear();
         dc.SetBrush(wxBrush(panel_bg));
         dc.SetPen(*wxTRANSPARENT_PEN);
-        dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, 8);
+        dc.DrawRoundedRectangle(0, 0, sz.x, sz.y, lower_panel->FromDIP(8));
     });
     lower_panel->SetBackgroundColour(panel_bg);
     auto* lower_sizer = new wxBoxSizer(wxVERTICAL);
@@ -765,35 +1092,40 @@ void MixedFilamentDialog::build_ui()
 
     // ---- Bottom panel (same bg as panels, full width, no bottom margin) ----
     auto* bottom_panel = new wxPanel(this, wxID_ANY);
-    bottom_panel->SetBackgroundColour(panel_bg);
-    bottom_panel->SetMinSize(wxSize(-1, FromDIP(52)));
+    DialogStyle::StyleFooter(*bottom_panel);
     auto* bottom_sizer = new wxBoxSizer(wxHORIZONTAL);
     bottom_sizer->AddStretchSpacer();
     bottom_sizer->Add(create_button_panel(bottom_panel), 0, wxALIGN_CENTER_VERTICAL);
-    bottom_sizer->AddStretchSpacer();
-    bottom_panel->SetSizer(bottom_sizer);
+    DialogStyle::SetFooterActions(*bottom_panel, bottom_sizer, 12);
 
     main_sizer->Add(bottom_panel, 0, wxEXPAND | wxTOP, FromDIP(5));
 
-    SetSizer(main_sizer);
+    SetDialogContentSizer(main_sizer, true);
 
     rebuild_all_combos();
     update_component_count_ui();
     update_preview();
     update_ok_button_state();
 
+    SetSize(compute_dialog_size());
     Layout();
-    CentreOnParent();
+    if (m_inner_wall_mix_mode) {
+        // Open the compact mixture editor where the parent was shown.
+        place_over_parent(this, m_replaced_dialog ? m_replaced_dialog : GetParent());
+    } else {
+        CentreOnParent();
+    }
 }
 
 wxBoxSizer* MixedFilamentDialog::create_preview_panel(wxWindow* parent)
 {
     auto* sizer = new wxBoxSizer(wxVERTICAL);
-    sizer->SetMinSize(wxSize(FromDIP(100), -1));
+    const wxSize preview_size = FromDIP(wxSize(100, 100));
 
-    m_preview_canvas = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(100), FromDIP(100)));
-    m_preview_canvas->SetMinSize(wxSize(FromDIP(100), FromDIP(100)));
-    m_preview_canvas->SetMaxSize(wxSize(FromDIP(100), FromDIP(100)));
+    m_preview_canvas = new wxPanel(parent, wxID_ANY, wxDefaultPosition, preview_size);
+    m_preview_canvas->SetName("mixed_filament.preview");
+    m_preview_canvas->SetMinSize(preview_size);
+    m_preview_canvas->SetMaxSize(preview_size);
     m_preview_canvas->SetBackgroundStyle(wxBG_STYLE_PAINT);
 
     m_preview_canvas->Bind(wxEVT_PAINT, [this](wxPaintEvent&) {
@@ -818,10 +1150,27 @@ wxBoxSizer* MixedFilamentDialog::create_preview_panel(wxWindow* parent)
         //     sample_gradient_curve (the same evaluator the slicer uses), so
         //     the swatch actually previews the A->B ramp the user has
         //     configured (curve, direction, per-part toggle all feed in).
-        const int swatch_sz = FromDIP(80);
-        const int x0 = (sz.GetWidth()  - swatch_sz) / 2;
-        const int y0 = (sz.GetHeight() - swatch_sz) / 2;
+        wxRect swatch((sz.x - FromDIP(80)) / 2, (sz.y - FromDIP(80)) / 2, FromDIP(80), FromDIP(80));
+        const int swatch_sz = swatch.width;
+        const int x0 = swatch.x;
+        const int y0 = swatch.y;
         const double radius = FromDIP(6);
+
+        const unsigned int inner_id = m_result.inner_wall_filaments.empty() ? 0 :
+            m_result.inner_wall_filaments.front();
+        const bool inner_selected = !m_inner_wall_item_ids.empty() &&
+            std::find(m_inner_wall_item_ids.front().begin(), m_inner_wall_item_ids.front().end(), inner_id) !=
+                m_inner_wall_item_ids.front().end();
+        if (m_double_wall_enabled && (comp(0) == 0 || comp(0) > m_physical_colors.size() ||
+                                     inner_id == 0 || !inner_selected)) {
+            dc.SetBrush(*wxTRANSPARENT_BRUSH);
+            dc.SetPen(wxPen(wxColour("#909090"), 1, wxPENSTYLE_SHORT_DASH));
+            dc.DrawRoundedRectangle(x0, y0, swatch_sz, swatch_sz, radius);
+            dc.SetFont(::Label::Body_12);
+            dc.SetTextForeground(wxColour("#909090"));
+            dc.DrawLabel(_L("-- Select --"), wxRect(x0, y0, swatch_sz, swatch_sz), wxALIGN_CENTER);
+            return;
+        }
 
         if (m_result.gradient_enabled && n == 2) {
             Slic3r::GradientCurve curve;
@@ -836,8 +1185,8 @@ wxBoxSizer* MixedFilamentDialog::create_preview_panel(wxWindow* parent)
                 curve.points = {{0.0, yStart, NAN, NAN}, {1.0, yEnd, NAN, NAN}};
             }
 
-            wxColour colA = comp_colour(0);
-            wxColour colB = comp_colour(1);
+            wxColour colA = prediction_filament_color(comp(0), m_physical_colors, m_physical_names);
+            wxColour colB = prediction_filament_color(comp(1), m_physical_colors, m_physical_names);
             const int bands = std::max(80, swatch_sz);
             const double band_h = static_cast<double>(swatch_sz) / bands;
             dc.SetPen(*wxTRANSPARENT_PEN);
@@ -865,10 +1214,11 @@ wxBoxSizer* MixedFilamentDialog::create_preview_panel(wxWindow* parent)
             std::vector<wxColour> cols;
             std::vector<double>   weights;
             for (size_t i = 0; i < n; ++i) {
-                cols.push_back(comp_colour(i));
+                cols.push_back(prediction_filament_color(comp(i), m_physical_colors, m_physical_names));
                 weights.push_back(ratio(i) / 100.0);
             }
-            wxColour mixed = blend_n_colors(cols, weights);
+            std::string composite_color = inner_wall_composite_preview();
+            wxColour mixed = composite_color.empty() ? blend_n_colors(cols, weights) : wxColour(composite_color);
             dc.SetBrush(wxBrush(mixed));
             dc.SetPen(*wxTRANSPARENT_PEN);
             dc.DrawRoundedRectangle(x0, y0, swatch_sz, swatch_sz, radius);
@@ -877,12 +1227,42 @@ wxBoxSizer* MixedFilamentDialog::create_preview_panel(wxWindow* parent)
 
     sizer->Add(m_preview_canvas, 0, wxALIGN_CENTER_HORIZONTAL);
 
-    auto* label = new wxStaticText(parent, wxID_ANY, _L("Effect Preview"), wxDefaultPosition, wxSize(FromDIP(100), -1), wxALIGN_CENTER_HORIZONTAL);
-    label->SetForegroundColour(wxColour("#909090"));
-    label->SetFont(::Label::Body_13);
-    sizer->Add(label, 0, wxEXPAND | wxTOP, FromDIP(5));
+    {
+        auto* label = new wxStaticText(parent, wxID_ANY, _L("Effect Preview"), wxDefaultPosition, wxSize(FromDIP(100), -1), wxALIGN_CENTER_HORIZONTAL);
+        label->SetForegroundColour(wxColour("#909090"));
+        label->SetFont(::Label::Body_13);
+        sizer->Add(label, 0, wxEXPAND | wxTOP, FromDIP(5));
+    }
 
     return sizer;
+}
+
+void MixedFilamentDialog::rebuild_material_rows()
+{
+    if (m_material_rows_sizer == nullptr)
+        return;
+    m_material_rows_sizer->Clear(true);
+    m_combo_filaments.clear();
+    m_combo_to_physical.clear();
+    for (size_t i = 0; i < m_result.components.size(); ++i) {
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        if (!m_double_wall_enabled) {
+            auto* label = new wxStaticText(m_upper_panel, wxID_ANY,
+                wxString::Format(_L("Filament %d"), int(i + 1)));
+            label->SetFont(::Label::Body_12);
+            row->Add(label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+        }
+        auto* combo = new ComboBox(m_upper_panel, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                  wxSize(FromDIP(166), FromDIP(24)), 0, nullptr, wxCB_READONLY);
+        combo->SetName("mixed_filament.component." + std::to_string(i));
+        combo->EnableAutoPopupDirection(false);
+        combo->GetDropDown().SetMaxVisibleItems(mixed_filament_max_visible_items(this));
+        combo->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { on_filament_changed(); });
+        row->Add(combo, 1, wxALIGN_CENTER_VERTICAL);
+        m_combo_filaments.push_back(combo);
+        m_combo_to_physical.emplace_back();
+        m_material_rows_sizer->Add(row, 0, wxEXPAND | wxTOP, FromDIP(9));
+    }
 }
 
 wxBoxSizer* MixedFilamentDialog::create_material_selection(wxWindow* parent)
@@ -890,13 +1270,15 @@ wxBoxSizer* MixedFilamentDialog::create_material_selection(wxWindow* parent)
     auto* sizer = new wxBoxSizer(wxVERTICAL);
 
     // Summary panel draws N components dynamically
-    m_summary_panel = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(234), FromDIP(40)));
+    m_summary_panel = new wxPanel(parent, wxID_ANY, wxDefaultPosition,
+                                  wxSize(FromDIP(234), FromDIP(m_double_wall_enabled ? 58 : 40)));
+    m_summary_panel->SetName("mixed_filament.summary");
     m_summary_panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
     m_summary_panel->Bind(wxEVT_PAINT, [this](wxPaintEvent&) {
         wxBufferedPaintDC dc(m_summary_panel);
         wxSize sz = m_summary_panel->GetClientSize();
 
-        wxColour sum_bg   = wxGetApp().dark_mode() ? wxColour(42, 42, 46) : wxColour(230, 230, 230);
+        const wxColour sum_bg = DialogStyle::Sidebar();
         wxColour sum_text = StateColor::darkModeColorFor(wxColour("#262E30"));
         dc.SetBrush(wxBrush(sum_bg));
         dc.SetPen(*wxTRANSPARENT_PEN);
@@ -907,6 +1289,54 @@ wxBoxSizer* MixedFilamentDialog::create_material_selection(wxWindow* parent)
         int x = FromDIP(13);
 
         dc.SetFont(::Label::Body_13);
+
+        if (m_double_wall_enabled) {
+            // Public rows keep their filament IDs; private inner recipes use
+            // their M-number in owner list order. New drafts have no number yet.
+            const int label_width = std::max(dc.GetTextExtent(_L("Outer Wall")).x,
+                                             dc.GetTextExtent(_L("Inner Wall")).x);
+            auto draw_wall = [&](const wxString& label, unsigned int id, int y) {
+                dc.SetTextForeground(sum_text);
+                dc.DrawText(label, x, y);
+                std::string color;
+                unsigned int saved_id = id;
+                if (id >= kPendingInnerMixIdBase) {
+                    const size_t index = size_t(id - kPendingInnerMixIdBase);
+                    if (index < m_pending_inner_mixes.size()) {
+                        color = m_pending_inner_mixes[index].color;
+                        saved_id = m_pending_inner_mixes[index].source_id;
+                    }
+                } else if (id >= 1 && id <= m_physical_colors.size()) {
+                    color = m_physical_colors[id - 1];
+                } else {
+                    for (size_t i = 0; i < m_mixed_virtual_ids.size() && i < m_mixed_colors.size(); ++i)
+                        if (m_mixed_virtual_ids[i] == id) {
+                            color = m_mixed_colors[i];
+                            break;
+                        }
+                }
+                const wxColour swatch = color.empty() ? wxColour("#D9D9D9") : wxColour(color);
+                const int swatch_x = x + label_width + FromDIP(10);
+                dc.SetBrush(wxBrush(swatch));
+                dc.SetPen(*wxTRANSPARENT_PEN);
+                const wxString number = saved_id != 0 && saved_id < kPendingInnerMixIdBase
+                    ? filament_number(saved_id) : wxString::FromUTF8("—");
+                const wxSize extent = dc.GetTextExtent(number);
+                const int swatch_width = std::max(swatch_sz, extent.x + FromDIP(4));
+                dc.DrawRoundedRectangle(swatch_x, y, swatch_width, swatch_sz, FromDIP(2));
+                dc.SetTextForeground(swatch.GetLuminance() > 0.5 ? wxColour(50, 58, 61) : *wxWHITE);
+                dc.DrawText(number, swatch_x + (swatch_width - extent.x) / 2,
+                            y + (swatch_sz - extent.y) / 2);
+                if (id >= kPendingInnerMixIdBase && saved_id == 0) {
+                    dc.SetTextForeground(sum_text);
+                    dc.DrawText(_L("New Mix"), swatch_x + swatch_width + FromDIP(6), y);
+                }
+            };
+            draw_wall(_L("Outer Wall"), comp(0), FromDIP(7));
+            draw_wall(_L("Inner Wall"), m_result.inner_wall_filaments.empty() ? 0 :
+                      m_result.inner_wall_filaments.front(), FromDIP(33));
+            return;
+        }
 
         for (size_t i = 0; i < num_components(); ++i) {
             if (i > 0) {
@@ -939,35 +1369,21 @@ wxBoxSizer* MixedFilamentDialog::create_material_selection(wxWindow* parent)
     });
     sizer->Add(m_summary_panel, 0, wxEXPAND);
 
-    auto* sel_label = new wxStaticText(parent, wxID_ANY, _L("Select Mixed Materials"));
-    sel_label->SetForegroundColour(wxColour("#909090"));
-    sel_label->SetFont(::Label::Body_12);
-    sizer->Add(sel_label, 0, wxTOP, FromDIP(6));
+    m_material_selection_label = new wxStaticText(parent, wxID_ANY,
+        m_double_wall_enabled ? _L("Outer Wall Filament") : _L("Select Mixed Materials"));
+    m_material_selection_label->SetName("mixed_filament.materials_label");
+    m_material_selection_label->SetForegroundColour(wxColour("#909090"));
+    m_material_selection_label->SetFont(::Label::Body_12);
+    sizer->Add(m_material_selection_label, 0, wxTOP, FromDIP(6));
 
     m_material_rows_sizer = new wxBoxSizer(wxVERTICAL);
 
-    m_combo_filaments.clear();
-    m_combo_to_physical.clear();
-    for (size_t i = 0; i < m_result.components.size(); ++i) {
-        auto* row = new wxBoxSizer(wxHORIZONTAL);
-        wxString lbl_text = wxString::Format(_L("Filament %d"), (int)(i + 1));
-        auto* lbl = new wxStaticText(parent, wxID_ANY, lbl_text);
-        lbl->SetFont(::Label::Body_12);
-        row->Add(lbl, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
-
-        auto* combo = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition,
-                                   wxSize(FromDIP(166), FromDIP(24)), 0, nullptr, wxCB_READONLY);
-        combo->EnableAutoPopupDirection(false);
-        combo->GetDropDown().SetMaxVisibleItems(mixed_filament_max_visible_items(this));
-        combo->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { on_filament_changed(); });
-        row->Add(combo, 1, wxALIGN_CENTER_VERTICAL);
-
-        m_combo_filaments.push_back(combo);
-        m_combo_to_physical.push_back({});
-        m_material_rows_sizer->Add(row, 0, wxEXPAND | wxTOP, FromDIP(9));
-    }
+    rebuild_material_rows();
 
     sizer->Add(m_material_rows_sizer, 0, wxEXPAND);
+
+    if (m_double_wall_enabled)
+        return sizer;
 
     auto* btn_sizer = new wxBoxSizer(wxHORIZONTAL);
 
@@ -988,13 +1404,542 @@ wxBoxSizer* MixedFilamentDialog::create_material_selection(wxWindow* parent)
     m_btn_remove_material->SetCornerRadius(FromDIP(2));
     m_btn_remove_material->SetMinSize(wxSize(-1, FromDIP(24)));
     m_btn_remove_material->SetCursor(wxCursor(wxCURSOR_HAND));
-    m_btn_remove_material->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { on_remove_material(); });
+    m_btn_remove_material->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (num_components() > 2)
+            on_remove_material();
+    });
     m_btn_remove_material->Hide();
     btn_sizer->Add(m_btn_remove_material, 1, wxEXPAND | wxLEFT, FromDIP(5));
 
     sizer->Add(btn_sizer, 0, wxEXPAND | wxTOP, FromDIP(9));
 
     return sizer;
+}
+
+wxBoxSizer* MixedFilamentDialog::create_inner_wall_selection(wxWindow* parent)
+{
+    auto* sizer = new wxBoxSizer(wxVERTICAL);
+
+    auto* label = new wxStaticText(parent, wxID_ANY, _L("Inner Wall Filaments"));
+    label->SetForegroundColour(wxColour("#909090"));
+    label->SetFont(::Label::Body_12);
+    sizer->Add(label, 0, wxBOTTOM, FromDIP(9));
+
+    if (m_inner_wall_count == 0) {
+        auto* no_inner_walls = new wxStaticText(parent, wxID_ANY, _L("The current process has no inner walls."));
+        no_inner_walls->SetForegroundColour(wxColour("#909090"));
+        no_inner_walls->SetFont(::Label::Body_12);
+        sizer->Add(no_inner_walls, 0, wxEXPAND);
+        return sizer;
+    }
+
+    if (m_result.inner_wall_filaments.size() < m_inner_wall_count)
+        m_result.inner_wall_filaments.resize(m_inner_wall_count, 0);
+    m_combo_inner_walls.clear();
+    m_btn_edit_inner_mix.clear();
+    m_combo_inner_walls.reserve(m_inner_wall_count);
+    for (size_t wall_idx = 0; wall_idx < m_inner_wall_count; ++wall_idx) {
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        auto* combo = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                   wxSize(FromDIP(166), FromDIP(24)), 0, nullptr, wxCB_READONLY);
+        combo->EnableAutoPopupDirection(false);
+        combo->GetDropDown().SetMaxVisibleItems(mixed_filament_max_visible_items(this));
+
+        // The items are filled by rebuild_inner_wall_combos(): the candidates
+        // depend on whether the outer wall is a single filament or a mixture.
+        combo->Bind(wxEVT_COMBOBOX, [this, combo, wall_idx](wxCommandEvent&) {
+            const int selection = combo->GetSelection();
+            unsigned int filament_id = 0;
+            if (selection >= 0 && wall_idx < m_inner_wall_item_ids.size() &&
+                size_t(selection) < m_inner_wall_item_ids[wall_idx].size())
+                filament_id = m_inner_wall_item_ids[wall_idx][selection];
+            if (wall_idx < m_result.inner_wall_filaments.size())
+                m_result.inner_wall_filaments[wall_idx] = filament_id;
+            combo->SetToolTip(combo->GetStringSelection());
+            refresh_inner_wall_actions();
+            update_preview();
+            update_ok_button_state();
+        });
+        row->Add(combo, 1, wxALIGN_CENTER_VERTICAL);
+        sizer->Add(row, 0, wxEXPAND | (wall_idx == 0 ? 0 : wxTOP), FromDIP(4));
+        m_combo_inner_walls.emplace_back(combo);
+        // One edit action keeps the selected mixture's existing identity.
+        auto* actions = new wxBoxSizer(wxHORIZONTAL);
+        auto add_action = [this, parent, actions](const wxString& text, const wxString& tooltip) {
+            auto* button = new InnerWallActionButton(parent, text);
+            button->SetBackgroundColor(StateColor(
+                std::make_pair(wxColour("#F0F0F1"), (int)StateColor::Disabled),
+                std::make_pair(parent->GetBackgroundColour(), (int)StateColor::Normal)));
+            StateColor border_color(
+                std::make_pair(wxColour("#00AE42"), (int)StateColor::Hovered),
+                std::make_pair(wxColour("#CECECE"), (int)StateColor::Normal));
+            border_color.setTakeFocusedAsHovered(false);
+            button->SetBorderColor(border_color);
+            button->SetTextColor(StateColor(
+                std::make_pair(wxColour("#6B6B6B"), (int)StateColor::Disabled),
+                std::make_pair(wxColour("#262E30"), (int)StateColor::Normal)));
+            button->SetCornerRadius(FromDIP(2));
+            button->SetFont(::Label::Body_12);
+            button->SetPaddingSize(wxSize(FromDIP(6), FromDIP(4)));
+            button->SetMinSize(wxSize(-1, FromDIP(24)));
+            button->SetToolTip(tooltip);
+            actions->Add(button, 1, wxEXPAND | (actions->GetItemCount() == 0 ? 0 : wxLEFT), FromDIP(6));
+            return button;
+        };
+        auto* edit_button = add_action(_L("Edit Mixed Filament"), _L("Edit Inner Wall Mixed Filament"));
+        edit_button->Bind(wxEVT_BUTTON, [this, wall_idx](wxCommandEvent&) { on_edit_inner_mix(wall_idx); });
+        m_btn_edit_inner_mix.push_back(edit_button);
+        sizer->Add(actions, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(4));
+    }
+
+    rebuild_inner_wall_combos();
+    return sizer;
+}
+
+bool MixedFilamentDialog::outer_wall_is_single_filament() const
+{
+    if (m_result.components.empty())
+        return false;
+    const unsigned int first = m_result.components.front();
+    if (first == 0)
+        return false;
+    // Matches the single-component normalization used when the row is saved:
+    // every row repeating the same physical filament means a solid outer wall.
+    return std::all_of(m_result.components.begin(), m_result.components.end(),
+                       [first](unsigned int id) { return id == first; });
+}
+
+bool MixedFilamentDialog::inner_wall_requires_distinct_color() const
+{
+    // Only a single inner wall is the two-wall recipe this dialog manages: it
+    // must carry a colour that differs from the solid outer wall. Rows with
+    // several inner walls keep the free selection because they are built by hand.
+    return m_double_wall_enabled && m_inner_wall_count == 1 && outer_wall_is_single_filament();
+}
+
+bool MixedFilamentDialog::inner_wall_selection_visible() const
+{
+    return m_double_wall_enabled && m_inner_wall_count > 0;
+}
+
+void MixedFilamentDialog::rebuild_inner_wall_combos()
+{
+    if (m_combo_inner_walls.empty() || !m_double_wall_enabled)
+        return;
+
+    const bool solid_outer = outer_wall_is_single_filament();
+    const bool distinct_inner = inner_wall_requires_distinct_color();
+    const unsigned int outer_id = solid_outer ? m_result.components.front() : 0;
+    const std::string outer_hex = (outer_id >= 1 && outer_id <= m_physical_colors.size())
+        ? m_physical_colors[outer_id - 1] : std::string();
+
+    m_inner_wall_item_ids.resize(m_combo_inner_walls.size());
+    if (m_result.inner_wall_filaments.size() < m_combo_inner_walls.size())
+        m_result.inner_wall_filaments.resize(m_combo_inner_walls.size(), 0);
+
+    for (size_t wall_idx = 0; wall_idx < m_combo_inner_walls.size(); ++wall_idx) {
+        ComboBox* combo = m_combo_inner_walls[wall_idx];
+        std::vector<unsigned int>& item_ids = m_inner_wall_item_ids[wall_idx];
+        combo->Clear();
+        item_ids.clear();
+
+        // The stored value always stays in the list, even when it looks
+        // redundant (an older two-wall row whose inner wall carries the outer
+        // colour). Filtering it out would report a filament that still exists
+        // as "no longer available" and make the row impossible to edit.
+        const unsigned int stored_val = m_result.inner_wall_filaments[wall_idx];
+
+        // New walls stay unselected until the user explicitly chooses a
+        // filament or a complete recommendation.
+        if (stored_val == 0) {
+            combo->Append(_L("-- Select --"));
+            item_ids.push_back(0);
+        }
+
+        // Physical filaments (ID = 1..num_physical)
+        for (size_t i = 0; i < m_physical_names.size(); ++i) {
+            const unsigned int filament_id = unsigned(i + 1);
+            const std::string candidate_hex = i < m_physical_colors.size()
+                ? m_physical_colors[i] : std::string();
+            if (distinct_inner && filament_id != stored_val &&
+                (filament_id == outer_id || same_hex_color_value(candidate_hex, outer_hex)))
+                continue;
+            combo->Append(wxString::FromUTF8(m_physical_names[i]), make_swatch_bitmap(i));
+            item_ids.push_back(filament_id);
+        }
+
+        // Other mixed filaments (ID = virtual_id, > num_physical)
+        for (size_t mi = 0; mi < m_mixed_names.size() && mi < m_mixed_virtual_ids.size(); ++mi) {
+            if (m_mixed_virtual_ids[mi] == m_exclude_mixed_id)
+                continue; // Skip the filament being edited to avoid circular reference
+            if (std::any_of(m_pending_inner_mixes.begin(), m_pending_inner_mixes.end(),
+                            [this, mi](const PendingInnerMix& pending) {
+                                return pending.source_id == m_mixed_virtual_ids[mi];
+                            }))
+                continue; // Its pending edit occupies the original numeric slot below.
+            const std::string mixed_hex = mi < m_mixed_colors.size()
+                ? m_mixed_colors[mi] : std::string("#D9D9D9");
+            if (distinct_inner && m_mixed_virtual_ids[mi] != stored_val &&
+                inner_mix_ordinal(m_mixed_virtual_ids[mi]) == 0 &&
+                same_hex_color_value(mixed_hex, outer_hex))
+                continue;
+            wxString label = wxString::FromUTF8(m_mixed_names[mi]);
+            wxBitmap bmp = make_swatch_bitmap(mixed_hex, filament_number(m_mixed_virtual_ids[mi]));
+            combo->Append(label, bmp);
+            item_ids.push_back(m_mixed_virtual_ids[mi]);
+        }
+
+        // Mixed filaments assembled inside this dialog. They only exist as rows
+        // once the dialog is confirmed, so they are listed with the colour the
+        // blend is going to produce.
+        for (size_t pi = 0; pi < m_pending_inner_mixes.size(); ++pi) {
+            const PendingInnerMix& pending = m_pending_inner_mixes[pi];
+            if (distinct_inner && inner_mix_ordinal(pending.source_id) == 0 &&
+                same_hex_color_value(pending.color, outer_hex))
+                continue;
+            const wxString number = filament_number(pending.source_id);
+            const wxString label = pending.source_id != 0 ? wxString::FromUTF8(pending.label) :
+                _L("New Mix") + ": " + wxString::FromUTF8(pending.label);
+            combo->Append(label, make_swatch_bitmap(pending.color, number));
+            item_ids.push_back(kPendingInnerMixIdBase + unsigned(pi));
+        }
+
+        // Preserve the exact choice. A removed reference remains unavailable;
+        // an unset wall never silently selects the first available filament.
+        int restore_sel = -1;
+        for (size_t k = 0; k < item_ids.size(); ++k) {
+            if (item_ids[k] == stored_val) {
+                restore_sel = int(k);
+                break;
+            }
+        }
+        if (restore_sel >= 0) {
+            combo->SetSelection(restore_sel);
+            m_result.inner_wall_filaments[wall_idx] = item_ids[size_t(restore_sel)];
+            combo->SetToolTip(combo->GetStringSelection() + "\n" + (distinct_inner
+                ? _L("Select a filament whose color differs from the outer wall.")
+                : _L("Select a physical or mixed filament for this inner wall.")));
+        } else if (stored_val != 0) {
+            // The stored inner wall is not in the list (its filament or mix is
+            // gone). Keep the value instead of overwriting it with "follow the
+            // recipe", and ask for a replacement.
+            combo->SetSelection(wxNOT_FOUND);
+            combo->SetToolTip(_L("This inner wall filament is no longer available. Select a replacement."));
+        } else {
+            combo->SetSelection(wxNOT_FOUND);
+            m_result.inner_wall_filaments[wall_idx] = 0;
+            combo->SetToolTip(_L("Add a filament whose color differs from the outer wall."));
+        }
+    }
+    refresh_inner_wall_actions();
+}
+
+std::string MixedFilamentDialog::pending_inner_mix_color(unsigned int filament_id) const
+{
+    if (filament_id < kPendingInnerMixIdBase)
+        return {};
+    const size_t index = size_t(filament_id - kPendingInnerMixIdBase);
+    return index < m_pending_inner_mixes.size() ? m_pending_inner_mixes[index].color : std::string();
+}
+
+unsigned int MixedFilamentDialog::inner_mix_ordinal(unsigned int filament_id) const
+{
+    if (filament_id >= kPendingInnerMixIdBase) {
+        const size_t index = size_t(filament_id - kPendingInnerMixIdBase);
+        if (index >= m_pending_inner_mixes.size())
+            return 0;
+        filament_id = m_pending_inner_mixes[index].source_id;
+    }
+    for (size_t i = 0; i < m_mixed_virtual_ids.size() && i < m_mixed_inner_mix_ordinals.size(); ++i)
+        if (m_mixed_virtual_ids[i] == filament_id)
+            return m_mixed_inner_mix_ordinals[i];
+    return 0;
+}
+
+wxString MixedFilamentDialog::filament_number(unsigned int filament_id) const
+{
+    if (filament_id == 0)
+        return {};
+    const unsigned int ordinal = inner_mix_ordinal(filament_id);
+    return ordinal != 0 ? wxString::Format("M%u", ordinal) : wxString::Format("%u", filament_id);
+}
+
+void MixedFilamentDialog::refresh_inner_wall_actions()
+{
+    for (size_t wall_idx = 0; wall_idx < m_btn_edit_inner_mix.size(); ++wall_idx) {
+        const unsigned int id = wall_idx < m_result.inner_wall_filaments.size()
+            ? m_result.inner_wall_filaments[wall_idx] : 0;
+        bool can_edit = false;
+        if (m_double_wall_enabled && m_physical_colors.size() >= 2) {
+            if (id >= kPendingInnerMixIdBase) {
+                const size_t index = size_t(id - kPendingInnerMixIdBase);
+                if (index < m_pending_inner_mixes.size())
+                    can_edit = m_pending_inner_mixes[index].source_id != 0
+                        ? bool(m_inner_mix_updater) : bool(m_inner_mix_builder);
+            } else if (id > m_physical_colors.size() && m_inner_mix_loader && m_inner_mix_updater) {
+                MixedFilamentResult existing;
+                can_edit = m_inner_mix_loader(id, existing) && existing.components.size() >= 2;
+            }
+        }
+        m_btn_edit_inner_mix[wall_idx]->Enable(can_edit);
+    }
+}
+
+void MixedFilamentDialog::on_edit_inner_mix(size_t wall_idx)
+{
+    if (!m_double_wall_enabled || wall_idx >= m_combo_inner_walls.size())
+        return;
+    const unsigned int previous = wall_idx < m_result.inner_wall_filaments.size()
+        ? m_result.inner_wall_filaments[wall_idx] : 0;
+    size_t pending_index = m_pending_inner_mixes.size();
+    MixedFilamentResult seed;
+    if (previous >= kPendingInnerMixIdBase) {
+        pending_index = size_t(previous - kPendingInnerMixIdBase);
+        if (pending_index >= m_pending_inner_mixes.size())
+            return;
+    } else {
+        for (size_t i = 0; i < m_pending_inner_mixes.size(); ++i)
+            if (m_pending_inner_mixes[i].source_id == previous) {
+                pending_index = i;
+                break;
+            }
+    }
+    if (pending_index < m_pending_inner_mixes.size()) {
+        const PendingInnerMix& pending = m_pending_inner_mixes[pending_index];
+        if (pending.source_id != 0 ? !m_inner_mix_updater : !m_inner_mix_builder)
+            return;
+        seed.components = pending.components;
+        seed.ratios = pending.ratios;
+    } else if (previous <= m_physical_colors.size() || !m_inner_mix_loader || !m_inner_mix_updater ||
+               !m_inner_mix_loader(previous, seed) || seed.components.size() < 2) {
+        refresh_inner_wall_actions();
+        return;
+    }
+    seed.gradient_enabled = false;
+    seed.per_part_gradient = false;
+    seed.inner_wall_filaments.clear();
+
+    // The child edits a draft. Cancelling either dialog leaves the manager
+    // unchanged; confirming this parent saves edits to their original row.
+    MixedFilamentResult mix;
+    {
+        // The normal handoff happens in Show(), before either view disappears.
+        // Keep restoration here as a fallback, and return focus after the editor
+        // is destroyed on every exit path.
+        ScopeGuard restore_parent([this, wall_idx] {
+            wxTopLevelWindow::Show(true);
+            Raise();
+            if (wall_idx < m_btn_edit_inner_mix.size())
+                m_btn_edit_inner_mix[wall_idx]->SetFocus();
+            // The handoff paints this view before the nested modal lock is
+            // released. Repaint every child after the editor has been destroyed
+            // so controls do not keep that appearance until the next mouse event.
+            repaint_dialog_now(this);
+        });
+        // Use a shared native owner so the handoff does not depend on the
+        // original dialog's native visibility or activation state.
+        MixedFilamentDialog editor(GetParent(), seed, m_physical_colors, m_physical_names,
+                                    m_physical_types, 0, {}, {}, {}, 0, true);
+        editor.m_replaced_dialog = this;
+        place_over_parent(&editor, this);
+        ComboBox::DismissActiveDropDown();
+        if (editor.ShowModal() != wxID_OK)
+            return;
+        mix = editor.get_result();
+    }
+    if (mix.components.size() < 2)
+        return;
+    if (mix.components == seed.components && mix.ratios == seed.ratios &&
+        pending_index == m_pending_inner_mixes.size())
+        return;
+
+    const std::string color = blend_mix_hex(mix.components, mix.ratios, m_physical_colors, m_physical_names);
+    const unsigned int outer_id = comp(0);
+    const std::string outer_hex = outer_id >= 1 && outer_id <= m_physical_colors.size()
+        ? m_physical_colors[outer_id - 1] : std::string();
+    if (color.empty() || (inner_mix_ordinal(previous) == 0 && same_hex_color_value(color, outer_hex))) {
+        show_dialog_message(_L("The mixed color matches the outer wall. Select different filaments or ratios."),
+                     _L("Inner Wall Color"), wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+
+    PendingInnerMix pending;
+    pending.components = mix.components;
+    pending.ratios = mix.ratios;
+    pending.color = color;
+    pending.source_id = pending_index < m_pending_inner_mixes.size()
+        ? m_pending_inner_mixes[pending_index].source_id : previous;
+    for (unsigned int id : pending.components) {
+        if (id < 1 || id > m_physical_names.size())
+            continue;
+        if (!pending.label.empty())
+            pending.label += " + ";
+        pending.label += m_physical_names[id - 1];
+    }
+    if (pending.label.empty())
+        pending.label = "Mixed";
+    if (pending_index < m_pending_inner_mixes.size())
+        m_pending_inner_mixes[pending_index] = std::move(pending);
+    else {
+        pending_index = m_pending_inner_mixes.size();
+        m_pending_inner_mixes.push_back(std::move(pending));
+    }
+    m_result.inner_wall_filaments[wall_idx] = kPendingInnerMixIdBase + unsigned(pending_index);
+    rebuild_inner_wall_combos();
+    update_preview();
+    update_ok_button_state();
+}
+
+bool MixedFilamentDialog::commit_pending_inner_mixes()
+{
+    if (!m_double_wall_enabled || m_pending_inner_mixes.empty())
+        return true;
+
+    // Commit the selected draft and edits to the owner's retained private mix.
+    // A private recipe survives switching the active inner wall, so its edits
+    // must survive too. All changes are deferred until parent confirmation.
+    std::map<unsigned int, unsigned int> remap;
+    for (size_t pi = 0; pi < m_pending_inner_mixes.size(); ++pi) {
+        const unsigned int temp_id = kPendingInnerMixIdBase + unsigned(pi);
+        const PendingInnerMix& pending = m_pending_inner_mixes[pi];
+        if (std::find(m_result.inner_wall_filaments.begin(), m_result.inner_wall_filaments.end(), temp_id) ==
+            m_result.inner_wall_filaments.end() && inner_mix_ordinal(pending.source_id) == 0)
+            continue; // An unselected public draft has no owner binding.
+
+        unsigned int virtual_id = 0;
+        std::string display_color;
+        if (pending.source_id > m_physical_colors.size() && pending.source_id < kPendingInnerMixIdBase) {
+            if (m_inner_mix_updater && m_inner_mix_updater(pending.source_id, pending.components,
+                                                          pending.ratios, display_color))
+                virtual_id = pending.source_id;
+        } else if (pending.source_id == 0 && m_inner_mix_builder) {
+            virtual_id = m_inner_mix_builder(pending.components, pending.ratios, display_color);
+        }
+        if (virtual_id == 0) {
+            show_dialog_message(_L("The inner wall mixed filament could not be saved. Check the filament recipe and available slots, then try again."),
+                         _L("Inner Wall Color"), wxOK | wxICON_ERROR, this);
+            return false;
+        }
+        remap[temp_id] = virtual_id;
+    }
+
+    for (unsigned int& id : m_result.inner_wall_filaments) {
+        const auto it = remap.find(id);
+        if (it != remap.end())
+            id = it->second;
+    }
+    m_pending_inner_mixes.clear();
+    return true;
+}
+
+void MixedFilamentDialog::refresh_inner_wall_selection()
+{
+    if (m_inner_wall_count == 0 || m_combo_inner_walls.empty())
+        return;
+
+    // Only the dedicated wall dialog owns inner-wall choices. Its selectors
+    // stay visible while the outer wall is still unselected.
+    const bool visible = inner_wall_selection_visible();
+    const bool changed = (visible != m_inner_wall_shown);
+    m_inner_wall_shown = visible;
+    if (m_inner_wall_sizer)
+        m_inner_wall_sizer->ShowItems(visible);
+    if (visible)
+        rebuild_inner_wall_combos();
+    else
+        m_result.inner_wall_filaments.clear();
+    if (m_upper_panel)
+        m_upper_panel->Layout();
+    // Showing or hiding the section changes the height the dialog needs.
+    if (changed)
+        apply_dialog_size();
+}
+
+void MixedFilamentDialog::apply_dialog_size()
+{
+    const wxSize new_size = compute_dialog_size();
+    if (m_inner_wall_mix_mode) {
+        // The builder is docked beside its parent when it opens; a resize keeps
+        // that corner instead of snapping back over the parent dialog.
+        SetSize(new_size);
+        Layout();
+        return;
+    }
+    const wxRect old_rect = GetRect();
+    const wxPoint center(old_rect.x + old_rect.width / 2, old_rect.y + old_rect.height / 2);
+    SetSize(new_size);
+    SetPosition(wxPoint(center.x - new_size.x / 2, center.y - new_size.y / 2));
+    Layout();
+}
+
+std::string MixedFilamentDialog::inner_wall_composite_preview() const
+{
+    // The preview of a two-wall row is the inner wall colour seen through the
+    // process outer wall (Beer-Lambert), so it matches the swatch created after
+    // the dialog closes. Unlike the manager's measured lookup this also covers
+    // an outer wall that is not one of the measured two-wall base colours, and
+    // an inner wall that is a plain physical filament.
+    if (!m_double_wall_enabled || m_result.components.empty() || m_physical_colors.empty() || m_result.gradient_enabled)
+        return {};
+    if (!outer_wall_is_single_filament())
+        return {};
+    const unsigned int outer_id = m_result.components.front();
+    if (outer_id == 0 || outer_id > m_physical_colors.size())
+        return {};
+    // Only a single inner wall belongs to the two-wall recipe; 2-3 inner walls
+    // are covered by the measured stack tables.
+    if (m_result.inner_wall_filaments.size() != 1)
+        return {};
+    const unsigned int inner_id = m_result.inner_wall_filaments.front();
+    if (inner_id == 0 || inner_id == outer_id)
+        return {};
+    std::string inner_hex;
+    if (inner_id <= m_physical_colors.size())
+        inner_hex = BaseColorSpectra::spectral_color_hex(m_physical_colors[inner_id - 1],
+            measured_filament_family(inner_id - 1, m_physical_names));
+    if (inner_hex.empty()) {
+        MixedFilamentResult inner_recipe;
+        bool resolved = false;
+        if (inner_id >= kPendingInnerMixIdBase) {
+            const size_t index = size_t(inner_id - kPendingInnerMixIdBase);
+            if (index < m_pending_inner_mixes.size()) {
+                inner_recipe.components = m_pending_inner_mixes[index].components;
+                inner_recipe.ratios = m_pending_inner_mixes[index].ratios;
+                resolved = true;
+            }
+        } else if (m_inner_mix_loader) {
+            resolved = m_inner_mix_loader(inner_id, inner_recipe);
+        }
+        if (resolved) {
+            std::set<unsigned int> active;
+            for (size_t i = 0; i < inner_recipe.components.size(); ++i)
+                if (i >= inner_recipe.ratios.size() || inner_recipe.ratios[i] > 0)
+                    active.insert(inner_recipe.components[i]);
+            if (active.size() == 1 && *active.begin() >= 1 && *active.begin() <= m_physical_colors.size())
+                inner_hex = prediction_filament_color(*active.begin(), m_physical_colors, m_physical_names)
+                    .GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
+            else if (!active.empty())
+                inner_hex = blend_mix_hex(inner_recipe.components, inner_recipe.ratios, m_physical_colors, m_physical_names);
+        }
+    }
+    if (inner_hex.empty())
+        inner_hex = pending_inner_mix_color(inner_id);
+    if (inner_hex.empty()) {
+        for (size_t mi = 0; mi < m_mixed_virtual_ids.size() && mi < m_mixed_colors.size(); ++mi) {
+            if (m_mixed_virtual_ids[mi] == inner_id) {
+                inner_hex = m_mixed_colors[mi];
+                break;
+            }
+        }
+    }
+    if (inner_hex.empty())
+        return {};
+    const std::string outer_hex = BaseColorSpectra::spectral_color_hex(m_physical_colors[outer_id - 1],
+        measured_filament_family(outer_id - 1, m_physical_names));
+    // 预览色与侧栏色块、拆解预测用同一个外墙厚度（当前工艺的 outer_wall_line_width）。
+    return double_wall_composite_hex(outer_hex, inner_hex,
+                                     double_wall_display_transmittance(outer_hex,
+                                                                       double_wall_outer_thickness()));
 }
 
 wxBoxSizer* MixedFilamentDialog::create_ratio_slider(wxWindow* parent)
@@ -1007,6 +1952,7 @@ wxBoxSizer* MixedFilamentDialog::create_ratio_slider(wxWindow* parent)
     sizer->Add(ratio_label, 0, wxBOTTOM, FromDIP(4));
 
     m_ratio_bar = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(-1, FromDIP(27)));
+    m_ratio_bar->SetName("mixed_filament.ratio");
     m_ratio_bar->SetMinSize(wxSize(-1, FromDIP(27)));
     m_ratio_bar->SetBackgroundStyle(wxBG_STYLE_PAINT);
 
@@ -1014,7 +1960,8 @@ wxBoxSizer* MixedFilamentDialog::create_ratio_slider(wxWindow* parent)
         wxBufferedPaintDC dc(m_ratio_bar);
         wxSize sz = m_ratio_bar->GetClientSize();
 
-        wxColour col_a = comp_colour(0), col_b = comp_colour(1);
+        wxColour col_a = prediction_filament_color(comp(0), m_physical_colors, m_physical_names);
+        wxColour col_b = prediction_filament_color(comp(1), m_physical_colors, m_physical_names);
 
         for (int x = 0; x < sz.GetWidth(); ++x) {
             double t = (double)x / sz.GetWidth();
@@ -1168,7 +2115,9 @@ wxBoxSizer* MixedFilamentDialog::create_triangle_picker(wxWindow* parent)
         dc.SetPen(*wxTRANSPARENT_PEN);
         dc.DrawRectangle(0, 0, sz.GetWidth(), sz.GetHeight());
 
-        wxColour c0 = comp_colour(0), c1 = comp_colour(1), c2 = comp_colour(2);
+        wxColour c0 = prediction_filament_color(comp(0), m_physical_colors, m_physical_names);
+        wxColour c1 = prediction_filament_color(comp(1), m_physical_colors, m_physical_names);
+        wxColour c2 = prediction_filament_color(comp(2), m_physical_colors, m_physical_names);
 
         const bool cache_valid = m_tri_cache_bmp.IsOk() &&
             m_tri_cache_size == sz &&
@@ -1192,36 +2141,8 @@ wxBoxSizer* MixedFilamentDialog::create_triangle_picker(wxWindow* parent)
                     if (!tri_contains(p, v0, v1, v2)) continue;
                     double w0, w1, w2;
                     tri_barycentric(p, v0, v1, v2, w0, w1, w2);
-                    unsigned char mr, mg, mb;
-                    if (w0 + w1 > 1e-6) {
-                        // Spectral K-M when all three corners match measured
-                        // base-color spectra, polynomial pairwise lerp
-                        // otherwise (see blend_colors).
-                        const std::string h0 = c0.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
-                        const std::string h1 = c1.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
-                        const std::string h2 = c2.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
-                        const std::string mixed = Slic3r::BaseColorSpectra::blend_color_multi_spectrum_first(
-                            {h0, h1, h2},
-                            {static_cast<int>(std::lround(w0 * 1000)),
-                             static_cast<int>(std::lround(w1 * 1000)),
-                             static_cast<int>(std::lround(w2 * 1000))});
-                        if (!mixed.empty()) {
-                            const wxColour c(mixed);
-                            mr = c.Red(); mg = c.Green(); mb = c.Blue();
-                        } else {
-                            float t01 = static_cast<float>(w1 / (w0 + w1));
-                            Slic3r::filament_mixer_lerp(c0.Red(), c0.Green(), c0.Blue(),
-                                                        c1.Red(), c1.Green(), c1.Blue(),
-                                                        t01, &mr, &mg, &mb);
-                            float t2 = static_cast<float>(w2);
-                            Slic3r::filament_mixer_lerp(mr, mg, mb,
-                                                        c2.Red(), c2.Green(), c2.Blue(),
-                                                        t2, &mr, &mg, &mb);
-                        }
-                    } else {
-                        mr = c2.Red(); mg = c2.Green(); mb = c2.Blue();
-                    }
-                    mdc.SetPen(wxPen(wxColour(mr, mg, mb)));
+                    const wxColour mixed = blend_n_colors({c0, c1, c2}, {w0, w1, w2});
+                    mdc.SetPen(wxPen(mixed));
                     mdc.DrawPoint(px, py);
                 }
             }
@@ -1342,11 +2263,11 @@ wxBoxSizer* MixedFilamentDialog::create_gradient_section(wxWindow* parent)
     m_chk_gradient->SetValue(m_result.gradient_enabled);
     m_chk_gradient->SetBackgroundColour(parent->GetBackgroundColour());
     m_chk_gradient->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent& e) { e.Skip(); on_gradient_toggled(); });
-    m_gradient_sizer->Add(m_chk_gradient, 0, wxALIGN_CENTER_VERTICAL);
+    m_gradient_sizer->Add(m_chk_gradient, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
 
     m_label_gradient = new wxStaticText(parent, wxID_ANY, _L("Gradient Effect"));
     m_label_gradient->SetFont(::Label::Head_13);
-    m_gradient_sizer->Add(m_label_gradient, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(6));
+    m_gradient_sizer->Add(m_label_gradient, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(16));
 
     m_combo_gradient_dir = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition,
                                         wxSize(FromDIP(152), FromDIP(24)), 0, nullptr, wxCB_READONLY);
@@ -1355,7 +2276,6 @@ wxBoxSizer* MixedFilamentDialog::create_gradient_section(wxWindow* parent)
     m_combo_gradient_dir->SetSelection(m_result.gradient_direction);
     m_combo_gradient_dir->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { on_gradient_direction_changed(); });
     m_combo_gradient_dir->Show(m_result.gradient_enabled);
-    m_gradient_sizer->Add(m_combo_gradient_dir, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(8));
 
     // Curve editor + per-part gradient toggle live in a separate vertical
     // sizer that is shown only when the gradient is enabled. The curve
@@ -1363,7 +2283,10 @@ wxBoxSizer* MixedFilamentDialog::create_gradient_section(wxWindow* parent)
     // point list; the per-part toggle makes the ramp per-part instead of
     // per-run (used by the slicer to drive per-object / per-volume runs).
     auto* outer = new wxBoxSizer(wxVERTICAL);
-    outer->Add(m_gradient_sizer, 0, wxEXPAND);
+    auto* mode_choices = new wxBoxSizer(wxHORIZONTAL);
+    mode_choices->Add(m_gradient_sizer, 0, wxALIGN_CENTER_VERTICAL);
+    outer->Add(mode_choices, 0, wxEXPAND);
+    outer->Add(m_combo_gradient_dir, 0, wxEXPAND | wxTOP, FromDIP(6));
 
     m_curve_sizer = new wxBoxSizer(wxHORIZONTAL);
     m_curve_editor = new GradientCurveEditor(parent, comp_colour(0), comp_colour(1));
@@ -1429,17 +2352,18 @@ void MixedFilamentDialog::refresh_curve_editor_colors()
 
 wxSize MixedFilamentDialog::compute_dialog_size() const
 {
-    // Base height: the dialog without the curve editor visible.
-    int h = (num_components() >= 3) ? FromDIP(680) : FromDIP(580);
-    if (m_result.gradient_enabled) {
-        // Make room for the curve editor + per-part toggle. The curve editor
-        // itself requests FromDIP(260, 200) minimum, so add 220 (curve) + 36
-        // (per-part row) + 8 (padding) for a comfortable fit.
-        h += FromDIP(264);
+    int w = FromDIP(m_inner_wall_mix_mode ? 440 : 439);
+    if (m_result.gradient_enabled)
+        w += FromDIP(30);
+
+    int h = GetSize().y;
+    if (auto* sizer = GetSizer()) {
+        const wxSize min_size = sizer->CalcMin();
+        const wxSize frame_size = GetSize() - GetClientSize();
+        if (m_double_wall_enabled)
+            w = std::max(w, min_size.x + frame_size.x);
+        h = min_size.y + frame_size.y;
     }
-    // The curve editor's X-axis label pushes the dialog width out by about
-    // 30 DIP. Keep the base width plus that extra to avoid label clipping.
-    int w = FromDIP(439) + (m_result.gradient_enabled ? FromDIP(30) : 0);
 
     int display_index = wxDisplay::GetFromWindow(const_cast<MixedFilamentDialog*>(this));
     if (display_index == wxNOT_FOUND)
@@ -1452,6 +2376,24 @@ wxSize MixedFilamentDialog::compute_dialog_size() const
     return wxSize(w, h);
 }
 
+int MixedFilamentDialog::recommendation_view_height() const
+{
+    const int chip_size = m_double_wall_enabled ? 24 : 16;
+    return 2 * (FromDIP(chip_size) + FromDIP(RECOMMENDATION_GAP));
+}
+
+void MixedFilamentDialog::layout_recommendations()
+{
+    const wxSize viewport = m_recommendation_scroll->GetClientSize();
+    if (viewport.x <= 0)
+        return;
+    const int content_height = m_recommendation_grid->CalcMinSizeFromKnownDirection(wxHORIZONTAL, viewport.x, 0).y;
+    const wxSize virtual_size(viewport.x, std::max(viewport.y, content_height));
+    if (m_recommendation_scroll->GetVirtualSize() != virtual_size)
+        m_recommendation_scroll->SetVirtualSize(virtual_size);
+    m_recommendation_scroll->Layout();
+}
+
 wxBoxSizer* MixedFilamentDialog::create_recommendation_grid(wxWindow* parent)
 {
     auto* outer = new wxBoxSizer(wxVERTICAL);
@@ -1461,18 +2403,42 @@ wxBoxSizer* MixedFilamentDialog::create_recommendation_grid(wxWindow* parent)
     rec_label->SetFont(::Label::Head_14);
     outer->Add(rec_label, 0, wxBOTTOM, FromDIP(8));
 
-    m_recommendation_scroll = new wxScrolledWindow(parent, wxID_ANY, wxDefaultPosition, wxSize(-1, FromDIP(116)));
-    m_recommendation_scroll->SetScrollRate(0, 5);
+    m_recommendation_hint = new wxStaticText(parent, wxID_ANY,
+        _L("Select a color to apply its outer-wall filament and inner-wall mixture."));
+    m_recommendation_hint->SetFont(::Label::Body_12);
+    m_recommendation_hint->SetForegroundColour(wxColour("#909090"));
+    m_recommendation_hint->Wrap(FromDIP(340));
+    m_recommendation_hint->Show(m_double_wall_enabled && m_inner_wall_count == 1);
+    outer->Add(m_recommendation_hint, 0, wxEXPAND | wxBOTTOM, FromDIP(6));
+
+    const int viewport_height = recommendation_view_height();
+    auto* recommendation = new SettingsScrolledWindow(parent, wxID_ANY, wxDefaultPosition,
+                                                       wxSize(-1, viewport_height));
+    m_recommendation_scroll = recommendation;
+    m_recommendation_scroll->SetMinSize(wxSize(1, viewport_height));
+    m_recommendation_scroll->SetScrollRate(0, FromDIP(10));
     m_recommendation_scroll->SetBackgroundColour(parent->GetBackgroundColour());
 
     m_recommendation_grid = new wxWrapSizer(wxHORIZONTAL, 0);
     auto* scroll_inner_sizer = new wxBoxSizer(wxVERTICAL);
     scroll_inner_sizer->Add(m_recommendation_grid, 1, wxEXPAND);
     m_recommendation_scroll->SetSizer(scroll_inner_sizer);
+    // The wrap height depends on the current viewport width.
+    m_recommendation_scroll->SetAutoLayout(false);
 
+    auto* scroll_row = new wxBoxSizer(wxHORIZONTAL);
+    auto* bar = new wxWindow(parent, wxID_ANY);
+    bar->SetBackgroundColour(parent->GetBackgroundColour());
+    bar->SetMinSize(wxSize(FromDIP(12), -1));
+    scroll_row->Add(recommendation, 1, wxEXPAND);
+    scroll_row->Add(bar, 0, wxEXPAND);
+    recommendation->AttachScrollbar(bar, 1, true);
+    recommendation->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+        layout_recommendations();
+        event.Skip();
+    });
+    outer->Add(scroll_row, 1, wxEXPAND | wxTOP, FromDIP(4));
     rebuild_recommendation_items();
-
-    outer->Add(m_recommendation_scroll, 1, wxEXPAND | wxTOP, FromDIP(4));
     return outer;
 }
 
@@ -1499,7 +2465,66 @@ void MixedFilamentDialog::rebuild_recommendation_items()
         type_groups[t].push_back(i);
     }
 
-    if (num_components() >= 3) {
+    if (m_double_wall_enabled) {
+        auto spectral_colors = m_physical_colors;
+        for (size_t i = 0; i < spectral_colors.size(); ++i)
+            spectral_colors[i] = BaseColorSpectra::spectral_color_hex(spectral_colors[i],
+                measured_filament_family(i, m_physical_names));
+        const auto recommendations = m_inner_wall_count == 1
+            ? recommend_double_wall_colors(spectral_colors, m_physical_types, double_wall_outer_thickness())
+            : std::vector<DoubleWallColorRecommendation>{};
+        for (const auto& recommendation : recommendations) {
+            auto* item = new wxPanel(m_recommendation_scroll, wxID_ANY, wxDefaultPosition,
+                                     wxSize(FromDIP(24), FromDIP(24)));
+            item->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
+            item->SetBackgroundStyle(wxBG_STYLE_PAINT);
+            item->SetCursor(wxCursor(wxCURSOR_HAND));
+            item->Bind(wxEVT_PAINT, [this, item, recommendation](wxPaintEvent&) {
+                wxBufferedPaintDC dc(item);
+                dc.SetBackground(wxBrush(item->GetParent()->GetBackgroundColour()));
+                dc.Clear();
+                const bool selected = m_double_wall_enabled && comp(0) == recommendation.outer_filament &&
+                    m_result.inner_wall_filaments.size() == 1 &&
+                    inner_mix_matches(m_result.inner_wall_filaments.front(),
+                                      recommendation.inner_components, recommendation.inner_ratios);
+                const wxSize size = item->GetClientSize();
+                dc.SetPen(wxPen(selected ? wxColour("#00AE42") : wxColour("#909090"),
+                                selected ? FromDIP(2) : 1));
+                dc.SetBrush(*wxTRANSPARENT_BRUSH);
+                dc.DrawRectangle(1, 1, size.x - 2, size.y - 2);
+                dc.SetPen(*wxTRANSPARENT_PEN);
+                dc.SetBrush(wxBrush(wxColour(recommendation.display_color)));
+                const int inset = FromDIP(3);
+                dc.DrawRectangle(inset, inset, size.x - 2 * inset, size.y - 2 * inset);
+            });
+            item->Bind(wxEVT_LEFT_UP, [this, recommendation](wxMouseEvent&) {
+                on_double_wall_recommendation_clicked(recommendation.outer_filament,
+                    recommendation.inner_components, recommendation.inner_ratios);
+            });
+            const auto name = [this](unsigned int id) {
+                return id >= 1 && id <= m_physical_names.size()
+                    ? from_u8(m_physical_names[id - 1]) : wxString::Format("%u", id);
+            };
+            wxString tooltip = _L("Outer Wall") + ": " + name(recommendation.outer_filament) + "\n" +
+                _L("Inner Wall") + ": ";
+            for (size_t i = 0; i < recommendation.inner_components.size(); ++i) {
+                if (i != 0) tooltip += " + ";
+                tooltip += name(recommendation.inner_components[i]) +
+                    wxString::Format(" %d%%", recommendation.inner_ratios[i]);
+            }
+            item->SetToolTip(tooltip);
+            m_recommendation_grid->Add(item, 0, wxRIGHT | wxBOTTOM, FromDIP(RECOMMENDATION_GAP));
+            ++count;
+        }
+        if (recommendations.empty()) {
+            auto* empty = new wxStaticText(m_recommendation_scroll, wxID_ANY,
+                _L("No compatible filament combinations are available."));
+            empty->SetFont(::Label::Body_12);
+            empty->SetForegroundColour(wxColour("#909090"));
+            empty->Wrap(FromDIP(320));
+            m_recommendation_grid->Add(empty, 0, wxBOTTOM, FromDIP(6));
+        }
+    } else if (num_components() >= 3) {
         // Three-color: C(g,3) x 3 variants per same-type group
         for (auto& [type, indices] : type_groups) {
             if (count >= MAX_RECOMMENDATIONS) break;
@@ -1514,9 +2539,9 @@ void MixedFilamentDialog::rebuild_recommendation_items()
                             size_t i1 = idx[(dominant + 2) % 3]; // 25%
                             size_t i2 = idx[dominant];           // 50%
 
-                            wxColour ca(m_physical_colors[i0]);
-                            wxColour cb(m_physical_colors[i1]);
-                            wxColour cc(m_physical_colors[i2]);
+                            wxColour ca = prediction_filament_color(unsigned(i0 + 1), m_physical_colors, m_physical_names);
+                            wxColour cb = prediction_filament_color(unsigned(i1 + 1), m_physical_colors, m_physical_names);
+                            wxColour cc = prediction_filament_color(unsigned(i2 + 1), m_physical_colors, m_physical_names);
                             wxColour mixed = blend_n_colors({ca, cb, cc}, {0.25, 0.25, 0.50});
 
                             auto* item = new wxPanel(m_recommendation_scroll, wxID_ANY,
@@ -1535,7 +2560,7 @@ void MixedFilamentDialog::rebuild_recommendation_items()
                                 from_u8(m_physical_names[i1]),
                                 from_u8(m_physical_names[i2])));
 
-                            m_recommendation_grid->Add(item, 0, wxRIGHT | wxBOTTOM, FromDIP(6));
+                            m_recommendation_grid->Add(item, 0, wxRIGHT | wxBOTTOM, FromDIP(RECOMMENDATION_GAP));
                             ++count;
                         }
                     }
@@ -1552,8 +2577,8 @@ void MixedFilamentDialog::rebuild_recommendation_items()
                     size_t i = indices[ai];
                     size_t j = indices[bi];
 
-                    wxColour ca(m_physical_colors[i]);
-                    wxColour cb(m_physical_colors[j]);
+                    wxColour ca = prediction_filament_color(unsigned(i + 1), m_physical_colors, m_physical_names);
+                    wxColour cb = prediction_filament_color(unsigned(j + 1), m_physical_colors, m_physical_names);
                     wxColour mixed = blend_colors(ca, cb, 0.5);
 
                     auto* item = new wxPanel(m_recommendation_scroll, wxID_ANY,
@@ -1570,16 +2595,14 @@ void MixedFilamentDialog::rebuild_recommendation_items()
                         from_u8(m_physical_names[i]),
                         from_u8(m_physical_names[j])));
 
-                    m_recommendation_grid->Add(item, 0, wxRIGHT | wxBOTTOM, FromDIP(6));
+                    m_recommendation_grid->Add(item, 0, wxRIGHT | wxBOTTOM, FromDIP(RECOMMENDATION_GAP));
                     ++count;
                 }
             }
         }
     }
 
-    m_recommendation_scroll->SetScrollbars(0, FromDIP(20), 0, 1);
-    m_recommendation_scroll->FitInside();
-    m_recommendation_scroll->Layout();
+    layout_recommendations();
     m_recommendation_scroll->Thaw();
 }
 
@@ -1588,23 +2611,30 @@ wxBoxSizer* MixedFilamentDialog::create_button_panel(wxWindow* parent)
     auto* sizer = new wxBoxSizer(wxHORIZONTAL);
 
     m_btn_cancel = new Button(parent, _L("Cancel"));
-    m_btn_cancel->SetBackgroundColor(StateColor::darkModeColorFor(*wxWHITE));
-    m_btn_cancel->SetBorderColor(StateColor::darkModeColorFor(wxColour("#CECECE")));
-    m_btn_cancel->SetBorderWidth(1);
-    m_btn_cancel->SetCornerRadius(FromDIP(4));
-    m_btn_cancel->SetTextColor(StateColor::darkModeColorFor(wxColour("#262E30")));
-    m_btn_cancel->SetMinSize(wxSize(FromDIP(72), FromDIP(28)));
-    m_btn_cancel->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { commit_ratio_editor(false); EndModal(wxID_CANCEL); });
+    m_btn_cancel->SetName("mixed_filament.cancel");
+    DialogStyle::StyleAction(*m_btn_cancel);
+    m_btn_cancel->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
+    m_btn_cancel->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        commit_ratio_editor(false); EndModal(wxID_CANCEL);
+    });
 
     m_btn_ok = new Button(parent, _L("OK"));
-    m_btn_ok->SetBackgroundColor(wxColour("#00AE42"));
-    m_btn_ok->SetBorderColor(wxColour("#00AE42"));
-    m_btn_ok->SetCornerRadius(FromDIP(4));
-    m_btn_ok->SetTextColor(wxColour("#FFFFFE"));
-    m_btn_ok->SetMinSize(wxSize(FromDIP(72), FromDIP(28)));
-    m_btn_ok->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { commit_ratio_editor(true); EndModal(wxID_OK); });
+    m_btn_ok->SetName("mixed_filament.confirm");
+    DialogStyle::StyleAction(*m_btn_ok, true);
+    m_btn_ok->SetMinSize(FromDIP(DialogStyle::action_size_dip()));
+    m_btn_ok->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        commit_ratio_editor(true);
+        update_ok_button_state();
+        if (!m_btn_ok->IsEnabled())
+            return;
+        // Inner walls built inside the dialog only reach the filament manager
+        // now, so cancelling the dialog leaves the project untouched.
+        if (!commit_pending_inner_mixes())
+            return;
+        EndModal(wxID_OK);
+    });
 
-    sizer->Add(m_btn_cancel, 0, wxRIGHT, FromDIP(12));
+    sizer->Add(m_btn_cancel, 0, wxRIGHT, FromDIP(8));
     sizer->Add(m_btn_ok, 0);
 
     return sizer;
@@ -1617,13 +2647,35 @@ void MixedFilamentDialog::rebuild_all_combos()
     for (size_t i = 0; i < m_combo_filaments.size(); ++i) {
         std::set<unsigned int> others_selected;
         std::set<std::string>  others_types;
+        std::vector<unsigned int> others;
+        others.reserve(m_result.components.size());
         for (size_t k = 0; k < m_result.components.size(); ++k) {
             if (k == i) continue;
             unsigned int phys = m_result.components[k];
             others_selected.insert(phys);
+            others.push_back(phys);
             if (phys >= 1 && phys <= m_physical_types.size())
                 others_types.insert(m_physical_types[phys - 1]);
         }
+
+        // The rows of a mix must either all pick different filaments or all
+        // repeat the very same filament (single-component mix, which lets a
+        // physical filament carry an inner-wall override). Zero entries are
+        // "not chosen yet" and do not take part in the duplicate checks.
+        unsigned int repeated = 0;
+        bool all_nonzero_equal = true;
+        bool all_distinct = true;
+        std::set<unsigned int> nonzero_seen;
+        for (unsigned int phys : others) {
+            if (phys == 0) continue;
+            if (repeated == 0)
+                repeated = phys;
+            else if (phys != repeated)
+                all_nonzero_equal = false;
+            if (!nonzero_seen.insert(phys).second)
+                all_distinct = false;
+        }
+        const bool others_all_same = all_nonzero_equal && repeated != 0;
 
         auto* combo = m_combo_filaments[i];
         combo->Clear();
@@ -1642,8 +2694,19 @@ void MixedFilamentDialog::rebuild_all_combos()
         for (size_t j = 0; j < m_physical_names.size(); ++j) {
             unsigned int phys_1based = (unsigned int)(j + 1);
 
-            if (others_selected.count(phys_1based))
+            if (others_selected.count(phys_1based)) {
+                // Re-picking a filament that another row already uses is only
+                // valid when every other row repeats that very filament, so
+                // the mix collapses into one physical filament (used to give
+                // a physical filament an inner-wall color override).
+                if (!others_all_same)
+                    continue;
+            } else if (!all_distinct) {
+                // Another row already repeats a filament, so this row has to
+                // repeat it as well; anything else would create an invalid
+                // partial duplicate such as {1, 1, 2}.
                 continue;
+            }
 
             int style = 0;
             if (!others_types.empty() && !m_physical_types.empty()) {
@@ -1688,6 +2751,7 @@ void MixedFilamentDialog::on_filament_changed()
     }
 
     rebuild_all_combos();
+    refresh_inner_wall_selection();
     update_gradient_direction_items();
     // Curve editor's two colors are tied to component_a / component_b, so a
     // filament change must repaint them.
@@ -1714,6 +2778,11 @@ void MixedFilamentDialog::on_gradient_toggled()
 {
     commit_ratio_editor(true);
     bool checked = m_chk_gradient->GetValue();
+    if (m_double_wall_enabled) {
+        m_chk_gradient->SetValue(false);
+        m_result.gradient_enabled = false;
+        return;
+    }
 
     if (checked) {
         auto& print_config = wxGetApp().preset_bundle->prints.get_edited_preset().config;
@@ -1787,18 +2856,7 @@ void MixedFilamentDialog::on_gradient_toggled()
         refresh_curve_editor_colors();
     }
 
-    // Resize dialog while keeping center position fixed (expands from center)
-    const wxSize new_size = compute_dialog_size();
-    if (GetSize() != new_size) {
-        const wxRect old_rect = GetRect();
-        const wxPoint center(old_rect.x + old_rect.width / 2,
-                             old_rect.y + old_rect.height / 2);
-        SetSize(new_size);
-        SetPosition(wxPoint(center.x - new_size.x / 2,
-                            center.y - new_size.y / 2));
-    }
-
-    Layout();
+    apply_dialog_size();
     Refresh();
     update_preview();
 }
@@ -1832,7 +2890,23 @@ void MixedFilamentDialog::on_gradient_direction_changed()
 
 void MixedFilamentDialog::on_add_material()
 {
+    if (m_double_wall_enabled)
+        return;
     commit_ratio_editor(true);
+    // A single-component mix (every row repeats the same filament) would
+    // turn into an unsupported partial duplicate such as {1, 1, 2} if a new
+    // row were simply appended. Collapse it back to one row first so the new
+    // row starts a regular multi-filament mix instead.
+    auto rows_all_same = [this]() {
+        if (m_result.components.size() < 2 || m_result.components.front() == 0)
+            return false;
+        const unsigned int first = m_result.components.front();
+        return std::all_of(m_result.components.begin(), m_result.components.end(),
+                           [first](unsigned int c) { return c == first; });
+    };
+    while (rows_all_same())
+        on_remove_material();
+
     size_t n = num_components();
     if (n >= (size_t)MAX_COMPONENTS) return;
 
@@ -1855,6 +2929,13 @@ void MixedFilamentDialog::on_add_material()
         assigned += each;
     }
     m_result.ratios.push_back(100 - assigned);
+
+    // The ratio labels must follow the recomputed split (the collapse above
+    // may have left them showing the single-component "100% / 0%").
+    if (m_label_ratio_a && !m_result.ratios.empty())
+        m_label_ratio_a->SetLabel(wxString::Format(wxT("%d%%"), m_result.ratios[0]));
+    if (m_label_ratio_b && m_result.ratios.size() > 1)
+        m_label_ratio_b->SetLabel(wxString::Format(wxT("%d%%"), m_result.ratios[1]));
 
     if (m_result.ratios.size() >= 3) {
         int sum = 0;
@@ -1883,6 +2964,8 @@ void MixedFilamentDialog::on_add_material()
     m_material_rows_sizer->Add(row, 0, wxEXPAND | wxTOP, FromDIP(9));
 
     rebuild_all_combos();
+    update_gradient_direction_items();
+    refresh_curve_editor_colors();
     update_component_count_ui();
     update_preview();
     update_ok_button_state();
@@ -1894,32 +2977,43 @@ void MixedFilamentDialog::on_add_material()
 
 void MixedFilamentDialog::on_remove_material()
 {
+    if (m_double_wall_enabled)
+        return;
     commit_ratio_editor(true);
-    if (num_components() <= 2)
+    if (num_components() <= 1)
         return;
 
-    m_result.components.resize(2);
-    m_result.ratios = {50, 50};
-    m_tri_wx = 0.5;
-    m_tri_wy = 0.5;
-    m_tri_wz = 0.0;
+    m_result.components.pop_back();
+    if (num_components() == 1) {
+        m_result.ratios = {100};
+        m_result.gradient_enabled = false;
+        m_result.gradient_curve = {};
+        m_result.per_part_gradient = false;
+    } else {
+        m_result.ratios = {50, 50};
+        m_tri_wx = 0.5;
+        m_tri_wy = 0.5;
+        m_tri_wz = 0.0;
+    }
 
-    if (m_label_ratio_a) m_label_ratio_a->SetLabel(wxT("50%"));
-    if (m_label_ratio_b) m_label_ratio_b->SetLabel(wxT("50%"));
+    if (m_label_ratio_a) m_label_ratio_a->SetLabel(num_components() == 1 ? wxT("100%") : wxT("50%"));
+    if (m_label_ratio_b) m_label_ratio_b->SetLabel(num_components() == 1 ? wxT("0%") : wxT("50%"));
 
-    if (m_material_rows_sizer && m_material_rows_sizer->GetItemCount() > 2) {
+    if (m_material_rows_sizer && m_material_rows_sizer->GetItemCount() > num_components()) {
         auto* sizer_item = m_material_rows_sizer->GetItem(m_material_rows_sizer->GetItemCount() - 1);
         if (sizer_item && sizer_item->GetSizer())
             sizer_item->GetSizer()->Clear(true);
         m_material_rows_sizer->Remove(m_material_rows_sizer->GetItemCount() - 1);
     }
 
-    if (m_combo_filaments.size() > 2)
+    if (m_combo_filaments.size() > num_components())
         m_combo_filaments.pop_back();
-    if (m_combo_to_physical.size() > 2)
+    if (m_combo_to_physical.size() > num_components())
         m_combo_to_physical.pop_back();
 
     rebuild_all_combos();
+    update_gradient_direction_items();
+    refresh_curve_editor_colors();
     update_component_count_ui();
     update_preview();
     update_ok_button_state();
@@ -1928,9 +3022,117 @@ void MixedFilamentDialog::on_remove_material()
     Refresh();
 }
 
+bool MixedFilamentDialog::inner_mix_matches(unsigned int filament_id,
+                                           const std::vector<unsigned int>& components,
+                                           const std::vector<int>& ratios) const
+{
+    if (filament_id >= kPendingInnerMixIdBase) {
+        const size_t index = size_t(filament_id - kPendingInnerMixIdBase);
+        if (index >= m_pending_inner_mixes.size())
+            return false;
+        const PendingInnerMix& pending = m_pending_inner_mixes[index];
+        return same_mixed_recipe(pending.components, pending.ratios, components, ratios);
+    }
+    // An edited saved mixture is represented by its pending ID in the selector.
+    // Do not match its stale source recipe and select an ID the dropdown hides.
+    if (std::any_of(m_pending_inner_mixes.begin(), m_pending_inner_mixes.end(),
+                    [filament_id](const PendingInnerMix& pending) { return pending.source_id == filament_id; }))
+        return false;
+    MixedFilamentResult existing;
+    return filament_id > m_physical_colors.size() && m_inner_mix_loader &&
+        m_inner_mix_loader(filament_id, existing) &&
+        same_mixed_recipe(existing.components, existing.ratios, components, ratios);
+}
+
+void MixedFilamentDialog::on_double_wall_recommendation_clicked(
+    unsigned int outer_filament, const std::vector<unsigned int>& inner_components,
+    const std::vector<int>& inner_ratios)
+{
+    if (!m_double_wall_enabled || m_inner_wall_count != 1 || !m_inner_mix_builder ||
+        outer_filament == 0 || outer_filament > m_physical_colors.size() ||
+        inner_components.size() < 2 || inner_components.size() != inner_ratios.size())
+        return;
+    int total_ratio = 0;
+    for (size_t i = 0; i < inner_components.size(); ++i) {
+        if (inner_components[i] == 0 || inner_components[i] > m_physical_colors.size() || inner_ratios[i] <= 0)
+            return;
+        total_ratio += inner_ratios[i];
+    }
+    if (total_ratio != 100)
+        return;
+    const std::string inner_color = blend_mix_hex(inner_components, inner_ratios, m_physical_colors, m_physical_names);
+    if (inner_color.empty() || same_hex_color_value(inner_color, m_physical_colors[outer_filament - 1]))
+        return;
+
+    commit_ratio_editor(true);
+    ComboBox::DismissActiveDropDown();
+    // Prefer the current recipe, then another matching draft or saved mixture.
+    // Selecting the same recommendation repeatedly must not allocate new rows.
+    unsigned int inner_id = m_result.inner_wall_filaments.empty() ? 0 : m_result.inner_wall_filaments.front();
+    if (!inner_mix_matches(inner_id, inner_components, inner_ratios)) {
+        inner_id = 0;
+        for (size_t i = 0; i < m_pending_inner_mixes.size() && inner_id == 0; ++i) {
+            const unsigned int id = kPendingInnerMixIdBase + unsigned(i);
+            if (inner_mix_matches(id, inner_components, inner_ratios))
+                inner_id = id;
+        }
+        for (unsigned int id : m_mixed_virtual_ids) {
+            if (inner_id != 0) break;
+            if (id != m_exclude_mixed_id && inner_mix_matches(id, inner_components, inner_ratios))
+                inner_id = id;
+        }
+    }
+    if (inner_id == 0) {
+        PendingInnerMix pending;
+        pending.components = inner_components;
+        pending.ratios = inner_ratios;
+        pending.color = inner_color;
+        for (size_t i = 0; i < inner_components.size(); ++i) {
+            if (i != 0) pending.label += " + ";
+            const unsigned int id = inner_components[i];
+            pending.label += id <= m_physical_names.size() ? m_physical_names[id - 1] : std::to_string(id);
+            pending.label += " " + std::to_string(inner_ratios[i]) + "%";
+        }
+        inner_id = kPendingInnerMixIdBase + unsigned(m_pending_inner_mixes.size());
+        m_pending_inner_mixes.push_back(std::move(pending));
+    }
+
+    m_result.components = {outer_filament};
+    m_result.ratios = {100};
+    m_result.inner_wall_filaments = {inner_id};
+    m_result.gradient_enabled = false;
+    m_result.per_part_gradient = false;
+    rebuild_all_combos();
+    refresh_inner_wall_selection();
+    update_preview();
+    update_ok_button_state();
+    Layout();
+    Refresh();
+}
+
 void MixedFilamentDialog::on_recommendation_clicked(unsigned int comp_a, unsigned int comp_b)
 {
+    if (m_double_wall_enabled)
+        return;
     commit_ratio_editor(true);
+    while (m_combo_filaments.size() < 2) {
+        const size_t idx = m_combo_filaments.size();
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        wxString lbl_text = wxString::Format(_L("Filament %d"), int(idx + 1));
+        auto* lbl = new wxStaticText(m_upper_panel, wxID_ANY, lbl_text);
+        lbl->SetFont(::Label::Body_12);
+        row->Add(lbl, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+
+        auto* combo = new ComboBox(m_upper_panel, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                   wxSize(FromDIP(166), FromDIP(24)), 0, nullptr, wxCB_READONLY);
+        combo->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { on_filament_changed(); });
+        row->Add(combo, 1, wxALIGN_CENTER_VERTICAL);
+
+        m_combo_filaments.push_back(combo);
+        m_combo_to_physical.push_back({});
+        m_material_rows_sizer->Add(row, 0, wxEXPAND | wxTOP, FromDIP(9));
+    }
+
     while (m_material_rows_sizer->GetItemCount() > 2) {
         auto* sizer_item = m_material_rows_sizer->GetItem(m_material_rows_sizer->GetItemCount() - 1);
         if (sizer_item && sizer_item->GetSizer())
@@ -1962,6 +3164,8 @@ void MixedFilamentDialog::on_recommendation_clicked(unsigned int comp_a, unsigne
 
 void MixedFilamentDialog::on_recommendation_clicked_triple(unsigned int a, unsigned int b, unsigned int c)
 {
+    if (m_double_wall_enabled)
+        return;
     commit_ratio_editor(true);
     // Ensure we have exactly 3 combo rows
     if (num_components() < 3) {
@@ -2018,6 +3222,9 @@ void MixedFilamentDialog::update_preview()
     if (m_summary_panel)   m_summary_panel->Refresh();
     if (m_ratio_bar)       m_ratio_bar->Refresh();
     if (m_triangle_panel)  m_triangle_panel->Refresh();
+    if (m_double_wall_enabled && m_recommendation_scroll)
+        for (wxWindow* item : m_recommendation_scroll->GetChildren())
+            item->Refresh();
 }
 
 void MixedFilamentDialog::paint_warning_panel(wxPaintEvent&)
@@ -2115,31 +3322,120 @@ void MixedFilamentDialog::update_ok_button_state()
         if (c == 0) { has_unselected = true; break; }
     }
 
-    if (has_unselected)
+    // The builder only assembles the colour of one inner wall: a single filament,
+    // or the same filament repeated, would just duplicate the outer wall.
+    const bool inner_mix_incomplete = m_inner_wall_mix_mode &&
+        (m_result.components.size() < 2 || outer_wall_is_single_filament());
+
+    // A solid outer wall requires an inner-wall colour that differs from it,
+    // otherwise the two-wall row degenerates into the outer colour itself.
+    bool inner_wall_missing = m_double_wall_enabled &&
+        std::none_of(m_result.inner_wall_filaments.begin(), m_result.inner_wall_filaments.end(),
+                     [](unsigned int id) { return id != 0; });
+    bool inner_wall_same_as_outer = false;
+    // Set when the row still points at a filament that is no longer offered:
+    // confirming it would write a dangling reference back into the recipe.
+    bool inner_wall_unavailable = false;
+    if (m_double_wall_enabled) {
+        for (size_t wall_idx = 0; wall_idx < m_result.inner_wall_filaments.size(); ++wall_idx) {
+            const unsigned int id = m_result.inner_wall_filaments[wall_idx];
+            if (id != 0 && (wall_idx >= m_inner_wall_item_ids.size() ||
+                std::find(m_inner_wall_item_ids[wall_idx].begin(), m_inner_wall_item_ids[wall_idx].end(), id) ==
+                    m_inner_wall_item_ids[wall_idx].end())) {
+                inner_wall_unavailable = true;
+                break;
+            }
+        }
+    }
+    if (!has_unselected && inner_wall_requires_distinct_color()) {
+        const unsigned int outer_id = m_result.components.front();
+        const std::string outer_hex = (outer_id >= 1 && outer_id <= m_physical_colors.size())
+            ? m_physical_colors[outer_id - 1] : std::string();
+        for (size_t wall_idx = 0; wall_idx < m_inner_wall_count; ++wall_idx) {
+            if (wall_idx >= m_inner_wall_item_ids.size() || m_inner_wall_item_ids[wall_idx].empty()) {
+                inner_wall_missing = true;
+                break;
+            }
+            const unsigned int inner_id = wall_idx < m_result.inner_wall_filaments.size()
+                ? m_result.inner_wall_filaments[wall_idx] : 0;
+            if (inner_id != 0 &&
+                std::find(m_inner_wall_item_ids[wall_idx].begin(), m_inner_wall_item_ids[wall_idx].end(),
+                          inner_id) == m_inner_wall_item_ids[wall_idx].end()) {
+                inner_wall_unavailable = true;
+                break;
+            }
+            std::string inner_hex;
+            if (inner_id >= 1 && inner_id <= m_physical_colors.size()) {
+                inner_hex = m_physical_colors[inner_id - 1];
+            } else {
+                inner_hex = pending_inner_mix_color(inner_id);
+                if (inner_hex.empty()) {
+                    for (size_t mi = 0; mi < m_mixed_virtual_ids.size() && mi < m_mixed_colors.size(); ++mi) {
+                        if (m_mixed_virtual_ids[mi] == inner_id) {
+                            inner_hex = m_mixed_colors[mi];
+                            break;
+                        }
+                    }
+                }
+            }
+            // The row may already carry an inner wall that does not differ from
+            // the outer one (an older two-wall import produced such pairs). It
+            // is kept verbatim so the row stays editable: only a newly chosen
+            // inner wall has to differ.
+            const bool stored_unchanged = wall_idx < m_stored_inner_walls.size() &&
+                                          m_stored_inner_walls[wall_idx] == inner_id &&
+                                          inner_id != 0;
+            if (!stored_unchanged && inner_mix_ordinal(inner_id) == 0 &&
+                (inner_id == 0 || inner_id == outer_id ||
+                 same_hex_color_value(inner_hex, outer_hex))) {
+                inner_wall_same_as_outer = true;
+                break;
+            }
+        }
+    }
+
+    if (has_unselected && m_double_wall_enabled)
+        m_warning_msg = _L("Select the outer and inner wall filaments, or choose a recommendation.");
+    else if (has_unselected)
         m_warning_msg = _L("A referenced physical filament was removed. Please select a filament for every component.");
+    else if (inner_mix_incomplete)
+        m_warning_msg = _L("Select at least two different filaments to build an inner wall color.");
+    else if (inner_wall_missing)
+        m_warning_msg = _L("Select a filament for at least one inner wall.");
+    else if (inner_wall_unavailable)
+        m_warning_msg = _L("The selected inner wall filament is no longer available. Select another one.");
+    else if (inner_wall_same_as_outer)
+        m_warning_msg = _L("Select an inner wall color that differs from the outer wall.");
     else if (!has_type_mismatch)
         m_warning_msg.clear();
 
-    bool can_confirm = !has_type_mismatch && !has_unselected;
+    const bool can_confirm = !has_type_mismatch && !has_unselected && !inner_mix_incomplete &&
+                             !inner_wall_missing && !inner_wall_unavailable && !inner_wall_same_as_outer;
     m_btn_ok->Enable(can_confirm);
-    if (has_unselected) {
-        m_btn_ok->SetBackgroundColor(wxColour("#CECECE"));
-        m_btn_ok->SetBorderColor(wxColour("#CECECE"));
-        m_btn_ok->SetToolTip(_L("Please select a filament for all components"));
-    } else if (has_type_mismatch) {
-        m_btn_ok->SetBackgroundColor(wxColour("#CECECE"));
-        m_btn_ok->SetBorderColor(wxColour("#CECECE"));
-        m_btn_ok->SetToolTip(_L("Cannot mix different filament types"));
-    } else {
-        m_btn_ok->SetBackgroundColor(wxColour("#00AE42"));
-        m_btn_ok->SetBorderColor(wxColour("#00AE42"));
+    if (can_confirm) {
         m_btn_ok->SetToolTip(wxEmptyString);
+    } else {
+        if (has_unselected)
+            m_btn_ok->SetToolTip(_L("Please select a filament for all components"));
+        else if (has_type_mismatch)
+            m_btn_ok->SetToolTip(_L("Cannot mix different filament types"));
+        else if (inner_mix_incomplete)
+            m_btn_ok->SetToolTip(_L("Select at least two different filaments"));
+        else if (inner_wall_missing)
+            m_btn_ok->SetToolTip(_L("Select a filament for at least one inner wall."));
+        else if (inner_wall_unavailable)
+            m_btn_ok->SetToolTip(_L("Select another filament for the inner wall"));
+        else
+            m_btn_ok->SetToolTip(_L("The inner wall color must differ from the outer wall"));
     }
 
     if (m_warning_panel) {
-        m_warning_panel->Show(has_unselected || has_type_mismatch);
+        const bool warning_shown = m_warning_panel->IsShown();
+        m_warning_panel->Show(!can_confirm);
         m_warning_panel->Refresh();
         Layout();
+        if (warning_shown != m_warning_panel->IsShown())
+            apply_dialog_size();
     }
 }
 
@@ -2209,6 +3505,10 @@ void MixedFilamentDialog::update_gradient_direction_items()
 
 void MixedFilamentDialog::update_component_count_ui()
 {
+    // Apply the explicit mode before recomputing the dialog layout.
+    refresh_inner_wall_selection();
+
+    bool is_one   = (num_components() == 1);
     bool is_two   = (num_components() == 2);
     bool is_three = (num_components() >= 3);
 
@@ -2218,27 +3518,51 @@ void MixedFilamentDialog::update_component_count_ui()
     if (m_triangle_sizer)
         m_triangle_sizer->ShowItems(is_three);
 
-    // 3-color: hide gradient entirely, force off
+    // Gradient controls only apply to a two-component mixture, and the
+    // inner-wall mix builder never offers one: it fixes the colour of one wall
+    // instead of ramping between two colours over the model height.
+    const bool gradient_allowed = is_two && !m_inner_wall_mix_mode && !m_double_wall_enabled;
     if (m_gradient_sizer) {
-        // Gradient Effect UI is shown for 2-color mixes only.
-        bool show_gradient = is_two;
+        // The double-wall creation view has no gradient controls.
+        const bool show_gradient = gradient_allowed;
         m_chk_gradient->Show(show_gradient);
-        if (m_label_gradient) m_label_gradient->Show(show_gradient);
-        m_combo_gradient_dir->Show(show_gradient && m_result.gradient_enabled);
+        m_chk_gradient->Enable(gradient_allowed);
+        m_chk_gradient->SetValue(m_result.gradient_enabled);
+        if (m_label_gradient) {
+            m_label_gradient->Show(show_gradient);
+            m_label_gradient->Enable(gradient_allowed);
+        }
+        m_combo_gradient_dir->Show(gradient_allowed && m_result.gradient_enabled);
     }
-    if (is_three) {
+    if (!gradient_allowed) {
         m_result.gradient_enabled = false;
         if (m_chk_gradient) m_chk_gradient->SetValue(false);
-        // Hide curve editor and per-part gradient toggle for 3+ color mixes.
-        // These are 2-color gradient mode controls and irrelevant for 3+ colors.
+        // These are two-color gradient controls and are irrelevant for a
+        // single body filament as well as for 3+ color mixes.
         if (m_curve_sizer)
             m_curve_sizer->ShowItems(false);
         if (m_per_part_gradient_sizer)
             m_per_part_gradient_sizer->ShowItems(false);
     }
+    if (m_curve_sizer)
+        m_curve_sizer->ShowItems(gradient_allowed && m_result.gradient_enabled);
+    if (m_per_part_gradient_sizer)
+        m_per_part_gradient_sizer->ShowItems(gradient_allowed && m_result.gradient_enabled);
+    if (m_recommendation_panel)
+        m_recommendation_panel->Show(!m_double_wall_enabled || m_inner_wall_count == 1);
+    if (m_recommendation_hint)
+        m_recommendation_hint->Show(m_double_wall_enabled && m_inner_wall_count == 1);
+    if (is_one)
+        m_result.ratios = {100};
 
+    const bool can_remove = !m_double_wall_enabled && num_components() > 2;
     if (m_btn_add_material) {
-        bool can_add = (num_components() < (size_t)MAX_COMPONENTS && m_physical_colors.size() > num_components());
+        m_btn_add_material->Show(!m_double_wall_enabled);
+        // Without Delete, Add fills the entire button row.
+        if (auto* buttons = m_btn_add_material->GetContainingSizer())
+            buttons->GetItem(m_btn_add_material)->SetBorder(can_remove ? FromDIP(5) : 0);
+        bool can_add = !m_double_wall_enabled &&
+            (num_components() < (size_t)MAX_COMPONENTS && m_physical_colors.size() > num_components());
         m_btn_add_material->Enable(can_add);
         if (can_add) {
             m_btn_add_material->SetTextColor(wxColour("#262E30"));
@@ -2252,18 +3576,13 @@ void MixedFilamentDialog::update_component_count_ui()
     }
 
     if (m_btn_remove_material) {
-        m_btn_remove_material->Show(is_three);
-        m_btn_remove_material->Enable(is_three);
-        m_btn_remove_material->SetToolTip(is_three ? _L("Remove the third material") : wxString());
+        m_btn_remove_material->Show(can_remove);
+        m_btn_remove_material->Enable(can_remove);
+        m_btn_remove_material->SetToolTip(can_remove ? _L("Remove the last material") : wxString());
     }
 
     // Use compute_dialog_size for dynamic height calculation
-    const wxSize new_size = compute_dialog_size();
-    wxRect old_rect = GetRect();
-    wxPoint center(old_rect.x + old_rect.width / 2, old_rect.y + old_rect.height / 2);
-    SetSize(new_size);
-    SetPosition(wxPoint(center.x - new_size.x / 2, center.y - new_size.y / 2));
-    Layout();
+    apply_dialog_size();
 }
 
 } // namespace GUI

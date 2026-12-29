@@ -1,0 +1,13 @@
+{
+    "alias": "Generic PA",
+    "compatible_printers": [
+        "Creality K3 0.6 nozzle"
+    ],
+    "filament_id": "00008",
+    "from": "system",
+    "inherits": "fdm_filament_pa_k3",
+    "instantiation": "true",
+    "name": "Generic PA @Creality K3 0.6 nozzle",
+    "setting_id": "CPF-4dab626d23ff1d71cbab9bea77b9725d",
+    "type": "filament"
+}

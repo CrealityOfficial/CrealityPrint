@@ -1,4 +1,5 @@
 #include "slic3r/GUI/simple/MCPChatPanel.hpp"
+#include "slic3r/GUI/simple/parameterRecommendation/RecommendationComputeService.hpp"
 #include "slic3r/GUI/simple/toolcalls/MCPToolCallsCommon.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Plater.hpp"
@@ -606,6 +607,20 @@ void MCPChatPanel::HandleSAgentMqttCustomDeferredTool(const std::string& request
             payload["workflow_id"] = workflow_id;
         m_sagent_mqtt_bridge->PublishToolResponse("progress", payload);
     };
+
+    if (tool == "recommendation_compute") {
+        if (!m_recommendation_compute)
+            m_recommendation_compute = std::make_unique<ParameterRecommendation::RecommendationComputeService>();
+        std::weak_ptr<int> lifetime = m_async_lifetime;
+        m_recommendation_compute->Handle(args, [this, lifetime, mqtt_publish_result](json result) {
+            if (lifetime.expired()) return;
+            wxGetApp().CallAfter([this, lifetime, mqtt_publish_result, result = std::move(result)]() {
+                if (lifetime.expired() || !m_sagent_mqtt_bridge) return;
+                mqtt_publish_result(true, result, json::object());
+            });
+        });
+        return;
+    }
 
     // ---- open_filament_mapping ----
     if (action_id == Bridge::ActionID::OPEN_FILAMENT_MAPPING) {

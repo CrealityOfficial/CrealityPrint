@@ -7,6 +7,9 @@
 #include "print_manage/AppMgr.hpp"
 #include "print_manage/AppUtils.hpp"
 #include "Widgets/WebView.hpp"
+#include "CloudFileDownload.hpp"
+#include "MsgDialog.hpp"
+#include <wx/weakref.h>
 
 #include <wx/webview.h>
 #include <wx/webviewfshandler.h>
@@ -21,12 +24,116 @@
 
 #ifdef __WIN32__
 #include <WebView2.h>
+#include <wrl.h>
+#include <memory>
 #endif
 
 namespace Slic3r { namespace GUI {
 
 namespace
 {
+#ifdef __WIN32__
+std::filesystem::path browser_download_directory()
+{
+    const auto configured = wxGetApp().app_config->get("download_path");
+    const auto folder = configured.empty()
+        ? std::filesystem::path(wxStandardPaths::Get().GetUserDir(wxStandardPaths::Dir_Downloads).ToStdWstring())
+        : std::filesystem::u8path(configured);
+    return std::filesystem::absolute(folder).lexically_normal();
+}
+
+class ModelLibraryBrowserDownloads {
+public:
+    ~ModelLibraryBrowserDownloads() { detach(); }
+    void detach()
+    {
+        if (m_registered && m_native) m_native->remove_DownloadStarting(m_token);
+        m_registered = false;
+        m_native.Reset();
+    }
+    void attach(wxWebView* browser, WebModelLibraryView* owner)
+    {
+        if (m_registered || !browser->GetNativeBackend()) return;
+        auto* native = static_cast<ICoreWebView2*>(browser->GetNativeBackend());
+        if (FAILED(native->QueryInterface(IID_PPV_ARGS(m_native.GetAddressOf())))) {
+            BOOST_LOG_TRIVIAL(error) << "Model library browser downloads: DownloadStarting is unavailable";
+            return;
+        }
+        wxWeakRef<WebModelLibraryView> view(owner);
+        auto paths = m_paths;
+        const HRESULT hr = m_native->add_DownloadStarting(
+            Microsoft::WRL::Callback<ICoreWebView2DownloadStartingEventHandler>(
+                [view, paths](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+                    // AI Creation shares this view class, but has its own download policy.
+                    if (!view || view->IsBeingDeleted() || view->GetId() != MainFrame::tpOnlineModel) return S_OK;
+                    std::filesystem::path destination;
+                    try {
+                        LPWSTR suggested = nullptr;
+                        const HRESULT path_hr = args->get_ResultFilePath(&suggested);
+                        const std::filesystem::path proposed(suggested ? suggested : L"download");
+                        CoTaskMemFree(suggested);
+                        if (FAILED(path_hr)) throw std::runtime_error("Cannot read the suggested download filename");
+                        // Read preferences for each download, so setting changes apply immediately.
+                        const auto folder = browser_download_directory();
+                        destination = paths->reserve(folder, proposed);
+                        view->UpdateDownloadDirectory();
+                        if (FAILED(args->put_ResultFilePath(destination.c_str())))
+                            throw std::runtime_error("Cannot set the browser download destination");
+                        // Keep WebView2's non-modal download UI available for progress/cancel.
+                        // This event only chooses a destination; it never imports or opens a modal dialog.
+                        Microsoft::WRL::ComPtr<ICoreWebView2DownloadOperation> operation;
+                        if (SUCCEEDED(args->get_DownloadOperation(operation.GetAddressOf())) && operation) {
+                            struct Reservation {
+                                std::shared_ptr<CloudFileDownload::BrowserDownloadPaths> paths;
+                                std::filesystem::path path;
+                                EventRegistrationToken token {};
+                            };
+                            auto reservation = std::make_shared<Reservation>();
+                            reservation->paths = paths;
+                            reservation->path = destination;
+                            operation->add_StateChanged(Microsoft::WRL::Callback<ICoreWebView2StateChangedEventHandler>(
+                                [reservation](ICoreWebView2DownloadOperation* download, IUnknown*) -> HRESULT {
+                                    COREWEBVIEW2_DOWNLOAD_STATE state;
+                                    if (FAILED(download->get_State(&state))) return S_OK;
+                                    BOOL can_resume = TRUE;
+                                    if (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED)
+                                        download->get_CanResume(&can_resume);
+                                    if (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED ||
+                                        (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && !can_resume)) {
+                                        reservation->paths->release(reservation->path);
+                                        download->remove_StateChanged(reservation->token);
+                                    }
+                                    return S_OK;
+                                }).Get(), &reservation->token);
+                        }
+                        BOOST_LOG_TRIVIAL(info) << "Model library browser download destination configured";
+                    } catch (const std::exception& e) {
+                        if (!destination.empty()) paths->release(destination);
+                        args->put_Cancel(TRUE);
+                        BOOST_LOG_TRIVIAL(error) << "Model library browser download destination failed: " << e.what();
+                        const wxString detail = wxString::FromUTF8(e.what());
+                        wxGetApp().CallAfter([view, detail] {
+                            if (!view || view->IsBeingDeleted()) return;
+                            MessageDialog dialog(view.get(), _L("Download failed") + "\n" + detail, _L("Warning"), wxOK | wxICON_WARNING);
+                            dialog.ShowModal();
+                        });
+                    }
+                    return S_OK;
+                }).Get(), &m_token);
+        m_registered = SUCCEEDED(hr);
+        if (!m_registered) {
+            m_native.Reset();
+            BOOST_LOG_TRIVIAL(error) << "Model library browser downloads: cannot register DownloadStarting, HRESULT=" << hr;
+        }
+    }
+private:
+    Microsoft::WRL::ComPtr<ICoreWebView2_4> m_native;
+    EventRegistrationToken m_token {};
+    bool m_registered {false};
+    std::shared_ptr<CloudFileDownload::BrowserDownloadPaths> m_paths = std::make_shared<CloudFileDownload::BrowserDownloadPaths>();
+};
+#endif
+
 wxString url_encode_query(const wxString& value)
 {
     wxScopedCharBuffer utf8 = value.utf8_str();
@@ -97,7 +204,8 @@ WebModelLibraryView::~WebModelLibraryView()
 
 void WebModelLibraryView::CreateControls()
 {
-    m_main_sizer = new wxBoxSizer(wxVERTICAL);
+    // Leave room for the shared AI Agent dock beside the web page.
+    m_main_sizer = new wxBoxSizer(wxHORIZONTAL);
 
     // Create toolbar panel (but don't add it to layout to hide it)
     m_toolbar_panel = new wxPanel(this, wxID_ANY);
@@ -135,6 +243,22 @@ void WebModelLibraryView::CreateWebView()
     m_browser = WebView::CreateWebView(this, wxEmptyString);
 
     if (m_browser) {
+#ifdef __WIN32__
+        // WebView2 initializes asynchronously. Own the subscription through the
+        // browser's event bindings and remove the native callback before teardown.
+        auto downloads = std::make_shared<ModelLibraryBrowserDownloads>();
+        m_browser->Bind(wxEVT_WEBVIEW_CREATED, [this, downloads](wxWebViewEvent& event) {
+            downloads->attach(m_browser, this);
+            UpdateDownloadDirectory();
+            event.Skip();
+        });
+        m_browser->Bind(wxEVT_DESTROY, [downloads, browser = m_browser](wxWindowDestroyEvent& event) {
+            if (event.GetEventObject() == browser) downloads->detach();
+            event.Skip();
+        });
+        downloads->attach(m_browser, this);
+#endif
+
         // Add webview to main sizer
         m_main_sizer->Add(m_browser, 1, wxEXPAND, 0); // Fill entire space with no border
 
@@ -144,7 +268,6 @@ void WebModelLibraryView::CreateWebView()
         m_browser->Bind(wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, &WebModelLibraryView::OnScriptMessage, this, m_browser->GetId());
 
         m_browser->RemoveScriptMessageHandler("wx");
-        // Add script message handler for "CXSWGroupInterface" to receive postMessage from JavaScript
         CallAfter([this]() {
             if (!m_browser->AddScriptMessageHandler("CXSWGroupInterface")) {
                 BOOST_LOG_TRIVIAL(error) << "Failed to add script message handler 'CXSWGroupInterface' for WebModelLibraryView";
@@ -169,6 +292,34 @@ void WebModelLibraryView::CreateWebView()
 void WebModelLibraryView::BindEvents()
 {
     // Events are bound through the event table
+}
+
+void WebModelLibraryView::UpdateDownloadDirectory()
+{
+#ifdef __WIN32__
+    if (GetId() != MainFrame::tpOnlineModel || !m_browser || m_browser->IsBeingDeleted() || !wxGetApp().app_config) return;
+    auto* backend = static_cast<ICoreWebView2*>(m_browser->GetNativeBackend());
+    if (!backend) return; // The WebView-created event retries after asynchronous initialization.
+    try {
+        Microsoft::WRL::ComPtr<ICoreWebView2_13> native;
+        Microsoft::WRL::ComPtr<ICoreWebView2Profile> profile;
+        HRESULT hr = backend->QueryInterface(IID_PPV_ARGS(native.GetAddressOf()));
+        if (SUCCEEDED(hr)) hr = native->get_Profile(profile.GetAddressOf());
+        if (FAILED(hr) || !profile) {
+            BOOST_LOG_TRIVIAL(error) << "Model library browser downloads: profile is unavailable, HRESULT=" << hr;
+            return;
+        }
+        const auto folder = browser_download_directory();
+        std::filesystem::create_directories(folder);
+        // ResultFilePath controls one download. The panel's folder shortcut uses
+        // the profile default, which must follow the same live preference.
+        hr = profile->put_DefaultDownloadFolderPath(folder.c_str());
+        if (FAILED(hr))
+            BOOST_LOG_TRIVIAL(error) << "Model library browser downloads: cannot set default folder, HRESULT=" << hr;
+    } catch (const std::exception& e) {
+        BOOST_LOG_TRIVIAL(error) << "Model library browser downloads: default folder update failed: " << e.what();
+    }
+#endif
 }
 
 void WebModelLibraryView::load_url(const wxString& url)
@@ -238,7 +389,28 @@ bool WebModelLibraryView::CanGoBack() { return m_browser ? m_browser->CanGoBack(
 
 bool WebModelLibraryView::CanGoForward() { return m_browser ? m_browser->CanGoForward() : false; }
 
-bool WebModelLibraryView::Show(bool show) { return wxPanel::Show(show); }
+bool WebModelLibraryView::Show(bool show)
+{
+    const bool changed = wxPanel::Show(show);
+    if (show && m_browser && !m_browser->IsBeingDeleted()) {
+        UpdateDownloadDirectory();
+        // A hidden WebView may finish loading before its notebook page is shown.
+        // Synchronize the native browser bounds even when wx sees no size change,
+        // and place this page above the previously active OpenGL view.
+        Layout();
+        Raise();
+        m_browser->Show();
+        m_browser->Raise();
+        m_browser->SendSizeEvent();
+        m_browser->Refresh();
+        Refresh();
+        BOOST_LOG_TRIVIAL(warning) << "ModelLibrary visibility restored: view=" << (void*) this
+                                   << ", page_id=" << GetId()
+                                   << ", client=" << GetClientSize().x << 'x' << GetClientSize().y
+                                   << ", browser=" << m_browser->GetSize().x << 'x' << m_browser->GetSize().y;
+    }
+    return changed;
+}
 
 void WebModelLibraryView::Hide() { wxPanel::Hide(); }
 
@@ -311,6 +483,8 @@ void WebModelLibraryView::OnLoaded(wxWebViewEvent& evt)
                 BOOST_LOG_TRIVIAL(info) << "Linux/Mac cookie injection for domain: " << domain_std;
                 m_browser->RunScript(js);
                 m_browser->Reload();
+                // Only propagate the authenticated load to the upload dialog.
+                return;
             }
         }
     }

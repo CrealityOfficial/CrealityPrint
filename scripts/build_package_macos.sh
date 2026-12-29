@@ -18,6 +18,7 @@
 #   CREALITYPRINT_VERSION - Version for DMG package (default: VERSION)
 #   CMAKE_OSX_ARCHITECTURES - Architecture for DMG package (default: ARCH)
 #   PROJECT_VERSION_EXTRA - Extra version for DMG package (default: Alpha)
+#   MACOS_SLICE_ONLY    - Set to 1 to build the app and symbols without creating a DMG
 #   APP_STORE_BUILD     - Set to 1 to build the Mac App Store variant
 #   APP_STORE_BUILD_NUMBER - Required unique App Store build number (default: VERSION)
 #
@@ -120,7 +121,20 @@ echo " - BUILD_CONFIG: $BUILD_CONFIG"
 echo " - BUILD_TARGET: $BUILD_TARGET"
 echo " - CMAKE_GENERATOR: $SLICER_CMAKE_GENERATOR for Slicer, $DEPS_CMAKE_GENERATOR for deps"
 echo " - CCACHE: $CCACHE_PROGRAM"
-echo " - CCACHE_DIR: ${CCACHE_DIR:-$HOME/.cache/ccache}"
+echo " - CCACHE_DIR: $("$CCACHE_PROGRAM" --get-config cache_dir)"
+# A unique log keeps concurrent jobs and the two architecture slices separate.
+CCACHE_STATSLOG="$(mktemp "${TMPDIR:-/tmp}/creality-ccache.XXXXXXXX")"
+export CCACHE_STATSLOG
+report_ccache() {
+    echo "ccache stats for $ARCH ($VERSION_TAG_NAME)"
+    if [[ -s "$CCACHE_STATSLOG" ]]; then
+        "$CCACHE_PROGRAM" --show-log-stats || true
+    else
+        echo "No ccache calls recorded for this slice."
+    fi
+    rm -f "$CCACHE_STATSLOG"
+}
+trap report_ccache EXIT
 echo " - OSX_DEPLOYMENT_TARGET: $OSX_DEPLOYMENT_TARGET"
 echo " - SLICER_BUILD_TARGET=$SLICER_BUILD_TARGET"
 echo " - BUILD_TARGET=$BUILD_TARGET"
@@ -158,6 +172,10 @@ else
     DEPS=$DEPS_PATH
 fi
 if [ "$REBUILD_DEPS_REQUESTED" = "1" ]; then
+    export BUILD_TARGET="all"
+elif [ -z "$DEPS_PATH" ]; then
+    # A failed dependency build may already have created usr/local. Let Ninja resume it.
+    echo "Checking workspace dependency target: $DEPS"
     export BUILD_TARGET="all"
 elif [ ! -d "$DEPS/usr/local" ]; then
     echo "Deps directory is missing, build deps: $DEPS"
@@ -499,6 +517,7 @@ function compress_and_rename_symbols() {
 }
 
 function pack_slicer() {
+    if [[ "${MACOS_SLICE_ONLY:-0}" == "1" ]]; then return 0; fi
     echo "Packing slicer"
     (
         cd "$PROJECT_BUILD_DIR"
@@ -534,6 +553,12 @@ function build_slicer() {
         
         mkdir -p "$PROJECT_BUILD_DIR"
         cd "$PROJECT_BUILD_DIR"
+        local launcher="$CCACHE_PROGRAM"
+        local incremental=OFF
+        if [[ "$SLICER_CMAKE_GENERATOR" == Ninja && -z "$CUSTOM_TYPE" ]]; then
+            incremental=ON
+            launcher="/bin/bash;$PROJECT_DIR/scripts/macos_ccache_launcher.sh;$CCACHE_PROGRAM"
+        fi
         if [ "1." != "$BUILD_ONLY". ]; then
             cmake .. \
                 -G "${SLICER_CMAKE_GENERATOR}" \
@@ -543,8 +568,9 @@ function build_slicer() {
                 -DCMAKE_PREFIX_PATH="$DEPS/usr/local" \
                 -DCMAKE_INSTALL_PREFIX="$PWD/CrealityPrint" \
                 -DCMAKE_BUILD_TYPE="$BUILD_CONFIG" \
-                -DCMAKE_C_COMPILER_LAUNCHER="$CCACHE_PROGRAM" \
-                -DCMAKE_CXX_COMPILER_LAUNCHER="$CCACHE_PROGRAM" \
+                -DCREALITY_MACOS_INCREMENTAL="$incremental" \
+                -DCMAKE_C_COMPILER_LAUNCHER="$launcher" \
+                -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" \
                 -DCMAKE_MACOSX_RPATH=ON \
                 -DCMAKE_INSTALL_RPATH="${DEPS}/usr/local" \
                 -DCMAKE_MACOSX_BUNDLE=ON \
@@ -556,6 +582,12 @@ function build_slicer() {
                 -DCREALITYPRINT_VERSION=$VERSION_TAG_NAME \
                 -DPROJECT_VERSION_EXTRA=$VERSION_EXTRA    \
                 -DCUSTOM_TYPE=$CUSTOM_TYPE
+        fi
+        # Clang can exceed the default macOS descriptor limit while compiling EmbossJob.cpp.
+        local open_file_limit
+        open_file_limit=$(ulimit -Sn)
+        if [[ "$open_file_limit" != unlimited && "$open_file_limit" -lt 4096 ]]; then
+            ulimit -Sn 4096 || ulimit -Sn "$(ulimit -Hn)"
         fi
         cmake --build . --config "$BUILD_CONFIG" --target "$SLICER_BUILD_TARGET" || exit -2
     )
@@ -600,5 +632,3 @@ case "${BUILD_TARGET}" in
         exit 1
         ;;
 esac
-
-"$CCACHE_PROGRAM" --show-stats || true

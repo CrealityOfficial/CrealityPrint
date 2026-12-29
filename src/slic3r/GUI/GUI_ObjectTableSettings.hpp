@@ -55,12 +55,11 @@ class ObjectTableSettings : public OTG_Settings
     int m_current_different { 0 };
     std::map<std::string, int> m_different_map;
 
+    void clear_settings_list();
+
 public:
     ObjectTableSettings(wxWindow* parent, ObjectGridTable* table);
-    ~ObjectTableSettings()
-    {
-        m_different_map.clear();
-    }
+    ~ObjectTableSettings() override;
 
     bool        update_settings_list(bool is_object, bool is_multiple_selection, ModelObject* object, ModelConfig* config, const std::string& category);
     /* Additional check for override options: Add options, if its needed.

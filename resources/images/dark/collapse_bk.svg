@@ -1,7 +1,37 @@
-<svg 
- xmlns="http://www.w3.org/2000/svg"
- xmlns:xlink="http://www.w3.org/1999/xlink"
- width="11px" height="77px">
-<path fill-rule="evenodd"  fill="rgb(37, 37, 37)"
- d="M11.000,1.000 C11.000,1.000 11.000,0.547 11.000,1.000 C11.000,9.077 -0.011,13.687 -0.011,37.996 C-0.011,62.303 11.000,67.261 11.000,76.000 C11.000,76.295 11.000,76.000 11.000,76.000 L11.000,1.000 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="21" height="140" viewBox="0 0 21 140">
+  <defs>
+    <linearGradient id="fill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#30343A"/>
+      <stop offset="0.10" stop-color="#23272D"/>
+      <stop offset="0.45" stop-color="#191C20"/>
+      <stop offset="1" stop-color="#262A30"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#9FA1A4" stop-opacity="0.70"/>
+      <stop offset="0.5" stop-color="#56585C" stop-opacity="0.60"/>
+      <stop offset="1" stop-color="#898B8E" stop-opacity="0.65"/>
+    </linearGradient>
+    <linearGradient id="highlight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- The middle 70 DIP form the visible handle. The rest is transparent hit area. -->
+  <g fill="#000000" transform="translate(0 2)">
+    <path d="M21.5 30 C21.5 36 0 43 0 70 C0 97 21.5 104 21.5 110 Z" fill-opacity="0.0043"/>
+    <path d="M21.5 31 C21.5 37 1 44 1 70 C1 96 21.5 103 21.5 109 Z" fill-opacity="0.0086"/>
+    <path d="M21.5 32 C21.5 38 2 45 2 70 C2 95 21.5 102 21.5 108 Z" fill-opacity="0.015"/>
+    <path d="M21.5 33 C21.5 39 3 46 3 70 C3 94 21.5 101 21.5 107 Z" fill-opacity="0.0236"/>
+    <path d="M21.5 34 C21.5 40 4 47 4 70 C4 93 21.5 100 21.5 106 Z" fill-opacity="0.0344"/>
+    <path d="M21.5 35 C21.5 41 5 48 5 70 C5 92 21.5 99 21.5 105 Z" fill-opacity="0.0386"/>
+    <path d="M21.5 36 C21.5 42 6 49 6 70 C6 91 21.5 98 21.5 104 Z" fill-opacity="0.0386"/>
+    <path d="M21.5 37 C21.5 43 7 50 7 70 C7 90 21.5 97 21.5 103 Z" fill-opacity="0.0344"/>
+    <path d="M21.5 38 C21.5 44 8 51 8 70 C8 89 21.5 96 21.5 102 Z" fill-opacity="0.0236"/>
+    <path d="M21.5 39 C21.5 45 9 52 9 70 C9 88 21.5 95 21.5 101 Z" fill-opacity="0.015"/>
+    <path d="M21.5 40 C21.5 46 10 53 10 70 C10 87 21.5 94 21.5 100 Z" fill-opacity="0.0086"/>
+  </g>
+  <path d="M21.5 35 C21.5 41 5 48 5 70 C5 92 21.5 99 21.5 105 Z" fill="url(#fill)"/>
+  <path d="M21.5 37 C21.5 43 6.5 50 6.5 70" fill="none" stroke="url(#highlight)" stroke-width="1"/>
+  <!-- Only stroke the exposed curve. The sidebar supplies the vertical edge. -->
+  <path d="M21.5 35.5 C21.5 41.5 5.5 48.5 5.5 70 C5.5 91.5 21.5 98.5 21.5 104.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
 </svg>

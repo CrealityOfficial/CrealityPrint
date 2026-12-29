@@ -1,5 +1,6 @@
 #include <catch2/catch.hpp>
 #include <test_utils.hpp>
+#include "../data/voronoi/crossing_segments.hpp"
 
 #include <libslic3r/Polygon.hpp>
 #include <libslic3r/Polyline.hpp>
@@ -10,6 +11,8 @@
 #include <libslic3r/Geometry/VoronoiVisualUtils.hpp>
 
 #include <numeric>
+#include <stdexcept>
+#include <unordered_set>
 
 // #define VORONOI_DEBUG_OUT
 
@@ -2160,4 +2163,149 @@ TEST_CASE("Intersecting Voronoi edges", "[Voronoi]")
     };
 
 //    REQUIRE(!has_intersecting_edges(poly, vd));
+}
+
+namespace {
+
+template<size_t Count>
+Lines make_voronoi_segment_fixture(const std::int64_t (&coordinates)[Count][4])
+{
+    Lines lines;
+    lines.reserve(Count);
+    for (const auto &line : coordinates)
+        lines.emplace_back(Point(coord_t(line[0]), coord_t(line[1])), Point(coord_t(line[2]), coord_t(line[3])));
+    return lines;
+}
+
+void require_closed_voronoi_topology(const VD &diagram, size_t input_count)
+{
+    REQUIRE(diagram.num_edges() > 0);
+    REQUIRE(diagram.num_vertices() > 0);
+    std::unordered_set<const VD::edge_type *> edges;
+    std::unordered_set<const VD::vertex_type *> vertices;
+    std::unordered_set<const VD::cell_type *> cells;
+    for (const auto &edge : diagram.edges())
+        edges.insert(&edge);
+    for (const auto &vertex : diagram.vertices())
+        vertices.insert(&vertex);
+    for (const auto &cell : diagram.cells()) {
+        cells.insert(&cell);
+        REQUIRE(cell.source_index() < input_count);
+    }
+
+    size_t finite_origins = 0;
+    for (const auto &edge : diagram.edges()) {
+        REQUIRE(edges.count(edge.twin()) == 1);
+        REQUIRE(edges.count(edge.next()) == 1);
+        REQUIRE(edges.count(edge.prev()) == 1);
+        REQUIRE(cells.count(edge.cell()) == 1);
+        REQUIRE(edge.twin()->twin() == &edge);
+        REQUIRE(edge.next()->prev() == &edge);
+        REQUIRE(edge.prev()->next() == &edge);
+        if (edge.vertex0()) {
+            REQUIRE(vertices.count(edge.vertex0()) == 1);
+            ++finite_origins;
+        }
+    }
+
+    size_t cell_edge_count = 0;
+    for (const auto &cell : diagram.cells()) {
+        if (cell.is_degenerate())
+            continue;
+        const auto *start = cell.incident_edge();
+        const auto *edge = start;
+        size_t steps = 0;
+        do {
+            REQUIRE(steps++ < diagram.num_edges());
+            REQUIRE(edges.count(edge) == 1);
+            REQUIRE(edge->cell() == &cell);
+            ++cell_edge_count;
+            edge = edge->next();
+        } while (edge != start);
+    }
+    REQUIRE(cell_edge_count == diagram.num_edges());
+
+    size_t vertex_edge_count = 0;
+    for (const auto &vertex : diagram.vertices()) {
+        const auto *start = vertex.incident_edge();
+        const auto *edge = start;
+        size_t steps = 0;
+        do {
+            REQUIRE(steps++ < diagram.num_edges());
+            REQUIRE(edges.count(edge) == 1);
+            REQUIRE(edge->vertex0() == &vertex);
+            ++vertex_edge_count;
+            edge = edge->rot_next();
+        } while (edge != start);
+    }
+    REQUIRE(vertex_edge_count == finite_origins);
+}
+
+} // namespace
+
+TEST_CASE("Voronoi handles a non-closing half-edge input without hanging", "[Voronoi][VoronoiTopology]")
+{
+    // A 159-segment, order-preserving reduction of an MMU segmentation input.
+    // Boost 1.84 loops forever in vertex compaction for these exact integers.
+    // Do not sort, simplify or rescale this fixture.
+    Lines lines = make_voronoi_segment_fixture(VoronoiTestData::crossing_segments_hang);
+    REQUIRE(lines.size() == 159);
+    VD diagram;
+    // Floating-point optimizations can change which degeneracies Boost produces.
+    // Either outcome must be safe: a closed graph or an explicit rejection with no partial graph.
+    try {
+        diagram.construct_voronoi(lines.begin(), lines.end(), false);
+        require_closed_voronoi_topology(diagram, lines.size());
+    } catch (const std::runtime_error &error) {
+        REQUIRE(std::string(error.what()).find("Invalid Voronoi half-edge topology") == 0);
+        REQUIRE(diagram.num_edges() == 0);
+        REQUIRE(diagram.num_vertices() == 0);
+        REQUIRE(diagram.num_cells() == 0);
+    }
+}
+
+TEST_CASE("Voronoi retries rejected input and retains a complete rotated diagram", "[Voronoi][VoronoiTopology]")
+{
+    // The original diagram has open half-edge chains. Several existing repair
+    // angles produce complete topology, although a geometric issue may remain.
+    // Such a complete fallback must survive subsequent rejected candidates.
+    Lines lines = make_voronoi_segment_fixture(VoronoiTestData::crossing_segments_rotation);
+    REQUIRE(lines.size() == 277);
+    VD diagram;
+    REQUIRE_THROWS_AS(diagram.construct_voronoi(lines.begin(), lines.end(), false), std::runtime_error);
+    REQUIRE_NOTHROW(diagram.construct_voronoi(lines.begin(), lines.end(), true));
+    REQUIRE(diagram.get_state() != VD::State::UNKNOWN);
+    require_closed_voronoi_topology(diagram, lines.size());
+}
+
+
+TEST_CASE("Voronoi diagram can be reused for a new set of segments", "[Voronoi][VoronoiTopology]")
+{
+    const bool first_diagram_needs_repair = GENERATE(false, true);
+    Lines first = first_diagram_needs_repair
+                      ? make_voronoi_segment_fixture(VoronoiTestData::crossing_segments_rotation)
+                      : to_lines(Polygon{{0, 0}, {1000, 0}, {1000, 1000}, {0, 1000}});
+    VD diagram;
+    REQUIRE_NOTHROW(diagram.construct_voronoi(first.begin(), first.end(), first_diagram_needs_repair));
+    REQUIRE(diagram.num_cells() > 6);
+
+    // This 6-8-10 triangle has three point cells, three segment cells and an
+    // incenter at (12000, 12000), far from the original square's vertices.
+    Lines second = to_lines(Polygon{{10000, 10000}, {16000, 10000}, {10000, 18000}});
+    REQUIRE_NOTHROW(diagram.construct_voronoi(second.begin(), second.end(), false));
+    REQUIRE(diagram.num_cells() == 6);
+    size_t point_cells = 0;
+    size_t segment_cells = 0;
+    for (const auto &cell : diagram.cells()) {
+        REQUIRE(cell.source_index() < second.size());
+        point_cells += cell.contains_point() ? 1 : 0;
+        segment_cells += cell.contains_segment() ? 1 : 0;
+    }
+    REQUIRE(point_cells == 3);
+    REQUIRE(segment_cells == 3);
+    bool has_new_incenter = false;
+    for (const auto &vertex : diagram.vertices())
+        has_new_incenter |= vertex.x() == Approx(12000.0) && vertex.y() == Approx(12000.0);
+    REQUIRE(has_new_incenter);
+    require_closed_voronoi_topology(diagram, second.size());
 }

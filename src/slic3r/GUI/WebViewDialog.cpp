@@ -19,6 +19,7 @@
 
 #include <slic3r/GUI/Widgets/WebView.hpp>
 #include "print_manage/AppMgr.hpp"
+#include "print_manage/AppUtils.hpp"
 #include "libslic3r/common_header/common_header.h"
 namespace pt = boost::property_tree;
 
@@ -594,6 +595,17 @@ void WebViewPanel::sync_user_preset(const std::vector<wxString>& datas)
     boost::property_tree::wptree syncUserPreset;
     syncUserPreset.put(L"syncPresetEnabled", datas[0].ToStdWstring());
     req.add_child(L"syncUserPreset", syncUserPreset);
+
+    // Preferences also affect the independent filament-library WebView.
+    nlohmann::json notification = {
+        {"command", "sync_user_preset"},
+        {"userId", wxGetApp().get_user().userId},
+        {"syncUserPreset", {{"syncPresetEnabled", datas[0].ToStdString()}}}
+    };
+    DM::Apps apps;
+    DM::AppMgr::Ins().GetAppsByName("FilamentMgrView", apps);
+    for (const auto& app : apps)
+        DM::AppUtils::PostMsg(app.browser, notification);
 
     std::wostringstream oss;
     pt::write_json(oss, req, false);

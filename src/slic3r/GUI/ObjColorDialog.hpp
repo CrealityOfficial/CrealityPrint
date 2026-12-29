@@ -34,6 +34,7 @@ struct ClusterMapping {
     unsigned char      id1{0};
     unsigned char      id2{0};
 };
+
 class ObjColorPanel : public wxPanel
 {
 public:

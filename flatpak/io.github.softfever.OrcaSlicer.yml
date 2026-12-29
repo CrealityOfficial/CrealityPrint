@@ -200,6 +200,12 @@ modules:
         dest: external-packages/Cereal
         sha256: 71642cb54658e98c8f07a0f0d08bf9766f1c3771496936f6014169d3726d9657
 
+      # Expat for SDKs older than 2.7.0
+      - type: file
+        url: https://github.com/libexpat/libexpat/releases/download/R_2_10_0/expat-2.10.0.tar.gz
+        dest: external-packages/EXPAT
+        sha256: 5466a341f9c692ef7a958a6881311be597f8e1ce345984cf78414f54793dea4c
+
       # CGAL
       - type: file
         url: https://github.com/CGAL/cgal/archive/refs/tags/v5.4.zip

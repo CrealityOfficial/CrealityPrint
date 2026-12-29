@@ -1,4 +1,11 @@
 #include "TextInput.hpp"
+#include "ComboBox.hpp"
+#include "InputMetrics.hpp"
+#include "ControlAppearance.hpp"
+#include "DialogWindow.hpp"
+#include "../GUI_App.hpp"
+#include "../SidebarLayout.hpp"
+#include "../OG_CustomCtrl.hpp"
 #include "Label.hpp"
 #include "TextCtrl.h"
 #include "slic3r/GUI/Widgets/Label.hpp"
@@ -6,6 +13,7 @@
 #include <wx/dcclient.h>
 #include <wx/dcgraph.h>
 #include <wx/image.h>
+#include <wx/region.h>
 #include <boost/log/trivial.hpp>
 
 BEGIN_EVENT_TABLE(TextInput, wxPanel)
@@ -13,6 +21,37 @@ BEGIN_EVENT_TABLE(TextInput, wxPanel)
 EVT_PAINT(TextInput::paintEvent)
 
 END_EVENT_TABLE()
+
+namespace {
+
+constexpr int settings_dropdown_arrow_size = 16;
+
+wxRect settings_dropdown_arrow_rect(const ComboBox* combo)
+{
+    if (!combo || (combo->GetWindowStyle() & CB_NO_DROP_ICON))
+        return {};
+
+    bool in_process_section = false;
+    const wxWindow* parent = combo->GetParent();
+    for (; parent && !parent->IsTopLevel(); parent = parent->GetParent()) {
+        const auto& name = parent->GetName();
+        in_process_section |= name == "right_settings_process_content" || name == "right_settings_preset_header";
+        if (name == "right_settings_panel") {
+            if (!in_process_section)
+                return {};
+            break;
+        }
+    }
+    if (!parent || (parent->IsTopLevel() &&
+                    (!Slic3r::GUI::DialogStyle::IsStyled(parent) || !combo->uses_default_drop_icon())))
+        return {};
+
+    const wxSize size = combo->GetClientSize();
+    const int arrow_size = combo->FromDIP(settings_dropdown_arrow_size);
+    return wxRect(size.x - combo->FromDIP(4) - arrow_size, (size.y - arrow_size) / 2, arrow_size, arrow_size);
+}
+
+} // namespace
 
 /*
  * Called by the system of by wxWidgets when the panel needs
@@ -61,11 +100,18 @@ void TextInput::Create(wxWindow *     parent,
     state_handler.attach({&label_color, & text_color});
     state_handler.update_binds();
     text_ctrl = new TextCtrl(this, wxID_ANY, text, {4, 4}, wxDefaultSize, style | wxBORDER_NONE | wxTE_PROCESS_ENTER);
+#ifdef __WXMSW__
+    // A single-line EDIT paints its own background. Keep its value visible
+    // between the owner's WM_ERASEBKGND and the deferred WM_PAINT.
+    if (Slic3r::GUI::in_process_parameter_list(this))
+        text_ctrl->SetBackgroundStyle(wxBG_STYLE_PAINT);
+#endif
     text_ctrl->SetFont(Label::Body_13);
     text_ctrl->SetInitialSize(text_ctrl->GetBestSize());
-    text_ctrl->SetBackgroundColour(background_color.colorForStates(state_handler.states()));
+    text_ctrl->SetBackgroundColour(Slic3r::GUI::settings_panel_background(this, background_color.colorForStates(state_handler.states())));
     text_ctrl->SetForegroundColour(text_color.colorForStates(state_handler.states()));
     state_handler.attach_child(text_ctrl);
+    trackInputStates();
     text_ctrl->Bind(wxEVT_KILL_FOCUS, [this](auto &e) {
         // 防护：窗口正在销毁则不再转发事件
         if (this->IsBeingDeleted()) {
@@ -148,6 +194,13 @@ void TextInput::SetIcon(const wxString &icon)
     Rescale();
 }
 
+void TextInput::SetTrailingIcon(const wxString& icon, int icon_size)
+{
+    trailing_icon = icon.IsEmpty() ? ScalableBitmap()
+                                   : ScalableBitmap(this, icon.ToStdString(), icon_size);
+    Rescale();
+}
+
 void TextInput::SetLabelColor(StateColor const &color)
 {
     label_color = color;
@@ -161,6 +214,11 @@ void TextInput::SetTextColor(StateColor const& color)
 }
 
 void TextInput::Rescale()
+{
+    RescaleWithFont(Label::Body_14);
+}
+
+void TextInput::RescaleWithFont(const wxFont& editor_font)
 {
     if (!this->icon.name().empty()) {
         this->icon.msw_rescale();
@@ -186,8 +244,11 @@ void TextInput::Rescale()
 #endif
     }
 
+    if (trailing_icon.bmp().IsOk())
+        trailing_icon.msw_rescale();
+
     if (text_ctrl) {
-        text_ctrl->SetFont(Label::Body_14);
+        text_ctrl->SetFont(editor_font);
         text_ctrl->InvalidateBestSize();
         wxSize text_size = text_ctrl->GetSize();
         text_size.SetHeight(text_ctrl->GetBestSize().GetHeight());
@@ -205,7 +266,7 @@ bool TextInput::Enable(bool enable)
         wxCommandEvent e(EVT_ENABLE_CHANGED);
         e.SetEventObject(this);
         GetEventHandler()->ProcessEvent(e);
-        text_ctrl->SetBackgroundColour(background_color.colorForStates(state_handler.states()));
+        text_ctrl->SetBackgroundColour(Slic3r::GUI::settings_panel_background(this, background_color.colorForStates(state_handler.states())));
         text_ctrl->SetForegroundColour(text_color.colorForStates(state_handler.states()));
     }
     return result;
@@ -218,7 +279,7 @@ void TextInput::SetMinSize(const wxSize& size)
         // A default height means "fit this single-line control", not "allow
         // the sizer to collapse it". Always derive it from current DPI metrics
         // instead of retaining a physical height from the previous monitor.
-        resolved.y = text_ctrl ? text_ctrl->GetBestSize().y + FromDIP(8)
+        resolved.y = text_ctrl ? Slic3r::GUI::single_line_input_height(*this, text_ctrl->GetBestSize().y)
                                : FromDIP(24);
     }
     wxWindow::SetMinSize(resolved);
@@ -226,22 +287,48 @@ void TextInput::SetMinSize(const wxSize& size)
 
 void TextInput::DoSetSize(int x, int y, int width, int height, int sizeFlags)
 {
+    const wxRect previous = GetRect();
     wxWindow::DoSetSize(x, y, width, height, sizeFlags);
-    if (sizeFlags & wxSIZE_USE_EXISTING) return;
-    wxSize size = GetSize();
+    const wxRect current = GetRect();
+    if (auto* group = dynamic_cast<Slic3r::GUI::OG_CustomCtrl*>(GetParent())) {
+        // A reused input can still carry its former parent's native erase color.
+        const wxColour background = group->GetBackgroundColour();
+        if (GetBackgroundColour() != background)
+            SetBackgroundColour(background);
+        if (previous != current && IsShown() && !group->IsFrozen()) {
+            wxRegion exposed(previous);
+            exposed.Subtract(current);
+            group->refresh_exposed_field_area(exposed);
+        }
+    }
+    const auto* combo = dynamic_cast<const ComboBox*>(this);
+    const wxRect right_arrow = settings_dropdown_arrow_rect(combo);
+    if (right_arrow.IsEmpty() && (sizeFlags & wxSIZE_USE_EXISTING) && previous.GetSize() == current.GetSize())
+        return;
+    const wxSize size = GetClientSize();
+    const bool process = Slic3r::GUI::in_process_parameter_list(this);
     wxPoint textPos = {m_LeftMargin, 0};
-    if (this->icon.bmp().IsOk()) {
+    if (this->icon.bmp().IsOk() && (right_arrow.IsEmpty() || !combo->uses_default_drop_icon())) {
         wxSize szIcon = this->icon.GetBmpSize();
         textPos.x += szIcon.x;
+        if (process && !right_arrow.IsEmpty())
+            textPos.x += FromDIP(4);
     }
     bool align_right = GetWindowStyle() & wxRIGHT;
     if (align_right)
         textPos.x += labelSize.x;
     if (text_ctrl) {
+        const wxSize trailing_size = trailing_icon.bmp().IsOk()
+            ? trailing_icon.GetBmpSize() : wxSize();
+        const int trailing_space = trailing_size.x > 0 ? trailing_size.x + FromDIP(10) : 0;
         wxSize textSize = text_ctrl->GetSize();
-        textSize.x      = size.x - textPos.x - labelSize.x - m_LeftMargin * 2;
-        text_ctrl->SetSize(textSize);
-        text_ctrl->SetPosition({textPos.x, (size.y - textSize.y) / 2});
+        const int right_margin = process ?
+            FromDIP(Slic3r::GUI::process_input_unit_inset) : m_LeftMargin * 2;
+        textSize.x = std::max(0, size.x - textPos.x - labelSize.x - right_margin - right_arrow.width - trailing_space);
+        textPos.y = (size.y - textSize.y) / 2;
+        const wxRect editor_rect(textPos, textSize);
+        if (text_ctrl->GetRect() != editor_rect)
+            text_ctrl->SetSize(editor_rect);
     }
 }
 
@@ -253,7 +340,6 @@ void TextInput::DoSetToolTipText(wxString const &tip)
 
 void TextInput::paintEvent(wxPaintEvent &evt)
 {
-    // depending on your system you may need to look at double-buffered dcs
     wxPaintDC dc(this);
     auto      checkDCstate = [this](const wxDC& dc, const char* caller = nullptr) -> bool {
         bool ok = true; // 整体状态：默认通过
@@ -344,7 +430,8 @@ void TextInput::paintEvent(wxPaintEvent &evt)
         }
 #endif
 
-        boost::log::core::get()->flush();
+        if (!ok)
+            boost::log::core::get()->flush();
         return ok; // 全部流程完成后统一返回状态
     };
     bool res = checkDCstate(dc, __FUNCTION__);
@@ -355,7 +442,7 @@ void TextInput::paintEvent(wxPaintEvent &evt)
             return;
         }
     }
-    render(dc);
+    Slic3r::GUI::paint_parameter_control(*this, dc, [this](wxDC& target) { render(target); });
 }
 
 /*
@@ -365,34 +452,82 @@ void TextInput::paintEvent(wxPaintEvent &evt)
  */
 void TextInput::render(wxDC& dc)
 {
-    StaticBox::render(dc);
+    renderInput(dc, text_ctrl, text_color.colorForStates(state_handler.states()));
     int states = state_handler.states();
     wxSize size = GetSize();
     bool   align_right = GetWindowStyle() & wxRIGHT;
-    // start draw
-    wxPoint pt = {5, 0};
-    if (icon.bmp().IsOk()) {
+    const auto* combo = dynamic_cast<const ComboBox*>(this);
+    const wxRect right_arrow = settings_dropdown_arrow_rect(combo);
+    const bool dark = Slic3r::GUI::wxGetApp().dark_mode();
+    const bool disabled = combo && !Slic3r::GUI::enabled_for_paint(*this);
+    wxPoint pt = {m_LeftMargin, 0};
+    if (icon.bmp().IsOk() && (right_arrow.IsEmpty() || !combo->uses_default_drop_icon())) {
         wxSize szIcon = icon.GetBmpSize();
         pt.y = (size.y - szIcon.y) / 2;
-        dc.DrawBitmap(icon.bmp(), pt);
-        pt.x += szIcon.x + 0;
+        const auto* parent = GetParent();
+        const auto* row = parent ? parent->GetParent() : nullptr;
+        if (combo && combo->uses_default_drop_icon() && row && row->GetName() == "preset_editor_printer_filters") {
+            const char* name = disabled ? "settings_dropdown_arrow_light_disabled" :
+                dark ? "preset_filter_arrow_dark" : "settings_dropdown_arrow_light";
+            wxBitmap arrow = create_scaled_bitmap(name, this, 14);
+            if (arrow.IsOk()) {
+#ifdef __WXMSW__
+                arrow.SetScaleFactor(1.0);
+#endif
+                const wxSize arrow_size = arrow.GetLogicalSize();
+                dc.DrawBitmap(arrow, pt.x + (szIcon.x - arrow_size.x) / 2, (size.y - arrow_size.y) / 2, true);
+            } else {
+                dc.DrawBitmap(icon.bmp(), pt);
+            }
+        } else if (disabled && combo->uses_default_drop_icon() && (dark || is_light_disabled_settings_input())) {
+            const wxBitmap arrow = create_scaled_bitmap("drop_down_settings_disabled", this, 16);
+            dc.DrawBitmap(arrow.IsOk() ? arrow : icon.bmp(), pt);
+        } else {
+            dc.DrawBitmap(icon.bmp(), pt);
+        }
+        pt.x += szIcon.x;
+        if (!right_arrow.IsEmpty() && Slic3r::GUI::in_process_parameter_list(this))
+            pt.x += FromDIP(4);
     }
+    if (!right_arrow.IsEmpty()) {
+        const char* arrow_name = disabled ? "settings_dropdown_arrow_light_disabled" :
+            dark ? "settings_dropdown_arrow_dark" : "settings_dropdown_arrow_light";
+        wxBitmap arrow = create_scaled_bitmap(arrow_name, this, settings_dropdown_arrow_size);
+#ifdef __WXMSW__
+        arrow.SetScaleFactor(1.0);
+#endif
+        dc.DrawBitmap(arrow, right_arrow.GetPosition());
+    }
+
+    int text_right = right_arrow.IsEmpty() ? size.x : right_arrow.x;
+    if (trailing_icon.bmp().IsOk()) {
+        const wxSize trailing_size = trailing_icon.GetBmpSize();
+        const int right_margin = FromDIP(5);
+        const int trailing_x = text_right - right_margin - trailing_size.x;
+        dc.DrawBitmap(trailing_icon.bmp(),
+                      wxPoint(trailing_x, (size.y - trailing_size.y) / 2), true);
+        text_right = trailing_x - FromDIP(5);
+    }
+
     auto text = wxWindow::GetLabel();
     if (!text.IsEmpty()) {
-        wxSize textSize = text_ctrl->GetSize();
         if (align_right) {
-            if (pt.x + labelSize.x > size.x)
-                text = wxControl::Ellipsize(text, dc, wxELLIPSIZE_END, size.x - pt.x);
+            dc.SetFont(GetFont());
+            const int available_width = std::max(0, text_right - pt.x);
+            if (labelSize.x > available_width)
+                text = wxControl::Ellipsize(text, dc, wxELLIPSIZE_END, available_width);
             pt.y = (size.y - labelSize.y) / 2;
         } else {
-            pt.x += textSize.x;
-            pt.y = (size.y + textSize.y) / 2 - labelSize.y;
-        }
-        dc.SetTextForeground(label_color.colorForStates(states));
-        if(align_right)
-            dc.SetFont(GetFont());
-        else
             dc.SetFont(Label::Body_12);
+            const wxSize textSize = text_ctrl->GetSize();
+            pt.x += textSize.x;
+            pt.y = Slic3r::GUI::in_process_parameter_list(this) ? (size.y - labelSize.y) / 2 :
+                (size.y + textSize.y) / 2 - labelSize.y;
+        }
+        const int label_right = right_arrow.IsEmpty() ? size.x : right_arrow.x - FromDIP(2);
+        if ((align_right || !right_arrow.IsEmpty()) && pt.x + labelSize.x > label_right)
+            text = wxControl::Ellipsize(text, dc, wxELLIPSIZE_END, std::max(0, label_right - pt.x));
+        dc.SetTextForeground(inputTextColour(label_color.colorForStates(states)));
         dc.DrawText(text, pt);
     }
 }
@@ -411,7 +546,7 @@ void TextInput::messureSize()
     // Recompute the single-line height from the current monitor's font on every
     // pass. Using the previous physical height as a lower bound makes fields
     // grow irreversibly after repeated mixed-DPI moves.
-    const int height = text_ctrl ? text_ctrl->GetBestSize().y + FromDIP(8) : FromDIP(24);
+    const int height = text_ctrl ? Slic3r::GUI::single_line_input_height(*this, text_ctrl->GetBestSize().y) : FromDIP(24);
     size.y = std::max(1, height);
 
     wxSize minSize(GetMinWidth(), size.y);

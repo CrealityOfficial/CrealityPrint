@@ -2,6 +2,7 @@
 #define SLAIMPORTDIALOG_HPP
 
 #include "SLAImportJob.hpp"
+#include "slic3r/GUI/Widgets/DialogWindow.hpp"
 
 #include <wx/dialog.h>
 #include <wx/stattext.h>
@@ -21,13 +22,13 @@
 
 namespace Slic3r { namespace GUI {
 
-class SLAImportDialog : public wxDialog, public SLAImportJobView
+class SLAImportDialog : public DialogWindow, public SLAImportJobView
 {
     wxFilePickerCtrl *m_filepicker;
     wxComboBox       *m_import_dropdown, *m_quality_dropdown;
 
 public:
-    SLAImportDialog(Plater *plater) : wxDialog{plater, wxID_ANY, "Import SLA archive"}
+    SLAImportDialog(Plater *plater) : DialogWindow{plater, wxID_ANY, "Import SLA archive"}
     {
         auto szvert    = new wxBoxSizer{wxVERTICAL};
         auto szfilepck = new wxBoxSizer{wxHORIZONTAL};

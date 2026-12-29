@@ -6,8 +6,8 @@
 
 namespace Slic3r {
 
-// Limit initial model infill by the requested extrusion volume.
-// This counter is independent of the tower purge budget.
+// Share the requested initial volume across model infill and no-tower support receivers.
+// External/tower purge is independent; only eligible path deposition consumes this counter.
 class InfillStartSpeed
 {
 public:

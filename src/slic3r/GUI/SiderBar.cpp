@@ -1,5 +1,7 @@
 #include "SiderBar.h"
 #include "Plater.hpp"
+#include "libslic3r/LocalesUtils.hpp"
+#include "libslic3r/NozzlePreset.hpp"
 
 #include <string>
 #include <wx/sizer.h>
@@ -231,6 +233,11 @@ static int find_bed_type_selection(ComboBox* bed_type_list, BedType bed_type)
         }
     }
     return wxNOT_FOUND;
+}
+
+void SidebarPrinter::refresh_preset_choice()
+{
+    p->combo_printer->update();
 }
 
 void SidebarPrinter::update()
@@ -503,6 +510,19 @@ static void add_nozzle_preset(PrinterMachineItem &item, const std::string &speci
     }
 }
 
+static bool is_default_nozzle_preset(const Preset &preset, const ConfigOptionVector<double> &diameters,
+                                     bool legacy_single_nozzle, const std::string &specification)
+{
+    const auto capabilities = nozzle_preset_capabilities(preset.config);
+    if (capabilities.supports_multi_diameter())
+        return capabilities.is_base;
+    // Ordinary profiles retain their existing default diameter preference.
+    return legacy_single_nozzle ? specification == "0.4" :
+        std::all_of(diameters.values.begin(), diameters.values.end(), [](double value) {
+            return std::abs(value - 0.4) < EPSILON;
+        });
+}
+
 PrinterSelectorModel SidebarPrinter::printer_selector_model() const
 {
     PrinterSelectorModel            model;
@@ -535,10 +555,7 @@ PrinterSelectorModel SidebarPrinter::printer_selector_model() const
         const bool legacy_single_nozzle = !item.multi_extruder && !has_valid_nozzle_variant_metadata(preset);
         const std::string specification = legacy_single_nozzle ?
             legacy_nozzle_specification(bundle.printers, preset) : diameters->vserialize().front();
-        const bool is_default_nozzle_set = legacy_single_nozzle ? specification == "0.4" :
-            std::all_of(diameters->values.begin(), diameters->values.end(), [](double value) {
-            return std::abs(value - 0.4) < EPSILON;
-        });
+        const bool is_default_nozzle_set = is_default_nozzle_preset(preset, *diameters, legacy_single_nozzle, specification);
         const bool has_structured_variants = has_valid_nozzle_variant_metadata(preset);
         if (has_structured_variants) {
             const bool first_structured_preset = structured_machines.insert(key).second;
@@ -577,10 +594,7 @@ PrinterSelectorModel SidebarPrinter::printer_selector_model() const
         const bool legacy_single_nozzle = !item.multi_extruder && !has_valid_nozzle_variant_metadata(preset);
         const std::string specification = legacy_single_nozzle ?
             legacy_nozzle_specification(bundle.printers, preset) : diameters->vserialize().front();
-        const bool is_default_nozzle_set = legacy_single_nozzle ? specification == "0.4" :
-            std::all_of(diameters->values.begin(), diameters->values.end(), [](double value) {
-            return std::abs(value - 0.4) < EPSILON;
-        });
+        const bool is_default_nozzle_set = is_default_nozzle_preset(preset, *diameters, legacy_single_nozzle, specification);
         add_nozzle_preset(item, specification, preset.name);
         if (is_default_nozzle_set)
             item.default_preset = preset.name;
@@ -691,8 +705,8 @@ bool SidebarPrinter::select_machine(const PrinterMachineKey& key)
             const size_t marker = reinterpret_cast<size_t>(p->combo_printer->GetClientData(i));
             if (marker >= PresetComboBox::LABEL_ITEM_MARKER && marker < PresetComboBox::LABEL_ITEM_MAX)
                 continue;
-            const std::string preset_name = Preset::remove_suffix_modified(
-                p->combo_printer->GetString(i).ToUTF8().data());
+            // An embedded printer can have the same display alias as its system parent.
+            const std::string preset_name = p->combo_printer->preset_name_for_item(int(i));
             if (preset_name == selected_machine->default_preset) {
                 this->select_printer_preset(p->combo_printer->GetString(i), int(i));
                 return true;
@@ -760,6 +774,57 @@ int SidebarPrinter::get_selection_nozzle_variant(int physical_extruder_id) const
         return it == variants.end() ? -1 : it->variant_index;
     }
     return bundle.get_selected_nozzle_variant(size_t(physical_extruder_id)).variant_index;
+}
+
+static bool apply_physical_nozzle_settings(Plater &plater, const std::vector<NozzleVariantInfo> &targets)
+{
+    try {
+        auto &bundle = *wxGetApp().preset_bundle;
+        if (bundle.set_physical_nozzle_variants(targets)) {
+            auto &config = *wxGetApp().app_config;
+            bundle.remember_nozzle_selection(config, true);
+            config.save();
+            plater.refresh_nozzle_configuration();
+        }
+        return true;
+    } catch (const ConfigurationError &error) {
+        MessageDialog(&plater, from_u8(error.what()), _L("Error"), wxOK | wxICON_ERROR).ShowModal();
+        return false;
+    }
+}
+
+static std::string installed_single_diameter(const std::string &current, const std::string &base,
+                                             const std::vector<NozzleVariantInfo> &nozzles)
+{
+    if (nozzles.empty())
+        return current;
+    // Keep the current diameter, then prefer the model's base, then the smallest installed diameter.
+    for (const auto *variant : {&current, &base}) {
+        double diameter = 0.0;
+        if (wxString::FromUTF8(*variant).ToCDouble(&diameter) &&
+            std::any_of(nozzles.begin(), nozzles.end(), [diameter](const NozzleVariantInfo &nozzle) {
+                return std::abs(nozzle.nozzle_diameter - diameter) < EPSILON;
+            }))
+            return float_to_string_decimal_point(diameter);
+    }
+    const auto smallest = std::min_element(nozzles.begin(), nozzles.end(), [](const NozzleVariantInfo &a, const NozzleVariantInfo &b) {
+        return a.nozzle_diameter < b.nozzle_diameter;
+    });
+    return float_to_string_decimal_point(smallest->nozzle_diameter);
+}
+
+bool SidebarPrinter::apply_manual_nozzle_settings(const std::vector<NozzleVariantInfo> &targets)
+{
+    const PresetBundle &bundle = *wxGetApp().preset_bundle;
+    const auto &printer = bundle.printers.get_edited_preset().config;
+    const auto capabilities = nozzle_preset_capabilities(printer);
+    if (capabilities.supports_multi_diameter() && !multi_nozzle_diameter_mode_enabled(bundle.project_config)) {
+        const auto *variant = printer.option<ConfigOptionString>("printer_variant");
+        const std::string diameter = installed_single_diameter(variant ? variant->value : std::string(), capabilities.base_variant, targets);
+        // Moving a nozzle or changing only its flow can invalidate the current filament mapping.
+        return p->plater->set_nozzle_diameter_mode(false, diameter, {}, &targets);
+    }
+    return apply_physical_nozzle_settings(*p->plater, targets);
 }
 
 bool apply_nozzle_variant_change(wxWindow*, int physical_extruder_id, int variant_index)
@@ -832,6 +897,17 @@ bool apply_nozzle_variant_change(wxWindow*, int physical_extruder_id, int varian
     if (physical_extruder_id >= extruder_count)
         return false;
 
+    if (has_nozzle_type_parameters(bundle.printers.get_edited_preset().config)) {
+        std::vector<NozzleVariantInfo> targets;
+        targets.reserve(size_t(extruder_count));
+        for (int physical = 0; physical < extruder_count; ++physical)
+            targets.emplace_back(bundle.get_selected_nozzle_variant(size_t(physical)));
+        if (targets[size_t(physical_extruder_id)].variant_id == target->variant_id)
+            return true;
+        targets[size_t(physical_extruder_id)] = *target;
+        return sidebar_printer.apply_manual_nozzle_settings(targets);
+    }
+
     const int current_variant_index = bundle.get_selected_nozzle_variant(size_t(physical_extruder_id)).variant_index;
     if (current_variant_index == target->variant_index)
         return true;
@@ -898,6 +974,9 @@ bool apply_nozzle_variant_changes(const std::vector<int>& variant_indices)
         }
         targets.emplace_back(*target);
     }
+
+    if (has_nozzle_type_parameters(bundle.printers.get_edited_preset().config))
+        return apply_physical_nozzle_settings(*plater, targets);
 
     auto* indices = bundle.project_config.option<ConfigOptionInts>("variant_index", true);
     auto* ids     = bundle.project_config.option<ConfigOptionStrings>("variant_id", true);

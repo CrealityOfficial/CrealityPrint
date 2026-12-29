@@ -12,6 +12,7 @@
 #include <deque>
 #include <queue>
 #include <mutex>
+#include <tuple>
 #include <utility>
 
 #include <boost/log/trivial.hpp>
@@ -474,6 +475,10 @@ static FacetSliceType slice_facet_for_cut_mesh(
     return FacetSliceType::NoSlice;
 }
 
+struct MeshFaceLayerRange {
+    size_t begin = 0, end = 0;
+};
+
 template<typename TransformVertex>
 void slice_facet_at_zs(
     // Scaled or unscaled vertices. transform_vertex_fn may scale zs.
@@ -485,7 +490,9 @@ void slice_facet_at_zs(
     // Scaled or unscaled zs. If vertices have their zs scaled or transform_vertex_fn scales them, then zs have to be scaled as well.
     const std::vector<float>                         &zs,
     std::vector<IntersectionLines>                   &lines,
-    std::array<std::mutex, 64>                       &lines_mutex)
+    std::array<std::mutex, 64>                       &lines_mutex,
+    const MeshFaceLayerRange*                        layer_range,
+    std::vector<std::ptrdiff_t>*                     write_offsets = nullptr)
 {
     stl_vertex vertices[3] { transform_vertex_fn(mesh_vertices[indices(0)]), transform_vertex_fn(mesh_vertices[indices(1)]), transform_vertex_fn(mesh_vertices[indices(2)]) };
 
@@ -494,8 +501,8 @@ void slice_facet_at_zs(
     const float max_z = fmaxf(vertices[0].z(), fmaxf(vertices[1].z(), vertices[2].z()));
 
     // find layer extents
-    auto min_layer = std::lower_bound(zs.begin(), zs.end(), min_z); // first layer whose slice_z is >= min_z
-    auto max_layer = std::upper_bound(min_layer, zs.end(), max_z); // first layer whose slice_z is > max_z
+    auto min_layer = layer_range ? zs.begin() + layer_range->begin : std::lower_bound(zs.begin(), zs.end(), min_z); // first layer whose slice_z is >= min_z
+    auto max_layer = layer_range ? zs.begin() + layer_range->end : std::upper_bound(min_layer, zs.end(), max_z); // first layer whose slice_z is > max_z
     int  idx_vertex_lowest = (vertices[1].z() == min_z) ? 1 : ((vertices[2].z() == min_z) ? 2 : 0);
 
     for (auto it = min_layer; it != max_layer; ++ it) {
@@ -505,8 +512,12 @@ void slice_facet_at_zs(
             assert(il.edge_type != IntersectionLine::FacetEdgeType::Horizontal);
             size_t slice_id = it - zs.begin();
             il.source_face_id = source_face_id;
-            boost::lock_guard<std::mutex> l(lines_mutex[slice_id % lines_mutex.size()]);
-            lines[slice_id].emplace_back(il);
+            if (write_offsets) {
+                lines[slice_id][size_t((*write_offsets)[slice_id]++)] = il;
+            } else {
+                boost::lock_guard<std::mutex> l(lines_mutex[slice_id % lines_mutex.size()]);
+                lines[slice_id].emplace_back(il);
+            }
         }
     }
 }
@@ -570,16 +581,92 @@ static inline std::vector<IntersectionLines> slice_make_lines(
 {
     std::vector<IntersectionLines>  lines(zs.size(), IntersectionLines());
     std::array<std::mutex, 64>      lines_mutex;
+    std::vector<MeshFaceLayerRange> face_ranges;
+    // Preserve the old path for small/single-plane work. The multi-layer caller
+    // has already transformed vertices, so preparation does not redo transforms.
+    if (zs.size() > 1 && indices.size() >= 8192) {
+        face_ranges.resize(indices.size());
+        const size_t batches = std::min(size_t(32), (indices.size() + 8191) / 8192);
+        std::vector<std::vector<std::ptrdiff_t>> counts(batches, std::vector<std::ptrdiff_t>(zs.size() + 1, 0));
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, batches, 1), [&](const tbb::blocked_range<size_t>& range) {
+            for (size_t batch = range.begin(); batch < range.end(); ++batch) {
+                const size_t begin = indices.size() * batch / batches;
+                const size_t end = indices.size() * (batch + 1) / batches;
+                auto& delta = counts[batch];
+                for (size_t face = begin; face < end; ++face) {
+                    if ((face & 0x0ffff) == 0) throw_on_cancel_fn();
+                    const auto& ids = indices[face];
+                    const stl_vertex v[3] {transform_vertex_fn(vertices[ids(0)]), transform_vertex_fn(vertices[ids(1)]), transform_vertex_fn(vertices[ids(2)])};
+                    const float min_z = fminf(v[0].z(), fminf(v[1].z(), v[2].z()));
+                    const float max_z = fmaxf(v[0].z(), fmaxf(v[1].z(), v[2].z()));
+                    if (min_z == max_z) continue; // Original loop never slices a horizontal face.
+                    const auto first = std::lower_bound(zs.begin(), zs.end(), min_z);
+                    const auto last = std::upper_bound(first, zs.end(), max_z);
+                    auto& output = face_ranges[face];
+                    output.begin = size_t(first - zs.begin());
+                    output.end = size_t(last - zs.begin());
+                    ++delta[output.begin];
+                    --delta[output.end];
+                }
+            }
+        });
+
+        // Convert each batch's candidate counts to disjoint layer intervals.
+        // Faces are visited in ascending order inside each interval, so neither
+        // a per-line lock nor a source-face sort is needed on this path.
+        std::vector<std::ptrdiff_t> active(batches, 0);
+        for (size_t layer = 0; layer < zs.size(); ++layer) {
+            if ((layer & 0x0ff) == 0) throw_on_cancel_fn();
+            size_t total = 0;
+            for (size_t batch = 0; batch < batches; ++batch) {
+                active[batch] += counts[batch][layer];
+                assert(active[batch] >= 0);
+                counts[batch][layer] = std::ptrdiff_t(total);
+                total += size_t(active[batch]);
+            }
+            lines[layer].resize(total);
+        }
+        auto ends = counts;
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, batches, 1), [&](const tbb::blocked_range<size_t>& range) {
+            for (size_t batch = range.begin(); batch < range.end(); ++batch) {
+                const size_t begin = indices.size() * batch / batches;
+                const size_t end = indices.size() * (batch + 1) / batches;
+                for (size_t face = begin; face < end; ++face) {
+                    if ((face & 0x0ffff) == 0) throw_on_cancel_fn();
+                    slice_facet_at_zs(vertices, transform_vertex_fn, indices[face], face_edge_ids[face],
+                        int(face), zs, lines, lines_mutex, &face_ranges[face], &ends[batch]);
+                }
+            }
+        });
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, lines.size()), [&](const tbb::blocked_range<size_t>& range) {
+            for (size_t layer = range.begin(); layer < range.end(); ++layer) {
+                throw_on_cancel_fn();
+                size_t output = 0;
+                for (size_t batch = 0; batch < batches; ++batch) {
+                    const size_t begin = size_t(counts[batch][layer]);
+                    const size_t end = size_t(ends[batch][layer]);
+                    assert(begin <= end && end <= (batch + 1 < batches ?
+                        size_t(counts[batch + 1][layer]) : lines[layer].size()));
+                    if (output != begin)
+                        std::move(lines[layer].begin() + begin, lines[layer].begin() + end, lines[layer].begin() + output);
+                    output += end - begin;
+                }
+                lines[layer].resize(output);
+            }
+        });
+        return lines;
+    }
     tbb::parallel_for(
         tbb::blocked_range<int>(0, int(indices.size())),
-        [&vertices, &transform_vertex_fn, &indices, &face_edge_ids, &zs, &lines, &lines_mutex, throw_on_cancel_fn](const tbb::blocked_range<int> &range) {
+        [&vertices, &transform_vertex_fn, &indices, &face_edge_ids, &zs, &lines, &lines_mutex, &face_ranges, throw_on_cancel_fn](const tbb::blocked_range<int> &range) {
             for (int face_idx = range.begin(); face_idx < range.end(); ++ face_idx) {
                 if ((face_idx & 0x0ffff) == 0)
                     throw_on_cancel_fn();
-                slice_facet_at_zs(vertices, transform_vertex_fn, indices[face_idx], face_edge_ids[face_idx], face_idx, zs, lines, lines_mutex);
+                slice_facet_at_zs(vertices, transform_vertex_fn, indices[face_idx], face_edge_ids[face_idx], face_idx, zs, lines, lines_mutex, face_ranges.empty() ? nullptr : &face_ranges[face_idx]);
             }
         }
     );
+
     // Workers append in completion order. Restore serial face order before
     // loop extraction so contour seeds and downstream toolpaths are repeatable.
     tbb::parallel_for(tbb::blocked_range<size_t>(0, lines.size()),
@@ -1722,6 +1809,18 @@ static std::vector<Polygons> make_slab_loops(
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
                         Polygons &loops = layers[line_idx];
                         std::vector<OpenPolyline> open_polylines;
+                        // Parallel face projection does not define the insertion order.
+                        // Canonicalize complete line records so loop seeds and equal
+                        // vertex/edge references have repeatable ordering. Keep the
+                        // existing connectivity, orientation and skip rules unchanged.
+                        std::sort(in.begin(), in.end(), [](const IntersectionLine &lhs, const IntersectionLine &rhs) {
+                            return std::make_tuple(lhs.a_id, lhs.edge_a_id, lhs.b_id, lhs.edge_b_id,
+                                                  lhs.a.x(), lhs.a.y(), lhs.b.x(), lhs.b.y(),
+                                                  lhs.edge_type, lhs.flags, lhs.source_face_id) <
+                                   std::make_tuple(rhs.a_id, rhs.edge_a_id, rhs.b_id, rhs.edge_b_id,
+                                                  rhs.a.x(), rhs.a.y(), rhs.b.x(), rhs.b.y(),
+                                                  rhs.edge_type, rhs.flags, rhs.source_face_id);
+                        });
                         chain_lines_by_triangle_connectivity(in, loops, open_polylines);
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
                         {
@@ -1998,6 +2097,7 @@ std::vector<Polygons> slice_mesh(
         // However facets_edges assigns a single edge ID to two triangles only, thus when factoring facets_edges out, one will have
         // to make sure that no code relies on it.
         std::vector<Vec3i32> face_edge_ids = its_face_edge_ids(mesh);
+
         if (zs.size() <= 1) {
             // It likely is not worthwile to copy the vertices. Apply the transformation in place.
             if (is_identity(params.trafo)) {
@@ -2166,11 +2266,13 @@ std::vector<ExPolygons> slice_mesh_ex(
                 throw_on_cancel();
                 ExPolygons &expolygons = layers[layer_id];
                 const auto this_mode = layer_id < params.slicing_mode_normal_below_layer ? params.mode_below : params.mode;
-                Slic3r::make_expolygons(
-                    layers_p[layer_id], params.closing_radius, params.extra_offset,
-                    this_mode == MeshSlicingParams::SlicingMode::EvenOdd ? ClipperLib::pftEvenOdd : 
-                    this_mode == MeshSlicingParams::SlicingMode::PositiveLargestContour ? ClipperLib::pftPositive : ClipperLib::pftNonZero,
-                    &expolygons);
+                {
+                    Slic3r::make_expolygons(
+                        layers_p[layer_id], params.closing_radius, params.extra_offset,
+                        this_mode == MeshSlicingParams::SlicingMode::EvenOdd ? ClipperLib::pftEvenOdd :
+                        this_mode == MeshSlicingParams::SlicingMode::PositiveLargestContour ? ClipperLib::pftPositive : ClipperLib::pftNonZero,
+                        &expolygons);
+                }
                 //FIXME simplify
                 if (this_mode == MeshSlicingParams::SlicingMode::PositiveLargestContour)
                     keep_largest_contour_only(expolygons);
@@ -2183,6 +2285,7 @@ std::vector<ExPolygons> slice_mesh_ex(
                 }
             }
         });
+
 //    BOOST_LOG_TRIVIAL(debug) << "slice_mesh make_expolygons in parallel - end";
 
     return layers;
@@ -2281,18 +2384,22 @@ void slice_mesh_slabs(
     }
 
     std::vector<Vec3i32> face_neighbors = its_face_neighbors_par(mesh);
+
     int                num_edges;
     std::vector<Vec3i32> face_edge_ids  = its_face_edge_ids(mesh, face_neighbors, true, &num_edges);
+
     std::pair<SlabLines, SlabLines> lines = slice_slabs_make_lines(
         vertices_transformed, mesh.indices, face_neighbors, face_edge_ids, num_edges, face_orientation, zs, 
         out_top != nullptr, out_bottom != nullptr, throw_on_cancel);
 
     throw_on_cancel();
 
-    if (out_top)
+    if (out_top) {
         *out_top = make_slab_loops<true>(lines.first, num_edges, throw_on_cancel);
-    if (out_bottom)
+    }
+    if (out_bottom) {
         *out_bottom = make_slab_loops<false>(lines.second, num_edges, throw_on_cancel);
+    }
 }
 
 // Remove duplicates of slice_vertices, optionally triangulate the cut.

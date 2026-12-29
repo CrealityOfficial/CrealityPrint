@@ -12,6 +12,8 @@
 
 #include <wx/timer.h>
 #include <map>
+#include <functional>
+#include <memory>
 
 //BBS: GUI refactor: to support top layout
 #define BBS_TOOLBAR_ON_TOP 1
@@ -87,6 +89,7 @@ public:
         Emboss,
         Svg,
         Measure,
+        Assembly,
         Simplify,
         BrimEars,
         //SlaSupports,
@@ -96,6 +99,8 @@ public:
         Drill,
         SimplePaint,
         Clone,
+        ImageProjection,
+        TextureMapping,
         Undefined,
     };
 
@@ -121,11 +126,19 @@ private:
     };
 
     GLCanvas3D& m_parent;
+    // Deferred Page actions may outlive a canvas teardown. The weak token
+    // prevents a late callback from dereferencing this manager.
+    std::shared_ptr<uint8_t> m_lifetime = std::make_shared<uint8_t>(0);
     bool m_enabled;
     bool m_pending_update{false};
     std::vector<std::unique_ptr<GLGizmoBase>> m_gizmos;
     GLTexture m_icons_texture;
     bool m_icons_texture_dirty;
+    // Assembly Move/Rotate use independent textures because they are drawn in
+    // the final overlay pass, after the deferred ImGui assembly windows.
+    GLTexture m_assembly_move_texture;
+    GLTexture m_assembly_rotate_texture;
+    bool      m_assembly_toolbar_icons_dirty{true};
     BackgroundTexture m_background_texture;
     GLTexture m_arrow_texture;
     Layout m_layout;
@@ -139,7 +152,8 @@ private:
     std::vector<size_t> get_selectable_idxs() const;
     EType get_gizmo_from_mouse(const Vec2d &mouse_pos) const;
 
-    bool activate_gizmo(EType type);
+    bool activate_gizmo(EType type, bool allow_deferred_deactivation = false);
+    void warn_double_wall_surface_effect();
 
     std::string m_tooltip;
     bool m_serializing;
@@ -151,6 +165,11 @@ private:
 
     // key MENU_ICON_NAME, value = ImtextureID
     std::map<int, void*> icon_list;
+    mutable GLTexture m_shortcut_icon;
+    mutable GLTexture m_shortcut_hover_icon;
+    mutable int m_shortcut_icon_height = 0;
+    mutable GLTexture m_process_reset_icon;
+    mutable int m_process_reset_icon_height = 0;
 
     bool m_is_dark = false;
 
@@ -170,14 +189,31 @@ public:
         IC_TOOLBAR_RESET_HOVER,
         IC_TOOLBAR_TOOLTIP,
         IC_TOOLBAR_TOOLTIP_HOVER,
+        IC_VIEW_BOTTOM,
+        IC_VIEW_TOP,
+        IC_VIEW_FRONT,
+        IC_VIEW_REAR,
+        IC_VIEW_LEFT,
+        IC_VIEW_OK,
+        IC_VIEW_RIGHT,
+        IC_VIEW_ISO,
+        IC_VIEW_BOTTOM_DARK,
+        IC_VIEW_TOP_DARK,
+        IC_VIEW_FRONT_DARK,
+        IC_VIEW_REAR_DARK,
+        IC_VIEW_LEFT_DARK,
+        IC_VIEW_RIGHT_DARK,
+        IC_VIEW_ISO_DARK,
         IC_NAME_COUNT,
     };
 
     explicit GLGizmosManager(GLCanvas3D& parent);
+    ~GLGizmosManager();
 
     void switch_gizmos_icon_filename();
 
     bool init();
+    bool is_serializing() const noexcept { return m_serializing; }
 
     bool init_icon_textures();
 
@@ -223,13 +259,23 @@ public:
     bool is_enabled() const { return m_enabled; }
     void set_enabled(bool enable) { m_enabled = enable; }
 
-    void set_icon_dirty() { m_icons_texture_dirty = true; }
+    void set_icon_dirty() { m_icons_texture_dirty = true; m_assembly_toolbar_icons_dirty = true; }
     void set_overlay_icon_size(float size);
     void set_overlay_scale(float scale);
 
     void refresh_on_off_state();
-    void reset_all_states();
-    bool open_gizmo(EType type);
+    // Destructive scene/history resets keep the synchronous cancellation path.
+    // UI close controls opt in to waiting for an already-released paint stroke.
+    void reset_all_states(bool allow_deferred_deactivation = false);
+    bool open_gizmo(EType type, bool allow_deferred_deactivation = true);
+    // True consumes the request: the active painter owns the continuation until
+    // its accepted strokes and compatibility publication complete. The caller
+    // must defer the whole action, including selection/tool/model changes.
+    bool defer_current_action(std::function<void()> continuation, std::function<void()> on_cancel = {});
+    // Release a painter whose Page publication reached a terminal failure. This
+    // clears only the already-Off logical slot; it never snapshots or activates
+    // another gizmo.
+    bool release_current_gizmo_after_failed_deactivation(EType expected);
     bool check_gizmos_closed_except(EType) const;
 
     void set_hover_id(int id);
@@ -243,6 +289,21 @@ public:
 
     EType get_current_type() const { return m_current; }
     GLGizmoBase* get_current() const;
+    bool finish_queued_paint_input() { auto* g = get_current(); return g != nullptr && g->finish_queued_paint_input(); }
+    bool finish_paint_input_on_release(const wxMouseEvent& event) {
+        auto* gizmo = get_current();
+        return gizmo != nullptr && gizmo->finish_paint_input_on_release(event);
+    }
+    bool undo_queued_paint(bool redo) { auto* g = get_current(); return g != nullptr && g->undo_queued_paint(redo); }
+    bool queued_paint_history_available(bool redo) const { const auto* g = get_current(); return g != nullptr && g->queued_paint_history_available(redo); }
+    bool wants_canvas_navigation_only() const {
+        const auto* gizmo = get_current();
+        return gizmo != nullptr && gizmo->wants_canvas_navigation_only();
+    }
+    bool wants_busy_cursor() const {
+        const auto* gizmo = get_current();
+        return gizmo != nullptr && gizmo->wants_busy_cursor();
+    }
     GLGizmoBase *get_gizmo(GLGizmosManager::EType type) const;
     EType get_gizmo_from_name(const std::string& gizmo_name) const;
 
@@ -265,6 +326,10 @@ public:
             return nullptr;
     }
 
+    using ShortcutHelpRows = std::vector<std::pair<wxString, wxString>>;
+    void render_shortcut_help(const ShortcutHelpRows& rows) const;
+    bool render_tool_reset_button(const char* id) const;
+
     bool is_paint_gizmo();
     ClippingPlane get_clipping_plane() const;
     ClippingPlane get_assemble_view_clipping_plane() const;
@@ -279,6 +344,9 @@ public:
     void render_painter_assemble_view() const;
 
     void render_overlay();
+    void render_assembly_toolbar_icons(float toolbar_left, float toolbar_top,
+                                       float border, float gap, float icon_size,
+                                       bool transform_selection_enabled);
 
     int get_state_index(GLGizmosManager::EType type) const;
 

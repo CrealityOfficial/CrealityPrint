@@ -1,8 +1,10 @@
 // #include "libslic3r/GCodeSender.hpp"
 #include "ConfigManipulation.hpp"
+#include "PrimeTowerOptions.hpp"
 #include "NoTowerOptions.hpp"
 #include "I18N.hpp"
 #include "GUI_App.hpp"
+#include "GUI.hpp"
 #include "MainFrame.hpp"
 #include "format.hpp"
 #include "libslic3r/Config.hpp"
@@ -17,8 +19,10 @@
 #include "libslic3r/PrintConfig.hpp"
 
 #include "libslic3r/FDM/MachineVender.hpp"
+#include "libslic3r/FDM/WipeTowerPolicy.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <wx/msgdlg.h>
 
 namespace Slic3r {
@@ -50,6 +54,70 @@ void ConfigManipulation::apply(DynamicPrintConfig* config, DynamicPrintConfig* n
     if (modified && load_config != nullptr)
         load_config();
     m_applying_keys.clear();
+}
+
+// The top/bottom shell keeps growing until both the layer count and the thickness criteria are
+// satisfied (see PrintObject::discover_vertical_shells), so the shell that really gets printed is
+// the larger of the two. A zero thickness disables the thickness criterion.
+static int effective_shell_layers(const DynamicPrintConfig *config, const char *layers_key, const char *thickness_key)
+{
+    const int shell_layers = config->opt_int(layers_key);
+    if (shell_layers <= 0)
+        return 0;
+    const double thickness    = config->opt_float(thickness_key);
+    const double layer_height = config->opt_float("layer_height");
+    // Mirrors the "print_z difference < thickness - EPSILON" test the slicer uses to stop growing.
+    const int    layers_from_thickness = (thickness > EPSILON && layer_height > EPSILON) ?
+        int(std::ceil((thickness - EPSILON) / layer_height)) : 0;
+    return std::max(shell_layers, layers_from_thickness);
+}
+
+// Painted top/bottom color is projected into the shell layer by layer, so a penetration deeper
+// than the printed shell would color the sparse infill and fail to print.
+// Use the actual printed shell depth, which is the larger of the configured layer count and the
+// thickness-derived layer count.
+void ConfigManipulation::check_color_penetration_layers(DynamicPrintConfig *config, const std::string &edited_key)
+{
+    struct ShellSide {
+        const char *penetration_key;
+        const char *layers_key;
+        const char *thickness_key;
+    };
+    static const ShellSide shell_sides[] = {
+        {"top_color_penetration_layers",    "top_shell_layers",    "top_shell_thickness"},
+        {"bottom_color_penetration_layers", "bottom_shell_layers", "bottom_shell_thickness"},
+    };
+
+    DynamicPrintConfig new_conf = *config;
+    bool               clamped  = false;
+    bool               show_dlg = false;
+    int                dlg_max_layers = 0;
+    wxString           dlg_label;
+    for (const ShellSide &side : shell_sides) {
+        if (!config->has(side.penetration_key) || !config->has(side.layers_key))
+            continue;
+        const int max_layers = effective_shell_layers(config, side.layers_key, side.thickness_key);
+        // An open top/bottom has no solid shell to penetrate into, leave the value alone.
+        if (max_layers <= 0 || config->opt_int(side.penetration_key) <= max_layers)
+            continue;
+        new_conf.set_key_value(side.penetration_key, new ConfigOptionInt(max_layers));
+        clamped = true;
+        // Warn on any user edit that breaks the pair, including shrinking the shell.
+        if (edited_key == side.penetration_key || edited_key == side.layers_key ||
+            edited_key == side.thickness_key || edited_key == "layer_height") {
+            show_dlg       = true;
+            dlg_max_layers = max_layers;
+            dlg_label      = _(print_config_def.get(side.penetration_key)->label);
+        }
+    }
+
+    if (clamped)
+        apply(config, &new_conf);
+    if (show_dlg)
+        show_error(m_msg_dlg_parent, _L("Value is out of range.") + "\n" +
+            GUI::format_wxstr(_L("%1% cannot exceed the shell layers (%2%), otherwise the painted color would "
+                                 "reach the sparse infill."),
+                              dlg_label, dlg_max_layers));
 }
 
 bool ConfigManipulation::resolve_arc_fitting_smoothing_conflict(DynamicPrintConfig* config, const std::string& changed_key)
@@ -279,15 +347,7 @@ void ConfigManipulation::check_chamber_temperature(DynamicPrintConfig* config)
     }
 }
 
-// Shared warning dialog for the "variable layer height + mixed color sublayer"
-// interaction. Used at the three trigger points that mirror BambuStudio's
-// implementation: toolbar variable-layer toggle, object-list add layer range,
-// and the print config validator that runs after the user flips the
-// enable_mixed_color_sublayer checkbox on. The dialog has a "Don't show again"
-// checkbox; the opt-out is persisted under app_config key
-// "no_warn_mixed_sublayer_variable_layer". A static gate additionally makes
-// sure we only nag the user at most once per session, even if they click past
-// the same warning at multiple sites.
+// Only explicit layer edits should warn. Project loading also runs print config validation.
 void ConfigManipulation::warn_mixed_sublayer_variable_layer(wxWindow* parent)
 {
     // Honour the user's prior opt-out before doing any work.
@@ -323,9 +383,10 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
         (wxGetApp().plater() != nullptr && wxGetApp().plater()->is_zaa_ui_normalization_in_progress()))
         return;
 
-    // Keep intelligent infill off in no-tower mode, including imported presets
-    // and explicit object overrides.
-    if (!config->opt_bool("enable_prime_tower") && config->opt_bool("ai_infill")) {
+    // Intelligent infill conflicts with receiver geometry, not with a missing tower.
+    const auto* in_plate_toolchange = wxGetApp().preset_bundle->printers.get_edited_preset().config.option<ConfigOptionBool>("prime_tower_toolchange_at_start");
+    if (no_tower_model_structure_required(*config, in_plate_toolchange != nullptr && in_plate_toolchange->value) &&
+        config->opt_bool("ai_infill")) {
         DynamicPrintConfig new_config = *config;
         new_config.set_key_value("ai_infill", new ConfigOptionBool(false));
         apply(config, &new_config);
@@ -354,49 +415,10 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
 
     bool is_object_config = (!is_global_config && !is_plate_config);
 
-    // Warn when the user has just enabled mixed color sublayer while at least
-    // one object already has a variable layer height profile. Sublayer
-    // splitting assumes a (near-)constant layer height so it can predict how
-    // many sub-layers to emit; a pre-existing adaptive profile will produce
-    // a visibly choppy gradient. Mirrors the third call site in BambuStudio.
-    {
-        static bool s_mixed_sublayer_warned = false;
-        const bool sublayer_on = config->opt_bool("enable_mixed_color_sublayer");
-        if (sublayer_on && !s_mixed_sublayer_warned &&
-            wxGetApp().app_config->get("no_warn_mixed_sublayer_variable_layer") != "1") {
-            bool has_variable_layer = false;
-            for (const auto* obj : wxGetApp().model().objects) {
-                // BambuStudio uses 4 as the "non-trivial profile" threshold; the
-                // value is the size of the (z, height) sample list, so anything
-                // above 4 means a real adaptive profile rather than a placeholder.
-                if (obj->layer_height_profile.get().size() > 4) {
-                    has_variable_layer = true;
-                    break;
-                }
-            }
-            if (has_variable_layer) {
-                MessageDialog dlg(m_msg_dlg_parent,
-                    _L("Using variable layer height together with mixed color sublayer may result in poor color mixing quality."),
-                    _L("Warning"), wxICON_WARNING | wxOK);
-                dlg.show_dsa_button();
-                is_msg_dlg_already_exist = true;
-                dlg.ShowModal();
-                is_msg_dlg_already_exist = false;
-                if (dlg.get_checkbox_state())
-                    wxGetApp().app_config->set("no_warn_mixed_sublayer_variable_layer", "1");
-                s_mixed_sublayer_warned = true;
-            }
-        }
-        // Reset the gate when the user turns sublayer off so a future re-enable
-        // can warn again.
-        if (!sublayer_on)
-            s_mixed_sublayer_warned = false;
-    }
-
     // layer_height shouldn't be equal to zero
     auto layer_height = config->opt_float("layer_height");
 
-    if (layer_height < EPSILON)
+    if (!std::isfinite(layer_height) || layer_height < EPSILON)
     {
         const wxString msg_text = _(L("Too small layer height.\nReset to 0.2"));
         MessageDialog dialog(m_msg_dlg_parent, msg_text, "", wxICON_WARNING | wxOK);
@@ -408,12 +430,14 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
         is_msg_dlg_already_exist = false;
     }
 
-    // Use the selected nozzle variants, matching the process editor's layer-height limit.
+    // A multi-diameter process is authored against the base preset, even without that nozzle installed.
     const DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
+    const bool multi = is_multi_diameter_execution_candidate(full_config);
     const auto *max_layer_heights = full_config.option<ConfigOptionFloats>("max_layer_height");
-    const double max_lh = max_layer_heights != nullptr && !max_layer_heights->empty()
-        ? *std::max_element(max_layer_heights->values.begin(), max_layer_heights->values.end())
-        : 0.0;
+    const double max_lh = multi ? primary_nozzle_diameter(full_config) :
+        (max_layer_heights != nullptr && !max_layer_heights->empty()
+            ? *std::max_element(max_layer_heights->values.begin(), max_layer_heights->values.end())
+            : 0.0);
     if (max_lh > 0.2 && layer_height > max_lh+ EPSILON)
     {
         const wxString msg_text = wxString::Format(_L("Too large layer height.\nReset to %0.3f"), max_lh);
@@ -834,10 +858,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
 {
     PresetBundle *preset_bundle  = wxGetApp().preset_bundle;
     const Preset& printer_preset = preset_bundle->printers.get_edited_preset();
-    std::string printer_model = printer_preset.config.opt_string("printer_model");
-    if (printer_model.empty())
-        printer_model = printer_preset.name;
-    const bool can_flush_into_skeleton_for_printer = creality::is_k2_series_printer_from_string(printer_model);
+    const bool link_no_tower_options = printer_preset.config.has("prime_tower_toolchange_at_start") &&
+        printer_preset.config.opt_bool("prime_tower_toolchange_at_start");
+    const bool model_no_tower = no_tower_model_structure_required(*config, link_no_tower_options);
     auto gcflavor = preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
     
     bool have_volumetric_extrusion_rate_slope = config->option<ConfigOptionFloat>("max_volumetric_extrusion_rate_slope")->value > 0;
@@ -868,7 +891,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("vertical_shell_speed", detect_narrow_infill);
 
     bool have_infill = has_effective_sparse_infill(config);
-    toggle_field("ai_infill", config->opt_bool("enable_prime_tower"));
+    toggle_field("ai_infill", !model_no_tower);
     // sparse_infill_filament uses the same logic as in Print::extruders()
     for (auto el : { "sparse_infill_pattern", "infill_combination", "minimum_sparse_infill_area", "sparse_infill_filament", "infill_anchor_max",
           "infill_shift_step", "infill_rotate_step", "symmetric_infill_y_axis"})//"sparse_infill_rotate_template",
@@ -908,7 +931,6 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     bool is_locked_zig = config->option<ConfigOptionEnum<InfillPattern>>("sparse_infill_pattern")->value == InfillPattern::ipLockedZag;
     bool is_zig_zag = config->option<ConfigOptionEnum<InfillPattern>>("sparse_infill_pattern")->value == InfillPattern::ipZigZag;
     bool is_zag        = is_cross_zag  || is_zig_zag;
-    const bool flush_into_infill_enabled = config->has("flush_into_infill") && config->opt_bool("flush_into_infill");
     const bool flush_into_skeleton_enabled = config->has("flush_into_skeleton") && config->opt_bool("flush_into_skeleton");
 
     if (is_zag) {
@@ -926,7 +948,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     const bool tower_enabled = config->opt_bool("enable_prime_tower");
     toggle_line("skeleton_infill_density", is_locked_zig && tower_enabled);
     toggle_line("minimum_skeleton_infill_density", is_locked_zig && !tower_enabled);
-    toggle_field("skin_infill_depth", is_locked_zig && !flush_into_skeleton_enabled);
+    toggle_field("skin_infill_depth", is_locked_zig && (!tower_enabled || !flush_into_skeleton_enabled));
     toggle_line("skeleton_wipe_line_width", false);
 
     toggle_line("infill_rotate_step", is_zig_zag);
@@ -1139,40 +1161,40 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("flush_into_infill", show_flush_options);
     toggle_line("flush_into_objects", show_flush_options);
     toggle_line("flush_into_support", show_flush_options);
-    toggle_line("flush_into_skeleton", bSEMM);
+    toggle_line("flush_into_skeleton", show_flush_options);
 
+    const auto printer_model = printer_preset.config.opt_string("printer_model");
     bool have_prime_tower = config->opt_bool("enable_prime_tower");
-    const bool link_no_tower_options = printer_preset.config.has("prime_tower_toolchange_at_start") &&
-        printer_preset.config.opt_bool("prime_tower_toolchange_at_start");
-    const bool show_linked_no_tower_options =
-        show_machine_linked_no_tower_options(have_prime_tower, link_no_tower_options);
-    const bool lock_no_tower_infill_pattern = show_linked_no_tower_options;
-    toggle_field("sparse_infill_pattern", !lock_no_tower_infill_pattern);
-    toggle_field("locked_skin_infill_pattern", !lock_no_tower_infill_pattern);
+    toggle_field("sparse_infill_pattern", !model_no_tower);
+    toggle_field("locked_skin_infill_pattern", !model_no_tower);
     const bool use_creality_tower = !is_BBL_Printer &&
-        creality::is_firmwaresoft_mm_printer_from_string(printer_preset.config.opt_string("printer_model"));
+        creality::is_firmwaresoft_mm_printer_from_string(printer_model);
     toggle_line("wipe_tower_filament", use_creality_tower);
     toggle_field("wipe_tower_filament", use_creality_tower && have_prime_tower);
     toggle_line("flush_into_solid_skeleton", !have_prime_tower);
-    toggle_line("bottom_fill_flush_layers", show_linked_no_tower_options);
-    toggle_line("top_fill_flush_layers", show_linked_no_tower_options);
-    toggle_line("skeleton_flush_slowdown_speed", show_linked_no_tower_options);
-    const bool flush_into_objects_enabled  = config->has("flush_into_objects") && config->opt_bool("flush_into_objects");
+    toggle_line("bottom_fill_flush_layers", model_no_tower);
+    toggle_line("top_fill_flush_layers", model_no_tower);
+    toggle_line("skeleton_flush_slowdown_speed", model_no_tower);
     for (auto el : {"prime_tower_width", "prime_tower_brim_width", "prime_tower_skip_points", "prime_tower_rib_wall", "prime_tower_enable_framework"})
         toggle_line(el, have_prime_tower);
 
     const auto enhance_type   = config->opt_enum<PrimeTowerEnhanceType>("prime_tower_enhance_type");
     const bool use_corner_rib = enhance_type == PrimeTowerEnhanceType::pteCornerRib;
-    bool have_rib_wall = (config->opt_bool("prime_tower_rib_wall") || use_corner_rib) && have_prime_tower;
-    toggle_field("prime_tower_width", !have_rib_wall);
+    const bool automatic_width = WipeTowerPolicy::automatic_width(
+        have_prime_tower, config->opt_bool("prime_tower_rib_wall"), use_corner_rib);
+    toggle_field("prime_tower_width", !automatic_width);
+    toggle_field("prime_tower_skip_points", true);
     toggle_field("prime_tower_rib_wall", have_prime_tower && !use_corner_rib);
 
     for (auto el : {"wipe_tower_rotation_angle", "wipe_tower_cone_angle", "wipe_tower_max_purge_speed",
-                    "wipe_tower_bridging", "wipe_tower_extra_flow", "wipe_tower_no_sparse_layers"})
+                    "wipe_tower_extra_flow", "wipe_tower_no_sparse_layers"})
         toggle_line(el, have_prime_tower && !is_BBL_Printer);
     toggle_line("wipe_tower_extra_spacing", have_prime_tower && !is_BBL_Printer);
     toggle_line("prime_tower_start_ironing", have_prime_tower && !is_BBL_Printer);
     toggle_line("prime_tower_start_offset", have_prime_tower && !is_BBL_Printer);
+    toggle_line("wipe_tower_wipe_before_nozzle_change",
+                have_prime_tower && !is_BBL_Printer && !link_no_tower_options &&
+                has_independent_nozzle_types(printer_preset.config));
 
     toggle_line("single_extruder_multi_material_priming", false);
     
@@ -1195,21 +1217,14 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
         toggle_line("prime_tower_fillet_wall", use_creality_tower && use_corner_rib);
         if(!is_cone)
             toggle_line("wipe_tower_cone_angle", false);
-        toggle_line("wipe_tower_bridging", false);
     }
     
-    toggle_line("wipe_tower_extra_interlayer_wipe_layers",
-                have_prime_tower && !is_BBL_Printer && !config->opt_bool("wipe_tower_no_sparse_layers"));
-
-    const bool smooth_timelapse_no_prime_tower = !have_prime_tower &&
-        config->has("timelapse_type") &&
-        config->opt_enum<TimelapseType>("timelapse_type") == TimelapseType::tlSmooth;
-    const bool flush_into_model_available = have_prime_tower || smooth_timelapse_no_prime_tower;
-    toggle_field("flush_into_infill", flush_into_model_available && !flush_into_skeleton_enabled);
-    toggle_field("flush_into_support", flush_into_model_available);
-    toggle_field("flush_into_objects", flush_into_model_available && !flush_into_skeleton_enabled);
-    toggle_field("flush_into_skeleton", have_prime_tower && can_flush_into_skeleton_for_printer &&
-        !flush_into_infill_enabled && !flush_into_objects_enabled);
+    const auto flush_fields = flush_option_availability(*config, link_no_tower_options,
+        wxGetApp().preset_bundle->filament_presets.size());
+    toggle_field("flush_into_infill", flush_fields.infill);
+    toggle_field("flush_into_support", flush_fields.support);
+    toggle_field("flush_into_objects", flush_fields.objects);
+    toggle_field("flush_into_skeleton", flush_fields.skeleton);
     
     // BBS: MusangKing - Hide "Independent support layer height" option
     //toggle_line("independent_support_layer_height", have_support_material && !have_prime_tower);
@@ -1234,6 +1249,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
 
     // Creality: appearance under-extrusion accel recovery smoothing
     // Show advanced safe params only when the feature is enabled.
+    toggle_field("island_acceleration_multiplier", config->opt_bool("enable_island_detection"));
     const bool has_aue_accel_recovery = config->opt_bool("msao_recovery_enable");
     toggle_line("msao_safe_accel", has_aue_accel_recovery);
     toggle_line("msao_safe_velocity", has_aue_accel_recovery);
@@ -1331,9 +1347,6 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("interlocking_beam_layer_count", use_beam_interlocking);
     toggle_line("interlocking_depth", use_beam_interlocking);
     toggle_line("interlocking_boundary_avoidance", use_beam_interlocking);
-
-    toggle_field("prime_tower_rib_wall", have_prime_tower && !use_corner_rib);
-    toggle_field("prime_tower_skip_points", true);
 }
 
 void ConfigManipulation::update_print_sla_config(DynamicPrintConfig* config, const bool is_global_config/* = false*/)

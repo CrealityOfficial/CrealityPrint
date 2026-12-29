@@ -5,6 +5,7 @@
 #include "ModelInstance.hpp"
 #include "MultiMaterialSegmentation.hpp"
 #include "Print.hpp"
+#include "TextureMappingTargetColor.hpp"
 #include "ClipperUtils.hpp"
 #include "libslic3r/FDM/PolysUlities.hpp"
 #include "libslic3r/ModelVolume.hpp"
@@ -202,43 +203,73 @@ static ZaaCapabilityFacts zaa_capability_facts(const PrintObject& print_object)
     return facts;
 }
 
-const PreparedLayerSchedule& PrintObject::prepare_layer_schedule()
+static bool profile_exceeds_layer_grid(const PrintObject &object)
 {
-    if (m_prepared_layer_schedule)
-        return *m_prepared_layer_schedule;
+    const auto &profile = object.model_object()->layer_height_profile.get();
+    if (profile.empty() || !object.print()->uses_multi_diameter_execution())
+        return false;
 
+    const SlicingParameters &params = object.slicing_parameters();
+    for (size_t i = 1; i < profile.size(); i += 2) {
+        const double height = params.to_layer_height(profile[i]);
+        if (!std::isfinite(height) || height < params.min_layer_height - EPSILON || height > params.max_layer_height + EPSILON)
+            return true;
+    }
+    return false;
+}
+
+std::vector<coordf_t> PrintObject::slicing_layer_height_profile() const
+{
+    if (profile_exceeds_layer_grid(*this))
+        return layer_height_profile_from_ranges(m_slicing_params, model_object()->layer_config_ranges);
+
+    std::vector<coordf_t> profile;
+    update_layer_height_profile(*model_object(), m_slicing_params, profile);
+    return profile;
+}
+
+std::vector<coordf_t> PrintObject::nominal_layer_boundaries()
+{
     this->update_slicing_parameters();
+    auto layer_height_profile = this->slicing_layer_height_profile();
+    if (m_config.overhang_optimization.value) {
+        layer_height_profile = layer_height_overhang(m_slicing_params, *this->model_object(), m_slicing_params.layer_height,
+                                                     layer_height_profile, this->trafo_centered());
+        this->update_layer_height_profile(*this->model_object(), m_slicing_params, layer_height_profile);
+    }
+
+    return generate_object_layers(m_slicing_params, layer_height_profile, m_config.precise_z_height.value);
+}
+
+PreparedLayerSchedule PrintObject::schedule_from_layer_boundaries(const std::vector<coordf_t> &object_layers) const
+{
+    if (object_layers.empty())
+        throw Slic3r::SlicingError(L("No layers were detected. You might want to repair your STL file(s) or check their size or thickness and retry.\n"));
     if (m_shared_regions == nullptr || m_shared_regions->layer_ranges.empty() ||
         m_shared_regions->layer_ranges.front().volume_regions.empty() ||
         m_shared_regions->layer_ranges.front().volume_regions.front().region == nullptr)
         throw LogicError("Prepared layer schedule requires an initialized object region");
 
-    std::vector<coordf_t> layer_height_profile;
     std::vector<coordf_t> layer_width_profile;
-    const PrintRegionConfig& region_config =
-        m_shared_regions->layer_ranges.front().volume_regions.front().region->config();
+    const PrintRegion& region = *m_shared_regions->layer_ranges.front().volume_regions.front().region;
     const PrintConfig& print_config = this->print()->config();
-    const size_t nozzle_index = get_physical_nozzle_index(print_config, region_config.wall_filament - 1);
+    const size_t nozzle_index = get_physical_nozzle_index(print_config, region.config().wall_filament - 1);
     const double nozzle_diameter = print_config.nozzle_diameter.get_at(nozzle_index);
-    const double outer_wall_width = nozzle_variant_abs_value(
-        region_config.outer_wall_line_width, nozzle_index, nozzle_diameter);
+    // Multi-diameter geometry uses the same resolved width as perimeters.
+    const double outer_wall_width = multi_nozzle_diameter_mode_enabled(print_config) ?
+        resolve_model_flow_width(*this, region, frExternalPerimeter, false).flow(float(m_slicing_params.layer_height)).width() :
+        nozzle_variant_abs_value(region.config().outer_wall_line_width, nozzle_index, nozzle_diameter);
 
-    const Transform3d transform = this->trafo_centered();
-    this->update_layer_height_profile(*this->model_object(), m_slicing_params, layer_height_profile);
-    if (m_config.overhang_optimization.value)
-        layer_height_profile = layer_height_overhang(m_slicing_params, *this->model_object(), m_slicing_params.layer_height,
-                                                     layer_height_profile, transform);
-    this->update_layer_height_profile(*this->model_object(), m_slicing_params, layer_height_profile);
-
-    const std::vector<coordf_t> object_layers =
-        generate_object_layers(m_slicing_params, layer_height_profile, m_config.precise_z_height.value);
-    if (object_layers.empty())
-        throw Slic3r::SlicingError(L("No layers were detected. You might want to repair your STL file(s) or check their size or thickness and retry.\n"));
     if (m_config.overhang_optimization.value)
         layer_width_profile = layer_width_profile_adaptive(m_slicing_params, *this->model_object(), object_layers,
-                                                           outer_wall_width, transform);
-    PreparedLayerSchedule schedule = make_prepared_layer_schedule(object_layers, layer_width_profile);
-    m_prepared_layer_schedule = std::move(schedule);
+                                                           outer_wall_width, this->trafo_centered());
+    return make_prepared_layer_schedule(object_layers, layer_width_profile);
+}
+
+const PreparedLayerSchedule& PrintObject::prepare_layer_schedule()
+{
+    if (!m_prepared_layer_schedule)
+        m_prepared_layer_schedule = schedule_from_layer_boundaries(nominal_layer_boundaries());
     return *m_prepared_layer_schedule;
 }
 
@@ -313,8 +344,15 @@ size_t PrintObject::zaa_active_layer_count() const
     return count;
 }
 
-void PrintObject::publish_zaa_incompatibility_warning()
+void PrintObject::publish_slice_warnings()
 {
+    if (profile_exceeds_layer_grid(*this)) {
+        const auto warning = Slic3r::format(model_object()->layer_config_ranges.empty() ?
+            L("Object \"%1%\": the variable layer height profile exceeds the printable layer height range for this nozzle setup. This slice uses the process layer height.") :
+            L("The variable layer height profile for object \"%1%\" exceeds the printable range. This slice uses the process layer height and any height range overrides."), model_object()->name);
+        this->step_add_warning(posSlice, PrintStateBase::WarningLevel::NON_CRITICAL, warning);
+        BOOST_LOG_TRIVIAL(warning) << warning;
+    }
     if (m_zaa_incompatibility_warning_published)
         return;
 
@@ -331,8 +369,8 @@ void PrintObject::publish_zaa_incompatibility_warning()
     const std::string object_id = std::to_string(this->model_object()->id().id);
     std::string       object_identity = this->model_object()->name;
     object_identity = object_identity.empty() ? "#" + object_id : object_identity + " (#" + object_id + ")";
-    this->active_step_add_warning(
-        PrintStateBase::WarningLevel::NON_CRITICAL,
+    this->step_add_warning(
+        posSlice, PrintStateBase::WarningLevel::NON_CRITICAL,
         Slic3r::format(
             L("Object %s cannot use Z contouring because of %s. Conventional planar slicing will be used."),
             object_identity,
@@ -501,12 +539,7 @@ static std::vector<VolumeSlices> slice_volumes_inner(
 {
     model_volumes_sort_by_id(model_volumes);
 
-    std::vector<VolumeSlices> out;
-    out.reserve(model_volumes.size());
-
-    std::vector<t_layer_height_range> slicing_ranges;
-    if (layer_ranges.size() > 1)
-        slicing_ranges.reserve(layer_ranges.size());
+    std::vector<VolumeSlices> out(model_volumes.size());
 
     MeshSlicingParamsEx params_base;
     params_base.closing_radius = print_object_config.slice_closing_radius.value;
@@ -531,45 +564,56 @@ static std::vector<VolumeSlices> slice_volumes_inner(
     //const auto   extra_offset  = is_mm_painted ? 0.f : std::max(0.f, float(print_object_config.xy_contour_compensation.value));
     const auto   extra_offset = 0.f;
 
-    for (const ModelVolume *model_volume : model_volumes)
-        if (model_volume_needs_slicing(*model_volume)) {
-            MeshSlicingParamsEx params { params_base };
-            if (! model_volume->is_negative_volume())
-                params.extra_offset = extra_offset;
-            if (layer_ranges.size() == 1) {
-                if (const PrintObjectRegions::LayerRangeRegions &layer_range = layer_ranges.front(); layer_range.has_volume(model_volume->id())) {
-                    if (model_volume->is_model_part() && print_config.spiral_mode) {
-                        auto it = std::find_if(layer_range.volume_regions.begin(), layer_range.volume_regions.end(),
-                            [model_volume](const auto &slice){ return model_volume == slice.model_volume; });
-                        params.mode = MeshSlicingParams::SlicingMode::PositiveLargestContour;
-                        // Slice the bottom layers with SlicingMode::Regular.
-                        // This needs to be in sync with LayerRegion::make_perimeters() spiral_mode!
-                        const PrintRegionConfig &region_config = it->region->config();
-                       
-                        params.slicing_mode_normal_below_layer = size_t(region_config.bottom_shell_layers.value);
-                        for (; params.slicing_mode_normal_below_layer < zs.size() && zs[params.slicing_mode_normal_below_layer] < region_config.bottom_shell_thickness - EPSILON;
-                            ++ params.slicing_mode_normal_below_layer);
+    // Each volume already parallelizes its mesh. Limit outer concurrency to two
+    // independent meshes rather than multiplying peak scratch by the core count.
+    const size_t lanes = std::min(size_t(2), model_volumes.size());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, lanes, 1),
+        [&](const tbb::blocked_range<size_t>& range) {
+            for (size_t lane = range.begin(); lane < range.end(); ++lane) {
+                for (size_t volume_idx = lane; volume_idx < model_volumes.size(); volume_idx += lanes) {
+                    const ModelVolume* model_volume = model_volumes[volume_idx];
+                    if (model_volume_needs_slicing(*model_volume)) {
+                        std::vector<t_layer_height_range> slicing_ranges;
+                        MeshSlicingParamsEx params { params_base };
+                        if (! model_volume->is_negative_volume())
+                            params.extra_offset = extra_offset;
+                        if (layer_ranges.size() == 1) {
+                            if (const PrintObjectRegions::LayerRangeRegions &layer_range = layer_ranges.front(); layer_range.has_volume(model_volume->id())) {
+                                if (model_volume->is_model_part() && print_config.spiral_mode) {
+                                    auto it = std::find_if(layer_range.volume_regions.begin(), layer_range.volume_regions.end(),
+                                        [model_volume](const auto &slice){ return model_volume == slice.model_volume; });
+                                    params.mode = MeshSlicingParams::SlicingMode::PositiveLargestContour;
+                                    // Slice the bottom layers with SlicingMode::Regular.
+                                    // This needs to be in sync with LayerRegion::make_perimeters() spiral_mode!
+                                    const PrintRegionConfig &region_config = it->region->config();
+                                   
+                                    params.slicing_mode_normal_below_layer = size_t(region_config.bottom_shell_layers.value);
+                                    for (; params.slicing_mode_normal_below_layer < zs.size() && zs[params.slicing_mode_normal_below_layer] < region_config.bottom_shell_thickness - EPSILON;
+                                        ++ params.slicing_mode_normal_below_layer);
+                                }
+                                out[volume_idx] = {
+                                    model_volume->id(),
+                                    slice_volume(*model_volume, zs, params, throw_on_cancel_callback)
+                                };
+                            }
+                        } else {
+                            assert(! print_config.spiral_mode);
+                            slicing_ranges.clear();
+                            for (const PrintObjectRegions::LayerRangeRegions &layer_range : layer_ranges)
+                                if (layer_range.has_volume(model_volume->id()))
+                                    slicing_ranges.emplace_back(layer_range.layer_height_range);
+                            if (! slicing_ranges.empty())
+                                out[volume_idx] = {
+                                    model_volume->id(),
+                                    slice_volume(*model_volume, zs, slicing_ranges, params, throw_on_cancel_callback)
+                                };
+                        }
                     }
-                    out.push_back({
-                        model_volume->id(),
-                        slice_volume(*model_volume, zs, params, throw_on_cancel_callback)
-                    });
                 }
-            } else {
-                assert(! print_config.spiral_mode);
-                slicing_ranges.clear();
-                for (const PrintObjectRegions::LayerRangeRegions &layer_range : layer_ranges)
-                    if (layer_range.has_volume(model_volume->id()))
-                        slicing_ranges.emplace_back(layer_range.layer_height_range);
-                if (! slicing_ranges.empty())
-                    out.push_back({
-                        model_volume->id(),
-                        slice_volume(*model_volume, zs, slicing_ranges, params, throw_on_cancel_callback)
-                    });
             }
-            if (! out.empty() && out.back().slices.empty())
-                out.pop_back();
-        }
+        });
+    out.erase(std::remove_if(out.begin(), out.end(),
+        [](const VolumeSlices& volume) { return volume.slices.empty(); }), out.end());
 
     return out;
 }
@@ -1126,6 +1170,7 @@ std::string fix_slicing_errors(PrintObject* object, LayerPtrs &layers, const std
                         //BBS
                         is_replaced = true;
                         layerm->slices.set(union_ex(expolys), stInternal);
+                        layerm->native_slices_repaired = true;
                     }
                 }
                 // Update layer slices after repairing the single regions.
@@ -1176,6 +1221,77 @@ void groupingVolumesForBrim(PrintObject* object, LayerPtrs& layers, int firstLay
     reGroupingLayerPolygons(object->firstLayerObjGroupsMod(), layers.front()->lslices, scaled_resolution);
 }
 
+void PrintObject::trim_empty_top_layers()
+{
+    while (!m_layers.empty() && m_layers.back()->empty()) {
+        delete m_layers.back();
+        m_layers.pop_back();
+    }
+    if (!m_layers.empty())
+        m_layers.back()->upper_layer = nullptr;
+}
+
+ExPolygons ModelContactExclusion::clip(const ExPolygon &source) const
+{
+    ExPolygons pieces = diff_ex(source, area);
+    if (edge_resolution_mm <= 0. || pieces.empty())
+        return pieces;
+
+    // Near-coincident contours can leave hairline crescents which fold into
+    // invalid wall residuals on the layer below. Only remove cut fragments
+    // wholly inside the resolution envelope, never a pre-existing thin island.
+    const float tolerance = float(scale_(std::min(edge_resolution_mm, RESOLUTION)));
+    if (tolerance <= 0.f || shrink_ex(ExPolygons{source}, 0.5f * tolerance).empty())
+        return pieces;
+    const ExPolygons envelope = offset_ex(area, tolerance);
+    pieces.erase(std::remove_if(pieces.begin(), pieces.end(), [&](const ExPolygon &piece) {
+        return piece.holes.empty() && shrink_ex(ExPolygons{piece}, 0.5f * tolerance).empty() &&
+               diff_ex(piece, envelope).empty() &&
+               !intersection_ex(offset_ex(ExPolygons{piece}, float(scale_(EPSILON))), area).empty();
+    }), pieces.end());
+    return pieces;
+}
+
+static bool apply_model_contact_exclusions(const PreparedLayerSchedule &schedule, const double zmin, LayerPtrs &layers)
+{
+    bool clipped = false;
+    for (const PreparedLayerInterval &interval : schedule) {
+        if (!interval.model_contact_exclusion)
+            continue;
+        // Removing empty bottom layers may have renumbered the remaining Layer objects.
+        const double top = interval.object_z_upper_mm + zmin;
+        const auto it = std::lower_bound(layers.begin(), layers.end(), top - EPSILON,
+            [](const Layer *layer, double z) { return layer->print_z < z; });
+        if (it == layers.end() || std::abs((*it)->print_z - top) > EPSILON)
+            continue;
+        Layer &layer = **it;
+        const auto &exclusion = *interval.model_contact_exclusion;
+        const ExPolygons &mask = exclusion.area;
+        for (LayerRegion *region : layer.regions()) {
+            SurfaceCollection retained;
+            for (Surface &surface : region->slices.surfaces) {
+                if (intersection_ex(surface.expolygon, mask).empty())
+                    retained.surfaces.emplace_back(std::move(surface));
+                else
+                    retained.append(exclusion.clip(surface.expolygon), surface);
+            }
+            region->slices = std::move(retained);
+        }
+        // lslices can deliberately contain the uncompensated elephant-foot outline.
+        ExPolygons islands;
+        if (exclusion.edge_resolution_mm > 0.) {
+            for (const ExPolygon &island : layer.lslices)
+                append(islands, exclusion.clip(island));
+        } else
+            islands = diff_ex(layer.lslices, mask);
+        layer.lslices.clear();
+        for (size_t index : chain_expolygons(islands))
+            layer.lslices.emplace_back(std::move(islands[index]));
+        clipped = true;
+    }
+    return clipped;
+}
+
 // Called by make_perimeters()
 // 1) Decides Z positions of the layers,
 // 2) Initializes layers and their regions
@@ -1191,9 +1307,12 @@ void PrintObject::slice()
     this->ensure_zaa_slice_decision();
 
     //DEFINE_PERFORMANCE_TEST("Slicing mesh 5%");
-    if (! this->set_started(posSlice))
+    if (! this->set_started(posSlice)) {
+        if (!m_independent_island_analysis && !m_layers.empty())
+            this->analyze_independent_islands();
         return;
-    this->publish_zaa_incompatibility_warning();
+    }
+    this->publish_slice_warnings();
     //BBS: add flag to reload scene for shell rendering
     m_print->set_status(5, L("Slicing mesh"), PrintBase::SlicingStatus::RELOAD_SCENE);
 
@@ -1213,7 +1332,7 @@ void PrintObject::slice()
     //BBS: send warning message to slicing callback
     //if (!warning.empty()) {
     //    BOOST_LOG_TRIVIAL(info) << warning;
-    //    this->active_step_add_warning(PrintStateBase::WarningLevel::CRITICAL, warning, PrintStateBase::SlicingReplaceInitEmptyLayers);
+    //    this->step_add_warning(posSlice, PrintStateBase::WarningLevel::CRITICAL, warning, PrintStateBase::SlicingReplaceInitEmptyLayers);
    // }
 #endif
 
@@ -1228,6 +1347,12 @@ void PrintObject::slice()
         AutomationMgr::endFunction();
     }
 #endif // AUTOMATION_TOOL
+
+    // Settle contact ownership after all outline edits and before the raw-slice backup used by walls and fill.
+    if (apply_model_contact_exclusions(*m_prepared_layer_schedule, slicing_parameters().object_print_z_min, m_layers))
+        trim_empty_top_layers();
+    if (m_layers.empty())
+        throw Slic3r::SlicingError(L("No layers were detected. You might want to repair your STL file(s) or check their size or thickness and retry.\n"));
 
     // BBS: the actual first layer slices stored in layers are re-sorted by volume group and will be used to generate brim
     groupingVolumesForBrim(this, m_layers, firstLayerReplacedBy);
@@ -1246,57 +1371,50 @@ void PrintObject::slice()
                 layer.backup_untyped_slices();
             }
         });
-    if (m_layers.empty())
-        throw Slic3r::SlicingError(L("No layers were detected. You might want to repair your STL file(s) or check their size or thickness and retry.\n"));
+
+    this->analyze_independent_islands();
 
     // BBS
     this->set_done(posSlice);
 }
 
-// Apply mixed filament surface indentation/offset to segmentation masks
-static void apply_mixed_surface_indentation(
-    PrintObject &print_object,
-    std::vector<std::vector<ExPolygons>> &segmentation)
+void PrintObject::analyze_independent_islands()
 {
-    const Print *print = print_object.print();
-    if (print == nullptr || segmentation.empty())
+    if (!m_config.enable_island_detection.value) {
+        m_independent_island_analysis.reset();
+        m_support_risk_analysis.reset();
         return;
-
-    const PrintObjectConfig &object_cfg = print_object.config();
-    const PrintConfig &print_cfg = print->config();  // ← 添加这行
-
-    const float indentation = float(print_cfg.mixed_filament_surface_indentation.value);
-    if (std::abs(indentation) < 0.001f)
-        return;
-
-    const MixedFilamentManager &mixed_mgr = print->mixed_filament_manager();
-    if (mixed_mgr.enabled_count() == 0)
-        return;
-
-    const size_t num_physical = print_cfg.filament_colour.size(); 
-    
-    for (size_t layer_id = 0; layer_id < segmentation.size(); ++layer_id) {
-        for (size_t channel = 0; channel < segmentation[layer_id].size(); ++channel) {
-            const unsigned int filament_id = unsigned(channel + 1);
-            const MixedFilament *mixed = mixed_mgr.mixed_filament_from_id(filament_id, num_physical);
-            if (mixed == nullptr || !mixed->is_available(num_physical))
-                continue;
-            
-            ExPolygons &masks = segmentation[layer_id][channel];
-            if (masks.empty())
-                continue;
-            
-            // Apply offset (positive = expand, negative = shrink)
-            ExPolygons offsetted;
-            offsetted = offset_ex(masks, scale_(indentation));
-            
-            if (!offsetted.empty()) {
-                masks = std::move(offsetted);
-            } else {
-                masks.clear();
-            }
-        }
     }
+    if (m_independent_island_analysis || m_layers.empty()) return;
+    std::vector<IndependentIslands::Slice> slices(m_layers.size());
+    // lslices may retain uncompensated brim outlines. Use finalized model regions.
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()),
+        [this, &slices](const tbb::blocked_range<size_t>& range) {
+        for (size_t i = range.begin(); i < range.end(); ++i) {
+            this->throw_if_canceled();
+            const Layer& layer = *m_layers[i];
+            slices[i].print_z = layer.print_z; slices[i].height = layer.height;
+            ExPolygons regions;
+            for (const LayerRegion* region : layer.regions()) {
+                const auto& cfg = region->region().config();
+                if (cfg.bottom_shell_layers <= 0 && cfg.top_shell_layers <= 0 &&
+                    cfg.sparse_infill_density <= 0. && cfg.wall_loops <= 0) continue;
+                if (m_typed_slices) {
+                    // backup_untyped_slices() runs before any surface classification.
+                    regions.insert(regions.end(), region->raw_slices.begin(), region->raw_slices.end());
+                } else {
+                    for (const Surface& surface : region->slices.surfaces)
+                        regions.push_back(surface.expolygon);
+                }
+            }
+            slices[i].regions = union_ex(regions);
+        }
+    });
+    IndependentIslands::Options options; options.has_raft = this->has_raft();
+    auto result = std::make_shared<IndependentIslands::Analysis>(
+        IndependentIslands::analyze(std::move(slices), options, [this] { this->throw_if_canceled(); }));
+    this->throw_if_canceled();
+    m_independent_island_analysis = std::move(result);
 }
 
 // Check if a mixed filament row is eligible for local-Z optimization
@@ -1661,15 +1779,7 @@ void PrintObject::slice_volumes()
     bench_debug_lslices(m_print, this);
 
     BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - removing top empty layers";
-    while (! m_layers.empty()) {
-        const Layer *layer = m_layers.back();
-        if (! layer->empty())
-            break;
-        delete layer;
-        m_layers.pop_back();
-    }
-    if (! m_layers.empty())
-        m_layers.back()->upper_layer = nullptr;
+    trim_empty_top_layers();
     m_print->throw_if_canceled();
     this->apply_conical_overhang();
 
@@ -1698,14 +1808,15 @@ void PrintObject::slice_volumes()
 
     // Is any ModelVolume MMU painted?
     if (const auto& volumes = this->model_object()->volumes;
+        active_texture_mapping_object_zone(*this->model_object(), m_print->texture_mapping_manager()) == nullptr &&
         m_print->config().filament_diameter.size() > 1 && // BBS
         std::find_if(volumes.begin(), volumes.end(), [](const ModelVolume* v) { return !v->mmu_segmentation_facets.empty(); }) != volumes.end()) {
 
         // If XY Size compensation is also enabled, notify the user that XY Size compensation
         // would not be used because the object is multi-material painted.
         if (m_config.xy_hole_compensation.value != 0.f || m_config.xy_contour_compensation.value != 0.f) {
-            this->active_step_add_warning(
-                PrintStateBase::WarningLevel::CRITICAL,
+            this->step_add_warning(
+                posSlice, PrintStateBase::WarningLevel::CRITICAL,
                 L("An object's XY size compensation will not be used because it is also color-painted.\nXY Size "
                   "compensation can not be combined with color-painting."),
                 PrintStateBase::SlicingDefaultNotification, xy_compensation_opt_key);
@@ -1714,9 +1825,6 @@ void PrintObject::slice_volumes()
             BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - MMU segmentation";
             std::vector<std::vector<ExPolygons>> mm_segmentation = 
                 multi_material_segmentation_by_painting(*this, [print]() { print->throw_if_canceled(); });
-            
-            // Apply mixed filament surface indentation
-            apply_mixed_surface_indentation(*this, mm_segmentation);
             
             // Build local-Z plan for height-dithered mixed filaments
             const bool local_z_enabled = this->print()->config().dithering_local_z_mode.value;
@@ -1733,8 +1841,8 @@ void PrintObject::slice_volumes()
         // If XY Size compensation is also enabled, notify the user that XY Size compensation
         // would not be used because the object has custom fuzzy skin painted.
         if (m_config.xy_hole_compensation.value != 0.f || m_config.xy_contour_compensation.value != 0.f) {
-            this->active_step_add_warning(
-                PrintStateBase::WarningLevel::CRITICAL,
+            this->step_add_warning(
+                posSlice, PrintStateBase::WarningLevel::CRITICAL,
                 _u8L("An object has enabled XY Size compensation which will not be used because it is also fuzzy skin painted.\nXY Size "
                      "compensation cannot be combined with fuzzy skin painting.") +
                     "\n" + (_u8L("Object name")) + ": " + this->model_object()->name,

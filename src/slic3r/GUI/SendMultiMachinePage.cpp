@@ -1,4 +1,5 @@
 #include "SendMultiMachinePage.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "TaskManager.hpp"
 #include "I18N.hpp"
 
@@ -17,13 +18,13 @@ namespace GUI {
 
 WX_DEFINE_LIST(AmsRadioSelectorList);
 
-class ScrolledWindow : public wxScrolledWindow {
+class ScrolledWindow : public DialogStyle::ScrollView {
 public:
     ScrolledWindow(wxWindow* parent,
         wxWindowID id = wxID_ANY,
         const wxPoint& pos = wxDefaultPosition,
         const wxSize& size = wxDefaultSize,
-        long style = wxVSCROLL) : wxScrolledWindow(parent, id, pos, size, style) {}
+        long style = wxVSCROLL) : DialogStyle::ScrollView(parent, id, pos, size, style) {}
 
     bool ShouldScrollToChildOnFocus(wxWindow* child) override { return false; }
 };
@@ -32,9 +33,6 @@ SendDeviceItem::SendDeviceItem(wxWindow* parent,  MachineObject* obj)
     : DeviceItem(parent, obj)
 {
     SetBackgroundColour(*wxWHITE);
-    m_bitmap_check_disable = ScalableBitmap(this, "check_off_disabled", 18);
-    m_bitmap_check_off = ScalableBitmap(this, "check_off_focused", 18);
-    m_bitmap_check_on = ScalableBitmap(this, "check_on", 18);
 
 
     SetMinSize(wxSize(FromDIP(DEVICE_ITEM_MAX_WIDTH), FromDIP(SEND_ITEM_MAX_HEIGHT)));
@@ -43,8 +41,9 @@ SendDeviceItem::SendDeviceItem(wxWindow* parent,  MachineObject* obj)
     Bind(wxEVT_PAINT, &SendDeviceItem::paintEvent, this);
     Bind(wxEVT_ENTER_WINDOW, &SendDeviceItem::OnEnterWindow, this);
     Bind(wxEVT_LEAVE_WINDOW, &SendDeviceItem::OnLeaveWindow, this);
-    Bind(wxEVT_LEFT_DOWN, &SendDeviceItem::OnLeftDown, this);
-    Bind(wxEVT_MOTION, &SendDeviceItem::OnMove, this);
+    bind_selection_box(SEND_LEFT_PADDING_LEFT,
+        [this] { return state_printable <= 2 && state_local_task > 1; },
+        [this] { post_event(wxCommandEvent(EVT_MULTI_DEVICE_SELECTED)); });
     Bind(EVT_MULTI_DEVICE_SELECTED, &SendDeviceItem::OnSelectedDevice, this);
     wxGetApp().UpdateDarkUIWin(this);
 }
@@ -115,40 +114,6 @@ void SendDeviceItem::OnSelectedDevice(wxCommandEvent& evt)
     Refresh(false);
 }
 
-void SendDeviceItem::OnLeftDown(wxMouseEvent& evt)
-{
-    int left = FromDIP(15);
-    auto mouse_pos = ClientToScreen(evt.GetPosition());
-    auto item = this->ClientToScreen(wxPoint(0, 0));
-
-    if (mouse_pos.x > (item.x + left) &&
-        mouse_pos.x < (item.x + left + m_bitmap_check_disable.GetBmpWidth()) &&
-        mouse_pos.y > item.y &&
-        mouse_pos.y < (item.y + DEVICE_ITEM_MAX_HEIGHT)) {
-
-        if (state_printable <= 2 && state_local_task > 1) {
-             post_event(wxCommandEvent(EVT_MULTI_DEVICE_SELECTED));
-        }
-    }
-}
-
-void SendDeviceItem::OnMove(wxMouseEvent& evt)
-{
-    int left = FromDIP(15);
-    auto mouse_pos = ClientToScreen(evt.GetPosition());
-    auto item = this->ClientToScreen(wxPoint(0, 0));
-
-    if (mouse_pos.x > (item.x + left) &&
-        mouse_pos.x < (item.x + left + m_bitmap_check_disable.GetBmpWidth()) &&
-        mouse_pos.y > item.y &&
-        mouse_pos.y < (item.y + DEVICE_ITEM_MAX_HEIGHT)) {
-        SetCursor(wxCURSOR_HAND);
-    }
-    else {
-        SetCursor(wxCURSOR_ARROW);
-    }
-}
-
 void SendDeviceItem::paintEvent(wxPaintEvent& evt)
 {
     wxPaintDC dc(this);
@@ -182,26 +147,8 @@ void SendDeviceItem::doRender(wxDC& dc)
     dc.SetPen(wxPen(*wxBLACK));
 
     int left = FromDIP(SEND_LEFT_PADDING_LEFT);
+    draw_selection_box(dc);
 
-
-    //checkbox
-    if (state_printable > 2) {
-        dc.DrawBitmap(m_bitmap_check_disable.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2 ));
-    }
-    else {
-        if (state_selected == 0) {
-            dc.DrawBitmap(m_bitmap_check_off.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2 ));
-        }
-        else if(state_selected == 1) {
-            dc.DrawBitmap(m_bitmap_check_on.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2 ));
-        }
-    }
-
-    //task status
-    if (state_local_task <= 1) {
-        dc.DrawBitmap(m_bitmap_check_disable.bmp(), wxPoint(left, (size.y - m_bitmap_check_disable.GetBmpSize().y) / 2 ));
-    }
- 
     left += FromDIP(SEND_LEFT_PRINTABLE);
      
     //dev names
@@ -289,7 +236,7 @@ SendMultiMachinePage::SendMultiMachinePage(Plater* plater)
     m_main_scroll->Fit();
     m_main_scroll->Centre(wxBOTH);
 
-    main_sizer->Add(m_main_scroll, 1, wxEXPAND);
+    main_sizer->Add(DialogStyle::ScrollArea(*m_main_scroll, true), 1, wxEXPAND);
 
     SetSizer(main_sizer);
     Layout();
@@ -750,7 +697,7 @@ bool SendMultiMachinePage::Show(bool show)
            dev->subscribe_device_list(std::vector<std::string>());
         }
     }
-    return wxDialog::Show(show);
+    return DialogWindow::Show(show);
 }
 
 wxBoxSizer* SendMultiMachinePage::create_item_title(wxString title, wxWindow* parent, wxString tooltip)
@@ -1287,7 +1234,7 @@ wxPanel* SendMultiMachinePage::create_page()
         evt.Skip();
     });
 
-    scroll_macine_list = new wxScrolledWindow(main_page, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(800), FromDIP(300)), wxHSCROLL | wxVSCROLL);
+    scroll_macine_list = new DialogStyle::ScrollView(main_page, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(800), FromDIP(300)), wxHSCROLL | wxVSCROLL);
     scroll_macine_list->SetBackgroundColour(*wxWHITE);
     scroll_macine_list->SetScrollRate(5, 5);
     scroll_macine_list->SetMinSize(wxSize(FromDIP(DEVICE_ITEM_MAX_WIDTH), 10 * FromDIP(SEND_ITEM_MAX_HEIGHT)));
@@ -1301,7 +1248,7 @@ wxPanel* SendMultiMachinePage::create_page()
     sizer->Add(m_table_head_panel, 0, wxALIGN_CENTER | wxLEFT | wxRIGHT, FromDIP(40));
     sizer->Add(m_tip_text, 0, wxALIGN_CENTER_HORIZONTAL | wxTOP, FromDIP(100));
     sizer->Add(m_button_add, 0, wxALIGN_CENTER_HORIZONTAL | wxTOP, FromDIP(20));
-    sizer->Add(scroll_macine_list, 0, wxALIGN_CENTER | wxLEFT | wxRIGHT, FromDIP(40));
+    sizer->Add(DialogStyle::ScrollArea(*scroll_macine_list, true), 0, wxALIGN_CENTER | wxLEFT | wxRIGHT, FromDIP(40));
     sizer->AddSpacer(FromDIP(10));
 
     // add printing options

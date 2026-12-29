@@ -10,6 +10,7 @@
 #include "FillFloatingConcentric.hpp"
 #include <libslic3r/ShortestPath.hpp>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -247,6 +248,8 @@ struct NarrowInfillCandidate {
     NarrowInfillCandidate(size_t first, size_t last)
         : begin(first), end(last), split(first + (last - first) / 2) {}
 
+    bool fits() const { return worst <= 1. + 1e-7; } // Allow normalized rounding slack.
+
     // Error 1 reaches the limit; strict > preserves tie-breaking.
     // Split at an existing span boundary nearest the error location.
     void record(double error, size_t edge, double t)
@@ -384,7 +387,8 @@ static inline void check_narrow_infill_material(const NarrowInfillSpan& span, do
 }
 
 static void evaluate_narrow_infill_candidate(const std::vector<NarrowInfillSpan>& spans,
-    const std::vector<double>& material, const NarrowInfillLimits& budget, NarrowInfillCandidate& candidate)
+    const std::vector<double>& material, const NarrowInfillLimits& budget, NarrowInfillCandidate& candidate,
+    bool find_split = true)
 {
     const double height = budget.height;
     const size_t begin = candidate.begin, end = candidate.end;
@@ -428,6 +432,8 @@ static void evaluate_narrow_infill_candidate(const std::vector<NarrowInfillSpan>
         const double start_volume = material[i] - material[begin];
         check_narrow_infill_material(span, height, volume, start_volume,
             ta, tb, material_limit, i, candidate);
+        if (!find_split && !candidate.fits())
+            break;
     }
 }
 
@@ -468,7 +474,7 @@ static bool narrow_infill_loop_collapsed(const FloatingThickPolyline& line, cons
 
 // Own all buffers and fall back for the entire input if any stage fails.
 static ExtrusionPaths narrow_floating_infill_paths(const FloatingThickPolyline& line,
-    ExtrusionRole role, const Flow& flow, double resolution)
+    ExtrusionRole role, const Flow& flow, double resolution, bool allow_refit)
 {
     // Discard partial results on fallback; retain the legacy 0.05 mm tolerance.
     const auto legacy = [&] {
@@ -494,26 +500,30 @@ static ExtrusionPaths narrow_floating_infill_paths(const FloatingThickPolyline& 
 
     ExtrusionPaths result;
     std::vector<std::pair<size_t, size_t>> pending;
+    constexpr size_t max_candidate_spans = 256;
+    const bool closed = line.is_closed();
     // Merge only contiguous spans with the same floating state; pending ranges are half-open.
     for (size_t first = 0; first < spans.size();) {
         size_t last = first + 1;
         while (last < spans.size() && spans[last].floating == spans[first].floating &&
                spans[last - 1].b == spans[last].a)
             ++last;
+        std::optional<NarrowInfillCandidate> previous;
+        std::pair<size_t, size_t> last_rejected{last, last};
         pending.emplace_back(first, last);
         while (!pending.empty()) {
             const auto [begin, end] = pending.back();
             pending.pop_back();
             NarrowInfillCandidate candidate(begin, end);
             // Cap candidate checks at 256 spans to bound worst-case DP work.
-            if (end - begin > 256) {
+            if (end - begin > max_candidate_spans) {
                 pending.emplace_back(candidate.split, end);
                 pending.emplace_back(begin, candidate.split);
                 continue;
             }
             evaluate_narrow_infill_candidate(spans, material, budget, candidate);
-            // Allow normalized rounding slack; a failing single span triggers whole-line fallback.
-            if (candidate.worst > 1. + 1e-7) {
+            if (!candidate.fits()) {
+                last_rejected = {begin, end};
                 if (end - begin == 1)
                     return legacy();
                 // Push right first so the left half is emitted first.
@@ -521,8 +531,27 @@ static ExtrusionPaths narrow_floating_infill_paths(const FloatingThickPolyline& 
                 pending.emplace_back(begin, candidate.split);
                 continue;
             }
-            append_narrow_infill_candidate(spans, candidate, role, flow, result);
+            // The split of a rejected interval can separate two compatible leaves.
+            // Refit their union against the original spans so errors do not accumulate.
+            if (previous) {
+                assert(previous->end == begin);
+                const size_t start = previous->begin;
+                if (allow_refit && end - start <= max_candidate_spans && std::make_pair(start, end) != last_rejected &&
+                    // On a closed loop, retain all turns of the original fit.
+                    (!closed || int128::orient(spans[start].a, spans[begin].a, spans[end - 1].b) == 0)) {
+                    NarrowInfillCandidate joined(start, end);
+                    evaluate_narrow_infill_candidate(spans, material, budget, joined, false);
+                    if (joined.fits()) {
+                        previous = joined;
+                        continue;
+                    }
+                }
+                append_narrow_infill_candidate(spans, *previous, role, flow, result);
+            }
+            previous = candidate;
         }
+        assert(previous);
+        append_narrow_infill_candidate(spans, *previous, role, flow, result);
         first = last;
     }
     if (narrow_infill_loop_collapsed(line, result))
@@ -533,9 +562,17 @@ static ExtrusionPaths narrow_floating_infill_paths(const FloatingThickPolyline& 
 
 ExtrusionPaths FloatingThickPolyline::to_extrusion_paths(ExtrusionRole role, const Flow& flow, double resolution) const
 {
+    return to_extrusion_paths(role, flow, resolution, nullptr);
+}
+
+ExtrusionPaths FloatingThickPolyline::to_extrusion_paths(ExtrusionRole role, const Flow& flow, double resolution,
+    const PrintRegionConfig* config) const
+{
     assert(width.size() == (points.empty() ? 0 : 2 * (points.size() - 1)));
     assert(floating_edges.size() == width.size() / 2);
-    return narrow_floating_infill_paths(*this, role, flow, resolution);
+    // Small-area flow compensation depends on the length of each emitted move.
+    const bool allow_refit = config && !config->small_area_infill_flow_compensation.value;
+    return narrow_floating_infill_paths(*this, role, flow, resolution, allow_refit);
 }
 
 static double interpolate_width(const ZPath& path,
@@ -751,17 +788,12 @@ static FloatingThickPolyline merge_lines(ZPaths lines, const std::vector<bool>& 
 
 FloatingThickPolyline FillFloatingConcentric::detect_floating_line(const ThickPolyline& line, const ExPolygons& floating_areas, const double default_width, bool closed, bool force_no_detect)
 {
-    {
-        Polyline polyline = line;
-        auto bbox_line = get_extents(polyline);
-        auto bbox_area = get_extents(floating_areas);
-        if (force_no_detect || floating_areas.empty() || !bbox_area.overlap(bbox_line) || intersection_pl(Polylines{polyline}, floating_areas).empty()) {
-            FloatingThickPolyline res;
-            res.width = line.width;
-            res.points = line.points;
-            res.floating_edges.assign(res.width.size() / 2, false);
-            return res;
-        }
+    if (force_no_detect || intersection_pl(Polylines{line}, floating_areas).empty()) {
+        FloatingThickPolyline res;
+        res.width = line.width;
+        res.points = line.points;
+        res.floating_edges.assign(res.width.size() / 2, false);
+        return res;
     }
 
     using ZPoint = ClipperLib_Z::IntPoint;
@@ -923,39 +955,37 @@ void get_none_floating_prefix(const PointContainer& container, const ExPolygons&
 }
 
 template<typename PointContainer>
-int get_best_loop_start(const PointContainer& container, const ExPolygons& floating_areas, const Polygons& sparse_polys) {
+int get_best_loop_start(const PointContainer& container, const FloatingShellSupport& support) {
     std::vector<double> none_floating_length;
     std::vector<int> none_floating_count;
 
-    BoundingBox floating_bbox = get_extents(floating_areas);
     BoundingBox poly_bbox(container.points);
 
-    if (!poly_bbox.overlap(floating_bbox))
+    if (!poly_bbox.overlap(support.unsupported_bounds))
         return 0;
 
-    Polygons clipped_sparse_polys = ClipperUtils::clip_clipper_polygons_with_subject_bbox(sparse_polys, poly_bbox);
-    get_none_floating_prefix(container, floating_areas, clipped_sparse_polys, none_floating_length, none_floating_count);
+    Polygons clipped_sparse_polys = ClipperUtils::clip_clipper_polygons_with_subject_bbox(support.sparse_footprints, poly_bbox);
+    get_none_floating_prefix(container, support.unsupported_areas, clipped_sparse_polys, none_floating_length, none_floating_count);
     int best_idx = std::distance(none_floating_length.begin(), std::max_element(none_floating_length.begin(), none_floating_length.end()));
     return start_none_floating_idx(best_idx, none_floating_count);
 }
 
 template<typename PointContainer>
-std::vector<int> get_loop_start_candidates(const PointContainer& container, const ExPolygons& floating_areas, const Polygons& sparse_polys)
+std::vector<int> get_loop_start_candidates(const PointContainer& container, const FloatingShellSupport& support)
 {
     std::vector<double> none_floating_length;
     std::vector<int> none_floating_count;
 
-    BoundingBox floating_bbox = get_extents(floating_areas);
     BoundingBox poly_bbox(container.points);
     std::vector<int> candidate_list;
 
-    if (!poly_bbox.overlap(floating_bbox)) {
+    if (!poly_bbox.overlap(support.unsupported_bounds)) {
         candidate_list.resize(container.points.size());
         std::iota(candidate_list.begin(), candidate_list.end(), 0);
         return candidate_list;
     }
-    Polygons clipped_sparse_polys = ClipperUtils::clip_clipper_polygons_with_subject_bbox(sparse_polys, poly_bbox);
-    get_none_floating_prefix(container, floating_areas, clipped_sparse_polys, none_floating_length, none_floating_count);
+    Polygons clipped_sparse_polys = ClipperUtils::clip_clipper_polygons_with_subject_bbox(support.sparse_footprints, poly_bbox);
+    get_none_floating_prefix(container, support.unsupported_areas, clipped_sparse_polys, none_floating_length, none_floating_count);
     for (size_t idx = 0; idx < none_floating_length.size(); ++idx) {
         if (none_floating_length[idx] > 0)
             candidate_list.emplace_back(start_none_floating_idx(idx, none_floating_count));
@@ -1044,7 +1074,7 @@ void FloatingThickPolyline::set_smoothed_floating_edges(std::vector<bool> vertex
 }
 
 // nearest neibour排序，但是取点时，只能取get_loop_start_candidates得到的点
-FloatingThickPolylines FillFloatingConcentric::resplit_order_loops(Point curr_point, const std::vector<const Arachne::ExtrusionLine*>& all_extrusions, const ExPolygons& floating_areas, const Polygons& sparse_polys, const coord_t default_width)
+FloatingThickPolylines FillFloatingConcentric::resplit_order_loops(Point curr_point, const std::vector<const Arachne::ExtrusionLine*>& all_extrusions, const FloatingShellSupport& support, const coord_t default_width)
 {
     FloatingThickPolylines result;
 
@@ -1052,28 +1082,27 @@ FloatingThickPolylines FillFloatingConcentric::resplit_order_loops(Point curr_po
         if (all_extrusions[idx]->junctions.size() < 2)
             continue;
         ThickPolyline thick_polyline = Arachne::to_thick_polyline(*all_extrusions[idx]);
-        bool is_self_intersect = false;
-        if(print_object_config->detect_floating_vertical_shell.value)
-        {
-            Polyline polyline = thick_polyline;
-            auto bbox_line = get_extents(polyline);
-
-            // EdgeGrid borrows the contour points, which must outlive the grid.
-            const std::vector<Points> grid_contours{ polyline.points };
-            EdgeGrid::Grid grid;
-            grid.set_bbox(bbox_line);
-            grid.create(grid_contours, scaled<coord_t>(10.), !all_extrusions[idx]->is_closed);
-            if (grid.has_intersecting_edges())
-                is_self_intersect = true;
+        bool detect = print_object_config->detect_floating_vertical_shell.value && !support.unsupported_areas.empty();
+        if (detect) {
+            const BoundingBox line_bounds = get_extents(thick_polyline);
+            detect = support.unsupported_bounds.overlap(line_bounds);
+            if (detect) {
+                // EdgeGrid borrows the contour points, which must outlive the grid.
+                const std::vector<Points> grid_contours{ thick_polyline.points };
+                EdgeGrid::Grid grid;
+                grid.set_bbox(line_bounds);
+                grid.create(grid_contours, scaled<coord_t>(10.), !all_extrusions[idx]->is_closed);
+                detect = !grid.has_intersecting_edges();
+            }
         }
-        FloatingThickPolyline thick_line_with_floating = detect_floating_line(thick_polyline, floating_areas, default_width,
-            all_extrusions[idx]->is_closed, !print_object_config->detect_floating_vertical_shell.value || is_self_intersect);
+        FloatingThickPolyline thick_line_with_floating = detect_floating_line(thick_polyline, support.unsupported_areas, default_width,
+            all_extrusions[idx]->is_closed, !detect);
         int split_idx = 0;
-        if (!floating_areas.empty() && all_extrusions[idx]->is_closed && thick_line_with_floating.points.front() == thick_line_with_floating.points.back()) {
+        if (!support.unsupported_areas.empty() && all_extrusions[idx]->is_closed && thick_line_with_floating.points.front() == thick_line_with_floating.points.back()) {
             if (idx == 0)
-                split_idx = get_best_loop_start(thick_line_with_floating, floating_areas,sparse_polys);
+                split_idx = get_best_loop_start(thick_line_with_floating, support);
             else {
-                auto candidates = get_loop_start_candidates(thick_line_with_floating, floating_areas,sparse_polys);
+                auto candidates = get_loop_start_candidates(thick_line_with_floating, support);
                 double min_dist = std::numeric_limits<double>::max();
                 for (auto candidate : candidates) {
                     double dist = (curr_point - thick_line_with_floating.points[candidate]).cast<double>().norm();
@@ -1224,7 +1253,8 @@ void FillFloatingConcentric::_fill_surface_single(const FillParams& params,
 
     // Split paths using a nearest neighbor search.
     size_t firts_poly_idx = thick_polylines_out.size();
-    auto thick_polylines = resplit_order_loops({ 0,0 }, ordered_extrusions, this->lower_layer_unsupport_areas, this->lower_sparse_polys,min_spacing);
+    static const FloatingShellSupport empty_support;
+    auto thick_polylines = resplit_order_loops({ 0,0 }, ordered_extrusions, lower_support ? *lower_support : empty_support, min_spacing);
     append(thick_polylines_out, thick_polylines);
 
 
@@ -1267,7 +1297,7 @@ void FillFloatingConcentric::fill_surface_extrusion(const Surface* surface, cons
 
     const double resolution = print_config->resolution.value;
     for (const auto& line : floating_lines) {
-        ExtrusionPaths paths = line.to_extrusion_paths(params.extrusion_role, new_flow, resolution);
+        ExtrusionPaths paths = line.to_extrusion_paths(params.extrusion_role, new_flow, resolution, params.config);
         // Append paths to collection.
         if (!paths.empty()) {
             if (paths.front().first_point() == paths.back().last_point())

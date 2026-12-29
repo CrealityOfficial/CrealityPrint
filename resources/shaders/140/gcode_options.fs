@@ -15,6 +15,7 @@ const vec3 LIGHT_FRONT_DIR = vec3(0.6985074, 0.1397015, 0.6985074);
 #define INTENSITY_AMBIENT    0.3
 
 uniform float u_is_top_layer;
+uniform vec2 preview_shading; // Legend color weight and RGB dimming, both zero outside preview.
 uniform mat3 normal_matrix;
 uniform vec4 u_isUnlit_optionTextureSize_topLayerOnly_emissionFactor;
 uniform sampler2D s_option_color_texture;
@@ -75,5 +76,8 @@ void main()
         t_emission_factor = u_isUnlit_optionTextureSize_topLayerOnly_emissionFactor.w;
     }
 
-    frag_color = vec4(vec3(intensity.y) + base_color.rgb * (intensity.x + t_emission_factor), base_color.a);
+    vec3 shaded = vec3(intensity.y) + base_color.rgb * (intensity.x + t_emission_factor);
+    if (u_isUnlit_optionTextureSize_topLayerOnly_emissionFactor.z < 0.5 || is_top_layer())
+        shaded = mix(shaded, base_color.rgb, preview_shading.x) * (1.0 - preview_shading.y);
+    frag_color = vec4(shaded, base_color.a);
 }

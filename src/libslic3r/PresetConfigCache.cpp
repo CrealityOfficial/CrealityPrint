@@ -34,7 +34,8 @@
 namespace Slic3r {
 namespace {
 
-constexpr uint32_t PRESET_CONFIG_CACHE_FORMAT_VERSION = 4;
+// Reparse cached profiles that predate legacy nozzle type key migration.
+constexpr uint32_t PRESET_CONFIG_CACHE_FORMAT_VERSION = 10;
 
 uint64_t fnv1a_64(const std::string& value)
 {
@@ -66,21 +67,24 @@ std::string normalized_absolute_path(const boost::filesystem::path& path)
     }
 }
 
+std::string file_stamp(const std::filesystem::directory_entry& entry)
+{
+    try {
+        const auto modified_at = static_cast<std::int64_t>(entry.last_write_time().time_since_epoch().count());
+        std::ostringstream stamp;
+        stamp << entry.file_size() << ':' << modified_at;
+        return stamp.str();
+    } catch (...) {
+        return "unavailable";
+    }
+}
+
 std::string file_stamp(const boost::filesystem::path& path)
 {
     try {
         if (!boost::filesystem::is_regular_file(path))
             return "missing";
-#ifdef _WIN32
-        const std::filesystem::path timestamp_path(path.wstring());
-#else
-        const std::filesystem::path timestamp_path(path.string());
-#endif
-        const auto modified_at = static_cast<std::int64_t>(
-            std::filesystem::last_write_time(timestamp_path).time_since_epoch().count());
-        std::ostringstream stamp;
-        stamp << boost::filesystem::file_size(path) << ':' << modified_at;
-        return stamp.str();
+        return file_stamp(std::filesystem::directory_entry(path.native()));
     } catch (...) {
         return "unavailable";
     }
@@ -93,15 +97,17 @@ std::string directory_stamp(const boost::filesystem::path& root)
     try {
         if (!boost::filesystem::is_directory(root))
             return "missing";
-        std::vector<std::string> files;
-        for (boost::filesystem::recursive_directory_iterator it(root), end; it != end; ++it) {
-            if (boost::filesystem::is_regular_file(it->path()))
-                files.emplace_back(normalized_absolute_path(it->path()));
+        // Keep the original path ordering and stamp format. On Windows the iterator
+        // already has the size and last-write time, so avoid reopening each file.
+        std::vector<std::pair<std::string, std::string>> files;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root.native())) {
+            if (entry.is_regular_file())
+                files.emplace_back(normalized_absolute_path(boost::filesystem::path(entry.path().native())), file_stamp(entry));
         }
         std::sort(files.begin(), files.end());
         std::ostringstream stamp;
-        for (const std::string& file : files)
-            stamp << file << ':' << file_stamp(boost::filesystem::path(file)) << '|';
+        for (const auto& [file, metadata] : files)
+            stamp << file << ':' << metadata << '|';
         return stamp.str();
     } catch (...) {
         return "unavailable";
@@ -127,6 +133,25 @@ void enqueue_cache_write(std::function<void()> write_task)
 }
 
 } // namespace
+
+void wait_for_preset_config_cache_writes()
+{
+    std::vector<std::future<void>> writers;
+    for (;;)
+    {
+        {
+            std::lock_guard<std::mutex> lock(s_cache_writers_mutex);
+            if (s_cache_writers.empty())
+                break;
+            writers.swap(s_cache_writers);
+        }
+
+        for (std::future<void>& writer : writers)
+            if (writer.valid())
+                writer.wait();
+        writers.clear();
+    }
+}
 
 struct PresetConfigCache::Impl
 {

@@ -1,3 +1,4 @@
+#include "../GLCompatState.hpp"
 #include "GLGizmosCommon.hpp"
 
 #include <cassert>
@@ -6,6 +7,7 @@
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/ModelVolume.hpp"
 #include "libslic3r/ModelInstance.hpp"
+#include "libslic3r/PaintProfiling.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/Plater.hpp"
@@ -228,7 +230,7 @@ void InstancesHider::render_cut() const
 
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-        glsafe(::glPushAttrib(GL_DEPTH_TEST));
+        glsafe(gl_compat_push_attrib(GL_DEPTH_TEST));
 #endif
         
         glsafe(::glEnable(GL_DEPTH_TEST));
@@ -236,7 +238,7 @@ void InstancesHider::render_cut() const
         
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-        glsafe(::glPopAttrib());
+        glsafe(gl_compat_pop_attrib());
 #endif
         ++clipper_id;
     }
@@ -251,18 +253,61 @@ void Raycaster::on_update()
     if (mo == nullptr)
         return;
 
-    std::vector<const TriangleMesh*> meshes;
+    std::vector<std::shared_ptr<const TriangleMesh>> meshes;
     const std::vector<ModelVolume*>& mvs = mo->volumes;
     for (const ModelVolume* mv : mvs) {
         if (mv->is_model_part())
-            meshes.push_back(&mv->mesh());
+            meshes.push_back(mv->mesh_ptr());
     }
 
     if (meshes != m_old_meshes) {
         m_raycasters.clear();
-        for (const TriangleMesh* mesh : meshes)
-            m_raycasters.emplace_back(new MeshRaycaster(std::make_shared<const TriangleMesh>(*mesh)));
-        m_old_meshes = meshes;
+        m_old_meshes.clear();
+        m_raycasters.reserve(meshes.size());
+        size_t scene_reused = 0;
+        size_t gizmo_reused = 0;
+        size_t built = 0;
+        size_t avoided_mesh_copy_bytes = 0;
+        const auto& scene_volumes = get_pool()->get_canvas()->get_volumes().volumes;
+        for (const auto& mesh : meshes) {
+            std::shared_ptr<const MeshRaycaster> raycaster;
+            // Exact source identity also rejects transformed SLA replacements.
+            for (const GLVolume* volume : scene_volumes) {
+                if (volume != nullptr && volume->mesh_raycaster != nullptr &&
+                    volume->mesh_raycaster->get_aabb_mesh().get_triangle_mesh() == &mesh->its) {
+                    raycaster = volume->mesh_raycaster;
+                    ++scene_reused;
+                    break;
+                }
+            }
+            if (raycaster == nullptr) {
+                for (const auto& existing : m_raycasters) {
+                    if (existing->get_aabb_mesh().get_triangle_mesh() == &mesh->its) {
+                        raycaster = existing;
+                        ++gizmo_reused;
+                        break;
+                    }
+                }
+            }
+            if (raycaster == nullptr) {
+                raycaster = std::make_shared<MeshRaycaster>(mesh);
+                ++built;
+            }
+            avoided_mesh_copy_bytes += mesh->its.indices.size() * sizeof(stl_triangle_vertex_indices) +
+                mesh->its.vertices.size() * sizeof(stl_vertex);
+            m_raycasters.emplace_back(std::move(raycaster));
+        }
+        m_old_meshes = std::move(meshes);
+        PaintProfiling::log_info([&](auto& log) {
+            log << "phase=gizmo_raycaster_prepare result=complete"
+                << " object_id=" << mo->id().id
+                << " model_parts=" << m_raycasters.size()
+                << " scene_raycasters_reused=" << scene_reused
+                << " gizmo_raycasters_reused=" << gizmo_reused
+                << " raycasters_built=" << built
+                << " source_mesh_copy_bytes_avoided=" << avoided_mesh_copy_bytes
+                << " source_mesh_identity_match=1 source_mesh_owned=1";
+        });
     }
 }
 
@@ -609,7 +654,9 @@ void ModelObjectsClipper::render_cut() const
         Geometry::Transformation assemble_objects_trafo = mo->instances[0]->get_assemble_transformation();
         auto offset_to_assembly = mo->instances[0]->get_offset_to_assembly();
         for (const ModelVolume* mv : mo->volumes) {
-            Geometry::Transformation vol_trafo = mv->get_transformation();
+            // The assembly canvas renders GLVolume with the per-volume assembly
+            // transform, so its cut cap must be calculated with that same pose.
+            Geometry::Transformation vol_trafo = mv->get_assemble_transformation();
             Geometry::Transformation trafo = assemble_objects_trafo * vol_trafo;
             trafo.set_offset(trafo.get_offset() + vol_trafo.get_offset() * (GLVolume::explosion_ratio - 1.0) + offset_to_assembly * (GLVolume::explosion_ratio - 1.0));
 
@@ -617,7 +664,7 @@ void ModelObjectsClipper::render_cut() const
             clipper->set_plane(*m_clp);
             clipper->set_transformation(trafo);
             // BBS
-            clipper->render_cut({0.25f, 0.25f, 0.25f, 1.0f});
+            clipper->render_cut({1.0f, 0.37f, 0.0f, 1.0f});
 
             ++clipper_id;
         }

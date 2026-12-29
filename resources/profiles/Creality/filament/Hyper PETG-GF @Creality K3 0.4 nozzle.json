@@ -1,0 +1,13 @@
+{
+    "alias": "Hyper PETG-GF",
+    "compatible_printers": [
+        "Creality K3 0.4 nozzle"
+    ],
+    "filament_id": "06004",
+    "from": "system",
+    "inherits": "fdm_filament_petg_gf_k3",
+    "instantiation": "true",
+    "name": "Hyper PETG-GF @Creality K3 0.4 nozzle",
+    "setting_id": "CPF-f74c84b402b3a9dc2d58aae8dac9abdc",
+    "type": "filament"
+}

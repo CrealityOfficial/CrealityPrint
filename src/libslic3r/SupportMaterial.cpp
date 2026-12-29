@@ -2311,9 +2311,14 @@ PrintObjectSupportMaterial::MyLayersPtr PrintObjectSupportMaterial::top_contact_
 
     // check if the sharp tails should be extended higher
     bool detect_first_sharp_tail_only = false;
-    const PrintConfig &print_config = object.print()->config();
-    const size_t nozzle_index = get_physical_nozzle_index(print_config, object.config().support_interface_filament - 1);
-    const double nozzle_diameter = print_config.nozzle_diameter.get_at(nozzle_index);
+    const auto object_filaments = object.object_extruders();
+    const auto support_filaments = object.print()->physical_support_extruders_for_runtime(
+        object.config().support_interface_filament.value, object_filaments);
+    const size_t nozzle_index = resolve_flow_nozzle_index(*object.print(),
+        object.config().support_interface_filament.value > 0 ?
+            unsigned(object.config().support_interface_filament.value) : support_filaments.front() + 1);
+    const double nozzle_diameter = object.print()->support_nozzle_diameter_for_runtime(
+        object.config().support_interface_filament.value, object_filaments);
     const double configured_width = nozzle_variant_abs_value(m_object_config->line_width, nozzle_index, nozzle_diameter);
     const coordf_t extrusion_width = configured_width > 0 ? configured_width :
         Flow::auto_extrusion_width(FlowRole::frPerimeter, float(nozzle_diameter));
@@ -3689,9 +3694,9 @@ std::pair<PrintObjectSupportMaterial::MyLayersPtr, PrintObjectSupportMaterial::M
         // Zero z-gap between the overhangs and the support interface.
         m_slicing_params.soluble_interface && 
         // Interface extruder soluble.
-        m_object_config->support_interface_filament.value > 0 && m_print_config->filament_soluble.get_at(m_object_config->support_interface_filament.value - 1) && 
+        m_object_config->support_interface_filament.value > 0 && m_object->print()->filament_is_soluble_for_runtime(static_cast<unsigned int>(m_object_config->support_interface_filament.value)) &&
         // Base extruder: Either "print with active extruder" not soluble.
-        (m_object_config->support_filament.value == 0 || ! m_print_config->filament_soluble.get_at(m_object_config->support_filament.value - 1));
+        (m_object_config->support_filament.value == 0 || ! m_object->print()->filament_is_soluble_for_runtime(static_cast<unsigned int>(m_object_config->support_filament.value)));
     bool   snug_supports                 = m_object_config->support_style.value == smsSnug;
     // BBS: if support interface and support base do not use the same filament, add a base layer to improve their adhesion
     bool differnt_support_interface_filament = m_object_config->support_interface_filament.value != m_object_config->support_filament.value;

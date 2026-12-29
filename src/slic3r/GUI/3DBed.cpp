@@ -19,6 +19,7 @@
 
 #include <glad/gl.h>
 #include <array>
+#include <cmath>
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -553,6 +554,39 @@ BoundingBoxf3 Bed3D::calc_extended_bounding_box(bool consider_model_offset) cons
     return out;
 }
 
+bool Bed3D::uses_frame_for_plate_actions() const
+{
+    return !m_model_filename.empty() && m_model.get_filename() == m_model_filename &&
+           m_model.get_bounding_box().defined && m_build_volume.type() != BuildVolume_Type::Circle;
+}
+
+Transform3d Bed3D::plate_action_transform(bool backplate) const
+{
+    Transform3d transform = Transform3d::Identity();
+    if (uses_frame_for_plate_actions()) {
+        const BoundingBoxf3& frame = m_model.get_bounding_box();
+        if (backplate)
+            transform.translation().z() = std::min(0.0, frame.min.z() * m_bed_model_scale.z() + m_model_offset.z());
+        const auto& printable_corner = m_build_volume.bounding_volume().max;
+        const double frame_right = frame.max.x() * m_bed_model_scale.x() + m_model_offset.x();
+        const double right_edge_top = m_model_right_edge_top * m_bed_model_scale.y() + m_model_offset.y();
+        transform.translation().x() = std::max(0.0, frame_right - printable_corner.x());
+        transform.translation().y() = right_edge_top - printable_corner.y();
+    }
+    return transform;
+}
+
+Transform3d Bed3D::plate_name_edit_transform() const
+{
+    Transform3d transform = Transform3d::Identity();
+    auto* presets = wxGetApp().preset_bundle;
+    if (presets && !presets->machine_is_belt() && uses_frame_for_plate_actions()) {
+        const double frame_top = m_model.get_bounding_box().max.y() * m_bed_model_scale.y() + m_model_offset.y();
+        transform.translation().y() = std::max(0.0, frame_top - m_build_volume.bounding_volume().max.y());
+    }
+    return transform;
+}
+
 // Try to match the print bed shape with the shape of an active profile. If such a match exists,
 // return the print bed model.
 std::tuple<Bed3D::Type, std::string, std::string> Bed3D::detect_type(const Pointfs& shape)
@@ -594,7 +628,7 @@ void Bed3D::render_axes()
 void Bed3D::render_system(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom)
 {
     if (!bottom)
-        render_model(view_matrix, projection_matrix);
+        render_model(canvas, view_matrix, projection_matrix);
 
     /*if (show_texture)
         render_texture(bottom, canvas);*/
@@ -808,31 +842,130 @@ void Bed3D::update_bed_triangles()
     const_cast<BoundingBoxf3&>(m_extended_bounding_box) = calc_extended_bounding_box();
 }
 
-void Bed3D::render_model(const Transform3d& view_matrix, const Transform3d& projection_matrix)
+void Bed3D::render_shadow(const GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix)
 {
-    if (m_model_filename.empty())
+    if (wxGetApp().dark_mode() || !ensure_model_loaded())
         return;
 
-    if (m_model.get_filename() != m_model_filename) {
-        if (m_model.init_from_file(m_model_filename)) {
-            update_model_offset();
+    GLShaderProgram* shader = wxGetApp().get_shader("flat");
+    const Size viewport = canvas.get_canvas_size();
+    if (shader == nullptr || viewport.get_width() <= 0 || viewport.get_height() <= 0)
+        return;
+
+    const GLboolean blend_enabled = glIsEnabled(GL_BLEND);
+    const GLboolean depth_enabled = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean depth_mask;
+    GLint src_rgb, dst_rgb, src_alpha, dst_alpha;
+    glsafe(::glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask));
+    glsafe(::glGetIntegerv(GL_BLEND_SRC_RGB, &src_rgb));
+    glsafe(::glGetIntegerv(GL_BLEND_DST_RGB, &dst_rgb));
+    glsafe(::glGetIntegerv(GL_BLEND_SRC_ALPHA, &src_alpha));
+    glsafe(::glGetIntegerv(GL_BLEND_DST_ALPHA, &dst_alpha));
+    glsafe(::glDisable(GL_DEPTH_TEST));
+    glsafe(::glDepthMask(GL_FALSE));
+    glsafe(::glEnable(GL_BLEND));
+    glsafe(::glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA));
+
+    constexpr float shadow_offset_y = 7.0f;
+    constexpr float shadow_blur = 12.0f;
+    constexpr float shadow_opacity = 0.14f;
+    struct ShadowSample { float x, y, weight; };
+    // Use a centered, weighted kernel on the mesh so the shadow follows the feet and cutouts.
+    static constexpr ShadowSample samples[] = {
+        { 0.00f,  0.00f, 0.120f},
+        { 0.24f,  0.07f, 0.080f}, {-0.07f,  0.24f, 0.080f},
+        {-0.24f, -0.07f, 0.080f}, { 0.07f, -0.24f, 0.080f},
+        { 0.51f,  0.25f, 0.075f}, {-0.25f,  0.51f, 0.075f},
+        {-0.51f, -0.25f, 0.075f}, { 0.25f, -0.51f, 0.075f},
+        { 0.79f,  0.55f, 0.065f}, {-0.55f,  0.79f, 0.065f},
+        {-0.79f, -0.55f, 0.065f}, { 0.55f, -0.79f, 0.065f}
+    };
+    const float scale = canvas.get_scale();
+    const double ndc_x = 2.0 * scale / viewport.get_width();
+    const double ndc_y = 2.0 * scale / viewport.get_height();
+    const Transform3d view_model_matrix = view_matrix * Geometry::assemble_transform(m_model_offset, Vec3d::Zero(), m_bed_model_scale);
+    shader->start_using();
+    shader->set_uniform("view_model_matrix", view_model_matrix);
+    for (const auto& sample : samples) {
+        const float alpha = 1.0f - std::pow(1.0f - shadow_opacity, sample.weight);
+        m_model.set_color(ColorRGBA(48.f / 255.f, 53.f / 255.f, 75.f / 255.f, alpha));
+        // Keep the homogeneous row intact when shifting a perspective projection in clip space.
+        Matrix4d screen_offset = Matrix4d::Identity();
+        screen_offset(0, 3) = sample.x * shadow_blur * ndc_x;
+        screen_offset(1, 3) = (sample.y * shadow_blur - shadow_offset_y) * ndc_y;
+        const Matrix4d shadow_projection = screen_offset * projection_matrix.matrix();
+        shader->set_uniform("projection_matrix", shadow_projection);
+        m_model.render();
+    }
+    shader->stop_using();
+    glsafe(::glBlendFuncSeparate(src_rgb, dst_rgb, src_alpha, dst_alpha));
+    if (!blend_enabled)
+        glsafe(::glDisable(GL_BLEND));
+    glsafe(::glDepthMask(depth_mask));
+    if (depth_enabled)
+        glsafe(::glEnable(GL_DEPTH_TEST));
+}
+
+static double bed_frame_right_edge_top(const GLModel& model)
+{
+    const auto& frame = model.get_bounding_box();
+    const auto& geometry = model.get_geometry();
+    // Sample the rightmost eighth of the frame to cover its rounded corner
+    // while keeping the central handle outside the sampled area.
+    const double band_start = frame.max.x() - frame.size().x() / 8.0;
+    double top = frame.min.y();
+    for (size_t triangle = 0; triangle + 2 < geometry.indices_count(); triangle += 3) {
+        Vec3d previous = geometry.extract_position_3(geometry.extract_index(triangle + 2)).cast<double>();
+        for (size_t i = triangle; i < triangle + 3; ++i) {
+            const Vec3d current = geometry.extract_position_3(geometry.extract_index(i)).cast<double>();
+            const bool inside = current.x() >= band_start;
+            if (inside)
+                top = std::max(top, current.y());
+            if (inside != (previous.x() >= band_start)) {
+                const double t = (band_start - previous.x()) / (current.x() - previous.x());
+                top = std::max(top, previous.y() + t * (current.y() - previous.y()));
+            }
+            previous = current;
         }
     }
+    return top;
+}
 
-    auto color = DispConfig().getColor(DispConfig::e_ct_interSel);
-    ColorRGBA rgba; rgba.r(color.x); rgba.g(color.y); rgba.b(color.z); rgba.a(color.w);
-    m_model.set_color(rgba);
-    GLShaderProgram* shader = wxGetApp().get_shader("gouraud_light");
-    //shader = wxGetApp().get_shader("flat");
+bool Bed3D::ensure_model_loaded()
+{
+    if (m_model_filename.empty())
+        return false;
+
+    if (m_model.get_filename() != m_model_filename) {
+        m_model.reset();
+        if (!m_model.init_from_file(m_model_filename) || !m_model.is_initialized())
+            return false;
+        // GLModel releases the CPU mesh after its first GPU upload.
+        m_model_right_edge_top = bed_frame_right_edge_top(m_model);
+        update_model_offset();
+    }
+    return m_model.is_initialized();
+}
+
+void Bed3D::render_model(const GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix)
+{
+    if (!ensure_model_loaded())
+        return;
+
+    const bool dark = wxGetApp().dark_mode();
+    const Transform3d model_matrix = Geometry::assemble_transform(m_model_offset, Vec3d::Zero(), m_bed_model_scale);
+    const Transform3d view_model_matrix = view_matrix * model_matrix;
+
+    GLShaderProgram* shader = wxGetApp().get_shader("bed_frame");
     if (shader != nullptr) {
+        const auto& bounds = m_model.get_bounding_box();
         shader->start_using();
-        shader->set_uniform("emission_factor", 0.0f);
-        const Transform3d model_matrix = Geometry::assemble_transform(m_model_offset, Vec3d::Zero(), m_bed_model_scale);
-        shader->set_uniform("view_model_matrix", view_matrix * model_matrix);
+        shader->set_uniform("frame_dark", dark);
+        shader->set_uniform("frame_ui_scale", canvas.get_scale());
+        shader->set_uniform("frame_x_bounds", Vec2f(float(bounds.min.x()), float(bounds.max.x())));
+        shader->set_uniform("frame_y_bounds", Vec2f(float(bounds.min.y()), float(bounds.max.y())));
+        shader->set_uniform("view_model_matrix", view_model_matrix);
         shader->set_uniform("projection_matrix", projection_matrix);
-        const Matrix3d view_normal_matrix = view_matrix.matrix().block(0, 0, 3, 3) *
-                                            model_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
-        shader->set_uniform("view_normal_matrix", view_normal_matrix);
         m_model.render();
         shader->stop_using();
     }
@@ -846,7 +979,7 @@ void Bed3D::render_custom(GLCanvas3D& canvas, const Transform3d& view_matrix, co
     }
 
     if (!bottom)
-        render_model(view_matrix, projection_matrix);
+        render_model(canvas, view_matrix, projection_matrix);
 
     /*if (show_texture)
         render_texture(bottom, canvas);*/

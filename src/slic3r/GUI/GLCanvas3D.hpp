@@ -5,7 +5,11 @@
 #include <memory>
 #include <chrono>
 #include <cstdint>
+#include <map>
+#include <functional>
 #include <stack>
+#include <string>
+#include <vector>
 
 #include "GLToolbar.hpp"
 #include "GLToolbarCollapse.h"
@@ -22,6 +26,7 @@
 #include "SceneRaycaster.hpp"
 #include "IMToolbar.hpp"
 #include "GLEnums.hpp"
+#include "GpuSurfacePaint/Rendering/RenderObservation.hpp"
 
 #include "libslic3r/Slicing.hpp"
 //--overhangoptimization------
@@ -44,28 +49,65 @@ class wxGLContext;
 // wxGTK3 seems to simulate OSX behavior in regard to HiDPI scaling support, enable it as well.
 #define ENABLE_RETINA_GL (__APPLE__ || __WXGTK3__)
 
+namespace Test { struct GpuPaintReadOnlyAccess; }
+
 namespace Slic3r {
 
 class BackgroundSlicingProcess;
 class BuildVolume;
 struct ThumbnailData;
 struct ThumbnailsParams;
+struct StepImportTreeNode;
 class ModelObject;
 class ModelInstance;
 class PrintObject;
 class Print;
 class SLAPrint;
 class PresetBundle;
+struct GpuPaintTestBodyRender;
 namespace CustomGCode {
 struct Item;
 }
 
 namespace GUI {
 
+// Test-only result of this Canvas' actual swap, never a Scene ACK or GL owner.
+struct GpuPaintTestSwapResult {
+    uint64_t frame_serial=0;
+    GpuPaintRenderConsumer consumer=GpuPaintRenderConsumer::Scene;
+    bool attempted=false, succeeded=false, scene_frame_active=false;
+};
+static_assert(std::is_trivially_copyable_v<GpuPaintTestSwapResult>);
+static_assert(sizeof(GpuPaintTestSwapResult)<=32u);
+
+struct GpuPaintTestDepthReadback {
+    const char* reason = "not_read";
+    const char* resolve = "direct_single_sample_depth_f32_v1";
+    int prior_read_fbo = 0, actual_capture_read_fbo = 0, actual_color_read_buffer = 0;
+    bool actual_double_buffer = false;
+    std::array<int, 4> viewport{}, scissor_box{};
+    bool framebuffer_complete = false;
+    int draw_fbo = 0, read_fbo = 0, sample_buffers = 0, samples = 0;
+    int depth_bits = 0, attachment_type = 0, attachment_name = 0, depth_format = 0;
+    int depth_width = 0, depth_height = 0, depth_func = 0;
+    bool depth_test = false, depth_write = false, polygon_offset = false, scissor = false;
+    std::array<double, 2> depth_range{};
+    float offset_factor = 0.f, offset_units = 0.f;
+    double clear_depth = 1.;
+    unsigned int prior_error = 0, read_error = 0;
+};
+inline constexpr uint64_t kGpuPaintTestImageCap = 64ull << 20;
+bool gpu_paint_test_image_bytes(int width, int height, uint64_t& bytes) noexcept;
+// No product resolve, draw, wait, allocation or exception.
+bool gpu_paint_test_read_frame(float* depth, unsigned char* rgba, size_t count,
+    int width, int height, GpuPaintTestDepthReadback& state) noexcept;
+
 class Bed3D;
 class PartPlateList;
 class ImGuiFilamentPanel;
+class ImGuiWrapper;
 class PrintSettingsPanel;
+class AssemblyStepsUtils;
 
 #if ENABLE_RETINA_GL
 class RetinaHelper;
@@ -209,6 +251,7 @@ wxDECLARE_EVENT(EVT_GLCANVAS_SMOOTH_LAYER_HEIGHT_PROFILE, HeightProfileSmoothEve
 
 class GLCanvas3D
 {
+    friend struct ::Test::GpuPaintReadOnlyAccess;
     static const double DefaultCameraZoomToBoxMarginFactor;
     static const double DefaultCameraZoomToBedMarginFactor;
     static const double DefaultCameraZoomToPlateMarginFactor;
@@ -294,7 +337,6 @@ class GLCanvas3D
         bool is_enabled() const;
         void set_enabled(bool enabled);
 
-        void show_tooltip_information(const GLCanvas3D& canvas, std::map<wxString, wxString> captions_texts, float x, float y);
         void render_variable_layer_height_dialog(const GLCanvas3D& canvas);
         void render_overlay(const GLCanvas3D& canvas);
         void render_volumes(const GLCanvas3D& canvas, const GLVolumeCollection& volumes);
@@ -348,6 +390,8 @@ class GLCanvas3D
         Drag  drag;
         bool  ignore_left_up;
         bool  ignore_right_up;
+        // Retain gesture ownership even if the GPU commit completes before Up.
+        bool  navigation_only_gesture = false;
 
         Mouse();
 
@@ -507,7 +551,15 @@ class GLCanvas3D
     };
 
 public:
-    enum ECursorType : unsigned char { Standard, Cross };
+    enum ECursorType : unsigned char
+    {
+        Standard,
+        Cross,
+        Hand,
+        Move,
+        ResizeNWSE,
+        ResizeNESW
+    };
 
     struct ArrangeSettings
     {
@@ -548,6 +600,7 @@ public:
     enum ERenderEvent { FillBedOptions, ObjectCloneOptions, Count };
 
     int GetHoverId();
+    bool is_plate_action_pressed(int id) const { return m_pressed_plate_action_id == id && !m_mouse.dragging; }
     void set_mouse_scheme(int scheme) ;
     int mouse_scheme() const { return m_mouse_scheme; }
 
@@ -559,10 +612,10 @@ private:
     wxGLContext*   m_context;
     SceneRaycaster m_scene_raycaster;
     Bed3D&         m_bed;
+    std::map<std::string, wxString> m_assembly_view_desc;
 #if ENABLE_RETINA_GL
     std::unique_ptr<RetinaHelper> m_retina_helper;
 #endif
-    unsigned int    m_last_w, m_last_h;
     bool            m_in_render;
     wxTimer         m_timer;
     wxTimer         m_timer_set_color;
@@ -574,15 +627,26 @@ private:
     mutable wxRect           m_SlicerBtnRec;
     mutable wxRect           m_SenderBtnRec;
     mutable GLToolbar       m_main_toolbar;
+    wxRect                  m_prepare_toolbar_tools_rect;
+    double                  m_prepare_toolbar_wheel_delta{0.0};
     mutable GLToolbar       m_separator_toolbar;
     mutable IMToolbar       m_sel_plate_toolbar;
+    mutable IMToolbar       m_assembly_view_thumbnail;
     mutable GLToolbar       m_assemble_view_toolbar;
-    mutable GLToolbar       m_assemble_view_internal_toolbar;
     mutable IMReturnToolbar m_return_toolbar;
-    mutable float           m_paint_toolbar_width;
+    mutable float           m_assembly_toolbar_left = 0.0f; // Canvas pixels, shared by rendering and hit testing.
+
+    size_t m_assembly_view_thumbnail_signature{0};
+    bool   m_assembly_view_auto_visible{false};
+    enum class AssemblyViewPreviewDirection : unsigned char {
+        Iso, Top, Bottom, Front, Rear, Left, Right
+    };
+    static AssemblyViewPreviewDirection s_assembly_view_preview_direction;
+    static bool                         s_show_assembly_view_preview_menu;
 
     // BBS: add canvas type for assemble view usage
     ECanvasType                  m_canvas_type;
+    std::unique_ptr<AssemblyStepsUtils> m_assembly_steps;
     std::array<ClippingPlane, 2> m_clipping_planes;
     ClippingPlane                m_camera_clipping_plane;
     bool                         m_use_clipping_planes;
@@ -593,6 +657,33 @@ private:
     bool m_extra_frame_requested;
     int  m_extra_frames_to_render{0};
     bool m_event_handlers_bound{false};
+    // Private immutable-wait cadence only; these never acknowledge a frame.
+    uint64_t m_paint_drain_display_stroke{0};
+    uint64_t m_paint_drain_last_present_us{0};
+    uint64_t m_paint_drain_present_count{0};
+    // Presentation receipt for the painter -> ordinary scene handoff. Only a
+    // successfully swapped, non-provisional ordinary scene can release its UI.
+    uint64_t m_paint_scene_present_count{0};
+    uint64_t m_paint_scene_presented_frame_serial{0};
+    uint64_t m_paint_scene_frame_serial{0};
+    uint64_t m_paint_scene_gate_log_us{0};
+    unsigned int m_paint_scene_gate_log_conditions{0};
+    bool m_paint_scene_frame_active{false};
+    bool m_paint_scene_frame_pending{false};
+    bool m_paint_scene_base_only{false};
+    bool m_paint_scene_display_limited{false};
+    uint64_t m_paint_drain_idle_deferred{0};
+    uint64_t m_paint_drain_external_paint_count{0};
+    bool m_paint_drain_input_refresh{true};
+    uint32_t m_paint_background_signature{0};
+    // Explicit test mode only; one actual frame readback before SwapBuffers.
+    std::function<void(uint64_t)> m_gpu_paint_test_frame_capture;
+    using GpuPaintTestBodyCapture = std::function<void(const GLVolume&, const GpuPaintTestBodyRender&,
+        const Transform3d&, const Transform3d&, const std::array<float, 2>&, const std::array<double, 4>&)>;
+    GpuPaintTestBodyCapture m_gpu_paint_test_body_capture;
+    GpuPaintRenderConsumer m_gpu_paint_test_body_consumer=GpuPaintRenderConsumer::Scene;
+    GpuPaintTestSwapResult m_gpu_paint_test_last_swap;
+    bool m_gpu_paint_test_painter_frame_active=false;
 
     GCodeViewer        m_gcode_viewer;
     RenderTimer        m_render_timer;
@@ -603,6 +694,7 @@ private:
     BackgroundSlicingProcess* m_process;
     bool                      m_requires_check_outside_state{false};
 
+    int m_sidebar_underlay_width{0};
     std::array<unsigned int, 2> m_old_size{0, 0};
 
     bool m_is_touchpad_navigation{false};
@@ -614,6 +706,7 @@ private:
     // BBS: add flag to controll rendering
     bool m_render_preview{true};
     bool m_enable_render{true};
+    bool m_has_presented_frame{false};
     bool m_needs_deferred_reload{false};
     bool m_apply_zoom_to_volumes_filter;
     bool m_picking_enabled;
@@ -626,11 +719,14 @@ private:
     // BBS: add toolpath outside
     bool                 m_toolpath_outside{false};
     ECursorType          m_cursor_type;
+    // Preserve the requested normal cursor while a gizmo temporarily shows Wait.
+    bool                 m_busy_cursor_active = false;
     GLSelectionRectangle m_rectangle_selection;
 
     // BBS:add plate related logic
     mutable std::vector<int> m_hover_volume_idxs;
     std::vector<int>         m_hover_plate_idxs;
+    int                      m_pressed_plate_action_id = -1;
     // BBS if explosion_ratio is changed, need to update volume bounding box
     mutable float m_explosion_ratio = 1.0;
     mutable Vec3d m_rotation_center{0.0, 0.0, 0.0};
@@ -646,6 +742,7 @@ private:
     bool m_reload_delayed;
 
     RenderStats m_render_stats;
+    std::chrono::steady_clock::time_point m_last_frame_start{};
 
     int m_imgui_undo_redo_hovered_pos{-1};
     int m_mouse_wheel{0};
@@ -664,6 +761,8 @@ private:
 
     ImVec2 m_printer_objects_panel_pos;
     ImVec2 m_printer_objects_panel_size;
+    ImVec2 m_prepare_printer_options_size;
+    float  m_preview_legend_bottom {0.0f};
 
     ImVec4 m_view_manipulate_rect;
 
@@ -836,8 +935,11 @@ public:
     bool is_initialized() const { return m_initialized; }
 
     void        set_context(wxGLContext* context) { m_context = context; }
-    void        set_type(ECanvasType type) { m_canvas_type = type; }
-    ECanvasType get_canvas_type() { return m_canvas_type; }
+    void        set_type(ECanvasType type);
+    void        active_view();
+    ECanvasType get_canvas_type() const { return m_canvas_type; }
+    const wxGLContext* gpu_paint_gl_context_identity() const noexcept { return m_context; }
+    const Bed3D& get_bed() const noexcept { return m_bed; }
 
     wxGLCanvas*       get_wxglcanvas() { return m_canvas; }
     const wxGLCanvas* get_wxglcanvas() const { return m_canvas; }
@@ -871,8 +973,44 @@ public:
     void       requires_check_outside_state() { m_requires_check_outside_state = true; }
 
     unsigned int                   get_volumes_count() const;
+    uint32_t gpu_paint_background_signature() const { return m_paint_background_signature; }
+    uint64_t gpu_paint_scene_frame_serial() const { return m_paint_scene_frame_serial; }
+    void gpu_paint_test_capture_frame(std::function<void(uint64_t)> capture);
+    bool gpu_paint_test_capture_body(GpuPaintTestBodyCapture capture,
+        GpuPaintRenderConsumer consumer=GpuPaintRenderConsumer::Scene);
+    bool gpu_paint_test_body_capture_armed(
+        GpuPaintRenderConsumer consumer=GpuPaintRenderConsumer::Scene) const noexcept {
+        return bool(m_gpu_paint_test_body_capture) && m_gpu_paint_test_body_consumer==consumer;
+    }
+    GpuPaintTestSwapResult gpu_paint_test_last_swap() const noexcept { return m_gpu_paint_test_last_swap; }
+    bool gpu_paint_test_painter_frame_active() const noexcept {
+        return m_in_render && m_gpu_paint_test_painter_frame_active;
+    }
+    void gpu_paint_test_observe_body(const GLVolume&, const GpuPaintTestBodyRender&,
+        const Transform3d&, const Transform3d&, const std::array<float, 2>&,
+        const std::array<double, 4>&) noexcept;
+    uint64_t gpu_paint_scene_present_count() const { return m_paint_scene_present_count; }
+    uint64_t gpu_paint_scene_presented_frame_serial() const { return m_paint_scene_presented_frame_serial; }
+    bool gpu_paint_scene_presented_after(uint64_t count) const {
+        // A successful presentation is a receipt, not a transient property of
+        // the next render. A later pending frame must not erase it before the
+        // conversion's asynchronous poll consumes this frozen count boundary.
+        return m_paint_scene_present_count > count;
+    }
+    void gpu_paint_scene_display_pending(bool base_only = true) {
+        if (!m_paint_scene_frame_active) return;
+        m_paint_scene_frame_pending = true;
+        m_paint_scene_base_only |= base_only;
+    }
+    void gpu_paint_scene_display_limited() {
+        if (m_paint_scene_frame_active) m_paint_scene_display_limited = true;
+    }
     const GLVolumeCollection&      get_volumes() const { return m_volumes; }
     void                           reset_volumes();
+    void suppress_surface_color_previews(
+        const ObjectID &instance_id,
+        const std::vector<ObjectID> &volume_ids);
+    void restore_surface_color_previews();
     ModelInstanceEPrintVolumeState check_volumes_outside_state() const;
     bool                           is_all_plates_selected()
     {
@@ -903,6 +1041,8 @@ public:
     void         set_config(const DynamicPrintConfig* config);
     void         set_process(BackgroundSlicingProcess* process);
     void         set_model(Model* model);
+    void         seed_assembly_steps_from_step_import_tree(const std::vector<StepImportTreeNode>& step_nodes,
+                                                           const std::string& source_path);
     const Model* get_model() const { return m_model; }
 
     const Selection& get_selection() const { return m_selection; }
@@ -976,6 +1116,7 @@ public:
 
     void zoom_to_bed();
     void zoom_to_volumes();
+    void zoom_to_fit() { zoom_to_volumes(); }
     void zoom_to_selection();
     void zoom_to_gcode();
     // BBS -1 for current plate
@@ -985,17 +1126,29 @@ public:
     void select_plate();
     // BBS: GUI refactor: GLToolbar&&gizmo
     int   get_main_toolbar_offset() const;
-    int   get_main_toolbar_height() const { return m_main_toolbar.get_height(); }
+    std::pair<float, float> get_prepare_toolbar_bounds() const;
+    float get_prepare_toolbar_width() const;
+    float get_prepare_toolbar_left() const;
+    float get_prepare_toolbar_inset() const;
+    const ImVec2& get_prepare_printer_options_size() const { return m_prepare_printer_options_size; }
+    int   get_main_toolbar_height() const {
+        const float inset = get_prepare_toolbar_inset();
+        if (inset > 0.0f)
+            return int(std::ceil(inset + GLToolbar::Prepare_Height * get_scale()));
+        return int(m_main_toolbar.get_height() + GLToolbar::Group_Heading_Height * get_scale());
+    }
     int   get_main_toolbar_width() const { return m_main_toolbar.get_width(); }
     float get_assemble_view_toolbar_width() const { return m_assemble_view_toolbar.get_width(); }
     float get_assemble_view_toolbar_height() const { return m_assemble_view_toolbar.get_height(); }
-    float get_assembly_paint_toolbar_width() const { return m_paint_toolbar_width; }
+    float get_assembly_toolbar_left() const { return m_assembly_toolbar_left; }
     float get_separator_toolbar_width() const { return m_separator_toolbar.get_width(); }
     float get_separator_toolbar_height() const { return m_separator_toolbar.get_height(); }
     bool  is_collapse_toolbar_on_left() const;
     float get_collapse_toolbar_width() const;
     float get_collapse_toolbar_height() const;
+    float get_assembly_gizmo_window_min_left() const;
     float get_input_window_render_left_pos() const;
+    ImVec2 get_toolbar_popup_position() const;
     float get_easy_mode_overlay_safe_left_px() const;
     float get_easy_mode_overlay_safe_right_px() const;
     float get_easy_mode_overlay_safe_bottom_px() const;
@@ -1013,8 +1166,29 @@ public:
     // GNOME rounded window corners: clears this canvas's pixels outside the window's corner arc.
     void clear_outside_window_corners();
     void render_on_image(wxImage& image);
+    bool has_presented_frame() const { return m_has_presented_frame; }
     bool is_rendering_enabled() { return m_enable_render; }
     void enable_render(bool enabled) { m_enable_render = enabled; }
+
+    // Stable identity used by assembly-overview diagnostics and repair actions.
+    struct AssemblePoseTarget {
+        size_t      object_id{0};
+        size_t      instance_id{0};
+        std::string part_guid;
+        bool        valid() const { return object_id != 0; }
+    };
+    struct IsolatedVolumeInfo {
+        int                obj_idx{-1};
+        int                instance_idx{-1};
+        std::string        name;
+        BoundingBoxf3      world_box_assembly;
+        AssemblePoseTarget target;
+    };
+    static std::vector<IsolatedVolumeInfo> s_isolated_volumes;
+    static bool                            s_isolated_notification_shown;
+    static bool                            s_intersects_notification_shown;
+    static bool                            s_far_from_origin_notification_shown;
+    static BoundingBoxf3                   s_bvh_primary_bounds;
 
     // printable_only == false -> render also non printable volumes as grayed
     // parts_only == false -> render also sla support and pad
@@ -1037,7 +1211,7 @@ public:
                                  bool                      for_picking  = false,
                                  bool                      ban_light    = false,
                                  const std::string&        view_type    = "iso");
-    static void render_thumbnail_internal(ThumbnailData&            thumbnail_data,
+    static bool render_thumbnail_internal(ThumbnailData&            thumbnail_data,
                                           const ThumbnailsParams&   thumbnail_params,
                                           PartPlateList&            partplate_list,
                                           ModelObjectPtrs&          model_objects,
@@ -1048,7 +1222,8 @@ public:
                                           bool                      use_top_view = false,
                                           bool                      for_picking  = false,
                                           bool                      ban_light    = false,
-                                          const std::string&        view_type = "iso");
+                                          const std::string&        view_type = "iso",
+                                          GLCanvas3D*               context_canvas = nullptr);
     // render thumbnail using an off-screen framebuffer
     static void render_thumbnail_framebuffer(ThumbnailData&            thumbnail_data,
                                              unsigned int              w,
@@ -1063,7 +1238,8 @@ public:
                                              bool                      use_top_view = false,
                                              bool                      for_picking  = false,
                                              bool                      ban_light    = false,
-                                             const std::string&        view_type    = "iso");
+                                             const std::string&        view_type = "iso",
+                                          GLCanvas3D*               context_canvas = nullptr);
     // render thumbnail using an off-screen framebuffer when GLAD_GL_EXT_framebuffer_object is supported
     static void render_thumbnail_framebuffer_ext(ThumbnailData&            thumbnail_data,
                                                  unsigned int              w,
@@ -1078,7 +1254,8 @@ public:
                                                  bool                      use_top_view = false,
                                                  bool                      for_picking  = false,
                                                  bool                      ban_light    = false,
-                                                 const std::string&        view_type    = "iso");
+                                                 const std::string&        view_type = "iso",
+                                          GLCanvas3D*               context_canvas = nullptr);
 
     // BBS use gcoder viewer render calibration thumbnails
     void render_calibration_thumbnail(ThumbnailData&          thumbnail_data,
@@ -1094,8 +1271,19 @@ public:
 
     void select_all();
     void deselect_all();
-    void exit_gizmo();
+    // UI actions opt in to publication-aware close; destructive callers keep
+    // the synchronous reset used by selection/history teardown.
+    void exit_gizmo(bool allow_deferred_deactivation = false);
     void set_selected_visible(bool visible);
+    bool can_add_selected_to_assembly_step() const;
+    bool can_add_selected_to_current_assembly_step() const;
+    std::vector<std::pair<int, std::string>> assembly_step_choices() const;
+    void add_selected_to_new_assembly_step();
+    void add_selected_to_current_assembly_step();
+    void add_selected_to_assembly_step(int folder_idx);
+    void capture_assembly_guide_ui(int& selected_folder_id, int& selected_frame_id) const;
+    void restore_assembly_guide_ui(int selected_folder_id, int selected_frame_id);
+
     void delete_selected();
     void ensure_on_bed(unsigned int object_idx, bool allow_negative_z);
 
@@ -1151,6 +1339,12 @@ public:
     bool is_camera_rotate(const wxMouseEvent& evt) const;
     bool is_camera_pan(const wxMouseEvent& evt) const;
 
+    void set_sidebar_underlay_width(int width) {
+        if (m_sidebar_underlay_width != width) {
+            m_sidebar_underlay_width = width;
+            set_as_dirty();
+        }
+    }
     Size  get_canvas_size() const;
     Vec2d get_local_mouse_position() const;
 
@@ -1170,7 +1364,9 @@ public:
 
     void on_object_list_selected();
     void update_gizmos_on_off_state();
-    void reset_all_gizmos() { m_gizmos.reset_all_states(); }
+    void reset_all_gizmos(bool allow_deferred_deactivation = false) {
+        m_gizmos.reset_all_states(allow_deferred_deactivation);
+    }
 
     void handle_sidebar_focus_event(const std::string& opt_key, bool focus_on);
     void handle_layers_data_focus_event(const t_layer_height_range range, const EditorType type);
@@ -1323,7 +1519,8 @@ public:
 
     bool make_current_for_postinit();
 
-    bool draw_input_double(const std::string& label, double* v, double stride, const Vec2d& size);
+    bool draw_input_double(const std::string& label, double* v, double stride, const Vec2d& size,
+                           const char* format = "%.2f", const char* unit = nullptr);
     bool draw_input_int(const std::string& label, int* v, int stride, const int* p_min, const int* p_max, const Vec2d& size);
     bool draw_input_int_v2(const std::string& label, int* v, int stride, const int* p_min, const int* p_max, const Vec2d& size);
 
@@ -1332,6 +1529,9 @@ public:
 
     ImVec2 get_printer_objects_panel_pos() { return m_printer_objects_panel_pos; }
     ImVec2 get_printer_objects_panel_size() { return m_printer_objects_panel_size; }
+    float get_preview_plate_toolbar_right() const;
+    float get_preview_legend_top() const { return m_printer_objects_panel_pos.y + m_printer_objects_panel_size.y + 8.0f; }
+    float get_preview_legend_bottom() const { return m_preview_legend_bottom; }
 
     ImVec4 get_view_manipulate_rect() { return m_view_manipulate_rect; }
 
@@ -1355,12 +1555,15 @@ public:
 
 private:
     bool _is_shown_on_screen() const;
+    void _update_cursor(bool force = false);
 
     void _switch_toolbars_icon_filename();
     bool _init_toolbars();
     bool _init_main_toolbar();
     bool _init_select_plate_toolbar();
     bool _update_imgui_select_plate_toolbar();
+    bool _init_assembly_view_thumbnail();
+    bool _update_assembly_view_thumbnail();
     bool _init_assemble_view_toolbar();
     bool _init_return_toolbar();
     bool _init_separator_toolbar();
@@ -1372,6 +1575,7 @@ private:
 
     bool _set_current();
     void _resize(unsigned int w, unsigned int h);
+    void _update_imgui_scale(ImGuiWrapper& imgui);
 
     // BBS: add part plate related logic
     BoundingBoxf3 _max_bounding_box(bool include_gizmos, bool include_bed_model, bool include_plates) const;
@@ -1408,7 +1612,7 @@ private:
     void _render_selection_center();
 #endif // ENABLE_RENDER_SELECTION_CENTER
     void _check_and_update_toolbar_icon_scale();
-    void _render_overlays();
+    void _render_overlays(float prepare_printer_bottom);
     void _render_overlays_easymode();
     void _render_ai_chat_toggle();
     void _render_style_editor();
@@ -1417,6 +1621,12 @@ private:
     void _render_gizmos_overlay();
     void _render_main_toolbar();
     void _render_imgui_select_plate_toolbar();
+    void _render_assembly_view_thumbnail_toolbar();
+    void _render_assembly_view_preview_menu(float anchor_x, float anchor_y, float anchor_width, float anchor_height);
+    void open_assembly_view();
+    void _ensure_assembly_steps();
+    void _try_update_selected_keyframe();
+    void _render_assembly_steps_view();
     void _render_assemble_view_toolbar() const;
     void _render_return_toolbar() const;
     void _render_separator_toolbar_right() const;
@@ -1429,7 +1639,8 @@ private:
     // void _render_view_toolbar() const;
     void _render_paint_toolbar() const;
     void _render_slice_control() const;
-    void _render_assemble_control() const;
+    float _show_assembly_tooltip_information() const;
+    void _render_assemble_control();
     void _render_assemble_info() const;
 #if ENABLE_SHOW_CAMERA_TARGET
     void _render_camera_target();
@@ -1503,7 +1714,8 @@ private:
                                  std::vector<ColorRGBA>&   extruder_colors,
                                  GLShaderProgram*          shader,
                                  Camera::EType             camera_type,
-                                 const std::string&        view_type = "iso");
+                                 const std::string&        view_type = "iso",
+                                          GLCanvas3D*               context_canvas = nullptr);
 
     void _render_extra_popup();
 
@@ -1561,7 +1773,7 @@ private:
     // BBS FIXME
     float get_overlay_window_width() { return 0; /*LayersEditing::get_overlay_window_width();*/ }
 
-    void _render_printer_preset_and_obj_list();
+    void _render_printer_preset_and_obj_list(float prepare_printer_bottom = -1.0f);
     bool _render_global_objects_switch_button();
 
     // render some windows/widgets left leaning of layer_editing_profile window

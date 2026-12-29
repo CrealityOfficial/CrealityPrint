@@ -6,6 +6,10 @@
 #include "libslic3r/ProjectTask.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include <functional>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace Slic3r {
 class Model;
@@ -15,6 +19,36 @@ class DynamicPrintConfig;
 class Preset;
 struct FilamentInfo;
 struct ThumbnailData;
+
+struct TriangleColorBinding {
+    int group_id {-1};
+    int indices[3] {-1, -1, -1};
+};
+
+struct VolumeColorBinding {
+    int group_id {-1};
+    int color_index {-1};
+    std::vector<TriangleColorBinding> triangles;
+};
+
+using VolumeColorBindings = std::unordered_map<int, VolumeColorBinding>;
+using ColorGroupMap = std::map<int, std::vector<std::string>>;
+
+// Source IDs are local to one 3MF. Only apply this to the detached model,
+// before appending physical filaments to the destination project.
+struct ModelOnlyFilamentMap {
+    struct Result {
+        int  required_filaments {0};
+        bool mixed_removed {false};
+    };
+
+    static ModelOnlyFilamentMap from_project_settings(const std::string &settings);
+    Result apply(Model &model) const;
+
+private:
+    // Source ID - 1 -> physical ID, 0 means inherit. Empty for ordinary models.
+    std::vector<unsigned int> physical_ids;
+};
 
 #define PLATE_THUMBNAIL_SMALL_WIDTH     96
 #define PLATE_THUMBNAIL_SMALL_HEIGHT    96
@@ -55,6 +89,13 @@ public:
 
 
 //BBS: define plate data list related structures
+struct SourceNozzleInventory
+{
+    std::vector<size_t> untranslated_mixed_slots;
+    std::vector<double> logical_diameters;
+    std::vector<double> filament_diameters;
+};
+
 struct PlateData
 {
     PlateData(int plate_id, std::set<std::pair<int, int>> &obj_to_inst_list, bool lock_state) : plate_index(plate_id), locked(lock_state)
@@ -111,6 +152,9 @@ struct PlateData
         return gcode_weight;
     }
     bool locked;
+    // Logical extruders from third-party model_settings. These are never target nozzle assignments.
+    std::vector<int> source_filament_maps;
+    std::shared_ptr<const SourceNozzleInventory> source_nozzles;
 };
 
 // BBS: encrypt
@@ -170,6 +214,7 @@ enum class LoadStrategy
     LoadAuxiliary = 16,
     Silence = 32,
     ImperialUnits = 64,
+    Skip3mfColorMapping = 128,
 
     Restore = 0x10000 | LoadModel | LoadConfig | LoadAuxiliary | Silence,
 };
@@ -275,7 +320,12 @@ extern bool CxCloud_store_gcode(const CxCloudGcodeStoreParameter& parameter);
 // add restore logic
 // Load the content of a 3mf file into the given model and preset bundle.
 extern bool load_bbs_3mf(const char* path, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, PlateDataPtrs* plate_data_list, std::vector<Preset*>* project_presets,
-        bool* is_bbl_3mf, Semver* file_version, Import3mfProgressFn proFn = nullptr, LoadStrategy strategy = LoadStrategy::Default, BBLProject *project = nullptr, int plate_id = 0);
+        bool* is_bbl_3mf, Semver* file_version, Import3mfProgressFn proFn = nullptr, LoadStrategy strategy = LoadStrategy::Default, BBLProject *project = nullptr, int plate_id = 0,
+        ColorGroupMap *color_groups = nullptr, VolumeColorBindings *volume_colors = nullptr,
+        struct LegacyProjectRecovery *recovery = nullptr, ModelOnlyFilamentMap *model_filaments = nullptr);
+
+// Old projects without filament records use the physical nozzle count.
+size_t physical_filament_count_from_project_config(const DynamicPrintConfig &config);
 
 // Return whether Metadata/creality.config identifies this archive as a native
 // Creality project. This is intentionally independent of the legacy

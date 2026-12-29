@@ -4,6 +4,8 @@
 #include "FilamentChangeTopology.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <map>
 #include <limits>
 #include <string>
 #include <sstream>
@@ -19,6 +21,8 @@ namespace Slic3r
 
 class WipeTowerWriter;
 class PrintConfig;
+class Polygon;
+class TriangleMesh;
 enum GCodeFlavor : unsigned char;
 
 
@@ -46,6 +50,28 @@ public:
 		// Current extruder index.
 		unsigned int    tool;
 	};
+
+    // One device transaction may own several homogeneous-height path segments.
+    // The corresponding PrintExecutionPlan transaction owns the topology.
+    struct ExecutionTransaction
+    {
+        std::uint64_t id = 0;
+        // Effective device-template budget and actual tower-path volume, mm^3.
+        // They are independent: tower volume is never deducted again on output.
+        double device_flush_volume = 0.;
+        double tower_flush_volume = 0.;
+        // Frozen model-route ledger. Ordinary filler is consumed volume only.
+        bool finalized_budget = false;
+        double required_flush_volume = 0.;
+        double tower_purge_volume = 0.;
+        double tower_brim_volume = 0.; // Part of tower_flush_volume, never credited to a change.
+        double tower_flush_credit = 0.;
+        // All coordinates are plate-local millimetres, before export transform.
+        Vec2d wipe_start = Vec2d::Zero();
+        Vec2d wipe_max = Vec2d::Zero();
+        Vec2d tool_change_pos = Vec2d::Zero();
+        std::vector<std::pair<Vec2f, Vec2f>> outer_wall_wipe_segments;
+    };
 
 	struct ToolChangeResult
 	{
@@ -108,6 +134,8 @@ public:
         // Planning-time topology for this logical filament change. G-code output
         // consumes this value instead of deriving physical-nozzle residency again.
         std::optional<FilamentChangeTopology> filament_change_topology;
+        // Half-open range of extrusion records produced by this change's purge.
+        std::optional<std::pair<size_t, size_t>> purge_extrusions;
 
         // BBS: in bbl filament_change_gcode, toolhead will be moved to the wipe tower automatically.
         // But if finish_layer_tcr is before tool_change_tcr, we have to travel to the wipe tower before

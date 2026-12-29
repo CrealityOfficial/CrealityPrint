@@ -1,0 +1,13 @@
+{
+    "alias": "Generic PETG-CF",
+    "compatible_printers": [
+        "Creality K3 0.8 nozzle"
+    ],
+    "filament_id": "00014",
+    "from": "system",
+    "inherits": "fdm_filament_petg_cf_k3",
+    "instantiation": "true",
+    "name": "Generic PETG-CF @Creality K3 0.8 nozzle",
+    "setting_id": "CPF-1f6d3ab4b7b565395da5f6b034254f38",
+    "type": "filament"
+}

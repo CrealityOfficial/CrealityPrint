@@ -1,0 +1,56 @@
+{
+    "base_id": "GFSA04",
+    "enable_pressure_advance": [
+        "0",
+        "1",
+        "1",
+        "1"
+    ],
+    "filament_flow_ratio": [
+        "0.96",
+        "1.05",
+        "1.05",
+        "1.05"
+    ],
+    "filament_max_volumetric_speed": [
+        "15",
+        "4",
+        "4",
+        "4"
+    ],
+    "filament_retract_length_toolchange": [
+        "nil",
+        "nil",
+        "nil",
+        "nil"
+    ],
+    "filament_retract_restart_extra_toolchange": [
+        "nil",
+        "nil",
+        "nil",
+        "nil"
+    ],
+    "filament_retraction_length": [
+        "1.2",
+        "2",
+        "2",
+        "2"
+    ],
+    "filament_settings_id": [
+        "Sunlu TPU 95A @Creality K3"
+    ],
+    "filament_start_gcode": [
+        "; filament start gcode\n{if (position[2] > first_layer_height) }\nM104 S[nozzle_temperature]\n{else} \nM104 S[first_layer_temperature]\n{endif}\nSET_GCODE_OFFSET Z_ADJUST=0.015 MOVE=1"
+    ],
+    "from": "User",
+    "inherits": "Generic TPU 95A @Creality K3",
+    "is_custom_defined": "0",
+    "name": "Sunlu TPU 95A @Creality K3",
+    "pressure_advance": [
+        "0.36",
+        "0.44",
+        "0.44",
+        "0.44"
+    ],
+    "version": "26.10.10.9"
+}

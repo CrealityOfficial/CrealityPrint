@@ -11,11 +11,13 @@
 #include "../../GUI_App.hpp"
 #include "../../PartPlate.hpp"
 #include "../../Plater.hpp"
+#include "../../Tab.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/MixedFilament.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -27,6 +29,7 @@
 #include <sstream>
 #include <unordered_set>
 #include <vector>
+#include <boost/log/trivial.hpp>
 
 namespace Slic3r {
 namespace GUI {
@@ -366,25 +369,12 @@ static std::unordered_set<int> collect_plate_item_indices_impl(int item_count, i
     if (plate == nullptr)
         return item_indices;
 
-    auto* bundle = wxGetApp().preset_bundle;
-    const size_t num_physical = bundle != nullptr ? bundle->filament_presets.size() : 0;
-
-    for (const int extruder_id : plate->get_model_volume_extruders()) {
-        if (extruder_id <= 0)
-            continue;
-
-        const auto component_ids = FilamentMappingService::resolve_physical_source_filament_ids(static_cast<unsigned int>(extruder_id), num_physical);
-        if (!component_ids.empty()) {
-            for (const unsigned int component_id : component_ids) {
-                const int item_index = static_cast<int>(component_id) - 1;
-                if (item_index < 0 || item_index >= item_count)
-                    continue;
-                item_indices.insert(item_index);
-            }
-            continue;
-        }
-
-        const int item_index = extruder_id - 1;
+    // External consumable mapping is physical-only. PartPlate owns expansion of
+    // the complete N+M+T runtime namespace, including role and custom-G-code
+    // references, so no virtual ID can fall back to a physical array index here.
+    for (const int physical_id_1based :
+         plate->get_potential_physical_extruders(true)) {
+        const int item_index = physical_id_1based - 1;
         if (item_index < 0 || item_index >= item_count)
             continue;
         item_indices.insert(item_index);
@@ -538,17 +528,20 @@ static std::string resolve_filament_preset_name_from_candidate(const std::string
     return best_preset != nullptr ? best_preset->name : std::string();
 }
 
-static bool ensure_filament_preset_visible(const std::string& preset_name)
+static void ensure_filament_presets_visible(const std::vector<std::string>& preset_names)
 {
     auto* bundle = wxGetApp().preset_bundle;
-    if (bundle == nullptr || preset_name.empty())
-        return false;
+    if (bundle == nullptr)
+        return;
 
-    Preset* target = bundle->filaments.find_preset(preset_name, false);
-    if (target == nullptr)
-        return false;
-    if (target->is_visible)
-        return true;
+    std::vector<std::string> hidden_presets;
+    for (const std::string& name : preset_names) {
+        const Preset* preset = bundle->filaments.find_preset(name, false);
+        if (preset != nullptr && !preset->is_visible)
+            hidden_presets.push_back(name);
+    }
+    if (hidden_presets.empty())
+        return;
 
     AppConfig* app_config = wxGetApp().app_config;
     if (app_config != nullptr) {
@@ -563,7 +556,8 @@ static bool ensure_filament_preset_visible(const std::string& preset_name)
             }
         }
 
-        enabled_filaments[preset_name] = "true";
+        for (const std::string& name : hidden_presets)
+            enabled_filaments[name] = "true";
         app_config->set_section(AppConfig::SECTION_FILAMENTS, enabled_filaments);
         for (Preset& preset : bundle->filaments)
             preset.set_visible_from_appconfig(*app_config);
@@ -571,10 +565,10 @@ static bool ensure_filament_preset_visible(const std::string& preset_name)
     }
 
     // User/project presets may not be controlled by SECTION_FILAMENTS.
-    target = bundle->filaments.find_preset(preset_name, false);
-    if (target != nullptr && !target->is_visible)
-        target->is_visible = true;
-    return target != nullptr && target->is_visible;
+    for (const std::string& name : hidden_presets) {
+        if (Preset* preset = bundle->filaments.find_preset(name, false))
+            preset->is_visible = true;
+    }
 }
 
 static std::vector<std::string> build_filament_family_fallbacks(const std::string& candidate)
@@ -634,54 +628,6 @@ static std::string resolve_target_filament_preset_name_from_slot(const DeviceMat
     }
 
     return {};
-}
-
-static bool sync_filament_preset(int item_index, const DeviceMaterialSlot& slot)
-{
-    auto* bundle = wxGetApp().preset_bundle;
-    if (bundle == nullptr)
-        return false;
-
-    const std::string preset_name = resolve_target_filament_preset_name_from_slot(slot, item_index);
-    if (preset_name.empty())
-        return false;
-    if (!ensure_filament_preset_visible(preset_name))
-        return false;
-
-    if (item_index >= 0 && item_index < static_cast<int>(bundle->filament_presets.size()) &&
-        bundle->filament_presets[item_index] == preset_name)
-        return true;
-
-    bundle->set_filament_preset(item_index, preset_name);
-    return true;
-}
-
-static bool sync_filament_color(int item_index, const std::string& color_hex)
-{
-    auto* bundle = wxGetApp().preset_bundle;
-    if (bundle == nullptr || color_hex.empty())
-        return false;
-
-    DynamicPrintConfig* cfg = &bundle->project_config;
-    const auto* current_colors = cfg->option<ConfigOptionStrings>("filament_colour");
-    if (current_colors == nullptr || item_index < 0 || item_index >= static_cast<int>(current_colors->values.size()))
-        return false;
-
-    auto* colors = static_cast<ConfigOptionStrings*>(current_colors->clone());
-    if (colors == nullptr)
-        return false;
-
-    const std::string normalized_color = normalize_hex(color_hex);
-    if (colors->values[item_index] == normalized_color) {
-        delete colors;
-        return true;
-    }
-
-    colors->values[item_index] = normalized_color;
-    DynamicPrintConfig cfg_new = *cfg;
-    cfg_new.set_key_value("filament_colour", colors);
-    cfg->apply(cfg_new);
-    return true;
 }
 
 static int resolve_mapping_item_count_hint(const json& mapping_items)
@@ -762,15 +708,25 @@ std::vector<unsigned int> FilamentMappingService::resolve_physical_source_filame
     if (filament_id < 1 || num_physical == 0)
         return {};
     if (filament_id <= num_physical)
-        return {filament_id};
+        return { filament_id };
 
-    auto* bundle = wxGetApp().preset_bundle;
+    PresetBundle* bundle = wxGetApp().preset_bundle;
     if (bundle == nullptr)
         return {};
 
-    const ExpandedFilamentUsage usage =
-        bundle->mixed_filaments.expand_filament_usage({filament_id}, num_physical);
-    return usage.valid() ? usage.physical_filament_ids : std::vector<unsigned int>();
+    const VirtualFilamentResolver resolver(
+        num_physical, bundle->mixed_filaments, bundle->texture_mapping);
+    const ResolvedVirtualFilament resolved = resolver.resolve(filament_id);
+    if (resolved.status != VirtualFilamentStatus::Ready)
+        return {};
+    if (resolved.kind == VirtualFilamentKind::FullSpectrum) {
+        // Match nozzle grouping: inactive mixed components do not require a
+        // physical mapping. Texture candidates retain their definition order.
+        const ExpandedFilamentUsage usage =
+            bundle->mixed_filaments.expand_filament_usage({filament_id}, num_physical);
+        return usage.valid() ? usage.physical_filament_ids : std::vector<unsigned int>();
+    }
+    return resolved.potential_physical_ids_1based;
 }
 
 std::unordered_set<int> FilamentMappingService::collect_plate_item_indices(int item_count, int preferred_plate_index)
@@ -1210,7 +1166,8 @@ bool FilamentMappingService::apply_mapping_to_scene(
         return false;
 
     auto* plater = wxGetApp().plater();
-    if (plater == nullptr || wxGetApp().preset_bundle == nullptr)
+    auto* bundle = wxGetApp().preset_bundle;
+    if (plater == nullptr || bundle == nullptr)
         return false;
 
     const std::vector<DeviceMaterialSlot> slots = collect_slots(device, mode);
@@ -1218,8 +1175,14 @@ bool FilamentMappingService::apply_mapping_to_scene(
     if (current_plate_indices.empty())
         return false;
 
-    bool applied_any = false;
-    bool failed_required_sync = false;
+    const std::vector<std::string> old_names = bundle->filament_presets;
+    std::vector<std::string> preset_names = old_names;
+    const auto* current_colors = bundle->project_config.option<ConfigOptionStrings>("filament_colour");
+    if (preset_names.empty() || current_colors == nullptr || current_colors->values.size() != preset_names.size())
+        return false;
+    std::vector<std::string> colors = current_colors->values;
+    std::map<int, DeviceMaterialSlot> selected_slots;
+    std::vector<std::string> visible_presets;
     for (const auto& item : mapping_items) {
         if (!item.is_object() || !item.value("mapped", false))
             continue;
@@ -1228,41 +1191,64 @@ bool FilamentMappingService::apply_mapping_to_scene(
 
         const std::string selection_token = item.value("selection_token", std::string());
         const DeviceMaterialSlot* slot = find_slot_by_token(slots, selection_token);
-        if (slot == nullptr || !slot->available) {
-            failed_required_sync = true;
-            continue;
-        }
-
         const int item_index = item.value("item_index", -1);
-        const bool preset_synced = sync_filament_preset(item_index, *slot);
-        const bool color_synced = sync_filament_color(item_index, slot->color_hex);
-        if (!preset_synced || !color_synced) {
-            failed_required_sync = true;
-            continue;
+        if (slot == nullptr || !slot->available || slot->color_hex.empty() ||
+            item_index < 0 || static_cast<size_t>(item_index) >= preset_names.size())
+            return false;
+
+        const std::string preset_name = resolve_target_filament_preset_name_from_slot(*slot, item_index);
+        if (preset_name.empty())
+            return false;
+        preset_names[item_index] = preset_name;
+        colors[item_index] = normalize_hex(slot->color_hex);
+        selected_slots[item_index] = *slot;
+        visible_presets.push_back(preset_name);
+    }
+    if (selected_slots.empty())
+        return false;
+
+    // Resolve the entire selection before publishing presets, colors or UI effects.
+    try {
+        bundle->apply_filament_selections(preset_names, colors);
+    } catch (const ConfigurationError& error) {
+        BOOST_LOG_TRIVIAL(warning) << "Filament mapping transaction failed: " << error.what();
+        return false;
+    }
+
+    // A type-based slot may have resolved to a sibling recipe for its target diameter.
+    for (const auto& selection : selected_slots)
+        visible_presets.push_back(bundle->filament_presets[selection.first]);
+    ensure_filament_presets_visible(visible_presets);
+    if (old_names != bundle->filament_presets) {
+        plater->sidebar().finish_param_edit();
+        if (auto* tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT)) {
+            tab->update_filament_nozzle_variant_switch(true);
+            tab->reload_config();
+            tab->update_preset_choice();
+            tab->update_changed_ui();
         }
-
-        plater->sidebar().sync_filament_box_state(item_index, slot->color_hex, wxString::FromUTF8(slot->slot_label.c_str()));
-        plater->sidebar().auto_calc_flushing_volumes(item_index);
-        applied_any = true;
+    }
+    for (const auto& selection : selected_slots) {
+        const int item_index = selection.first;
+        const DeviceMaterialSlot& slot = selection.second;
+        plater->sidebar().sync_filament_box_state(item_index, slot.color_hex, wxString::FromUTF8(slot.slot_label.c_str()));
+        plater->sidebar().auto_calc_flushing_volumes(item_index, false);
     }
 
-    if (applied_any) {
-        // The colors we just wrote are the mapping result, not a user edit of
-        // the scene, so keep the captured original source colors and only move
-        // the snapshot fingerprint forward.
-        plater->rebaseline_scene_filament_source_snapshot();
-        plater->update_project_dirty_from_presets();
-        if (wxGetApp().app_config != nullptr)
-            wxGetApp().preset_bundle->export_selections(*wxGetApp().app_config);
-        // Propagate the merged preset/color config back into the plater so the
-        // live 3D scene refreshes its model render colors immediately.
-        plater->on_config_change(wxGetApp().preset_bundle->full_config());
-        plater->sidebar().update_dynamic_filament_list();
-        plater->sidebar().update_filament_panel();
-        plater->sidebar().update_mixed_filament_panel(false);
-    }
-
-    return applied_any && !failed_required_sync;
+    // The colors we just wrote are the mapping result, not a user edit of
+    // the scene, so keep the captured original source colors and only move
+    // the snapshot fingerprint forward.
+    plater->rebaseline_scene_filament_source_snapshot();
+    plater->update_project_dirty_from_presets();
+    if (wxGetApp().app_config != nullptr)
+        bundle->export_selections(*wxGetApp().app_config);
+    // Propagate the merged preset/color config back into the plater so the
+    // live 3D scene refreshes its model render colors immediately.
+    plater->on_config_change(bundle->full_config());
+    plater->sidebar().update_dynamic_filament_list();
+    plater->sidebar().update_filament_panel(false);
+    plater->sidebar().update_mixed_filament_panel(false);
+    return true;
 }
 
 bool FilamentMappingService::scene_matches_mapping(

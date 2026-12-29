@@ -1,12 +1,54 @@
 #include "NoWipeTowerPrintStart.hpp"
+#include "NoWipeTowerPrintStartInternal.hpp"
 
 #include "../ExtrusionEntityCollection.hpp"
+#include "../Layer.hpp"
 #include "../ShortestPath.hpp"
 
 #include <algorithm>
 #include <cmath>
 
 namespace Slic3r {
+
+double no_wipe_tower_wall_clearance(const Layer* layer, const Point& point,
+    double distance_mm, std::map<const Layer*, PrintStartWallIndex>& indices)
+{
+    if (layer == nullptr)
+        return distance_mm;
+    auto& index = indices[layer];
+    if (!index.built) {
+        index.built = true;
+        Lines lines;
+        auto collect = [&](auto&& self, const ExtrusionEntity& entity) -> void {
+            if (const auto* collection = dynamic_cast<const ExtrusionEntityCollection*>(&entity)) {
+                for (const auto* child : collection->entities) self(self, *child);
+            } else if (const auto* path = dynamic_cast<const ExtrusionPath*>(&entity)) {
+                const double half_width = scale_(.5 * double(path->width));
+                for (const Line& line : path->polyline.lines()) {
+                    if (line.a == line.b) continue;
+                    lines.push_back(line);
+                    index.half_widths.push_back(half_width);
+                    index.max_half_width = std::max(index.max_half_width, half_width);
+                }
+            } else if (const auto* multi = dynamic_cast<const ExtrusionMultiPath*>(&entity)) {
+                for (const auto& path : multi->paths) self(self, path);
+            } else if (const auto* loop = dynamic_cast<const ExtrusionLoop*>(&entity)) {
+                for (const auto& path : loop->paths) self(self, path);
+            }
+        };
+        for (const LayerRegion* region : layer->regions())
+            collect(collect, region->perimeters);
+        if (!lines.empty())
+            index.distancer = std::make_unique<AABBTreeLines::LinesDistancer<Line>>(std::move(lines));
+    }
+    double clearance = scale_(distance_mm);
+    if (index.distancer)
+        for (size_t idx : index.distancer->all_lines_in_radius(point, clearance + index.max_half_width))
+            clearance = std::min(clearance, std::max(0.,
+                index.distancer->get_line(idx).distance_to(point) - index.half_widths[idx]));
+    return unscale<double>(clearance);
+}
+
 namespace {
 
 bool eligible_print_start_path(const ExtrusionPath& path)
@@ -66,6 +108,7 @@ std::unique_ptr<ExtrusionEntity> clone_preserving_metadata(const ExtrusionEntity
     if (const auto* collection = dynamic_cast<const ExtrusionEntityCollection*>(&source)) {
         auto clone = std::make_unique<ExtrusionEntityCollection>();
         clone->no_sort = collection->no_sort;
+        clone->texture_mapping_extruder_override = collection->texture_mapping_extruder_override;
         clone->loop_node_range = collection->loop_node_range;
         if (!collection->can_reverse())
             clone->set_reverse();
@@ -152,7 +195,7 @@ std::vector<NoWipeTowerPrintStartCandidate> no_wipe_tower_print_start_candidates
 }
 
 std::unique_ptr<ExtrusionEntity> no_wipe_tower_print_start_clone(
-    const ExtrusionEntity& selected_island, const NoWipeTowerPrintStartCandidate& candidate)
+    const ExtrusionEntity& selected_island, const NoWipeTowerPrintStartCandidate& candidate, bool preserve_end)
 {
     if (!validate_candidate(selected_island, candidate))
         return nullptr;
@@ -169,8 +212,22 @@ std::unique_ptr<ExtrusionEntity> no_wipe_tower_print_start_clone(
     }
     if (candidate.reverse)
         entity->reverse();
+    if (preserve_end && output->last_point() != selected_island.last_point())
+        return nullptr;
     lock_output_order(*output);
     return output;
+}
+
+bool no_wipe_tower_print_start_model_eligible(const ExtrusionEntity& source)
+{
+    const auto eligible = [](const ExtrusionEntity* entity) {
+        const auto* path = dynamic_cast<const ExtrusionPath*>(entity);
+        return path != nullptr && eligible_print_start_path(*path);
+    };
+    if (const auto* collection = dynamic_cast<const ExtrusionEntityCollection*>(&source))
+        return !collection->entities.empty() &&
+            std::all_of(collection->entities.begin(), collection->entities.end(), eligible);
+    return eligible(&source);
 }
 
 std::unique_ptr<ExtrusionEntity> no_wipe_tower_print_start_baseline(

@@ -11,6 +11,10 @@
 //#include "libslic3r/Model.hpp"
 //#include "Plater.hpp"
 #include "Widgets/Label.hpp"
+#include "Widgets/ButtonPaint.hpp"
+#include "Widgets/ControlAppearance.hpp"
+#include <wx/renderer.h>
+#include "Widgets/ScrolledWindow.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
@@ -42,6 +46,7 @@ static const int g_extra_height = 64;
 
 static const int g_min_setting_width = 464;
 static const int g_vscroll_width = 48;
+static constexpr int object_settings_scrollbar_width = 8;
 
 
 static int g_dialog_width = 0;
@@ -73,7 +78,7 @@ void GridCellIconRenderer::Draw(wxGrid& grid,
         ObjectGridTable::ObjectGridRow* grid_row = table->get_grid_row(row - 1);
         ConfigOption& orig_option = (*grid_row)[(ObjectGridTable::GridColType)col];
         ConfigOption& cur_option = (*grid_row)[(ObjectGridTable::GridColType)(col-1)];
-        if (cur_option == orig_option) {
+        if (cur_option == orig_option || (col > 0 && is_nozzle_type_auto_field(table->get_grid_col(col - 1)->key))) {
             //not changed
             return;
         }
@@ -644,106 +649,25 @@ void GridCellSupportRenderer::Draw(wxGrid& grid,
                               int row, int col,
                               bool isSelected)
 {
-    /*ObjectGridTable *table = dynamic_cast<ObjectGridTable *>(grid.GetTable());
-    wxRect text_rect = rect;
-
-    if (table) {
-        ObjectGridTable::ObjectGridCol* grid_col = table->get_grid_col(col);
-        ObjectGridTable::ObjectGridRow* grid_row = table->get_grid_row(row - 1);
-        ConfigOptionBool& cur_option = dynamic_cast<ConfigOptionBool&>((*grid_row)[(ObjectGridTable::GridColType)col]);
-        wxString support_text;
-
-        if (cur_option.value)
-            support_text = L("Support Enabled");
-        else
-            support_text = L("Support Disabled");
-        int text_width, text_height;
-        grid.GetTextExtent(L("Support Disabled"), &text_width, &text_height, NULL, NULL, &Label::Body_10);
-
-        int offset_x = grid_cell_border_width;
-        int offset_y = (rect.height > text_height)?(rect.height - text_height)/2 : grid_cell_border_height;
-
-        //dc.SetPen(*wxTRANSPARENT_PEN);
-        //dc.SetBrush(wxBrush(attr.GetBackgroundColour()));
-        //dc.DrawRectangle(rect);
-
-        wxGridCellRenderer::Draw(grid, attr, dc, rect, row, col, isSelected);
-
-        wxColour text_back_colour;
-        wxColour text_fore_colour;
-        if ( isSelected )
-        {
-            text_back_colour = grid.GetSelectionBackground();
-            text_fore_colour = grid.GetSelectionForeground();
-        }
-        else
-        {
-            text_back_colour = attr.GetBackgroundColour();
-            text_fore_colour = attr.GetTextColour();
-        }
-        dc.SetTextBackground(text_back_colour);
-        dc.SetTextForeground(text_fore_colour);
-        dc.DrawText(support_text, wxPoint(rect.x + offset_x, rect.y + offset_y));
-        text_rect.x += text_width + grid_cell_border_width *2;
-        text_rect.width -= (text_width + grid_cell_border_width *2);
-        text_rect.y += offset_y;
-        text_rect.height = grid_cell_checkbox_size;// + grid_cell_border_width *2;
-
-        int flags = wxCONTROL_CELL;
-        if (cur_option.value)
-            flags |= wxCONTROL_CHECKED;
-
-        wxRendererNative::Get().DrawCheckBox( &grid, dc, text_rect, flags );
-    }*/
-
-   
-    //wxGridCellBoolRenderer::Draw(grid, attr, dc, rect, row, col, isSelected);
-
-    ObjectGridTable *               table      = dynamic_cast<ObjectGridTable *>(grid.GetTable());
-    ObjectGridTable::ObjectGridCol *grid_col   = table->get_grid_col(col);
-    ObjectGridTable::ObjectGridRow *grid_row   = table->get_grid_row(row - 1);
-    ConfigOptionBool &              cur_option = dynamic_cast<ConfigOptionBool &>((*grid_row)[(ObjectGridTable::GridColType) col]);
-    
-    auto height = grid.GetRowSize(row);
-    auto width  = grid.GetColSize(col);
-
+    auto* table = static_cast<ObjectGridTable*>(grid.GetTable());
+    auto* grid_row = table->get_grid_row(row - 1);
+    const bool checked = dynamic_cast<ConfigOptionBool&>((*grid_row)[ObjectGridTable::GridColType(col)]).value;
     wxGridCellRenderer::Draw(grid, attr, dc, rect, row, col, isSelected);
-    wxString value = table->GetValue(row, col);
-    if (grid_row->row_type != table->GridRowType::row_volume || col != table->GridColType::col_printable) {
-        if (cur_option.value) {
-
-            auto check_on = col ? create_scaled_bitmap("check_on", &grid, 18) : create_scaled_bitmap("visible", &grid, 18);
-            dc.SetPen(*wxTRANSPARENT_PEN);
-
-            // Keep the old macOS fixed-size centering code commented for reference.
-            // It is disabled because 18px does not match DPI-scaled bitmap sizes.
-            // #ifdef  __WXOSX_MAC__
-            // offsetx = (width - 18) / 2;
-            // offsety = (height - 18) / 2;
-            // #else
-            auto offsetx = (width - check_on.GetSize().x) / 2;
-            auto offsety = (height - check_on.GetSize().y) / 2;
-            // #endif //  __WXOSX_MAC__
-
-            dc.DrawBitmap(check_on, rect.x + offsetx, rect.y + offsety);
-    } else {
-            auto check_off = col ? create_scaled_bitmap("check_off_focused", &grid, 18) : create_scaled_bitmap("unVisible", &grid, 18);
-            dc.SetPen(*wxTRANSPARENT_PEN);
-
-            // Keep the old macOS fixed-size centering code commented for reference.
-            // It is disabled because 18px does not match DPI-scaled bitmap sizes.
-            // #ifdef __WXOSX_MAC__
-            // offsetx = (width - 18) / 2;
-            // offsety = (height - 18) / 2;
-            // #else
-            auto offsetx = (width - check_off.GetSize().x) / 2;
-            auto offsety = (height - check_off.GetSize().y) / 2;
-            // #endif //  __WXOSX_MAC__
-
-            dc.DrawBitmap(check_off, rect.x + offsetx, rect.y + offsety);
+    if (col == ObjectGridTable::col_printable) {
+        if (grid_row->row_type != ObjectGridTable::row_volume) {
+            const auto eye = create_scaled_bitmap(checked ? "visible" : "unVisible", &grid, 18);
+            dc.DrawBitmap(eye, rect.x + (rect.width - eye.GetWidth()) / 2, rect.y + (rect.height - eye.GetHeight()) / 2);
         }
+        return;
     }
-    
+    const auto mouse = wxGetMouseState();
+    const auto pos = grid.GetGridWindow()->ScreenToClient(mouse.GetPosition());
+    const bool hovered = grid.IsEnabled() && grid.GetGridWindow()->GetClientRect().Contains(pos) &&
+                         grid.XYToCell(grid.CalcUnscrolledPosition(pos)) == wxGridCellCoords(row, col);
+    const int state = (checked ? wxCONTROL_CHECKED : 0) |
+                      (enabled_for_paint(grid) && !attr.IsReadOnly() ? 0 : wxCONTROL_DISABLED) |
+                      (hovered ? wxCONTROL_CURRENT : 0) | (hovered && mouse.LeftIsDown() ? wxCONTROL_PRESSED : 0);
+    paint_dialog_checkbox(dc, grid, rect, state);
 }
 
 wxSize GridCellSupportRenderer::GetBestSize(wxGrid& grid,
@@ -1262,6 +1186,9 @@ bool ObjectGridTable::IsEmptyCell( int row, int col )
 
 bool ObjectGridTable::CanGetValueAs(int row, int col, const wxString& typeName)
 {
+    if (row > 0 && is_nozzle_type_auto_field(m_col_data[col]->key))
+        return typeName == wxGRID_VALUE_STRING;
+
     //row 0 always use string type for label
     if (row == 0) {
         if ( typeName == wxGRID_VALUE_STRING )
@@ -1328,6 +1255,9 @@ bool ObjectGridTable::CanSetValueAs( int row, int col, const wxString& typeName 
 
 wxString ObjectGridTable::GetValue (int row, int col)
 {
+    if (row > 0 && is_nozzle_type_auto_field(m_col_data[col]->key))
+        return _L("Auto");
+
     if (!m_data_valid)
         return wxString();
 
@@ -1444,6 +1374,25 @@ static ConfigOptionFloat table_outer_wall_speed(const DynamicPrintConfig& global
                                                const ModelConfig* object_config = nullptr,
                                                const ModelConfig* volume_config = nullptr)
 {
+    if (has_nozzle_type_parameters(global_config)) {
+        // The grid's single speed column represents global specification row 0,
+        // which may occur at a different position in an object's sparse table.
+        for (const ModelConfig* local : {volume_config, object_config}) {
+            if (local == nullptr)
+                continue;
+            const int index = local_process_parameter_value_index(local->get(), global_config, "outer_wall_speed", 0);
+            if (index >= 0) {
+                const auto* values = dynamic_cast<const ConfigOptionVector<double>*>(local->option("outer_wall_speed"));
+                if (values != nullptr)
+                    return ConfigOptionFloat(values->values.at(size_t(index)));
+            }
+        }
+        const int index = nozzle_parameter_value_index(global_config, NozzleParameterTable::Process, "outer_wall_speed", 0);
+        const auto* values = global_config.option<ConfigOptionFloatsNullable>("outer_wall_speed");
+        if (values != nullptr && index >= 0 && !values->is_nil(size_t(index)))
+            return ConfigOptionFloat(values->values.at(size_t(index)));
+        throw ConfigurationError("Missing shared outer_wall_speed default");
+    }
     const ConfigOption* options[] = {
         volume_config ? volume_config->option("outer_wall_speed") : nullptr,
         object_config ? object_config->option("outer_wall_speed") : nullptr,
@@ -1466,6 +1415,27 @@ static ConfigOptionFloat table_outer_wall_speed(const DynamicPrintConfig& global
 void ObjectGridTable::update_value_to_config(ModelConfig* config, std::string& key, ConfigOption& new_value,  ConfigOption& ori_value)
 {
     if (key == "outer_wall_speed") {
+        const auto& global_config = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+        if (has_nozzle_type_parameters(global_config)) {
+            DynamicPrintConfig updated = config->get();
+            prepare_local_process_parameter_table(updated, global_config);
+            const int row = local_process_parameter_row(updated, global_config, 0);
+            auto* values = updated.option<ConfigOptionFloatsNullable>(key);
+            if (values == nullptr) {
+                const size_t rows = updated.option<ConfigOptionStrings>("print_nozzle_types")->size();
+                updated.set_key_value(key, make_nil_local_process_parameter(coFloats, rows).release());
+                values = updated.option<ConfigOptionFloatsNullable>(key);
+            }
+            if (row < 0)
+                throw ConfigurationError("Missing local outer_wall_speed specification");
+            values->values.at(size_t(row)) = new_value != ori_value ?
+                new_value.getFloat() : ConfigOptionFloatsNullable::nil_value();
+            if (values->is_nil())
+                updated.erase(key);
+            merge_local_process_parameter_overrides(updated, DynamicPrintConfig{}, global_config, {});
+            config->assign_config(std::move(updated));
+            return;
+        }
         ConfigOptionFloatsNullable values;
         if (const auto* existing = dynamic_cast<const ConfigOptionVector<double>*>(config->option(key)))
             values.values = existing->values;
@@ -1590,6 +1560,10 @@ void ObjectGridTable::update_value_to_object(Model* model, ObjectGridRow* grid_r
 
 void ObjectGridTable::SetValue( int row, int col, const wxString& value )
 {
+    if (is_nozzle_type_auto_field(m_col_data[col]->key) ||
+        (m_col_data[col]->b_icon && col > 0 && is_nozzle_type_auto_field(m_col_data[col - 1]->key)))
+        return;
+
     if (row == 0)
         return;
     ObjectGridRow* grid_row = m_grid_data[row - 1];
@@ -1645,9 +1619,14 @@ void ObjectGridTable::SetValue( int row, int col, const wxString& value )
 
         double  double_value;
         value.ToDouble(&double_value);
+        const ConfigOptionFloat previous_value = option_value;
         option_value.value = (float)double_value;
-
-        update_value_to_config(grid_row->config, grid_col->key, option_value, option_ori_value);
+        try {
+            update_value_to_config(grid_row->config, grid_col->key, option_value, option_ori_value);
+        } catch (const ConfigurationError& error) {
+            option_value = previous_value;
+            show_error(nullptr, wxString::FromUTF8(error.what()));
+        }
     }
     else if (grid_col->type == coInt) {
         ConfigOptionInt &option_value = dynamic_cast<ConfigOptionInt &>((*grid_row)[(GridColType)col]);
@@ -1728,6 +1707,10 @@ double ObjectGridTable::GetValueAsDouble( int row, int col )
 
 void ObjectGridTable::SetValueAsLong( int row, int col, long value )
 {
+    if (is_nozzle_type_auto_field(m_col_data[col]->key) ||
+        (m_col_data[col]->b_icon && col > 0 && is_nozzle_type_auto_field(m_col_data[col - 1]->key)))
+        return;
+
     ObjectGridRow* grid_row = m_grid_data[row - 1];
     ObjectGridCol* grid_col = m_col_data[col];
     ConfigOptionInt &option_value = dynamic_cast<ConfigOptionInt &>((*grid_row)[(GridColType)col]);
@@ -1741,6 +1724,10 @@ void ObjectGridTable::SetValueAsLong( int row, int col, long value )
 
 void ObjectGridTable::SetValueAsBool( int row, int col, bool value )
 {
+    if (is_nozzle_type_auto_field(m_col_data[col]->key) ||
+        (m_col_data[col]->b_icon && col > 0 && is_nozzle_type_auto_field(m_col_data[col - 1]->key)))
+        return;
+
     ObjectGridRow* grid_row = m_grid_data[row - 1];
     ObjectGridCol* grid_col = m_col_data[col];
     ConfigOptionBool &option_value = dynamic_cast<ConfigOptionBool &>((*grid_row)[(GridColType)col]);
@@ -1761,6 +1748,10 @@ void ObjectGridTable::SetValueAsBool( int row, int col, bool value )
 
 void ObjectGridTable::SetValueAsDouble(int row, int col, double value)
 {
+    if (is_nozzle_type_auto_field(m_col_data[col]->key) ||
+        (m_col_data[col]->b_icon && col > 0 && is_nozzle_type_auto_field(m_col_data[col - 1]->key)))
+        return;
+
     ObjectGridRow* grid_row = m_grid_data[row - 1];
     ObjectGridCol* grid_col = m_col_data[col];
 
@@ -1771,9 +1762,14 @@ void ObjectGridTable::SetValueAsDouble(int row, int col, double value)
     ConfigOptionFloat &option_value = dynamic_cast<ConfigOptionFloat &>((*grid_row)[(GridColType)col]);
     ConfigOptionFloat &option_ori_value = dynamic_cast<ConfigOptionFloat &>((*grid_row)[(GridColType)(col+1)]);
 
+    const ConfigOptionFloat previous_value = option_value;
     option_value.value = (float)value;
-
-    update_value_to_config(grid_row->config, grid_col->key, option_value, option_ori_value);
+    try {
+        update_value_to_config(grid_row->config, grid_col->key, option_value, option_ori_value);
+    } catch (const ConfigurationError& error) {
+        option_value = previous_value;
+        show_error(nullptr, wxString::FromUTF8(error.what()));
+    }
 
     return;
 }
@@ -1983,6 +1979,21 @@ void ObjectGridTable::construct_object_configs(ObjectGrid *object_grid)
     DynamicPrintConfig&  global_config   = wxGetApp().preset_bundle->prints.get_edited_preset().config;
     const DynamicPrintConfig* plater_config = m_panel->m_plater->config();
     const DynamicPrintConfig&  filament_config = *plater_config;
+
+    // Reject malformed local tables before creating rows or normalizing model settings.
+    if (has_nozzle_type_parameters(global_config)) {
+        try {
+            table_outer_wall_speed(global_config);
+            for (const auto* object : m_panel->m_model->objects) {
+                table_outer_wall_speed(global_config, &object->config);
+                for (const auto* volume : object->volumes)
+                    table_outer_wall_speed(global_config, &object->config, &volume->config);
+            }
+        } catch (const ConfigurationError& error) {
+            show_error(nullptr, wxString::FromUTF8(error.what()));
+            return;
+        }
+    }
 
     for (int i = 0; i < object_count; i++)
     {
@@ -2207,7 +2218,7 @@ void ObjectGridTable::reload_part_data(ObjectGridRow* volume_row, ObjectGridRow*
 
 //called by the GUI_ObjectTableSettings, to update the values on the cell, and also update data to plater
 void ObjectGridTable::reload_cell_data(int row, const std::string& category)
-{
+try {
     if (row == 0)
         return;
     ObjectGridRow* grid_row = m_grid_data[row - 1];
@@ -2249,6 +2260,8 @@ void ObjectGridTable::reload_cell_data(int row, const std::string& category)
     else
         dynamic_cast<TabPrintModel*>(wxGetApp().get_model_tab())->update_model_config();
     //m_panel->m_plater->update();
+} catch (const ConfigurationError& error) {
+    show_error(nullptr, wxString::FromUTF8(error.what()));
 }
 
 void ObjectGridTable::update_row_properties()
@@ -2538,6 +2551,10 @@ void ObjectGridTable::sort_by_col(int col)
 
 bool ObjectGridTable::OnCellLeftClick(int row, int col, ConfigOptionType &type)
 {
+    if (row > 0 && (is_nozzle_type_auto_field(m_col_data[col]->key) ||
+        (m_col_data[col]->b_icon && col > 0 && is_nozzle_type_auto_field(m_col_data[col - 1]->key))))
+        return true;
+
     bool consumed = false;
 
     if (row == 0) {
@@ -2552,14 +2569,21 @@ bool ObjectGridTable::OnCellLeftClick(int row, int col, ConfigOptionType &type)
             ConfigOption& cur_option = (*grid_row)[(GridColType)(col-1)];
             //reset the value to original one
             if (cur_option != orig_option) {
+                std::unique_ptr<ConfigOption> previous_value(cur_option.clone());
                 cur_option.set(&orig_option);
                 if (grid_col_2->b_from_config) {
-                    if (col == col_filaments_reset) {
-                        update_filament_to_config(grid_row->config, grid_col_2->key, cur_option, orig_option, (grid_row->row_type == row_object));
-                        update_volume_values_from_object(row, col-1);
+                    try {
+                        if (col == col_filaments_reset) {
+                            update_filament_to_config(grid_row->config, grid_col_2->key, cur_option, orig_option, (grid_row->row_type == row_object));
+                            update_volume_values_from_object(row, col-1);
+                        }
+                        else
+                            update_value_to_config(grid_row->config, grid_col_2->key, cur_option, orig_option);
+                    } catch (const ConfigurationError& error) {
+                        cur_option.set(previous_value.get());
+                        show_error(nullptr, wxString::FromUTF8(error.what()));
+                        return true;
                     }
-                    else
-                        update_value_to_config(grid_row->config, grid_col_2->key, cur_option, orig_option);
                     ObjectVolumeID object_volume_id;
                     object_volume_id.object = m_panel->m_model->objects[grid_row->object_id];
                     object_volume_id.volume = (grid_row->row_type == row_object) ? nullptr : object_volume_id.object->volumes[grid_row->volume_id];
@@ -2642,8 +2666,8 @@ void ObjectGridTable::OnSelectCell(int row, int col)
 
         wxGetApp().obj_list()->select_items(object_volume_ids);
     }
+    m_panel->m_side_window->FitInside();
     m_panel->m_side_window->Layout();
-    //m_panel->m_side_window->ShowScrollbars(wxSHOW_SB_NEVER, wxSHOW_SB_ALWAYS);
     m_panel->m_side_window->Thaw();
     m_panel->Layout();
     m_current_row = row;
@@ -2749,12 +2773,34 @@ wxBEGIN_EVENT_TABLE( ObjectTablePanel, wxPanel )
     //EVT_GRID_CELL_BEGIN_DRAG( GridFrame::OnCellBeginDrag )
 wxEND_EVENT_TABLE()
 
+class ObjectTableSettingsViewport final : public SettingsScrolledWindow
+{
+public:
+    ObjectTableSettingsViewport(wxWindow* parent, wxWindow* scrollbar)
+        : SettingsScrolledWindow(parent, wxID_ANY, wxDefaultPosition,
+              parent->FromDIP(wxSize(440 - object_settings_scrollbar_width, 480)),
+              wxVSCROLL | wxCLIP_CHILDREN)
+    {
+        SetScrollRate(0, 1);
+        AttachScrollbar(scrollbar, 1, true);
+        Bind(wxEVT_MOUSEWHEEL, &ObjectTableSettingsViewport::OnWheel, this);
+        scrollbar->Bind(wxEVT_MOUSEWHEEL, &ObjectTableSettingsViewport::OnWheel, this);
+    }
+
+private:
+    void OnWheel(wxMouseEvent& event)
+    {
+        if (!HandlePixelScrollWheel(event))
+            event.Skip();
+    }
+};
+
 ObjectTablePanel::ObjectTablePanel( wxWindow* parent, wxWindowID id, const wxPoint& pos, const wxSize& size, long style, const wxString& name, Plater* platerObj, Model *modelObj )
                     : wxPanel( parent, id, pos, size, style, name ), m_model(modelObj), m_plater(platerObj), m_float_validator(2, nullptr, wxNUM_VAL_ZERO_AS_BLANK)
 {
     //m_bg_colour = wxColour(0xfa, 0xfa, 0xfa);
     m_float_validator.SetRange(0, 100);
-    m_bg_colour = wxColour("#FFFFFF");
+    m_bg_colour = DialogStyle::Surface();
     //m_hover_colour = wxColour(61, 70, 72);
     SetBackgroundColour(m_bg_colour);
 
@@ -2776,21 +2822,41 @@ ObjectTablePanel::ObjectTablePanel( wxWindow* parent, wxWindowID id, const wxPoi
     m_object_grid = new ObjectGrid(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS);
     m_object_grid_table = new ObjectGridTable(this);
     this->load_data();
+    // The cell renderer has no native mouse events. Invalidate only the old
+    // and new support cells, leaving selection and editing to wxGrid.
+    auto hovered_row = std::make_shared<int>(-1);
+    const auto update_hover = [grid = m_object_grid, hovered_row](wxMouseEvent& event) {
+        const auto cell = grid->XYToCell(grid->CalcUnscrolledPosition(event.GetPosition()));
+        const int col = ObjectGridTable::col_enable_support;
+        const int row = !event.Leaving() && cell.GetCol() == col ? cell.GetRow() : -1;
+        if (row != *hovered_row || event.LeftDown() || event.LeftUp()) {
+            auto refresh = [grid, col](int r) {
+                if (r > 0 && r < grid->GetNumberRows())
+                    grid->RefreshBlock(wxGridCellCoords(r, col));
+            };
+            refresh(*hovered_row);
+            if (row != *hovered_row)
+                refresh(row);
+            *hovered_row = row;
+        }
+        event.Skip();
+    };
+    wxWindow* cells = m_object_grid->GetGridWindow();
+    cells->Bind(wxEVT_MOTION, update_hover);
+    cells->Bind(wxEVT_LEAVE_WINDOW, update_hover);
+    cells->Bind(wxEVT_LEFT_DOWN, update_hover);
+    cells->Bind(wxEVT_LEFT_UP, update_hover);
     //m_object_grid_table->SetAttrProvider(new MyGridCellAttrProvider);
     //m_object_grid->AssignTable(m_object_grid_table);
 
-    m_side_window = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition,
-        wxSize(FromDIP(440), FromDIP(480)), wxVSCROLL | wxCLIP_CHILDREN);
-    m_side_window->SetScrollRate(0, 5);
+    m_side_scrollbar = new wxWindow(this, wxID_ANY);
+    m_side_scrollbar->DisableFocusFromKeyboard();
+    m_side_scrollbar->SetMinSize(wxSize(FromDIP(object_settings_scrollbar_width), -1));
+    m_side_scrollbar->SetBackgroundColour(DialogStyle::Sidebar());
+    m_side_window = new ObjectTableSettingsViewport(this, m_side_scrollbar);
     m_page_sizer = new wxBoxSizer(wxVERTICAL);
-    //m_page_top_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_side_window->SetBackgroundColour(wxColour(0xff, 0xff, 0xff));
+    m_side_window->SetBackgroundColour(DialogStyle::Sidebar());
     m_side_window->SetSizer(m_page_sizer);
-    m_side_window->SetScrollbars(1, 20, 1, 2);
-    //m_side_window->ShowScrollbars(wxSHOW_SB_NEVER, wxSHOW_SB_NEVER);
-
-    //m_side_window->EnableScrolling(false, true);
-    //m_side_window->SetSize(wxSize(128, 512));
 
     /* m_page_text = new wxStaticText(m_side_window, wxID_ANY, wxString(L("Per Object Setting")), wxDefaultPosition, wxSize(-1, 32), wxALIGN_CENTRE_HORIZONTAL|wxST_ELLIPSIZE_END);
      m_page_text->SetMaxSize(wxSize(256, 32));
@@ -2829,12 +2895,13 @@ ObjectTablePanel::ObjectTablePanel( wxWindow* parent, wxWindowID id, const wxPoi
         evt.Skip();
         });
     auto m_line_left = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(2, -1), wxTAB_TRAVERSAL);
-    m_line_left->SetBackgroundColour(wxColour(0xA6, 0xa9, 0xAA));
+    m_line_left->SetBackgroundColour(DialogStyle::Divider());
 
 
     m_top_sizer->Add(m_object_grid, 1, wxEXPAND,0);
     m_top_sizer->Add(m_line_left, 0, wxEXPAND, 0);
     m_top_sizer->Add(m_side_window, 0, wxEXPAND, 0);
+    m_top_sizer->Add(m_side_scrollbar, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(8));
 
     //wxBoxSizer * page_sizer = new wxBoxSizer(wxHORIZONTAL);
 
@@ -2939,7 +3006,7 @@ void ObjectTablePanel::load_data()
     m_object_grid->SetColLabelValue(ObjectGridTable::col_speed_perimeter_reset, "");
     m_object_grid->SetLabelFont(Label::Head_13);
     m_object_grid->SetLabelTextColour(StateColor::darkModeColorFor(wxColour("#303A3C")));
-    m_object_grid->SetLabelBackgroundColour( wxColour("#FFFFFF"));
+    m_object_grid->SetLabelBackgroundColour(DialogStyle::Sidebar());
 #else
     m_object_grid->HideColLabels();
 #endif
@@ -2955,8 +3022,8 @@ void ObjectTablePanel::load_data()
     wxGridCellAttr *attr;
     attr = new wxGridCellAttr;
     //attr->SetBackgroundColour(wxColour(191, 191, 255));
-    attr->SetBackgroundColour(*wxWHITE);
-    attr->SetTextColour(*wxBLACK);
+    attr->SetBackgroundColour(DialogStyle::Sidebar());
+    attr->SetTextColour(DialogStyle::Text());
     attr->SetAlignment(wxALIGN_LEFT, wxALIGN_CENTRE);
     attr->SetReadOnly(true);
     m_object_grid->SetRowAttr (0, attr);
@@ -2977,7 +3044,8 @@ void ObjectTablePanel::load_data()
 
     //m_object_grid->SetSelectionForeground(wxColour(0xDB,0xFD,0xE7));
     //m_object_grid->SetSelectionBackground(*wxWHITE);
-    m_object_grid->SetDefaultCellBackgroundColour(StateColor::darkModeColorFor(*wxWHITE));
+    m_object_grid->SetDefaultCellBackgroundColour(DialogStyle::Surface());
+    m_object_grid->SetDefaultCellTextColour(DialogStyle::Text());
     for (int col = 0; col < cols; col++)
     {
         ObjectGridTable::ObjectGridCol* grid_col = m_object_grid_table->get_grid_col(col);
@@ -2990,7 +3058,7 @@ void ObjectTablePanel::load_data()
             m_object_grid->SetCellAlignment(row, col, grid_col->horizontal_align, wxALIGN_CENTRE );
             m_object_grid->SetCellOverflow(row, col, false);
             //m_object_grid->SetCellBackgroundColour (row, col, *wxLIGHT_GREY);
-            m_object_grid->SetCellBackgroundColour (row, col, StateColor::darkModeColorFor(*wxWHITE));
+            m_object_grid->SetCellBackgroundColour(row, col, DialogStyle::Surface());
             m_object_grid->SetCellTextColour(row, col,StateColor::darkModeColorFor(wxColour(*wxBLACK)));
             //set the render and editor
             if (grid_col->b_icon) {
@@ -3003,6 +3071,11 @@ void ObjectTablePanel::load_data()
             //    m_object_grid->SetCellRenderer(row, col, new wxGridCellAutoWrapStringRenderer());*/
             //}
             else {
+                if (is_nozzle_type_auto_field(grid_col->key)) {
+                    m_object_grid->SetReadOnly(row, col);
+                    m_object_grid->SetCellRenderer(row, col, new wxGridCellStringRenderer());
+                    continue;
+                }
                 if (!grid_col->b_editable)
                     m_object_grid->SetReadOnly(row, col);
                 //set editor
@@ -3188,9 +3261,12 @@ ObjectTablePanel::~ObjectTablePanel()
         delete m_object_grid_table;
         m_object_grid_table = nullptr;
     }*/
+    if (m_side_scrollbar->HasCapture())
+        m_side_scrollbar->ReleaseMouse();
+    delete m_object_settings;
+    m_object_settings = nullptr;
     if (m_top_sizer)
         m_top_sizer->Clear(true);
-    delete m_object_settings;
 
     m_filaments_name.clear();
     m_filaments_colors.clear();
@@ -3362,13 +3438,15 @@ void ObjectTablePanel::msw_rescale()
     clear_extruder_color_icon_cache();
     m_color_bitmaps = get_extruder_color_icons(this);
     m_object_grid->Refresh();
+    m_side_scrollbar->SetMinSize(wxSize(FromDIP(object_settings_scrollbar_width), -1));
+    m_side_window->FitInside();
     Layout();
 }
 // ----------------------------------------------------------------------------
 // ObjectTableDialog
 // ----------------------------------------------------------------------------
 ObjectTableDialog::ObjectTableDialog(wxWindow* parent, Plater* platerObj, Model *modelObj, wxSize maxSize)
-    : GUI::DPIDialog(parent, wxID_ANY, _L("Object/Part Setting"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxRESIZE_BORDER)
+    : GUI::StyledDialog(parent, wxID_ANY, _L("Object/Part Setting"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxRESIZE_BORDER)
     ,
     m_model(modelObj), m_plater(platerObj)
 {
@@ -3378,7 +3456,7 @@ ObjectTableDialog::ObjectTableDialog(wxWindow* parent, Plater* platerObj, Model 
     //m_top_sizer = new wxBoxSizer( wxVERTICAL );
 
     //m_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize);
-    SetBackgroundColour(*wxWHITE);
+    SetBackgroundColour(DialogStyle::Surface());
     SetMinSize(wxSize(-1, FromDIP(480)));
 
     //m_static_title = new wxStaticText( m_panel, wxID_ANY, wxT("Totally Objects, Parts"), wxDefaultPosition, wxDefaultSize, 0 );
@@ -3401,13 +3479,8 @@ ObjectTableDialog::ObjectTableDialog(wxWindow* parent, Plater* platerObj, Model 
     
     SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
 
-    //top line
-    auto m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 2), wxTAB_TRAVERSAL);
-    m_line_top->SetBackgroundColour(wxColour(0xA6, 0xa9, 0xAA));
-    m_main_sizer->Add(m_line_top, 0, wxEXPAND, 0);
-
     m_obj_panel = new ObjectTablePanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE, wxEmptyString, m_plater, m_model);
-    m_obj_panel->SetBackgroundColour(*wxWHITE);
+    m_obj_panel->SetBackgroundColour(DialogStyle::Surface());
     //m_top_sizer->Add(m_obj_panel, 1, wxALL | wxEXPAND, 5);
 
     wxSize panel_size = m_obj_panel->get_init_size();
@@ -3441,7 +3514,7 @@ ObjectTableDialog::ObjectTableDialog(wxWindow* parent, Plater* platerObj, Model 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", created, this %1%, m_obj_panel %2%") %this % m_obj_panel;
 
     m_main_sizer->Add(m_obj_panel, 1, wxEXPAND|wxLEFT,FromDIP(10));
-    SetSizer(m_main_sizer);
+    SetDialogContentSizer(m_main_sizer);
     Fit();
     Layout();
     wxGetApp().UpdateDlgDarkUI(this);
@@ -3490,16 +3563,11 @@ void ObjectTableDialog::OnClose(wxCloseEvent &evt)
 {
     this->GetSize(&g_dialog_width, &g_dialog_height);
 
-    #ifdef __WINDOWS__
-    if (m_obj_panel) {
-        delete m_obj_panel;
-        m_obj_panel = nullptr;
-    }
-    DestroyChildren();
-    Destroy();
-    #else
-    evt.Skip();
-    #endif
+    // The caller owns this dialog on the stack around ShowModal().
+    if (IsModal())
+        EndModal(wxID_CANCEL);
+    else
+        evt.Skip();
 }
 
 void ObjectTableDialog::OnText(wxKeyEvent &evt)

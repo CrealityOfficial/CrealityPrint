@@ -4,10 +4,14 @@
 #include "GLToolbarCollapse.h"
 
 #include "slic3r/GUI/GLCanvas3D.hpp"
+#include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/Plater.hpp"
 
+#include <glad/gl.h>
+#include <algorithm>
+#include <cmath>
 #include <wx/event.h>
 #include <wx/bitmap.h>
 #include <wx/dcmemory.h>
@@ -15,14 +19,16 @@
 #include <wx/glcanvas.h>
 
 #include "../Config/DispConfig.h"
-#include <cstdint> 
+
 namespace Slic3r {
 namespace GUI {
 namespace CollapseBar{
 
 namespace {
-constexpr float COLLAPSE_BAR_WIDTH  = 12.0f;
-constexpr float COLLAPSE_BAR_HEIGHT = 78.0f;
+constexpr float COLLAPSE_BAR_WIDTH  = 21.0f;
+constexpr float COLLAPSE_BAR_HEIGHT = 140.0f;
+constexpr float ARROW_WIDTH = 12.0f;
+constexpr float ARROW_HEIGHT = 76.0f;
 }
 
     const GLToolbarItem::ActionCallback GLToolbarItem::Default_Action_Callback = [](){};
@@ -74,12 +80,15 @@ void GLToolbarItem::render(float left, float right, float bottom, float top, flo
 	ret.right_bottom = { 1.0f, 0.0f };
 	ret.right_top = { 1.0f, 1.0f };
 
-    bool sel = wxGetApp().plater()->is_sidebar_collapsed();
-    bool hovel = m_state != EState::Normal;
-    auto vid = DispConfig().getTexture(DispConfig::e_tt_collapse_item, hovel, sel);
-    if (vid)
-    {
-        GLTexture::render_sub_texture(vid->get_id(), left, right, bottom, top, ret);
+    const bool selected = wxGetApp().plater()->is_sidebar_collapsed();
+    const bool hovered = m_state != EState::Normal;
+    const auto* texture = DispConfig().getTexture(DispConfig::e_tt_collapse_item, hovered, selected, -1,
+                                                   unsigned(std::lround(ARROW_HEIGHT * scale)));
+    if (texture && texture->get_id() != 0) {
+        // Keep the arrow SVG at its intrinsic size within the larger handle.
+        const float dx = (right - left) * 0.5f * (1.f - ARROW_WIDTH / COLLAPSE_BAR_WIDTH);
+        const float dy = (top - bottom) * 0.5f * (1.f - ARROW_HEIGHT / COLLAPSE_BAR_HEIGHT);
+        GLTexture::render_sub_texture(texture->get_id(), left + dx, right - dx, bottom + dy, top - dy, ret);
     }
 }
 
@@ -299,7 +308,7 @@ float GLToolbar::get_width_horizontal() const
 //BBS: GUI refactor: GLToolbar
 float GLToolbar::get_width_vertical() const
 {
-	return COLLAPSE_BAR_WIDTH * m_layout.scale;
+    return get_width_horizontal();
 }
 
 float GLToolbar::get_height_horizontal() const
@@ -309,7 +318,7 @@ float GLToolbar::get_height_horizontal() const
 
 float GLToolbar::get_height_vertical() const
 {
-    return COLLAPSE_BAR_HEIGHT * m_layout.scale;
+    return get_height_horizontal();
 }
 
 void GLToolbar::do_action(GLToolbarItem::EActionType type, int item_id, GLCanvas3D& parent, bool check_hover)
@@ -357,23 +366,11 @@ void GLToolbar::update_hover_state_horizontal(const Vec2d& mouse_pos, GLCanvas3D
 
 void GLToolbar::update_hover_state_vertical(const Vec2d& mouse_pos, GLCanvas3D& parent)
 {
-    const Size cnv_size = parent.get_canvas_size();
-    const Vec2d scaled_mouse_pos((mouse_pos.x() - 0.5 * (double)cnv_size.get_width()), (0.5 * (double)cnv_size.get_height() - mouse_pos.y()));
+    if (m_item == nullptr)
+        return;
 
-    const float border = m_layout.border * m_layout.scale;
-
-    float left = m_layout.left + border;
-    float top  = m_layout.top - border;
-    //auto tt = DispConfig().getTexture(DispConfig::e_tt_collapse_item);
-	float right = cnv_size.get_width() * 0.5;
-	left = right - m_layout.width;
-	float bottom = top - m_layout.height;
-
-	GLToolbarItem::EState state = m_item->get_state();
-	const bool inside = (left <= (float)scaled_mouse_pos.x()) &&
-		((float)scaled_mouse_pos.x() <= right) &&
-		(bottom <= (float)scaled_mouse_pos.y()) &&
-		((float)scaled_mouse_pos.y() <= top);
+    const GLToolbarItem::EState state = m_item->get_state();
+    const bool inside = contains_mouse_vertical(mouse_pos, parent);
 
 	switch (state)
 	{
@@ -441,7 +438,7 @@ void GLToolbar::update_hover_state_vertical(const Vec2d& mouse_pos, GLCanvas3D& 
 bool GLToolbar::contains_mouse(const Vec2d& mouse_pos, const GLCanvas3D& parent) const
 {
     if (!m_enabled)
-        return -1;
+        return false;
 
     switch (m_layout.type)
     {
@@ -463,43 +460,22 @@ bool GLToolbar::contains_mouse_vertical(const Vec2d& mouse_pos, const GLCanvas3D
     const Size cnv_size = parent.get_canvas_size();
     const Vec2d scaled_mouse_pos((mouse_pos.x() - 0.5 * (double)cnv_size.get_width()), (0.5 * (double)cnv_size.get_height() - mouse_pos.y()));
 
-    const float border = m_layout.border * m_layout.scale;
+    if (!m_item || !m_item->is_visible())
+        return false;
 
-    const float left = m_layout.left + border;
-    float top = m_layout.top - border;
-
-	if (!m_item->is_visible())
-		false;
-
-    //auto tt = DispConfig().getTexture(DispConfig::e_tt_collapse_item);
-	float right = left + m_layout.width;
-	float bottom = top - m_layout.height;
-
-	// mouse inside the icon
-	if (left <= (float)scaled_mouse_pos.x() &&
-		(float)scaled_mouse_pos.x() <= right &&
-		bottom <= (float)scaled_mouse_pos.y() &&
-		(float)scaled_mouse_pos.y() <= top)
-		return true;
-
-    return false;
+    // The 140px background contains transparent end caps. Only the central
+    // arrow strip should intercept clicks beside the Prepare toolbar.
+    const float center_y = m_layout.top - 0.5f * m_layout.height;
+    return scaled_mouse_pos.x() >= m_layout.left && scaled_mouse_pos.x() < m_layout.left + m_layout.width &&
+           std::abs(scaled_mouse_pos.y() - center_y) <= 0.5f * ARROW_HEIGHT * m_layout.scale;
 }
 
 void GLToolbar::render_background(float left, float top, float right, float bottom, float border_w, float border_h) const
 {
-    const std::uintptr_t tex_id = reinterpret_cast<std::uintptr_t>(DispConfig().getTextureId(DispConfig::e_tt_collapse));
-	const float left_uv = 0.03f;
-	const float right_uv = 1.0f;
-	const float top_uv = 1.0f;
-	const float bottom_uv = 0.0f;
-
-	GLTexture::Quad_UVs ret;
-	ret.left_top = { left_uv, top_uv };
-	ret.left_bottom = { left_uv, bottom_uv };
-	ret.right_bottom = { right_uv, bottom_uv };
-	ret.right_top = { right_uv, top_uv };
-
-	GLTexture::render_sub_texture(tex_id, left, right, bottom, top, ret);
+    const auto pixels = unsigned(std::lround(COLLAPSE_BAR_HEIGHT * m_layout.scale));
+    const auto* texture = DispConfig().getTexture(DispConfig::e_tt_collapse, false, false, -1, pixels);
+    if (texture && texture->get_id() != 0)
+        GLTexture::render_texture(texture->get_id(), left, right, bottom, top);
 }
 
 void GLToolbar::render_horizontal(const GLCanvas3D& parent,GLToolbarItem::EType type)
@@ -540,38 +516,57 @@ void GLToolbar::render_horizontal(const GLCanvas3D& parent,GLToolbarItem::EType 
 // 	if ((tex_id == 0) || (tex_width <= 0) || (tex_height <= 0))
 // 		return;
 
-	m_item->render(left, top, right, bottom, m_layout.scale);
+    m_item->render(left, right, bottom, top, m_layout.scale);
 }
 
 void GLToolbar::render_vertical(const GLCanvas3D& parent)
 {
     const Size cnv_size = parent.get_canvas_size();
-    const float cnv_w = (float)cnv_size.get_width();
-    const float cnv_h = (float)cnv_size.get_height();
-
-    if (cnv_w == 0 || cnv_h == 0)
+    const int canvas_width = cnv_size.get_width();
+    const int canvas_height = cnv_size.get_height();
+    if (canvas_width <= 0 || canvas_height <= 0)
         return;
 
-    const float inv_cnv_w = 1.0f / cnv_w;
-    const float inv_cnv_h = 1.0f / cnv_h;
+    int viewport_width = canvas_width;
+#ifdef __WXMSW__
+    auto& plater = *wxGetApp().plater();
+    const auto* canvas = parent.get_wxglcanvas();
+    if (canvas && !plater.is_sidebar_collapsed() && plater.get_sidebar_docking_state() == Sidebar::Right) {
+        const auto& sidebar = plater.sidebar();
+        const float scale = cnv_size.get_scale_factor();
+        const int drawable_width = int(std::lround(canvas->GetSize().x * scale));
+        if (sidebar.IsShownOnScreen() && drawable_width > canvas_width) {
+            const wxPoint edge = canvas->ScreenToClient(sidebar.ClientToScreen({sidebar.FromDIP(settings_card_margin), 0}));
+            const int anchor = std::clamp(int(std::lround(edge.x * scale)), 0, drawable_width);
+            // The open edge meets the sidebar without stretching the handle under it.
+            viewport_width = std::max(canvas_width, anchor);
+            m_layout.left = anchor - 0.5f * canvas_width - m_layout.width;
+        }
+    }
+#endif
 
-    const float border_w = 2.0f * m_layout.border * m_layout.scale * inv_cnv_w;
-    const float border_h = 2.0f * m_layout.border * m_layout.scale * inv_cnv_h;
-    //auto bk = DispConfig().getTexture(DispConfig::e_tt_collapse);
-    const float width = 2.0f * m_layout.width * inv_cnv_w;
-    const float height = 2.0f * m_layout.height * inv_cnv_h;
+    GLint previous_viewport[4]{};
+    if (viewport_width != canvas_width) {
+        glsafe(::glGetIntegerv(GL_VIEWPORT, previous_viewport));
+        glsafe(::glViewport(0, 0, viewport_width, canvas_height));
+    }
 
-    float left         = 2.0f * m_layout.left * inv_cnv_w;
-    float top          = 2.0f * m_layout.top * inv_cnv_h;
-    float right  = left + width;
-    float bottom = top - height;
+    const float sx = 2.0f / viewport_width;
+    const float sy = 2.0f / canvas_height;
+    const float border_w = m_layout.border * m_layout.scale * sx;
+    const float border_h = m_layout.border * m_layout.scale * sy;
+    const float left = (m_layout.left + 0.5f * canvas_width) * sx - 1.0f;
+    const float top = m_layout.top * sy;
+    const float right = left + m_layout.width * sx;
+    const float bottom = top - m_layout.height * sy;
 
     render_background(left, top, right, bottom, border_w, border_h);
+    // Center the arrow in the visible 16 DIP curve, excluding the 5 DIP shadow margin.
+    const float arrow_offset = 2.5f * m_layout.scale * sx;
+    m_item->render(left + border_w + arrow_offset, right + arrow_offset, bottom, top - border_h, m_layout.scale);
 
-
-    left += border_w;
-    top  -= border_h;	
-    m_item->render(left, right, bottom, top, m_layout.scale);
+    if (viewport_width != canvas_width)
+        glsafe(::glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3]));
 }
 
 

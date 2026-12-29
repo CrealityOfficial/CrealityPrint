@@ -9,6 +9,8 @@
 #include "PathologicalSegmentProbe.hpp"
 
 #include <cstdint>
+#include <algorithm>
+#include <new>
 #include <map>
 #include <unordered_map>
 #include <array>
@@ -23,8 +25,10 @@
 #endif // SLIC3R_ENABLE_GCODE_IMPORT_PROFILE_OVERLAY_FOR_TEST
 
 namespace Slic3r {
+    class CustomFanControlTracker;
 
 class Print;
+class GCodeExportBuffer;
 
 // Master switch for the pathological G-code probe pipeline.
 // Keep the complete streaming probe and UI notification path enabled for
@@ -80,6 +84,8 @@ enum class PathologicalProbeLifecycle {
             std::vector<std::pair<ExtrusionRole, float>> roles_times;
             std::vector<double> layers_times;
             double init_duration{ 0.0 };
+            // Actual planned motion time of positive XY deposition inside the
+            // generated added-tree source windows. No travel/recovery/wait time.
             #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
             std::vector<std::vector<std::pair<EMoveType, float>>> layer_moves_times;
             std::vector<std::vector<std::pair<ExtrusionRole, float>>> layer_roles_times;
@@ -137,6 +143,10 @@ enum class PathologicalProbeLifecycle {
         std::map<size_t, double>                            model_volumes_per_extruder;
         std::map<size_t, double>                            wipe_tower_volumes_per_extruder;
         std::map<size_t, double>                            support_volumes_per_extruder;
+        // Purpose subsets of the normal model/support totals. Their E is already
+        // counted above and must never be added to total or external flush again.
+        std::map<size_t, double>                            support_receiver_volumes_per_extruder;
+        std::map<size_t, double>                            skeleton_receiver_volumes_per_extruder;
         std::map<size_t, double>                            total_volumes_per_extruder;
         //BBS: the flush amount of every filament
         std::map<size_t, double>                            flush_per_filament;
@@ -159,6 +169,8 @@ enum class PathologicalProbeLifecycle {
             wipe_tower_volumes_per_extruder.clear();
             model_volumes_per_extruder.clear();
             support_volumes_per_extruder.clear();
+            support_receiver_volumes_per_extruder.clear();
+            skeleton_receiver_volumes_per_extruder.clear();
             total_volumes_per_extruder.clear();
             flush_per_filament.clear();
             flush_per_filament_in_wipe_tower = false;
@@ -172,12 +184,18 @@ enum class PathologicalProbeLifecycle {
 
     struct ConflictResult
     {
+        struct PathOverlap {
+            Vec2d xy_mm;
+            double bottom_z;
+            double top_z;
+        };
         std::string        _objName1;
         std::string        _objName2;
         double             _height;
         const void *_obj1; // nullptr means wipe tower
         const void *_obj2;
         int                layer = -1;
+        std::optional<PathOverlap> path_overlap;
         ConflictResult(const std::string &objName1, const std::string &objName2, double height, const void *obj1, const void *obj2)
             : _objName1(objName1), _objName2(objName2), _height(height), _obj1(obj1), _obj2(obj2)
         {}
@@ -260,6 +278,11 @@ enum class PathologicalProbeLifecycle {
             Vec3f arc_center_position{ Vec3f::Zero() };      // mm
             std::vector<Vec3f> interpolation_points;     // interpolation points of arc for drawing
 
+            // Orthogonal to role and the real tool/material identity. Comments
+            // persist this purpose when a generated G-code file is reopened:
+            // 0 = ordinary, 1 = support receiver, 2 = skeleton receiver.
+            unsigned char flush_receiver_kind{ 0 };
+
             float volumetric_rate() const { return feedrate * mm3_per_mm; }
             //BBS: new function to support arc move
             bool is_arc_move_with_interpolation_points() const {
@@ -285,6 +308,13 @@ enum class PathologicalProbeLifecycle {
         std::vector<MoveVertex> moves;
         // Logical IDs are authoritative only after the parser observes a trusted layer-boundary protocol.
         ELayerGroupingMode layer_grouping_mode{ ELayerGroupingMode::PhysicalZ };
+        // Snapshot of the sliced configuration, independent of subsequent UI edits.
+        bool mixed_color_sublayer{false};
+        // True when G-code contains a nonempty mixed_filament_definitions field.
+        // Missing or whitespace-only definitions are treated as physical filaments.
+        bool has_mixed_filament_definitions{false};
+        // True only when an enabled gradient mixed filament was used by this slice.
+        bool uses_gradient_mixed_filament{false};
         // Cached "interest region" classification per MoveVertex (indexed by move_id).
         // Filled during slicing (3mf workflow) and consumed by GUI preview; empty when loading a standalone .gcode.
         std::vector<unsigned char> custom_interest_by_move_id;
@@ -350,6 +380,13 @@ enum class PathologicalProbeLifecycle {
         int                             max_printer_nozzle_temp{0};
         bool                            multicolor_method{0};
         bool                            flush_into_solid_skeleton{false};
+        // Exported physical-purge protocol, independent of the legacy profile
+        // flag. Prevents importing an all-internal transition from inventing
+        // matrix purge volume that was already printed in model/support paths.
+        bool                            flush_receiver_mode{false};
+        // Exported explanations for zero receiver allocation, independent of
+        // purpose/volume statistics. Kept across result handoff and file import.
+        std::vector<std::string>        flush_receiver_diagnostics;
         std::vector<std::pair<std::array<int, 2>, std::vector<unsigned char>>> image_data;
         // P4 read-only bypass result for the final raw exported G-code.
         // Empty means that no probe was run for this result object.
@@ -412,6 +449,9 @@ enum class PathologicalProbeLifecycle {
             id = other.id;
             moves = other.moves;
             layer_grouping_mode = other.layer_grouping_mode;
+            mixed_color_sublayer = other.mixed_color_sublayer;
+            has_mixed_filament_definitions = other.has_mixed_filament_definitions;
+            uses_gradient_mixed_filament = other.uses_gradient_mixed_filament;
             custom_interest_by_move_id = other.custom_interest_by_move_id;
             object_id_by_move_id = other.object_id_by_move_id;
             lines_ends = other.lines_ends;
@@ -463,6 +503,8 @@ enum class PathologicalProbeLifecycle {
             max_printer_bed_temp = other.max_printer_bed_temp;
             max_printer_nozzle_temp = other.max_printer_nozzle_temp;
             flush_into_solid_skeleton = other.flush_into_solid_skeleton;
+            flush_receiver_mode = other.flush_receiver_mode;
+            flush_receiver_diagnostics = other.flush_receiver_diagnostics;
             image_data = other.image_data;
             pathological_probe_result = other.pathological_probe_result;
             pathological_probe_ticket = other.pathological_probe_ticket;
@@ -479,77 +521,83 @@ enum class PathologicalProbeLifecycle {
         }
 
 
-        void  take(const GCodeProcessorResult& other) {
+        // Transfer owned payloads while preserving the UI result mutex and callbacks.
+        void  take(GCodeProcessorResult&& other) {
             const bool preserve_completed_probe =
                 pathological_probe_lifecycle == PathologicalProbeLifecycle::Completed
                 && pathological_probe_session_id != 0
                 && pathological_probe_session_id == other.pathological_probe_session_id;
             const auto completed_probe_result = pathological_probe_result;
             const auto completed_probe_ticket = pathological_probe_ticket;
-            filename                 = other.filename;
+            filename                 = std::move(other.filename);
             id                       = other.id;
 
             moves                    = std::move( other.moves );
             layer_grouping_mode      = other.layer_grouping_mode;
-            custom_interest_by_move_id = other.custom_interest_by_move_id;
-            object_id_by_move_id = other.object_id_by_move_id;
+            mixed_color_sublayer     = other.mixed_color_sublayer;
+            has_mixed_filament_definitions = other.has_mixed_filament_definitions;
+            uses_gradient_mixed_filament = other.uses_gradient_mixed_filament;
+            custom_interest_by_move_id = std::move(other.custom_interest_by_move_id);
+            object_id_by_move_id = std::move(other.object_id_by_move_id);
             lines_ends               = std::move( other.lines_ends );
 
-            printable_area           = other.printable_area;
-            bed_exclude_area         = other.bed_exclude_area;
+            printable_area           = std::move(other.printable_area);
+            bed_exclude_area         = std::move(other.bed_exclude_area);
             toolpath_outside         = other.toolpath_outside;
             label_object_enabled     = other.label_object_enabled;
             long_retraction_when_cut = other.long_retraction_when_cut;
             timelapse_warning_code   = other.timelapse_warning_code;
             support_traditional_timelapse = other.support_traditional_timelapse;
             printable_height         = other.printable_height;
-            settings_ids             = other.settings_ids;
+            settings_ids             = std::move(other.settings_ids);
             extruders_count          = other.extruders_count;
-            extruder_colors          = other.extruder_colors;
-            filament_diameters       = other.filament_diameters;
-            filament_densities       = other.filament_densities;
-            filament_costs           = other.filament_costs;
-            filament_flow_ratios     = other.filament_flow_ratios;
-            print_statistics         = other.print_statistics;
-            custom_gcode_per_print_z = other.custom_gcode_per_print_z;
-            spiral_vase_layers       = other.spiral_vase_layers;
-            zaa_layers               = other.zaa_layers;
-            warnings                 = other.warnings;
+            extruder_colors          = std::move(other.extruder_colors);
+            filament_diameters       = std::move(other.filament_diameters);
+            filament_densities       = std::move(other.filament_densities);
+            filament_costs           = std::move(other.filament_costs);
+            filament_flow_ratios     = std::move(other.filament_flow_ratios);
+            print_statistics         = std::move(other.print_statistics);
+            custom_gcode_per_print_z = std::move(other.custom_gcode_per_print_z);
+            spiral_vase_layers       = std::move(other.spiral_vase_layers);
+            zaa_layers               = std::move(other.zaa_layers);
+            warnings                 = std::move(other.warnings);
             bed_type                 = other.bed_type;
-            bed_match_result         = other.bed_match_result;
+            bed_match_result         = std::move(other.bed_match_result);
             // creality
-            creality_extruder_colors          = other.creality_extruder_colors;
-            creality_complete_extruder_colors = other.creality_complete_extruder_colors;
-            creality_default_extruder_colors  = other.creality_default_extruder_colors;
-            creality_extruder_types           = other.creality_extruder_types;
+            creality_extruder_colors          = std::move(other.creality_extruder_colors);
+            creality_complete_extruder_colors = std::move(other.creality_complete_extruder_colors);
+            creality_default_extruder_colors  = std::move(other.creality_default_extruder_colors);
+            creality_extruder_types           = std::move(other.creality_extruder_types);
             rendered_extruder_used            = other.rendered_extruder_used;
             creality_flush_time               = other.creality_flush_time;
-            tool_change_path                  = other.tool_change_path;
-            tool_change_volumes_map           = other.tool_change_volumes_map;
+            tool_change_path                  = std::move(other.tool_change_path);
+            tool_change_volumes_map           = std::move(other.tool_change_volumes_map);
             flush_multiplier                  = other.flush_multiplier;
             defaultAcc                        = other.defaultAcc;
-            printer_model                     = other.printer_model;
-            printer_settings_id                = other.printer_settings_id;
-            generated_filament_map             = other.generated_filament_map;
-            generated_filament_map_mode        = other.generated_filament_map_mode;
+            printer_model                     = std::move(other.printer_model);
+            printer_settings_id                = std::move(other.printer_settings_id);
+            generated_filament_map             = std::move(other.generated_filament_map);
+            generated_filament_map_mode        = std::move(other.generated_filament_map_mode);
             generated_filament_map_present     = other.generated_filament_map_present;
-            gcode_uuid                        = other.gcode_uuid;
+            gcode_uuid                        = std::move(other.gcode_uuid);
             nozzle_diameter                   = other.nozzle_diameter;
-            nozzle_diameters                  = other.nozzle_diameters;
-            filament_nozzle_diameters         = other.filament_nozzle_diameters;
+            nozzle_diameters                  = std::move(other.nozzle_diameters);
+            filament_nozzle_diameters         = std::move(other.filament_nozzle_diameters);
             all_surface_with_shell            = other.all_surface_with_shell;
-            wipe_tower_tool_changes_layers    = other.wipe_tower_tool_changes_layers;
+            wipe_tower_tool_changes_layers    = std::move(other.wipe_tower_tool_changes_layers);
             should_enable_preview_lod         = other.should_enable_preview_lod;
             max_printer_bed_temp              = other.max_printer_bed_temp;
             max_printer_nozzle_temp           = other.max_printer_nozzle_temp;
             flush_into_solid_skeleton         = other.flush_into_solid_skeleton;
-            image_data                        = other.image_data;
-            pathological_probe_result         = other.pathological_probe_result;
-            pathological_probe_ticket         = other.pathological_probe_ticket;
-            pathological_line_probe           = other.pathological_line_probe;
+            flush_receiver_mode              = other.flush_receiver_mode;
+            flush_receiver_diagnostics       = other.flush_receiver_diagnostics;
+            image_data                        = std::move(other.image_data);
+            pathological_probe_result         = std::move(other.pathological_probe_result);
+            pathological_probe_ticket         = std::move(other.pathological_probe_ticket);
+            pathological_line_probe           = std::move(other.pathological_line_probe);
             pathological_probe_lifecycle       = other.pathological_probe_lifecycle;
             pathological_probe_session_id      = other.pathological_probe_session_id;
-            pathological_probe_input_path      = other.pathological_probe_input_path;
+            pathological_probe_input_path      = std::move(other.pathological_probe_input_path);
             if (preserve_completed_probe) {
                 pathological_probe_result = completed_probe_result;
                 pathological_probe_ticket = completed_probe_ticket;
@@ -590,6 +638,9 @@ enum class PathologicalProbeLifecycle {
         static const std::string Flush_Start_Tag;
         static const std::string Flush_End_Tag;
     public:
+        static constexpr const char* NozzleMachineEnvelopeTag = "_NOZZLE_MACHINE_ENVELOPE";
+        static constexpr const char* ToolchangePreheatWaitComment = "wait for nozzle preheat temperature";
+
         enum class ETags : unsigned char
         {
             Role,
@@ -630,6 +681,8 @@ enum class PathologicalProbeLifecycle {
         static int get_gcode_last_filament(const std::string &gcode_str);
         static bool get_last_z_from_gcode(const std::string& gcode_str, double& z);
         static bool get_last_position_from_gcode(const std::string& gcode_str, Vec3f& pos);
+        // Update only axes present in the emitted prefix before an in-tower toolchange.
+        static bool get_in_tower_lift_start(const std::string& gcode_str, Vec3f& pos);
 
         static const float Wipe_Width;
         static const float Wipe_Height;
@@ -705,6 +758,7 @@ enum class PathologicalProbeLifecycle {
                 bool prepare_stage{ false };
                 bool flush_stage{ false };
                 bool flush_related_stage{ false };
+                // Source attribution survives lookahead until this block is accounted.
             };
 
             // Move properties used by Klipper ACCEL_TO_DECEL lookahead flush.
@@ -867,7 +921,7 @@ enum class PathologicalProbeLifecycle {
                 // (simulate_st_synchronize / flush_time_klipper / finalize_time_klipper /
                 // calculate_time / account_klipper_blocks ...) skip the machine when false.
                 bool enabled{ false };
-                
+
                 double time{ 0.0 };
                 float prepare_time{ 0.0f };
                 float additional_time{ 0.0f };
@@ -910,6 +964,10 @@ enum class PathologicalProbeLifecycle {
                 float max_retract_acceleration{ 0.0f };
                 float travel_acceleration{ 0.0f };
                 float max_travel_acceleration{ 0.0f };
+                bool acceleration_overridden{ false };
+                bool deceleration_overridden{ false };
+                bool retract_acceleration_overridden{ false };
+                bool travel_acceleration_overridden{ false };
             };
 
             // Canonical Klipper ToolHead state. Klipper active estimation should only read from this block.
@@ -921,6 +979,9 @@ enum class PathologicalProbeLifecycle {
                 float max_accel_to_decel{ 0.0f };
                 float square_corner_velocity{ 5.0f };
                 float junction_deviation{ 0.0f };
+                bool velocity_overridden{ false };
+                bool acceleration_overridden{ false };
+                bool accel_to_decel_overridden{ false };
             };
 
             // Canonical Klipper Z special-case motion limits.
@@ -972,10 +1033,26 @@ enum class PathologicalProbeLifecycle {
             void account_klipper_blocks(std::vector<TimeBlock>::const_iterator begin,
                                         std::vector<TimeBlock>::const_iterator end);
             // Runs ACCEL_TO_DECEL lookahead and returns the stable queue_ prefix length.
-            static size_t solve_accel_to_decel(std::vector<TimeBlock>& queue, bool lazy);
+            struct JunctionInfo;
+            static size_t solve_accel_to_decel(std::vector<TimeBlock>& queue, bool lazy,
+                                               size_t begin, std::vector<JunctionInfo>& delayed);
+
+            struct JunctionInfo
+            {
+                TimeBlock* move;
+                float start_v2;
+                float next_start_v2;
+            };
+
+            // Scratch pointers are cleared before any queue storage can move.
+            std::vector<JunctionInfo> m_delayed_junctions;
+            size_t pending_move_count() const;
+            void consume_queue_prefix(size_t count);
 
             // Current active canonical motion lookahead queue of Klipper.
             std::vector<TimeBlock> queue_;
+            // Consumed prefix retained until compacting is cheaper than keeping it.
+            size_t queue_begin_ = 0;
             // Klipper: LOOKAHEAD_FLUSH_TIME = 0.250
             float       junction_flush_time_ = 0.25f;
             const float default_flush_time_  = 0.25f;
@@ -1012,7 +1089,7 @@ enum class PathologicalProbeLifecycle {
 
             // post process the file with the given filename to add remaining time lines M73
             // and updates moves' gcode ids accordingly
-            void post_process(const std::string& filename, std::vector<GCodeProcessorResult::MoveVertex>& moves, std::vector<size_t>& lines_ends, size_t total_layer_num, float filament_used = 0.0f,float flush_times = 0.0f);
+            void post_process(const std::string& filename, std::vector<GCodeProcessorResult::MoveVertex>& moves, std::vector<size_t>& lines_ends, size_t total_layer_num, float filament_used = 0.0f,float flush_times = 0.0f, GCodeExportBuffer* export_buffer = nullptr);
         };
 
         struct UsedFilaments  // filaments per ColorChange
@@ -1232,6 +1309,8 @@ enum class PathologicalProbeLifecycle {
         EMovePathType m_move_path_type{ EMovePathType::Noop_move };
         Vec3f m_arc_center{ Vec3f::Zero() };    // mm
         std::vector<Vec3f> m_interpolation_points;
+        // Firmware arc subdivision scratch, owned by this processor. Includes the end point.
+        std::vector<Vec3f> m_klipper_arc_segments;
 
         unsigned int m_line_id;
         unsigned int m_last_line_id;
@@ -1249,7 +1328,14 @@ enum class PathologicalProbeLifecycle {
         unsigned char m_last_extruder_id;
         size_t m_machine_limit_variant_stride{2};
         bool m_machine_limits_per_nozzle{false};
+        // #630: printer hourly rate ("time_cost"), used to compute the machine cost.
+        double m_machine_hourly_cost{0.0};
+        bool m_shared_nozzle_parameters{false};
         int m_skeleton_flush_preview_extruder_id;
+        unsigned char m_flush_receiver_kind{ 0 };
+
+        // Account receiver purpose without altering the existing E-volume caches.
+        void record_flush_receiver_volume(double extruded_volume);
         ExtruderColors m_extruder_colors;
         ExtruderTemps m_extruder_temps;
         ExtruderTemps m_extruder_temps_config;
@@ -1295,6 +1381,7 @@ enum class PathologicalProbeLifecycle {
         bool m_detect_layer_based_on_tag {false};
         int m_seams_count;
         bool m_single_extruder_multi_material;
+        bool m_preheat_by_filament = false;
         float m_preheat_time;
         int m_preheat_temperature_delta;
         int m_preheat_steps;
@@ -1390,6 +1477,11 @@ enum class PathologicalProbeLifecycle {
         void process_file(const std::string& filename,
                           std::function<void()> cancel_callback = nullptr,
                           bool allow_pathological_probe = true);
+        // Reimport our completed, protected export without an intermediate disk file.
+        void process_export_text(const std::string &text, const std::string &filename,
+                                 std::function<void()> cancel_callback = nullptr,
+                                 bool allow_pathological_probe = false);
+
 
 #ifdef SLIC3R_ENABLE_GCODE_IMPORT_PROFILE_OVERLAY_FOR_TEST
         struct GCodeImportProfileOverlay {
@@ -1425,10 +1517,48 @@ enum class PathologicalProbeLifecycle {
         };
         TimeFlushSnapshot time_flush_snapshot() const;
         double time_at_tower_change();
+        // Capacity hint only: keeps sizes, contents and move/index correspondence unchanged.
+        // Called on the ordered output thread, never on parallel parsing workers.
+        void reserve_additional_moves(size_t estimate)
+        {
+            if (estimate == 0) return;
+            auto& moves = m_result.moves;
+            auto& ids = m_result.object_id_by_move_id;
+            const size_t limit = std::min(moves.max_size(), ids.max_size());
+            const size_t used = std::max(moves.size(), ids.size());
+            if (estimate > limit - used) return;
+            const size_t needed = used + estimate;
+            if (needed <= moves.capacity() && needed <= ids.capacity()) return;
+            // Full-export estimates get 25% headroom for seams and inserted moves.
+            // Streaming batches grow geometrically instead of copying every layer.
+            const size_t slack = std::max(size_t(1024), estimate / 4);
+            size_t target = needed + std::min(slack, limit - needed);
+            const size_t capacity = std::min(limit, std::max(moves.capacity(), ids.capacity()));
+            target = std::max(target, capacity + std::min(capacity, limit - capacity));
+            try {
+                moves.reserve(target);
+                ids.reserve(target);
+            } catch (const std::bad_alloc&) {
+                // A speculative reserve must not reject an otherwise fitting export.
+                // Existing vector growth remains the fallback; partial reservation is valid.
+            }
+        }
         void process_buffer(const std::string& buffer);
+        // Complete-line range [begin, end). The last source line may omit a newline.
+        // Empty ranges are no-ops. Invalid bounds/alignment throw before state changes.
+        void process_buffer(const std::string& buffer, size_t begin, size_t end);
+        // Original commands between scheduling markers. Observe raw motion F
+        // and optional fan changes in the existing parse, before simulation.
+        void process_time_flush_moves(const std::string& source, size_t begin, size_t end,
+                                      double& feedrate, CustomFanControlTracker* fan = nullptr,
+                                      GCodeFlavor flavor = gcfMarlinLegacy);
+        // Track upstream fan commands during the existing parse, before simulation.
+        // Use only for original export text, never temporary flushing scripts.
+        void process_buffer_with_fan_tracking(const std::string& buffer,
+                                             CustomFanControlTracker& fan, GCodeFlavor flavor);
         // Validate that motion commands written to disk match the parsed command sequence.
         void record_written_line(std::string_view line);
-        void  finalize(bool post_process, float filament_used = 0.0f, float flush_time = 0.0f, bool is_multicolor_method = false);
+        void  finalize(bool post_process, float filament_used = 0.0f, float flush_time = 0.0f, bool is_multicolor_method = false, GCodeExportBuffer* export_buffer = nullptr);
         float layer_time();
         float layer_flow();
 
@@ -1460,14 +1590,17 @@ enum class PathologicalProbeLifecycle {
         void detect_layer_based_on_tag(bool enabled) { m_detect_layer_based_on_tag = enabled; }
 
     private:
+        void process_source(const std::string &filename, const std::string *export_text,
+                            std::function<void()> cancel_callback, bool allow_pathological_probe);
+
         void apply_config(const DynamicPrintConfig& config);
 #ifdef SLIC3R_ENABLE_GCODE_IMPORT_PROFILE_OVERLAY_FOR_TEST
         GCodeImportProfileOverlayResolver m_gcode_import_profile_overlay_resolver;
         void apply_gcode_import_profile_overlay_for_test(const std::string& filename, DynamicPrintConfig& config);
 #endif // SLIC3R_ENABLE_GCODE_IMPORT_PROFILE_OVERLAY_FOR_TEST
-        void apply_config_simplify3d(const std::string& filename);
-        void apply_config_superslicer(const std::string& filename);
-        void apply_config_cura(const std::string& filename);
+        void apply_config_simplify3d(const std::string& filename, const std::string* export_text = nullptr);
+        void apply_config_superslicer(const std::string& filename, const std::string* export_text = nullptr);
+        void apply_config_cura(const std::string& filename, const std::string* export_text = nullptr);
         void process_gcode_line(const GCodeReader::GCodeLine& line, bool producers_enabled,
                                 bool allow_pathological_probe);
 
@@ -1635,7 +1768,7 @@ enum class PathologicalProbeLifecycle {
         void run_post_process();
         // Final metadata/preheat pass using one sequential scan and a streaming rewrite.
         // TimeProcessor has already handled placeholders and M73 before this is called.
-        void run_post_process_full_optimized();
+        void run_post_process_full_optimized(GCodeExportBuffer* export_buffer = nullptr);
 
         //BBS: different path_type is only used for arc move
         void store_move_vertex(EMoveType type, EMovePathType path_type = EMovePathType::Noop_move);
@@ -1645,9 +1778,11 @@ enum class PathologicalProbeLifecycle {
         float minimum_feedrate(PrintEstimatedStatistics::ETimeMode mode, float feedrate) const;
         float minimum_travel_feedrate(PrintEstimatedStatistics::ETimeMode mode, float feedrate) const;
         size_t physical_nozzle_index(size_t filament_id) const;
+        bool same_preheat_target(size_t first_tool, size_t second_tool) const;
         float nozzle_volume_for_extruder(size_t extruder_id) const;
         NozzleType nozzle_type_for_extruder(size_t extruder_id) const;
         size_t machine_limit_option_index(PrintEstimatedStatistics::ETimeMode mode) const;
+        std::optional<size_t> generated_machine_limit_option_index(const GCodeReader::GCodeLine& line) const;
         float get_axis_max_feedrate(PrintEstimatedStatistics::ETimeMode mode, Axis axis) const;
         float get_axis_max_acceleration(PrintEstimatedStatistics::ETimeMode mode, Axis axis) const;
         float get_axis_max_jerk(PrintEstimatedStatistics::ETimeMode mode, Axis axis) const;
@@ -1681,6 +1816,7 @@ enum class PathologicalProbeLifecycle {
 		float get_travel_acceleration(PrintEstimatedStatistics::ETimeMode mode) const;
         void  set_travel_acceleration(PrintEstimatedStatistics::ETimeMode mode, float value);
         TimeBlock build_klipper_time_block(const TimeMachine& machine,
+                                           PrintEstimatedStatistics::ETimeMode mode,
                                            EMoveType type,
                                            const AxisCoords& delta_pos,
                                            float distance,

@@ -2,6 +2,7 @@
 #include "slic3r/GUI/simple/toolcalls/MCPToolCallsCommon.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/MainFrame.hpp"
+#include "slic3r/GUI/Notebook.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/WebModelLibraryView.hpp"
@@ -69,14 +70,30 @@ void MCPChatPanel::RegisterAllHandlers()
 {
     using namespace Bridge;
 
+    RegisterHandler("ai_conversation_store", [this](const json& data) { HandleAIConversationStore(data); });
+    RegisterHandler("ai_conversation_flush_result", [this](const json& data) { HandleConversationFlushResult(data); });
+
     // Same theme request/reply used by Device Manager and Send to Printer.
     RegisterHandler("is_dark_theme", [this](const json&) {
         SendCommandToJS("is_dark_theme", wxGetApp().dark_mode());
     });
 
+    // The main chat installs its process-entry listener independently of chat bootstrap.
+    RegisterHandler("process_parameter_ready", [this](const json&) {
+        if (m_parameter_diff_only) return;
+        m_process_parameter_ready = true;
+        NotifyGatewayUser();
+        if (m_has_pending_parameter_diff) {
+            const json data = m_pending_parameter_diff;
+            m_has_pending_parameter_diff = false;
+            m_pending_parameter_diff = json::object();
+            SendCommandToJS("open_parameter_diff", data);
+        }
+    });
+
     RegisterHandler("parameter_diff_ready", [this](const json&) {
         if (!m_parameter_diff_only) return;
-        m_js_ready = true;
+        MarkChatPageReady();
         NotifyThemeChanged();
         NotifyGatewayUser();
         if (!m_pending_parameter_diff.empty()) {
@@ -97,6 +114,48 @@ void MCPChatPanel::RegisterAllHandlers()
     RegisterHandler("close_parameter_diff", [this](const json&) {
         if (m_parameter_diff_only)
             MCPParameterDiffWindow::Hide();
+        else
+            NotifyParameterDiffClosed();
+    });
+
+    // A WebView UI command only: preserve the chat instance and its session.
+    // Do not route this through slicer actions or expose it as an LLM tool.
+    RegisterHandler("collapse_ai_panel", [this](const json& data) {
+        const std::string request_id = data.value("request_id", std::string());
+        CallAfter([this, request_id]() {
+            auto* floating = MCPChatWindow::Get();
+            auto* plater = wxGetApp().plater();
+            const bool owns_floating = floating != nullptr && floating->GetChatPanel() == this;
+            const bool owns_embedded = GetEmbeddedAIChatPanel() == this;
+            json result = {
+                {"request_id", request_id},
+                {"action", "collapse_ai_panel"},
+                {"success", false}
+            };
+            if (m_parameter_diff_only || (!owns_floating && !(owns_embedded && plater != nullptr))) {
+                result["code"] = "AI_PANEL_UNAVAILABLE";
+                result["message"] = "The current WebView is not attached to an available AI panel.";
+                SendCommandToJS("collapse_ai_panel_result", result);
+                return;
+            }
+
+            // A floating window may borrow the embedded WebView. Return it to
+            // its original parent before hiding that parent's AI sidebar.
+            if (owns_floating)
+                MCPChatWindow::Hide();
+            if (owns_embedded && plater != nullptr)
+                plater->set_ai_sidebar_visible(false);
+
+            const bool visible = (owns_floating && floating->IsShown()) ||
+                (owns_embedded && (plater != nullptr ? plater->is_ai_sidebar_visible() : IsShownOnScreen()));
+            result["success"] = !visible;
+            result["visible"] = visible;
+            if (visible) {
+                result["code"] = "AI_PANEL_HIDE_FAILED";
+                result["message"] = "The AI panel could not be collapsed.";
+            }
+            SendCommandToJS("collapse_ai_panel_result", result);
+        });
     });
 
     // All slicer actions delegate to the bridge
@@ -176,14 +235,46 @@ void MCPChatPanel::RegisterAllHandlers()
     RegisterHandler("open_external_browser", open_external_browser);
     RegisterHandler("open_system_browser", open_external_browser);
     RegisterHandler("open_browser", open_external_browser);
+    // Navigation only: activate/highlight an existing parameter without changing its value.
+    RegisterHandler("focus_diagnostic_parameter", [this](const json& d) {
+        if (!d.contains("key") || !d["key"].is_string()) return;
+        std::string key = d["key"].get<std::string>();
+        if (key != "internal_bridge_speed" && key != "bed_temperature" && key != "chamber_temperature") return;
+        wxGetApp().CallAfter([key]() mutable {
+            auto* plater = wxGetApp().plater();
+            if (!plater) return;
+            if (key == "bed_temperature") {
+                auto* plate = plater->get_partplate_list().get_curr_plate();
+                if (!plate) return;
+                key = get_bed_temp_key(plate->get_bed_type(true));
+            }
+            wxGetApp().sidebar().jump_to_option(key);
+        });
+    });
+    // Sent only after the chat component has installed its diagnostic listener.
+    // The flag must survive early arrival: if the page signals readiness before
+    // chat_ready flips m_js_ready, dropping it here would silence every later
+    // Ask-AI click (the diagnostic would queue forever in AskAboutDiagnostic).
+    RegisterHandler("diagnostic_ready", [this](const json&) {
+        m_diagnostic_ready = true;
+        if (m_parameter_diff_only || !m_js_ready) return;
+        FlushPendingDiagnostics();
+    });
     RegisterHandler("chat_ready", [this](const json&) {
         //if (!m_page_loaded || m_js_ready)
         //    return;
 
-        m_js_ready = true;
+        MarkChatPageReady();
         BOOST_LOG_TRIVIAL(info) << "[MCPChatPanel] chat_ready received, bootstrap JS state.";
         NotifyThemeChanged();
+        // gateway_user carries the token + crealitycloud_url; the page must have
+        // it before any queued diagnostic, else its session/init sends a null
+        // cloud url and token verification fails on the first click.
         NotifyGatewayUser();
+        // A diagnostic may have queued before the page signalled readiness
+        // (Ask-AI click during bootstrap). Deliver it now - after gateway_user.
+        if (m_diagnostic_ready)
+            FlushPendingDiagnostics();
         ExecuteBridgeAction(Bridge::ActionID::GET_SLICER_STATE, json::object());
         auto list = Bridge::SlicerBridge::Instance().GetActionListJSON();
         SendCommandToJS("action_list", list);
@@ -391,8 +482,11 @@ void MCPChatPanel::RegisterAllHandlers()
         m_cxagent_api_base = ResolveCxAgentBaseUrl(d);
         if (m_cxagent_bridge)
             m_cxagent_bridge->Stop();
-        if (m_sagent_mqtt_bridge && d.contains("mqtt") && d["mqtt"].is_object())
-            m_sagent_mqtt_bridge->Start(BuildSAgentMqttConfig(d));
+        if (m_sagent_mqtt_bridge && d.contains("mqtt") && d["mqtt"].is_object()) {
+            auto config = BuildSAgentMqttConfig(d);
+            config.api_base = m_cxagent_api_base;
+            m_sagent_mqtt_bridge->Start(config);
+        }
         NotifyCxAgentStatus();
     });
     RegisterHandler("disconnect_cxagent", [this](const json&) {
@@ -506,6 +600,38 @@ void MCPChatPanel::RegisterAllHandlers()
         });
     });
     RegisterHandler("open_model_library", [this](const json& d) { ExecuteBridgeAction(Bridge::ActionID::OPEN_MODEL_LIBRARY, d); });
+    // UI navigation: use the same page switch as the existing AI Creation sidebar entry.
+    RegisterHandler("open_ai_creation", [this](const json& data) {
+        const std::string request_id = data.value("request_id", std::string());
+        CallAfter([this, request_id]() {
+            auto* mainframe = wxGetApp().mainframe;
+            auto* creation_view = mainframe ? mainframe->get_ai_creation_view() : nullptr;
+            json result = {
+                {"request_id", request_id},
+                {"action", "open_ai_creation"},
+                {"success", false}
+            };
+            if (m_parameter_diff_only || !mainframe || !mainframe->m_tabpanel || !creation_view ||
+                mainframe->m_tabpanel->FindPage(creation_view) == wxNOT_FOUND) {
+                result["code"] = "AI_CREATION_UNAVAILABLE";
+                result["message"] = "The AI Creation page is unavailable.";
+                SendCommandToJS("open_ai_creation_result", result);
+                return;
+            }
+
+            // Keep the chat instance and draft when navigating from a floating panel.
+            auto* floating = MCPChatWindow::Get();
+            if (floating && floating->GetChatPanel() == this)
+                MCPChatWindow::Hide();
+            mainframe->select_tab(MainFrame::tpAICreation);
+            result["success"] = mainframe->m_tabpanel->GetCurrentPage() == creation_view;
+            if (!result["success"].get<bool>()) {
+                result["code"] = "AI_CREATION_NAVIGATION_FAILED";
+                result["message"] = "The AI Creation page could not be opened.";
+            }
+            SendCommandToJS("open_ai_creation_result", result);
+        });
+    });
     // Open model detail page handler for trending models preview
     RegisterHandler("open_model_preview", [this](const json& payload) {
         const std::string model_id = payload.value("model_id", "");

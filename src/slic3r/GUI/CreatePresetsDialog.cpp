@@ -1,7 +1,14 @@
 #include "CreatePresetsDialog.hpp"
+#include "Widgets/DialogScroll.hpp"
+#include "GUI.hpp"
+#include "../Utils/ProfileFamilyLoader.hpp"
 #include <wx/dcbuffer.h>
+#include <wx/display.h>
+#include <wx/wupdlock.h>
 #include <vector>
 #include <set>
+#include <limits>
+#include <cmath>
 #include <unordered_map>
 #include <unordered_set>
 #include <openssl/md5.h>
@@ -31,9 +38,9 @@
 #define FILAMENT_LIST_SIZE wxSize(FromDIP(560), FromDIP(100))
 #define FILAMENT_OPTION_SIZE wxSize(FromDIP(-1), FromDIP(30))
 #define PRESET_TEMPLATE_SIZE wxSize(FromDIP(-1), FromDIP(100))
-#define PRINTER_SPACE_SIZE wxSize(FromDIP(100), FromDIP(24)) // ORCA Match size with other components
+#define PRINTER_SPACE_SIZE FromDIP(wxSize(112, 28))
 #define ORIGIN_TEXT_SIZE wxSize(FromDIP(10), FromDIP(24))
-#define PRINTER_PRESET_VENDOR_SIZE wxSize(FromDIP(150), FromDIP(24))
+#define PRINTER_PRESET_VENDOR_SIZE FromDIP(wxSize(186, 28))
 #define PRINTER_PRESET_MODEL_SIZE wxSize(FromDIP(280), FromDIP(24))
 #define STATIC_TEXT_COLOUR wxColour("#363636")
 #define PRINTER_LIST_COLOUR wxColour("#EEEEEE")
@@ -70,58 +77,6 @@ static const std::vector<std::string> filament_types = {"PLA",    "rPLA",  "PLA+
                                                         "NYLON",  "PVA",   "PVB",       "PC",        "PCABS", "PCTG",   "PCCF",   "PHA",    "PP",     "PEI",    "PET",    "PETG",
                                                         "PETGCF", "PTBA",  "PTBA90A",   "PEEK",  "TPU93A", "TPU75D", "TPU",       "TPU92A", "TPU98A", "Misc",
                                                         "TPE",    "GLAZE", "Nylon",     "CPE",   "METAL",  "ABST",   "Carbon Fiber"};
-
-static const std::vector<std::string> printer_vendors = 
-    {"Anker",              "Anycubic",           "Artillery",          "Bambulab",           "BIQU",
-     "Comgrow",            "Creality ENDER",      "Creality CR",    "Creality SERMOON",      "Custom Printer",     "Elegoo",             "Flashforge",
-     "FLSun",              "FlyingBear",         "Folgertech",         "InfiMech",           "Kingroon",
-     "CrealityPrint Arena Printer", "Peopoly",            "Prusa",              "Qidi",               "Raise3D",
-     "RatRig",             "SecKit",             "Snapmaker",          "Sovol",              "Tronxy",
-     "TwoTrees",           "UltiMaker",          "Vivedino",           "Voron",              "Voxelab",
-     "Vzbot",              "Wanhao",            "Morandi"};
-
-static const std::unordered_map<std::string, std::vector<std::string>> printer_model_map =
-    {{"Anker",          {"Anker M5", "Anker M5 All-Metal Hot End", "Anker M5C"}},
-     {"Anycubic",       {"Kossel Linear Plus", "Kossel Pulley(Linear)", "Mega Zero", "i3 Mega", "Predator"}},
-     {"Artillery",      {"sidewinder X1",   "Genius", "Hornet"}},
-     {"BIBO",           {"BIBO2 Touch"}},
-     {"BIQU",           {"BX"}},
-     {"Creality ENDER", {"Ender-3",         "Ender-3 BLTouch",  "Ender-3 Pro",      "Ender-3 Neo",      
-                        "Ender-3 V2 Neo",   "Ender-3 S1 Plus",  "Ender-3 Max", "Ender-3 Max Neo",
-                        "Ender-4",          "Ender-5 Pro",      "Ender-5 Pro",      
-                        "Ender-7",          "Ender-2",          "Ender-2 Pro"}},
-     {"Creality CR",    {"CR-5 Pro",        "CR-5 Pro H",       "CR-10 SMART", "CR-10 SMART Pro",   "CR-10 Mini",
-                        "CR-10",            "CR-10 v3",         "CR-10 S",     "CR-10 v2",          "CR-10 v2",
-                        "CR-10 S Pro",      "CR-10 S Pro v2",   "CR-10 S4",         "CR-10 S5",         "CR-20",       "CR-20 Pro",         "CR-200B",
-                        "CR-8"}},
-     {"Creality SERMOON",{"Sermoon-D1",     "Sermoon-V1",       "Sermoon-V1 Pro"}},
-     {"FLSun",          {"FLSun QQs Pro",   "FLSun Q5"}},
-     {"gCreate",        {"gMax 1.5XT Plus", "gMax 2",           "gMax 2 Pro",       "gMax 2 Dual 2in1", "gMax 2 Dual Chimera"}},
-     {"Geeetech",       {"Thunder",         "Thunder Pro",      "Mizar s",          "Mizar Pro",        "Mizar",        "Mizar Max",
-                        "Mizar M",          "A10 Pro",          "A10 M",            "A10 T",            "A20",          "A20 M",
-                        "A20T",             "A30 Pro",          "A30 M",            "A30 T",            "E180",         "Me Ducer",
-                        "Me creator",       "Me Creator2",      "GiantArmD200",     "l3 ProB",          "l3 Prow",      "l3 ProC"}},
-     {"INAT",           {"Proton X Rail",   "Proton x Rod",     "Proton XE-750"}},
-     {"Infinity3D",     {"DEV-200",         "DEV-350"}},
-     {"Jubilee",        {"Jubilee"}},
-     {"LNL3D",          {"D3 v2",           "D3 Vulcan",        "D5",               "D6"}},
-     {"LulzBot",        {"Mini Aero",       "Taz6 Aero"}},
-     {"MakerGear",      {"Micro",           "M2(V4 Hotend)",    "M2 Dual",          "M3-single Extruder", "M3-Independent Dual Rev.0", "M3-Independent Dual Rev.0(Duplication Mode)",
-                        "M3-Independent Dual Rev.1",            "M3-Independent Dual Rev.1(Duplication Mode)", "ultra One", "Ultra One (DuplicationMode)"}},
-     {"Original Prusa", {"MK4", "SL1S SPEED", "MMU3"}},
-     {"Papapiu",        {"N1s"}},
-     {"Print4Taste",    {"mycusini 2.0"}},
-     {"RatRig",         {"V-core-3 300mm",  "V-Core-3 400mm",   "V-Core-3 500mm", "V-Minion"}},
-     {"Rigid3D",        {"Zero2",           "Zero3"}},
-     {"Snapmaker",      {"A250",            "A350"}},
-     {"Sovol",          {"SV06",            "SV06 PLUS",        "SV05",             "SV04",             "SV03 / SV03 BLTOUCH",      "SVO2 / SV02 BLTOUCH",      "SVO1 / SV01 BLToUCH", "SV01 PRO"}},
-     {"TriLAB",         {"AzteQ Industrial","AzteQ Dynamic",    "DeltiQ 2",         "DeltiQ 2 Plus",    "DeltiQ 2 + FlexPrint 2",   "DeltiQ 2 Plus + FlexPrint 2", "DeltiQ 2 +FlexPrint",
-                        "DeltiQ 2 Plus + FlexPrint",            "DeltiQ M",         "DeltiQ L",         "DeltiQ XL"}},
-     {"Trimaker",       {"Nebula cloud",    "Nebula",           "Cosmos ll"}},
-     {"Ultimaker",      {"Ultimaker 2"}},
-     {"Voron",          {"v2 250mm3",        "v2 300mm3",        "v2 350mm3",        "v1 250mm3",        "v1 300mm3", "v1 350mm3",
-                        "Zero 120mm3",      "Switchwire"}},
-     {"Zonestar",       {"Z5",              "Z6",               "Z5x",              "Z8",               "Z9"}}};
 
 static std::vector<std::string>               nozzle_diameter_vec = {"0.4", "0.15", "0.2", "0.25", "0.3", "0.35", "0.5", "0.6", "0.75", "0.8", "1.0", "1.2"};
 static std::unordered_map<std::string, float> nozzle_diameter_map = {{"0.15", 0.15}, {"0.2", 0.2},   {"0.25", 0.25}, {"0.3", 0.3},
@@ -243,7 +198,14 @@ static wxBoxSizer* create_checkbox(wxWindow* parent, Preset* preset, wxString& p
     wxStaticText *preset_name_str = new wxStaticText(parent, wxID_ANY, preset_name);
     wxToolTip *   toolTip         = new wxToolTip(preset_name);
     preset_name_str->SetToolTip(toolTip);
-    sizer->Add(preset_name_str, 0, wxLEFT, 5);
+    if (DialogStyle::IsStyled(parent)) {
+        preset_name_str->SetBackgroundColour(parent->GetBackgroundColour());
+        preset_name_str->SetForegroundColour(DialogStyle::Text());
+        preset_name_str->SetWindowStyleFlag(preset_name_str->GetWindowStyleFlag() | wxST_ELLIPSIZE_END);
+        preset_name_str->SetMinSize(wxSize(0, -1));
+        sizer->Add(preset_name_str, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, parent->FromDIP(5));
+    } else
+        sizer->Add(preset_name_str, 0, wxLEFT, 5);
     return sizer;
 }
 
@@ -522,6 +484,11 @@ static std::string calculate_md5(const std::string &input)
     return md5;
 }
 
+static std::string generated_filament_id(const std::string &name)
+{
+    return "P" + calculate_md5(name).substr(0, 7);
+}
+
 static std::string get_filament_id(std::string vendor_typr_serial)
 {
     std::unordered_map<std::string, std::set<std::string>> filament_id_to_filament_name;
@@ -593,7 +560,7 @@ static std::string get_filament_id(std::string vendor_typr_serial)
         }
     }
 
-    std::string user_filament_id = "P" + calculate_md5(vendor_typr_serial).substr(0, 7);
+    std::string user_filament_id = generated_filament_id(vendor_typr_serial);
 
     while (filament_id_to_filament_name.find(user_filament_id) != filament_id_to_filament_name.end()) {//find same filament id
         bool have_same_filament_name = false;
@@ -607,7 +574,7 @@ static std::string get_filament_id(std::string vendor_typr_serial)
             break;
         }
         else { //Different names correspond to the same filament id
-            user_filament_id = "P" + calculate_md5(vendor_typr_serial + get_curr_time()).substr(0, 7);
+            user_filament_id = generated_filament_id(vendor_typr_serial + get_curr_time());
         }
     }
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " filament name is: " << vendor_typr_serial << "and create filament_id is: " << user_filament_id;
@@ -754,7 +721,7 @@ CreateFilamentPresetDialog::CreateFilamentPresetDialog(wxWindow *parent)
         //m_main_sizer->Add(m_filament_preset_text, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(15));
     }
 
-    m_scrolled_preset_panel = new wxScrolledWindow(this, wxID_ANY);
+    m_scrolled_preset_panel = new DialogStyle::ScrollView(this, wxID_ANY);
     m_scrolled_preset_panel->SetMaxSize(wxSize(-1, FromDIP(350)));
     m_scrolled_preset_panel->SetBackgroundColour(*wxWHITE);
     m_scrolled_preset_panel->SetScrollRate(5, 5);
@@ -763,7 +730,7 @@ CreateFilamentPresetDialog::CreateFilamentPresetDialog(wxWindow *parent)
     m_scrolled_sizer->Add(create_item(FilamentOptionType::PRESET_FOR_PRINTER), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
     m_scrolled_sizer->Add(0, 0, 0, wxTOP, FromDIP(5));
     m_scrolled_preset_panel->SetSizerAndFit(m_scrolled_sizer);
-    m_main_sizer->Add(m_scrolled_preset_panel, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(10));
+    m_main_sizer->Add(DialogStyle::ScrollArea(*m_scrolled_preset_panel, true), 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(10));
     m_main_sizer->Add(create_button_item(), 0, wxEXPAND | wxALL, FromDIP(10));
 
     get_all_visible_printer_name();
@@ -1771,7 +1738,9 @@ static NozzleVariantInsertResult add_nozzle_variant_to_printer(
     Preset &printer, double diameter, double min_layer_height,
     double max_layer_height, double retraction_length)
 {
-    if (diameter <= 0.0 || min_layer_height < 0.0 || max_layer_height <= 0.0 ||
+    if (!std::isfinite(diameter) || !std::isfinite(min_layer_height) ||
+        !std::isfinite(max_layer_height) || !std::isfinite(retraction_length) ||
+        diameter <= 0.0 || min_layer_height < 0.0 || max_layer_height <= 0.0 ||
         min_layer_height > max_layer_height || retraction_length < 0.0)
         return NozzleVariantInsertResult::Invalid;
 
@@ -1887,6 +1856,163 @@ static NozzleVariantInsertResult add_nozzle_variant_to_printer(
     return NozzleVariantInsertResult::Added;
 }
 
+static int show_printer_preset_message(wxWindow *parent, const wxString &message, long buttons)
+{
+    StyledConfirmDialog dialog(parent, wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), message, buttons);
+    return dialog.ShowModal();
+}
+
+// Printer variants are numbered per head, but material rows are shared by
+// drive and diameter/flow. Rebuild missing identities on the import copy only.
+static void prepare_nozzle_filament(DynamicPrintConfig &filament, const DynamicPrintConfig &printer)
+{
+    validate_nozzle_parameter_table(filament, NozzleParameterTable::Filament, &printer);
+    validate_filament_variant_table(filament);
+    auto &drives = filament.option<ConfigOptionStrings>("filament_extruder_variant", true)->values;
+    auto &specs  = filament.option<ConfigOptionInts>("filament_nozzle_variant", true)->values;
+    const auto &heads = printer.option<ConfigOptionInts>("nozzle_variant_extruder_ids")->values;
+    const auto &local = printer.option<ConfigOptionInts>("nozzle_variant_indices")->values;
+    const auto &flows = printer.option<ConfigOptionEnumsGeneric>("nozzle_variant_volume_types")->values;
+    for (size_t row = 0; row < heads.size(); ++row) {
+        const size_t head = size_t(heads[row] - 1);
+        const int spec = filament_nozzle_variant_index(printer, head, local[row]);
+        const std::string drive = get_extruder_variant_string(physical_extruder_type(printer, head), NozzleVolumeType(flows[row]));
+        if (find_filament_variant_row(filament, drive, spec) >= 0)
+            continue;
+
+        // Single values are shared defaults. Only extend explicit overrides,
+        // using the template's own row for the same drive and flow.
+        const auto source = std::find(drives.begin(), drives.end(), drive);
+        for (const std::string &key : filament_options_with_variant) {
+            if (is_filament_variant_selector(key))
+                continue;
+            const auto *values = dynamic_cast<const ConfigOptionVectorBase *>(filament.option(key));
+            if (!values || values->size() == 1)
+                continue;
+            if (source == drives.end())
+                throw ConfigurationError("Missing filament template for " + drive);
+            append_variant_option_row(filament, key, drives.size(), size_t(source - drives.begin()), 1);
+        }
+        drives.push_back(drive);
+        specs.push_back(spec);
+    }
+    validate_filament_variant_table(filament);
+}
+
+// Match the destination name used by PresetCollection::clone_presets_for_printer.
+static std::string nozzle_import_name(const Preset &source, const std::string &printer)
+{
+    std::string prefix = source.name.substr(0, source.name.find(" @"));
+    std::replace(prefix.begin(), prefix.end(), '/', '-');
+    return prefix + " @" + printer;
+}
+
+// Importing a template already has both the source material and the installed
+// profiles. Loading every vendor's full catalog here stalls the modal event
+// loop long enough for Windows to replace the main window with a ghost.
+static std::string nozzle_filament_id(const std::string &name, const std::vector<Preset> &sources,
+                                      const PresetCollection &installed, bool from_template)
+{
+    const auto usable = [](const Preset &p) { return !p.filament_id.empty() && p.filament_id != "null"; };
+    const std::string prefix = name + " @";
+    for (const Preset &p : sources)
+        if (usable(p) && p.name.compare(0, prefix.size(), prefix) == 0)
+            return p.filament_id;
+
+    const std::string generated = generated_filament_id(name);
+    bool conflict = false;
+    for (const Preset &p : installed.get_presets()) {
+        if (usable(p) && p.name.compare(0, prefix.size(), prefix) == 0)
+            return p.filament_id;
+        conflict |= p.filament_id == generated;
+    }
+    // Generic templates have no vendor identity. Keep the existing resolver
+    // for ambiguous IDs and unrecognised printer-specific materials.
+    return from_template && !conflict ? generated : get_filament_id(name);
+}
+
+static std::string matching_nozzle_template(const Preset *current, const std::vector<Preset> &templates,
+                                            const std::string &printer)
+{
+    const Preset *material_match = nullptr;
+    const auto *type = current ? current->config.option<ConfigOptionStrings>("filament_type") : nullptr;
+    for (const Preset &item : templates) {
+        const std::string name = nozzle_import_name(item, printer);
+        if (current && (name == current->name || item.name == current->name ||
+                        (!item.alias.empty() && item.alias == current->alias)))
+            return name;
+        const auto *candidate = item.config.option<ConfigOptionStrings>("filament_type");
+        if (!material_match && type && !type->empty() && candidate && !candidate->empty() &&
+            type->values.front() == candidate->values.front())
+            material_match = &item;
+    }
+    // As in normal printer switching, prefer the same material before the
+    // first compatible choice. Only consider profiles the user has checked.
+    return nozzle_import_name(material_match ? *material_match : templates.front(), printer);
+}
+
+static void activate_created_nozzle(PresetBundle &bundle, const PresetBundle::PrinterSelection &previous,
+                                    double diameter, const std::string &process, const std::vector<std::string> &materials)
+{
+    const auto current = bundle.printer_selection();
+    if (previous.requires_nozzle_reset(current))
+        bundle.reset_project_nozzle_state_for_printer_switch();
+
+    std::vector<int> indices;
+    std::vector<std::string> ids;
+    for (int head = 0; head < bundle.get_printer_extruder_count(); ++head) {
+        const auto variants = bundle.get_nozzle_variants(head);
+        const auto variant = std::find_if(variants.begin(), variants.end(), [diameter](const NozzleVariantInfo &item) {
+            return std::abs(item.nozzle_diameter - diameter) < EPSILON && item.nozzle_volume_type == nvtStandard;
+        });
+        if (variant == variants.end())
+            throw ConfigurationError("Missing created nozzle for " + current.preset_name);
+        indices.push_back(variant->variant_index);
+        ids.push_back(variant->variant_id);
+    }
+    bundle.project_config.option<ConfigOptionInts>("variant_index", true)->values = std::move(indices);
+    bundle.project_config.option<ConfigOptionStrings>("variant_id", true)->values = std::move(ids);
+
+    // Parent profiles may still be compatible by name but lack the new row.
+    // Select the imported copies without replacing project slots or colors.
+    bundle.prints.select_preset_by_name(process, true);
+    for (size_t i = 0; i < materials.size(); ++i)
+        bundle.set_filament_preset(i, materials[i]);
+    bundle.filaments.select_preset_by_name(materials.front(), true);
+    bundle.update_compatible(PresetSelectCompatibleType::Always, PresetSelectCompatibleType::Always,
+                             previous.model != current.model);
+    if (bundle.prints.get_selected_preset_name() != process || bundle.filament_presets != materials ||
+        bundle.filaments.get_selected_preset_name() != materials.front())
+        throw ConfigurationError("Incompatible presets for " + current.preset_name);
+    const std::string error = bundle.initialize_project_filament_mapping();
+    if (!error.empty())
+        throw ConfigurationError(error);
+}
+
+// The normal clone/save APIs persist immediately, even on a detached bundle.
+// Check the actual slot selection and runtime projection before overwriting files.
+static void check_nozzle_import(const PresetBundle &source, const Preset &target, const std::string &name,
+                                const std::vector<Preset> &filaments, const std::vector<Preset> &processes,
+                                double diameter, const std::string &process, const std::vector<std::string> &materials)
+{
+    auto trial = std::make_unique<PresetBundle>();
+    trial->project_config = source.project_config;
+    trial->filament_presets = materials;
+    trial->printers.load_preset("", name, DynamicPrintConfig(target.config));
+    auto load_templates = [&](PresetCollection &collection, const std::vector<Preset> &templates) {
+        for (const Preset &item : templates) {
+            DynamicPrintConfig config(item.config);
+            config.option<ConfigOptionStrings>("compatible_printers", true)->values = {name};
+            config.option<ConfigOptionString>("inherits", true)->value.clear();
+            collection.load_preset("", nozzle_import_name(item, name), std::move(config), false);
+        }
+    };
+    load_templates(trial->filaments, filaments);
+    load_templates(trial->prints, processes);
+    activate_created_nozzle(*trial, source.printer_selection(), diameter, process, materials);
+    trial->full_config();
+}
+
 bool CreatePrinterPresetDialog::create_nozzle_variant()
 {
     PresetBundle *preset_bundle = wxGetApp().preset_bundle;
@@ -1896,9 +2022,7 @@ bool CreatePrinterPresetDialog::create_nozzle_variant()
     const std::string selected_name = into_u8(m_select_printer->GetStringSelection());
     const auto selected = m_printer_name_to_preset.find(selected_name);
     if (selected == m_printer_name_to_preset.end() || selected->second == nullptr) {
-        MessageDialog dialog(this, _L("The selected printer preset was not found."),
-                             wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxOK | wxCENTRE);
-        dialog.ShowModal();
+        show_printer_preset_message(this, _L("The selected printer preset was not found."), wxOK);
         return false;
     }
 
@@ -1924,16 +2048,19 @@ bool CreatePrinterPresetDialog::create_nozzle_variant()
             const bool same_source = !existing->is_system && existing->config.opt_string("printer_model") ==
                 source.config.opt_string("printer_model");
             if (!same_source) {
-                MessageDialog dialog(this,
-                                     _L("A user preset with the generated name already exists. Rename it or select that user preset directly."),
-                                     wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxOK | wxCENTRE);
-                dialog.ShowModal();
+                show_printer_preset_message(this, _L("A user preset with the generated name already exists. Rename it or select that user preset directly."), wxOK);
                 return false;
             }
             target = *existing;
         }
     }
 
+    // Type-based printers enumerate diameters from their system presets.
+    // Mixing legacy variant selectors into these presets is invalid.
+    if (has_nozzle_type_parameters(target.config)) {
+        show_printer_preset_message(this, _L("All supported nozzle variants already exist in the selected printer preset."), wxOK);
+        return false;
+    }
     const NozzleVariantInsertResult result = add_nozzle_variant_to_printer(
         target, diameter, min_layer_height, max_layer_height, retraction_length);
     if (result != NozzleVariantInsertResult::Added) {
@@ -1942,87 +2069,107 @@ bool CreatePrinterPresetDialog::create_nozzle_variant()
             : result == NozzleVariantInsertResult::Malformed
                 ? _L("The nozzle variant data in the selected printer preset is incomplete or inconsistent.")
                 : _L("The nozzle variant parameters are invalid.");
-        MessageDialog dialog(this, message, wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxOK | wxCENTRE);
-        dialog.ShowModal();
+        show_printer_preset_message(this, message, wxOK);
         return false;
     }
 
-    std::vector<Preset const *> filament_templates;
-    std::vector<Preset const *> process_templates;
+    // Only mutate copies: cancelling or retrying must leave the templates intact.
+    std::vector<Preset> filament_copies, process_copies;
     for (const auto &item : m_filament_preset)
-        if (item.first->GetValue()) filament_templates.push_back(item.second);
+        if (item.first->GetValue()) filament_copies.push_back(*item.second);
     for (const auto &item : m_process_preset)
-        if (item.first->GetValue()) process_templates.push_back(item.second);
-    if (filament_templates.empty() || process_templates.empty()) {
-        MessageDialog dialog(this, filament_templates.empty()
+        if (item.first->GetValue()) process_copies.push_back(*item.second);
+    if (filament_copies.empty() || process_copies.empty()) {
+        show_printer_preset_message(this,
+            filament_copies.empty()
             ? _L("You need to select at least one filament preset.")
-            : _L("You need to select at least one process preset."),
-            wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxOK | wxCENTRE);
-        dialog.ShowModal();
+            : _L("You need to select at least one process preset."), wxOK);
         return false;
     }
 
-    // Keep the templates intact when creation is cancelled or retried.
-    std::vector<Preset> process_copies;
-    process_copies.reserve(process_templates.size());
-    for (const Preset *preset : process_templates)
-        process_copies.push_back(*preset);
-    process_templates.clear();
-    for (Preset &preset : process_copies)
+    std::vector<const Preset *> filament_templates, process_templates;
+    for (const Preset &preset : filament_copies)
+        filament_templates.push_back(&preset);
+    for (const Preset &preset : process_copies)
         process_templates.push_back(&preset);
-    if (curr_create_preset_type() == m_create_type.base_template)
+    const bool from_template = curr_create_preset_type() == m_create_type.base_template;
+    if (from_template)
         generate_process_presets_data(process_templates,
             into_u8(m_nozzle_diameter->GetStringSelection().BeforeFirst(' ')));
 
-    auto import_templates = [&](PresetCollection &collection, const std::vector<Preset const *> &templates,
-                                const wxString &error) {
-        std::vector<std::string> failures;
-        if (collection.clone_presets_for_printer(templates, failures, destination_name, get_filament_id, false))
-            return true;
-        std::string names;
-        for (const std::string &name : failures) names += name + "\n";
-        MessageDialog dialog(this, error + from_u8(names) + _L("\nDo you want to rewrite it?"),
-            wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES_NO | wxNO_DEFAULT | wxCENTRE);
-        if (dialog.ShowModal() != wxID_YES)
-            return false;
-        failures.clear();
-        return collection.clone_presets_for_printer(templates, failures, destination_name, get_filament_id, true);
-    };
-    if (!import_templates(preset_bundle->filaments, filament_templates, _L("Create filament presets failed. As follows:\n")) ||
-        !import_templates(preset_bundle->prints, process_templates, _L("Create process presets failed. As follows:\n")))
-        return false;
-
-    preset_bundle->printers.save_current_preset(destination_name, false, save_to_project, &target);
-
-    const size_t extruder_count = size_t(std::max(1, preset_bundle->get_printer_extruder_count()));
-    std::vector<int> selected_indices(extruder_count, 0);
-    std::vector<std::string> selected_ids(extruder_count);
-    for (size_t physical_extruder = 0; physical_extruder < extruder_count; ++physical_extruder) {
-        const std::vector<NozzleVariantInfo> variants = preset_bundle->get_nozzle_variants(physical_extruder);
-        const auto variant = std::find_if(variants.begin(), variants.end(), [diameter](const NozzleVariantInfo &item) {
-            return std::abs(item.nozzle_diameter - diameter) < EPSILON &&
-                   item.nozzle_volume_type == nvtStandard;
-        });
-        if (variant != variants.end()) {
-            selected_indices[physical_extruder] = variant->variant_index;
-            selected_ids[physical_extruder] = variant->variant_id;
+    // Resolve both overwrite prompts before writing either collection.
+    auto confirm_import = [&](PresetCollection &collection, const std::vector<Preset> &templates, const wxString &error) {
+        std::string conflicts;
+        std::set<std::string> names;
+        for (const Preset &item : templates) {
+            const std::string name = nozzle_import_name(item, destination_name);
+            if (!names.insert(name).second)
+                throw ConfigurationError("Multiple templates would overwrite " + name);
+            if (const Preset *existing = collection.find_preset(name, false, true)) {
+                if (existing->is_system || existing->is_default)
+                    throw ConfigurationError("Cannot overwrite system preset " + name);
+                conflicts += name + "\n";
+            }
         }
-    }
-    preset_bundle->project_config.option<ConfigOptionInts>("variant_index", true)->values =
-        std::move(selected_indices);
-    preset_bundle->project_config.option<ConfigOptionStrings>("variant_id", true)->values =
-        std::move(selected_ids);
+        return conflicts.empty() || show_printer_preset_message(this,
+            error + from_u8(conflicts) + _L("\nDo you want to rewrite it?"), wxYES_NO | wxNO_DEFAULT) == wxID_YES;
+    };
 
-    preset_bundle->update_compatible(PresetSelectCompatibleType::Always);
-    if (Tab *print_tab = wxGetApp().get_tab(Preset::TYPE_PRINT)) {
-        print_tab->update_process_extruder_switch(true);
-        print_tab->update_preset_choice();
+    try {
+        const auto previous = preset_bundle->printer_selection();
+        const std::string process = matching_nozzle_template(&preset_bundle->prints.get_edited_preset(), process_copies, destination_name);
+        std::vector<std::string> materials;
+        for (const std::string &name : preset_bundle->filament_presets) {
+            const Preset *current = preset_bundle->filaments.find_preset(name, false);
+            materials.push_back(matching_nozzle_template(current, filament_copies, destination_name));
+        }
+        if (materials.empty())
+            throw ConfigurationError("No project filament slots");
+        for (Preset &item : filament_copies)
+            prepare_nozzle_filament(item.config, target.config);
+        for (const Preset &item : process_copies)
+            validate_nozzle_parameter_table(item.config, NozzleParameterTable::Process, &target.config);
+        if (!confirm_import(preset_bundle->filaments, filament_copies, _L("Create filament presets failed. As follows:\n")) ||
+            !confirm_import(preset_bundle->prints, process_copies, _L("Create process presets failed. As follows:\n")))
+            return false;
+
+        check_nozzle_import(*preset_bundle, target, destination_name, filament_copies, process_copies,
+                            diameter, process, materials);
+
+        // Saving a printer immediately selects it. Keep paint and background
+        // callbacks on the old, consistent bundle until the new one is ready.
+        auto prepared = std::make_unique<PresetBundle>(*preset_bundle);
+        prepared->cache_nozzle_printer_switch_state();
+        // Inserting into the preset deques invalidates cached calibration pointers.
+        const std::string calibration = prepared->calibrate_printer ? prepared->calibrate_printer->name : std::string();
+        prepared->calibrate_printer = nullptr;
+        prepared->calibrate_filaments.clear();
+        const auto material_id = [&](const std::string &name) {
+            return nozzle_filament_id(name, filament_copies, preset_bundle->filaments, from_template);
+        };
+        std::vector<std::string> failures;
+        if (!prepared->filaments.clone_presets_for_printer(filament_templates, failures, destination_name, material_id, true) ||
+            !prepared->prints.clone_presets_for_printer(process_templates, failures, destination_name, material_id, true))
+            throw ConfigurationError("Cannot import templates for " + destination_name);
+        prepared->printers.save_current_preset(destination_name, false, save_to_project, &target);
+        if (prepared->printers.get_selected_preset_name() != destination_name)
+            throw ConfigurationError("Cannot activate " + destination_name);
+        activate_created_nozzle(*prepared, previous, diameter, process, materials);
+        prepared->full_config();
+        if (!calibration.empty())
+            prepared->set_calibrate_printer(calibration);
+        *preset_bundle = *prepared;
+        preset_bundle->m_is_belt_preset = prepared->m_is_belt_preset;
+    } catch (const std::exception &error) {
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": " << error.what();
+        show_printer_preset_message(this, _L("The nozzle variant data in the selected printer preset is incomplete or inconsistent.") +
+                                    "\n" + from_u8(error.what()), wxOK);
+        return false;
     }
-    if (Tab *filament_tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT))
-        filament_tab->update_filament_nozzle_variant_switch(true);
-    if (auto *printer_tab = dynamic_cast<TabPrinter *>(wxGetApp().get_tab(Preset::TYPE_PRINTER)))
-        printer_tab->refresh_nozzle_variant_ui(true);
+
+    // Sidebar::create_printer_preset reloads the tabs with the new head count.
     if (Plater *plater = wxGetApp().plater()) {
+        plater->sidebar().finish_param_edit();
         plater->invalid_slice_result_need_reslice();
         plater->set_plater_dirty(true);
         plater->schedule_background_process();
@@ -2030,8 +2177,21 @@ bool CreatePrinterPresetDialog::create_nozzle_variant()
     return true;
 }
 
-CreatePrinterPresetDialog::CreatePrinterPresetDialog(wxWindow *parent,int iType) 
-: DPIDialog(parent ? parent : nullptr, wxID_ANY, iType ? _L("Create Nozzle") : _L("Create Printer"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxCENTER)
+static StateColor printer_selection_colour()
+{
+    // ComboBox maps its base colours through StateColor when painting, just like the nozzle selector.
+    return StateColor(std::make_pair(wxColour("#ACACAC"), int(StateColor::Disabled)),
+                      std::make_pair(*wxBLACK, int(StateColor::Normal)));
+}
+
+static wxColour printer_prompt_colour()
+{
+    return wxColour("#686D79"); // StateColor maps this to #B2BAC6 in dark mode.
+}
+
+CreatePrinterPresetDialog::CreatePrinterPresetDialog(wxWindow *parent, int iType)
+    : StyledDialog(parent, wxID_ANY, iType ? _L("Create Nozzle") : _L("Create Printer"),
+                   wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
 {
     m_create_type.create_printer    = _L("Create Printer");
     m_create_type.create_nozzle     = _L("Create Nozzle for Existing Printer");
@@ -2040,54 +2200,101 @@ CreatePrinterPresetDialog::CreatePrinterPresetDialog(wxWindow *parent,int iType)
     m_type = iType;
     m_nozzle = 0.4;
 
-    this->SetBackgroundColour(*wxWHITE);
-    SetSizeHints(wxDefaultSize, wxDefaultSize);
+    SetFont(wxGetApp().normal_font());
+    auto *layout = new wxBoxSizer(wxVERTICAL);
+    layout->Add(create_step_switch_item(), 0, wxEXPAND);
 
-    std::string icon_path = (boost::format("%1%/images/%2%.ico") % resources_dir() % Slic3r::CxBuildInfo::getIconName()).str();
-    SetIcon(wxIcon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO));
-
-    wxBoxSizer *m_main_sizer = new wxBoxSizer(wxVERTICAL);
-    // top line
-    auto m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 2), wxTAB_TRAVERSAL);
-    m_line_top->SetBackgroundColour(wxColour(0xA6, 0xa9, 0xAA));
-    m_main_sizer->Add(m_line_top, 0, wxEXPAND, 0);
-    m_main_sizer->Add(0, 0, 0, wxTOP, FromDIP(5));
-    m_main_sizer->Add(create_step_switch_item(), 0, wxEXPAND | wxALL, FromDIP(5));
-
-    wxBoxSizer *page_sizer = new wxBoxSizer(wxHORIZONTAL);
-
-    m_page1 = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize);
-    m_page1->SetBackgroundColour(*wxWHITE);
-    m_page1->SetScrollRate(5, 5);
-    m_page2 = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize);\
-    m_page2->SetBackgroundColour(*wxWHITE);
-
+    m_page1 = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxTAB_TRAVERSAL);
+    m_page1->SetScrollRate(0, FromDIP(12));
+    m_page1->SetBackgroundColour(DialogStyle::Surface());
+    m_page1->SetForegroundColour(DialogStyle::Text());
+    m_page2 = new wxPanel(this);
+    m_page2->SetBackgroundColour(DialogStyle::Surface());
+    m_page2->SetForegroundColour(DialogStyle::Text());
     create_printer_page1(m_page1);
     create_printer_page2(m_page2);
     m_page2->Hide();
+    layout->Add(DialogStyle::ScrollArea(*m_page1), 1, wxEXPAND | wxALL, FromDIP(16));
+    layout->Add(m_page2, 1, wxEXPAND | wxALL, FromDIP(16));
+    layout->Add(create_footer(), 0, wxEXPAND);
+    SetDialogContentSizer(layout, true);
 
-    page_sizer->Add(m_page1, 1, wxEXPAND, 0);
-    page_sizer->Add(m_page2, 1, wxEXPAND, 0);
-    m_main_sizer->Add(page_sizer, 0, wxEXPAND | wxRIGHT, FromDIP(10));
     select_curr_radiobox(m_create_type_btns, iType);
     // Nozzle templates are loaded after the page 2 reference controls are initialized.
     if (m_type == 1)
         m_create_presets_btns.front().first->SetValue(true);
     else
         select_curr_radiobox(m_create_presets_btns, 0);
-    
-
-    m_main_sizer->Add(0, 0, 0, wxTOP, FromDIP(10));
-
-    this->SetSizer(m_main_sizer);
-
-    Layout();
-    Fit();
-
-
-    CenterOnParent();
 
     wxGetApp().UpdateDlgDarkUI(this);
+    // Apply the styled palette after the legacy dark-mode colour conversion.
+    wxWindow *sections[] = {this, m_page1, m_page2, m_printer_info_panel, m_printer_info_pane_nozzle, m_preset_template_panel};
+    for (wxWindow *section : sections) {
+        for (wxWindow *child : section->GetChildren()) {
+            if (auto *label = dynamic_cast<wxStaticText *>(child)) {
+                label->SetBackgroundColour(section->GetBackgroundColour());
+                label->SetForegroundColour(DialogStyle::Text());
+            }
+        }
+    }
+    update_action_sizes();
+    fit_current_page();
+    CenterOnParent();
+}
+
+void CreatePrinterPresetDialog::update_action_sizes()
+{
+    for (Button *button : {m_next_button, m_button_create, m_cancel_button, m_button_page2_back, m_button_bed_stl, m_button_bed_svg}) {
+        const bool browse = button == m_button_bed_stl || button == m_button_bed_svg;
+        const int width = std::max(FromDIP(browse ? 104 : 64), button->GetTextExtent(button->GetLabel()).x + FromDIP(browse ? 24 : 20));
+        const wxSize size(width, FromDIP(browse ? 32 : 24));
+        button->SetMinSize(size);
+        button->SetMaxSize(size);
+    }
+}
+
+void CreatePrinterPresetDialog::fit_current_page()
+{
+    if (!GetSizer() || !m_next_button)
+        return;
+
+    const bool importing = m_page2->IsShown();
+    m_next_button->Show(!importing);
+    m_button_create->Show(importing);
+    m_button_page2_back->Show(importing);
+    m_next_button->GetParent()->InvalidateBestSize();
+    m_next_button->GetParent()->Layout();
+
+    // Keep the header, step indicator and actions outside the scrollable viewport.
+    const int index = wxDisplay::GetFromWindow(IsShown() || !GetParent() ? this : GetParent());
+    const wxRect work = wxDisplay(index == wxNOT_FOUND ? 0 : index).GetClientArea();
+    wxScrolledWindow *viewport = importing ? m_scrolled_preset_window : m_page1;
+    const wxSize content = viewport->GetSizer()->CalcMin();
+    viewport->SetMinSize(wxSize(content.x, 0));
+    if (importing)
+        m_page2->InvalidateBestSize();
+    const int fixed_height = GetSizer()->CalcMin().y + GetSize().y - GetClientSize().y;
+    const int available = std::max(FromDIP(80), work.height - fixed_height - FromDIP(32));
+    const int height = std::min(content.y, importing ? std::min(available, FromDIP(480)) : available);
+#ifdef __WXMSW__
+    // ScrollArea has already reserved a fixed sibling track.
+    const int scrollbar = 0;
+#else
+    const int scrollbar = height < content.y ? wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, this) : 0;
+#endif
+    viewport->SetMinSize(wxSize(content.x + std::max(0, scrollbar), height));
+    if (importing)
+        m_page2->InvalidateBestSize();
+    Fit();
+    Layout();
+    viewport->FitInside();
+    if (IsShown()) {
+        const wxSize size = GetSize();
+        const wxPoint pos = GetPosition();
+        Move(std::clamp(pos.x, work.x, std::max(work.x, work.x + work.width - size.x)),
+             std::clamp(pos.y, work.y, std::max(work.y, work.y + work.height - size.y)));
+    }
+    RefreshDialogChrome();
 }
 
 CreatePrinterPresetDialog::~CreatePrinterPresetDialog()
@@ -2112,31 +2319,10 @@ void CreatePrinterPresetDialog::on_dpi_changed(const wxRect &suggested_rect) {
         m_step_1->SetBitmap(create_scaled_bitmap(show_page2 ? "step_is_ok" : "step_1", m_step_1, 20));
         m_step_2->SetBitmap(create_scaled_bitmap(show_page2 ? "step_2" : "step_2_ready", m_step_2, 20));
 
-        m_button_OK->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_OK->SetMaxSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_OK->SetCornerRadius(FromDIP(12));
-        m_button_create->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_create->SetMaxSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_create->SetCornerRadius(FromDIP(12));
-        m_button_page1_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_page1_cancel->SetMaxSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_page1_cancel->SetCornerRadius(FromDIP(12));
-        m_button_page2_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_page2_cancel->SetMaxSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_page2_cancel->SetCornerRadius(FromDIP(12));
-        m_button_page2_back->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_page2_back->SetMaxSize(wxSize(FromDIP(58), FromDIP(24)));
-        m_button_page2_back->SetCornerRadius(FromDIP(12));
-        m_page1->InvalidateBestSize();
-        m_page1_sizer->SetSizeHints(m_page1);
-        m_page1->Layout();
-        m_page1->FitInside();
-        m_page2->InvalidateBestSize();
-        m_page2_sizer->SetSizeHints(m_page2);
-        m_page2->Layout();
-        InvalidateBestSize();
-        Layout();
-        Fit();
+        update_action_sizes();
+        m_page1->SetScrollRate(0, FromDIP(12));
+        m_scrolled_preset_window->SetScrollRate(FromDIP(12), FromDIP(12));
+        update_preset_list_size();
         SendSizeEvent();
         Thaw();
 
@@ -2150,46 +2336,35 @@ void CreatePrinterPresetDialog::on_dpi_changed(const wxRect &suggested_rect) {
 }
 
 wxBoxSizer *CreatePrinterPresetDialog::create_step_switch_item()
-{ 
-    wxBoxSizer *step_switch_sizer = new wxBoxSizer(wxVERTICAL); 
-
-    // std::string      wiki_url             = "https://wiki.bambulab.com/en/software/bambu-studio/3rd-party-printer-profile";
-    // wxHyperlinkCtrl *m_download_hyperlink = new wxHyperlinkCtrl(this, wxID_ANY, _L("wiki"), wiki_url, wxDefaultPosition, wxDefaultSize, wxHL_DEFAULT_STYLE);
-    // step_switch_sizer->Add(m_download_hyperlink, 0,  wxRIGHT | wxALIGN_RIGHT, FromDIP(5));
-
-    wxBoxSizer *horizontal_sizer  = new wxBoxSizer(wxHORIZONTAL);
-    wxPanel *   step_switch_panel = new wxPanel(this);
-    step_switch_panel->SetBackgroundColour(*wxWHITE);
-    horizontal_sizer->Add(0, 0, 1, wxEXPAND,0);
-    m_step_1 = new wxStaticBitmap(step_switch_panel, wxID_ANY, create_scaled_bitmap("step_1", this, 20), wxDefaultPosition, wxDefaultSize);
-    horizontal_sizer->Add(m_step_1, 0, wxEXPAND | wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(3));
-    wxStaticText *static_create_printer_text = new wxStaticText(step_switch_panel, wxID_ANY, m_type ? _L("Create Nozzle") : _L("Create Printer"), wxDefaultPosition, wxDefaultSize);
-    horizontal_sizer->Add(static_create_printer_text, 0, wxEXPAND | wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(3));
-    auto divider_line = new wxPanel(step_switch_panel, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(50), 1));
-    divider_line->SetBackgroundColour(PRINTER_LIST_COLOUR);
-    horizontal_sizer->Add(divider_line, 0, wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(3));
-    m_step_2 = new wxStaticBitmap(step_switch_panel, wxID_ANY, create_scaled_bitmap("step_2_ready", this, 20), wxDefaultPosition, wxDefaultSize);
-    horizontal_sizer->Add(m_step_2, 0, wxEXPAND | wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(3));
-    wxStaticText *static_import_presets_text = new wxStaticText(step_switch_panel, wxID_ANY, _L("Import Preset"), wxDefaultPosition, wxDefaultSize);
-    horizontal_sizer->Add(static_import_presets_text, 0, wxEXPAND | wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(3));
-    horizontal_sizer->Add(0, 0, 1, wxEXPAND, 0);
-
-    step_switch_panel->SetSizer(horizontal_sizer);
-
-    step_switch_sizer->Add(step_switch_panel, 0, wxBOTTOM | wxALIGN_CENTER_HORIZONTAL, FromDIP(10));
-
-    auto line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1), wxTAB_TRAVERSAL);
-    line_top->SetBackgroundColour(PRINTER_LIST_COLOUR);
-
-    step_switch_sizer->Add(line_top, 0, wxEXPAND | wxALL, FromDIP(10));
-    
-    return step_switch_sizer;
+{
+    auto *steps = new wxBoxSizer(wxVERTICAL);
+    auto *row = new wxBoxSizer(wxHORIZONTAL);
+    row->AddStretchSpacer();
+    auto add_step = [&](const char *icon, const wxString &text) {
+        auto *bitmap = new wxStaticBitmap(this, wxID_ANY, create_scaled_bitmap(icon, this, 20));
+        auto *label = new wxStaticText(this, wxID_ANY, text);
+        label->SetFont(Label::Body_14);
+        row->Add(bitmap, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+        row->Add(label, 0, wxALIGN_CENTER_VERTICAL);
+        return bitmap;
+    };
+    m_step_1 = add_step("step_1", GetTitle());
+    auto *connector = new wxPanel(this);
+    connector->SetBackgroundColour(DialogStyle::Divider());
+    connector->SetMinSize(FromDIP(wxSize(56, 1)));
+    row->Add(connector, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP(12));
+    m_step_2 = add_step("step_2_ready", _L("Import Preset"));
+    row->AddStretchSpacer();
+    steps->Add(row, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(16));
+    auto *divider = new wxPanel(this);
+    divider->SetBackgroundColour(DialogStyle::Divider());
+    divider->SetMinSize(wxSize(-1, FromDIP(1)));
+    steps->Add(divider, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(16));
+    return steps;
 }
 
 void CreatePrinterPresetDialog::create_printer_page1(wxWindow *parent)
 { 
-    this->SetBackgroundColour(*wxWHITE);
-
     m_page1_sizer = new wxBoxSizer(wxVERTICAL); 
 
     {   
@@ -2201,64 +2376,68 @@ void CreatePrinterPresetDialog::create_printer_page1(wxWindow *parent)
         panelTmp->Hide();
     }
 
-    //m_page1_sizer->Add(create_type_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_page1_sizer->Add(create_printer_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
+    m_page1_sizer->Add(create_printer_item(parent), 0, wxEXPAND | wxBOTTOM, FromDIP(14));
 
     if (m_type)
     {
-        m_page1_sizer->Add(create_nozzle_diameter_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-        m_page1_sizer->Add(create_printer_preset_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
+        m_page1_sizer->Add(create_nozzle_diameter_item(parent), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+        m_page1_sizer->Add(create_printer_preset_item(parent), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
     }
     else
     {
-        m_page1_sizer->Add(create_printer_preset_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-        m_page1_sizer->Add(create_nozzle_diameter_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
+        m_page1_sizer->Add(create_printer_preset_item(parent), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+        m_page1_sizer->Add(create_nozzle_diameter_item(parent), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
     }
 
     m_printer_info_pane_nozzle = new wxPanel(parent);
-    m_printer_info_pane_nozzle->SetBackgroundColour(*wxWHITE);
+    m_printer_info_pane_nozzle->SetBackgroundColour(DialogStyle::Surface());
     m_printer_info_sizer_nozzle = new wxBoxSizer(wxVERTICAL);
-    m_printer_info_sizer_nozzle->Add(create_height_limit(m_printer_info_pane_nozzle), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_printer_info_sizer_nozzle->Add(create_displacement_distance(m_printer_info_pane_nozzle), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
+    m_printer_info_sizer_nozzle->Add(create_height_limit(m_printer_info_pane_nozzle), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+    m_printer_info_sizer_nozzle->Add(create_displacement_distance(m_printer_info_pane_nozzle), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
     m_printer_info_pane_nozzle->SetSizer(m_printer_info_sizer_nozzle);
     m_page1_sizer->Add(m_printer_info_pane_nozzle, 0, wxEXPAND, 0);
 
     m_printer_info_panel = new wxPanel(parent);
-    m_printer_info_panel->SetBackgroundColour(*wxWHITE);
+    m_printer_info_panel->SetBackgroundColour(DialogStyle::Surface());
     m_printer_info_sizer = new wxBoxSizer(wxVERTICAL);
-    m_printer_info_sizer->Add(create_bed_shape_item(m_printer_info_panel), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_printer_info_sizer->Add(create_bed_size_item(m_printer_info_panel), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_printer_info_sizer->Add(create_origin_item(m_printer_info_panel), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_printer_info_sizer->Add(create_hot_bed_stl_item(m_printer_info_panel), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_printer_info_sizer->Add(create_hot_bed_svg_item(m_printer_info_panel), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_printer_info_sizer->Add(create_max_print_height_item(m_printer_info_panel), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
+    m_printer_info_sizer->Add(create_bed_shape_item(m_printer_info_panel), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+    m_printer_info_sizer->Add(create_bed_size_item(m_printer_info_panel), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+    m_printer_info_sizer->Add(create_origin_item(m_printer_info_panel), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+    m_printer_info_sizer->Add(create_hot_bed_stl_item(m_printer_info_panel), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+    m_printer_info_sizer->Add(create_hot_bed_svg_item(m_printer_info_panel), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+    m_printer_info_sizer->Add(create_max_print_height_item(m_printer_info_panel), 0, wxEXPAND);
     m_printer_info_panel->SetSizer(m_printer_info_sizer);
     m_page1_sizer->Add(m_printer_info_panel, 0, wxEXPAND, 0);
-    m_page1_sizer->Add(create_page1_btns_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
 
     data_init();
 
-    parent->SetSizerAndFit(m_page1_sizer);
-    Layout();
+    parent->SetSizer(m_page1_sizer);
+}
 
-    wxGetApp().UpdateDlgDarkUI(this);
+static void add_printer_field_label(wxWindow *parent, wxBoxSizer &row, const wxString &text, bool multiline = false)
+{
+    auto *label = new wxStaticText(parent, wxID_ANY, text);
+    label->SetFont(Label::Body_13);
+    label->SetMinSize(wxSize(std::max(parent->FromDIP(116), label->GetBestSize().x), -1));
+    if (multiline) {
+        auto *column = new wxBoxSizer(wxVERTICAL);
+        column->Add(label, 0, wxTOP, parent->FromDIP(5));
+        row.Add(column, 0, wxRIGHT, parent->FromDIP(16));
+    } else
+        row.Add(label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, parent->FromDIP(16));
 }
 
 wxBoxSizer *CreatePrinterPresetDialog::create_type_item(wxWindow *parent)
 {
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer        = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_serial_text = new wxStaticText(parent, wxID_ANY, _L("Create Type"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_serial_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Create Type"));
 
     wxBoxSizer *radioBoxSizer = new wxBoxSizer(wxVERTICAL);
     
     radioBoxSizer->Add(create_radio_item(m_create_type.create_printer, parent, wxEmptyString, m_create_type_btns), 0, wxEXPAND | wxALL, 0);
     radioBoxSizer->Add(create_radio_item(m_create_type.create_nozzle, parent, wxEmptyString, m_create_type_btns), 0, wxEXPAND | wxTOP, FromDIP(10));
-    horizontal_sizer->Add(radioBoxSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    horizontal_sizer->Add(radioBoxSizer, 0, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 }
@@ -2285,10 +2464,10 @@ void CreatePrinterPresetDialog::sync_nozzle_reference_template()
 {
     m_printer_vendor->SetSelection(wxNOT_FOUND);
     m_printer_vendor->SetValue(_L("Select Vendor"));
-    m_printer_vendor->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+    m_printer_vendor->SetLabelColor(printer_prompt_colour());
     m_printer_model->Clear();
     m_printer_model->SetValue(_L("Select Model"));
-    m_printer_model->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+    m_printer_model->SetLabelColor(printer_prompt_colour());
     m_printer_preset_vendor_selected = VendorProfile{};
     m_printer_preset_model_selected = VendorProfile::PrinterModel{};
 
@@ -2297,7 +2476,9 @@ void CreatePrinterPresetDialog::sync_nozzle_reference_template()
         return;
 
     const Preset &source = *selected->second;
-    const std::string vendor_id = source.vendor ? source.vendor->id : PRESET_CUSTOM_VENDOR;
+    // A generated user copy inherits its reference model from the system printer.
+    const auto *profile = wxGetApp().preset_bundle->printers.get_preset_with_vendor_profile(source).vendor;
+    const std::string vendor_id = profile ? profile->id : PRESET_CUSTOM_VENDOR;
     const std::string model_id = source.config.opt_string("printer_model");
     const std::string variant = source.config.opt_string("printer_variant");
     double diameter = m_nozzle;
@@ -2309,7 +2490,7 @@ void CreatePrinterPresetDialog::sync_nozzle_reference_template()
         if (!m_printer_vendor->SetStringSelection(from_u8(entry.first)))
             return;
 
-        m_printer_vendor->SetLabelColor(*wxBLACK);
+        m_printer_vendor->SetLabelColor(printer_selection_colour());
         m_printer_preset_vendor_selected = vendor;
         m_printer_model->Set(printer_preset_sort_with_nozzle_diameter(vendor, float(diameter)));
         m_printer_model->SetValue(_L("Select Model"));
@@ -2317,7 +2498,7 @@ void CreatePrinterPresetDialog::sync_nozzle_reference_template()
             if (model.id == model_id && m_printer_model->SetStringSelection(
                     from_u8(model.name + " @ " + variant + " nozzle"))) {
                 m_printer_preset_model_selected = model;
-                m_printer_model->SetLabelColor(*wxBLACK);
+                m_printer_model->SetLabelColor(printer_selection_colour());
                 // Preserve the selected printer's edited parameters until another template is chosen.
                 return;
             }
@@ -2430,62 +2611,51 @@ wxBoxSizer *CreatePrinterPresetDialog::create_printer_item(wxWindow *parent)
 {
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer        = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_vendor_text = new wxStaticText(parent, wxID_ANY, _L("Printer"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_vendor_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Printer"), true);
 
     wxBoxSizer *vertical_sizer = new wxBoxSizer(wxVERTICAL);
     wxBoxSizer *comboBoxSizer = new wxBoxSizer(wxHORIZONTAL);
-    m_select_vendor            = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, NAME_OPTION_COMBOBOX_SIZE, 0, nullptr, wxCB_READONLY);
+    m_select_vendor            = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, PRINTER_PRESET_VENDOR_SIZE, 0, nullptr, wxCB_READONLY);
     m_select_vendor->SetValue(_L("Select Vendor"));
-    m_select_vendor->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
-    wxArrayString printer_vendor;
-    for (const std::string &vendor : printer_vendors) { 
-        printer_vendor.Add(vendor); 
-    }
-    m_select_vendor->Set(printer_vendor);
-    m_select_vendor->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent e) { 
-        m_select_vendor->SetLabelColor(*wxBLACK);
-        std::string curr_selected_vendor = into_u8(m_select_vendor->GetStringSelection());
-        std::unordered_map<std::string,std::vector<std::string>>::const_iterator iter  = printer_model_map.find(curr_selected_vendor);
-        if (iter != printer_model_map.end())
-        {
-            std::vector<std::string> vendor_model = iter->second;
-            wxArrayString            model_choice;
-            for (const std::string &model : vendor_model) { 
-                model_choice.Add(model);
-            }
-            m_select_model->Set(model_choice);
-            if (!model_choice.empty()) { 
+    m_select_vendor->SetLabelColor(printer_prompt_colour());
+    m_select_vendor->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent &e) {
+        m_select_vendor->SetLabelColor(printer_selection_colour());
+        m_select_model->Clear();
+        m_select_model->SetValue(_L("Select Model"));
+        m_select_model->SetLabelColor(printer_prompt_colour());
+        const int index = m_select_vendor->GetSelection();
+        if (index >= 0 && size_t(index) < m_printer_categories.size()) {
+            wxArrayString choices;
+            for (const auto &model : m_printer_categories[index].models)
+                choices.Add(from_u8(model));
+            m_select_model->Set(choices);
+            if (!choices.empty()) {
                 m_select_model->SetSelection(0);
-                m_select_model->SetLabelColor(*wxBLACK);
+                m_select_model->SetLabelColor(printer_selection_colour());
             }
-        } else {
-            MessageDialog dlg(this, _L("The model is not fond, place reselect vendor."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
         }
+        rewritten = false;
         e.Skip();
     });
-    
+
     comboBoxSizer->Add(m_select_vendor, 0, wxEXPAND | wxALL, 0);
 
-    m_select_model = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, NAME_OPTION_COMBOBOX_SIZE, 0, nullptr, wxCB_READONLY);
-    comboBoxSizer->Add(m_select_model, 0, wxEXPAND | wxLEFT, FromDIP(5));
+    m_select_model = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(264, 28)), 0, nullptr, wxCB_READONLY);
+    comboBoxSizer->Add(m_select_model, 0, wxEXPAND | wxLEFT, FromDIP(10));
     m_select_model->SetValue(_L("Select Model"));
-    m_select_model->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+    m_select_model->SetLabelColor(printer_prompt_colour());
     m_select_model->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent e) {
-        m_select_model->SetLabelColor(*wxBLACK);
+        m_select_model->SetLabelColor(printer_selection_colour());
+        rewritten = false;
         e.Skip();
     });
 
-    m_select_printer = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, PRINTER_PRESET_MODEL_SIZE, 0, nullptr, wxCB_READONLY);
+    m_select_printer = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(460, 28)), 0, nullptr, wxCB_READONLY);
     comboBoxSizer->Add(m_select_printer, 0, wxEXPAND | wxALL, 0);
     m_select_printer->SetValue(_L("Select Printer"));
-    m_select_printer->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+    m_select_printer->SetLabelColor(printer_prompt_colour());
     m_select_printer->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent e) {
-        m_select_printer->SetLabelColor(*wxBLACK);
+        m_select_printer->SetLabelColor(printer_selection_colour());
         
         //鏇存柊鏁版嵁 娣诲姞鐨勬暟鎹?
         update_nozzle_data_new();
@@ -2494,9 +2664,9 @@ wxBoxSizer *CreatePrinterPresetDialog::create_printer_item(wxWindow *parent)
     });
     m_select_printer->Hide();
 
-    m_custom_vendor_text_ctrl                      = new wxTextCtrl(parent, wxID_ANY, "", wxDefaultPosition, NAME_OPTION_COMBOBOX_SIZE);
-    m_custom_vendor_text_ctrl->SetHint(_L("Input Custom Vendor"));
-    m_custom_vendor_text_ctrl->Bind(wxEVT_CHAR, [this](wxKeyEvent &event) {
+    m_custom_vendor_text_ctrl = new TextInput(parent, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, PRINTER_PRESET_VENDOR_SIZE);
+    m_custom_vendor_text_ctrl->GetTextCtrl()->SetHint(_L("Input Custom Vendor"));
+    m_custom_vendor_text_ctrl->GetTextCtrl()->Bind(wxEVT_CHAR, [this](wxKeyEvent &event) {
         int key = event.GetKeyCode();
         if (cannot_input_key.find(key) != cannot_input_key.end()) { // "@" can not be inputed
             event.Skip(false);
@@ -2506,9 +2676,9 @@ wxBoxSizer *CreatePrinterPresetDialog::create_printer_item(wxWindow *parent)
     });
     comboBoxSizer->Add(m_custom_vendor_text_ctrl, 0, wxEXPAND | wxALL, 0);
     m_custom_vendor_text_ctrl->Hide();
-    m_custom_model_text_ctrl = new wxTextCtrl(parent, wxID_ANY, "", wxDefaultPosition, NAME_OPTION_COMBOBOX_SIZE);
-    m_custom_model_text_ctrl->SetHint(_L("Input Custom Model"));
-    m_custom_model_text_ctrl->Bind(wxEVT_CHAR, [this](wxKeyEvent &event) {
+    m_custom_model_text_ctrl = new TextInput(parent, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(264, 28)));
+    m_custom_model_text_ctrl->GetTextCtrl()->SetHint(_L("Input Custom Model"));
+    m_custom_model_text_ctrl->GetTextCtrl()->Bind(wxEVT_CHAR, [this](wxKeyEvent &event) {
         int key = event.GetKeyCode();
         if (cannot_input_key.find(key) != cannot_input_key.end()) { // "@" can not be inputed
             event.Skip(false);
@@ -2516,7 +2686,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_printer_item(wxWindow *parent)
         }
         event.Skip();
     });
-    comboBoxSizer->Add(m_custom_model_text_ctrl, 0, wxEXPAND | wxLEFT, FromDIP(5));
+    comboBoxSizer->Add(m_custom_model_text_ctrl, 0, wxEXPAND | wxLEFT, FromDIP(10));
     m_custom_model_text_ctrl->Hide();
 
     vertical_sizer->Add(comboBoxSizer, 0, wxEXPAND, 0);
@@ -2536,6 +2706,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_printer_item(wxWindow *parent)
     checkbox_sizer->Add(m_can_not_find_vendor_text, 0, wxALIGN_CENTER, 0);
 
     m_can_not_find_vendor_combox->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent &e) {
+        rewritten = false;
         bool value = m_can_not_find_vendor_combox->GetValue();
         if (value) {
             m_can_not_find_vendor_combox->SetValue(true);
@@ -2550,15 +2721,13 @@ wxBoxSizer *CreatePrinterPresetDialog::create_printer_item(wxWindow *parent)
             m_select_vendor->Show();
             m_select_model->Show();
         }
-        Refresh();
-        Layout();
-        m_page1->SetSizerAndFit(m_page1_sizer);
-        Fit();
+        m_page1->Layout();
+        fit_current_page();
     });
 
     vertical_sizer->Add(checkbox_sizer, 0, wxEXPAND | wxTOP, FromDIP(5));
 
-    horizontal_sizer->Add(vertical_sizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    horizontal_sizer->Add(vertical_sizer, 0, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 
@@ -2568,14 +2737,10 @@ wxBoxSizer *CreatePrinterPresetDialog::create_nozzle_diameter_item(wxWindow *par
 {
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer      = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_type_text = new wxStaticText(parent, wxID_ANY, _L("Nozzle Diameter"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_type_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Nozzle Diameter"));
 
     wxBoxSizer *comboBoxSizer = new wxBoxSizer(wxVERTICAL);
-    m_nozzle_diameter         = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, OPTION_SIZE, 0, nullptr, wxCB_READONLY);
+    m_nozzle_diameter         = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, PRINTER_SPACE_SIZE, 0, nullptr, wxCB_READONLY);
     wxArrayString nozzle_diameters;
     for (const std::string nozzle : nozzle_diameter_vec) { 
         nozzle_diameters.Add(nozzle + " mm");
@@ -2583,8 +2748,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_nozzle_diameter_item(wxWindow *par
     m_nozzle_diameter->Set(nozzle_diameters);
     m_nozzle_diameter->SetSelection(0);
     comboBoxSizer->Add(m_nozzle_diameter, 0, wxEXPAND | wxALL, 0);
-    horizontal_sizer->Add(comboBoxSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-    horizontal_sizer->Add(0, 0, 0, wxEXPAND | wxLEFT, FromDIP(200));
+    horizontal_sizer->Add(comboBoxSizer, 0, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 }
@@ -2593,119 +2757,56 @@ wxBoxSizer *CreatePrinterPresetDialog::create_bed_shape_item(wxWindow *parent)
 {
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer      = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_type_text = new wxStaticText(parent, wxID_ANY, _L("Bed Shape"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_type_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Bed Shape"));
 
     wxBoxSizer *  bed_shape_sizer       = new wxBoxSizer(wxVERTICAL);
     wxStaticText *static_bed_shape_text = new wxStaticText(parent, wxID_ANY, _L("Rectangle"), wxDefaultPosition, wxDefaultSize);
     bed_shape_sizer->Add(static_bed_shape_text, 0, wxEXPAND | wxALL, 0);
-    horizontal_sizer->Add(bed_shape_sizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    horizontal_sizer->Add(bed_shape_sizer, 0, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 }
 
- wxBoxSizer *CreatePrinterPresetDialog::create_bed_size_item(wxWindow *parent)
- {
-     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
+static wxBoxSizer *printer_xy_row(wxWindow *parent, const wxString &label, const wxString &value,
+                                 TextInput *&x, TextInput *&y)
+{
+    auto *row = new wxBoxSizer(wxHORIZONTAL);
+    add_printer_field_label(parent, *row, label);
+    auto add_axis = [&](const wxString &icon) {
+        auto *input = new TextInput(parent, value, "mm", icon, wxDefaultPosition, parent->FromDIP(wxSize(112, 28)), wxTE_PROCESS_ENTER);
+        input->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_DIGITS));
+        row->Add(input, 0, wxALIGN_CENTER_VERTICAL);
+        return input;
+    };
+    x = add_axis("inputbox_x");
+    row->AddSpacer(parent->FromDIP(10));
+    y = add_axis("inputbox_y");
+    return row;
+}
 
-     wxBoxSizer *  optionSizer      = new wxBoxSizer(wxVERTICAL);
-     wxStaticText *static_type_text = new wxStaticText(parent, wxID_ANY, _L("Printable Space"), wxDefaultPosition, wxDefaultSize);
-     optionSizer->Add(static_type_text, 0, wxEXPAND | wxALL, 0);
-     optionSizer->SetMinSize(OPTION_SIZE);
-     horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-
-     wxBoxSizer *  length_sizer          = new wxBoxSizer(wxVERTICAL);
-      // ORCA use icon on input box to match style with other Point fields
-     horizontal_sizer->Add(length_sizer, 0, wxEXPAND | wxLEFT | wxTOP | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-     wxBoxSizer *length_input_sizer      = new wxBoxSizer(wxVERTICAL);
-     m_bed_size_x_input = new TextInput(parent, "200", "mm", "inputbox_x", wxDefaultPosition, PRINTER_SPACE_SIZE, wxTE_PROCESS_ENTER);
-     wxTextValidator validator(wxFILTER_DIGITS);
-     m_bed_size_x_input->GetTextCtrl()->SetValidator(validator);
-     length_input_sizer->Add(m_bed_size_x_input, 0, wxEXPAND | wxLEFT, FromDIP(5));
-     horizontal_sizer->Add(length_input_sizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(5));
-
-     wxBoxSizer *  width_sizer      = new wxBoxSizer(wxVERTICAL);
-     // ORCA use icon on input box to match style with other Point fields
-     horizontal_sizer->Add(width_sizer, 0, wxEXPAND | wxLEFT | wxTOP | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-     wxBoxSizer *width_input_sizer      = new wxBoxSizer(wxVERTICAL);
-     m_bed_size_y_input            = new TextInput(parent, "200", "mm", "inputbox_y", wxDefaultPosition, PRINTER_SPACE_SIZE, wxTE_PROCESS_ENTER);
-     m_bed_size_y_input->GetTextCtrl()->SetValidator(validator);
-     width_input_sizer->Add(m_bed_size_y_input, 0, wxEXPAND | wxALL, 0);
-     horizontal_sizer->Add(width_input_sizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(5));
-
-     return horizontal_sizer;
-
- }
+wxBoxSizer *CreatePrinterPresetDialog::create_bed_size_item(wxWindow *parent)
+{
+    return printer_xy_row(parent, _L("Printable Space"), "200", m_bed_size_x_input, m_bed_size_y_input);
+}
 
 wxBoxSizer *CreatePrinterPresetDialog::create_origin_item(wxWindow *parent)
 {
-    wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
-
-    wxBoxSizer *  optionSizer      = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_type_text = new wxStaticText(parent, wxID_ANY, _L("Origin"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_type_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-
-    wxBoxSizer *  length_sizer       = new wxBoxSizer(wxVERTICAL);
-    // ORCA use icon on input box to match style with other Point fields
-    horizontal_sizer->Add(length_sizer, 0, wxEXPAND | wxLEFT | wxTOP | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-    wxBoxSizer *length_input_sizer = new wxBoxSizer(wxVERTICAL);
-    m_bed_origin_x_input           = new TextInput(parent, "0", "mm", "inputbox_x", wxDefaultPosition, PRINTER_SPACE_SIZE, wxTE_PROCESS_ENTER);
-    wxTextValidator validator(wxFILTER_DIGITS);
-    m_bed_origin_x_input->GetTextCtrl()->SetValidator(validator);
-    length_input_sizer->Add(m_bed_origin_x_input, 0, wxEXPAND | wxLEFT, FromDIP(5)); // Align with other
-    horizontal_sizer->Add(length_input_sizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(5));
-
-    wxBoxSizer *  width_sizer       = new wxBoxSizer(wxVERTICAL);
-    // ORCA use icon on input box to match style with other Point fields
-    horizontal_sizer->Add(width_sizer, 0, wxEXPAND | wxLEFT | wxTOP | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-    wxBoxSizer *width_input_sizer = new wxBoxSizer(wxVERTICAL);
-    m_bed_origin_y_input          = new TextInput(parent, "0", "mm", "inputbox_y", wxDefaultPosition, PRINTER_SPACE_SIZE, wxTE_PROCESS_ENTER);
-    m_bed_origin_y_input->GetTextCtrl()->SetValidator(validator);
-    width_input_sizer->Add(m_bed_origin_y_input, 0, wxEXPAND | wxALL, 0);
-    horizontal_sizer->Add(width_input_sizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(5));
-
-    return horizontal_sizer;
+    return printer_xy_row(parent, _L("Origin"), "0", m_bed_origin_x_input, m_bed_origin_y_input);
 }
 
 wxBoxSizer *CreatePrinterPresetDialog::create_hot_bed_stl_item(wxWindow *parent)
 {
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer      = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_type_text = new wxStaticText(parent, wxID_ANY, _L("Hot Bed STL"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_type_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-
-    wxBoxSizer *hot_bed_stl_sizer = new wxBoxSizer(wxVERTICAL);
-
-    StateColor flush_bg_col(std::pair<wxColour, int>(wxColour(219, 253, 231), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-                            std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Normal));
-
-    StateColor flush_bd_col(std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Pressed), std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Hovered),
-                            std::pair<wxColour, int>(wxColour(172, 172, 172), StateColor::Normal));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Hot Bed STL"));
 
     m_button_bed_stl = new Button(parent, _L("Load stl"));
-    m_button_bed_stl->Bind(wxEVT_BUTTON, ([this](wxCommandEvent &e) { load_model_stl(); }));
-    m_button_bed_stl->SetFont(Label::Body_10);
-
-    m_button_bed_stl->SetPaddingSize(wxSize(FromDIP(30), FromDIP(8)));
-    m_button_bed_stl->SetFont(Label::Body_13);
-    m_button_bed_stl->SetCornerRadius(FromDIP(8));
-    m_button_bed_stl->SetBackgroundColor(flush_bg_col);
-    m_button_bed_stl->SetBorderColor(flush_bd_col);
-    hot_bed_stl_sizer->Add(m_button_bed_stl, 0, wxEXPAND | wxALL, 0);
-
-    horizontal_sizer->Add(hot_bed_stl_sizer, 0, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-
-    m_upload_stl_tip_text = new wxStaticText(parent, wxID_ANY, "", wxDefaultPosition, wxDefaultSize);
-    m_upload_stl_tip_text->SetLabelText(_L("Empty"));
-    horizontal_sizer->Add(m_upload_stl_tip_text, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    DialogStyle::StyleAction(*m_button_bed_stl);
+    m_button_bed_stl->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { load_model_stl(); });
+    horizontal_sizer->Add(m_button_bed_stl, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
+    m_upload_stl_tip_text = new wxStaticText(parent, wxID_ANY, _L("Empty"), wxDefaultPosition,
+                                            wxDefaultSize, wxST_ELLIPSIZE_MIDDLE | wxST_NO_AUTORESIZE);
+    horizontal_sizer->Add(m_upload_stl_tip_text, 1, wxALIGN_CENTER_VERTICAL);
     return horizontal_sizer;
 }
 
@@ -2713,36 +2814,15 @@ wxBoxSizer *CreatePrinterPresetDialog::create_hot_bed_svg_item(wxWindow *parent)
 { 
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer      = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_type_text = new wxStaticText(parent, wxID_ANY, _L("Hot Bed SVG"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_type_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-
-    wxBoxSizer *hot_bed_stl_sizer = new wxBoxSizer(wxVERTICAL);
-
-    StateColor flush_bg_col(std::pair<wxColour, int>(wxColour(219, 253, 231), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-                            std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Normal));
-
-    StateColor flush_bd_col(std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Pressed), std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Hovered),
-                            std::pair<wxColour, int>(wxColour(172, 172, 172), StateColor::Normal));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Hot Bed SVG"));
 
     m_button_bed_svg = new Button(parent, _L("Load svg"));
-    m_button_bed_svg->Bind(wxEVT_BUTTON, ([this](wxCommandEvent &e) { load_texture(); }));
-    m_button_bed_svg->SetFont(Label::Body_10);
-
-    m_button_bed_svg->SetPaddingSize(wxSize(FromDIP(30), FromDIP(8)));
-    m_button_bed_svg->SetFont(Label::Body_13);
-    m_button_bed_svg->SetCornerRadius(FromDIP(8));
-    m_button_bed_svg->SetBackgroundColor(flush_bg_col);
-    m_button_bed_svg->SetBorderColor(flush_bd_col);
-    hot_bed_stl_sizer->Add(m_button_bed_svg, 0, wxEXPAND | wxALL, 0);
-
-    horizontal_sizer->Add(hot_bed_stl_sizer, 0, wxEXPAND | wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-
-    m_upload_svg_tip_text = new wxStaticText(parent, wxID_ANY, "", wxDefaultPosition, wxDefaultSize);
-    m_upload_svg_tip_text->SetLabelText(_L("Empty"));
-    horizontal_sizer->Add(m_upload_svg_tip_text, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    DialogStyle::StyleAction(*m_button_bed_svg);
+    m_button_bed_svg->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { load_texture(); });
+    horizontal_sizer->Add(m_button_bed_svg, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
+    m_upload_svg_tip_text = new wxStaticText(parent, wxID_ANY, _L("Empty"), wxDefaultPosition,
+                                            wxDefaultSize, wxST_ELLIPSIZE_MIDDLE | wxST_NO_AUTORESIZE);
+    horizontal_sizer->Add(m_upload_svg_tip_text, 1, wxALIGN_CENTER_VERTICAL);
     return horizontal_sizer;
 }
 
@@ -2750,18 +2830,12 @@ wxBoxSizer *CreatePrinterPresetDialog::create_max_print_height_item(wxWindow *pa
 {
     wxBoxSizer *  horizontal_sizer  = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer      = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_type_text = new wxStaticText(parent, wxID_ANY, _L("Max Print Height"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_type_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Max Print Height"));
 
-    wxBoxSizer *hight_input_sizer = new wxBoxSizer(wxVERTICAL);
     m_print_height_input          = new TextInput(parent, "200", "mm", wxEmptyString, wxDefaultPosition, PRINTER_SPACE_SIZE, wxTE_PROCESS_ENTER); // Use same alignment with all other input boxes
     wxTextValidator validator(wxFILTER_DIGITS);
     m_print_height_input->GetTextCtrl()->SetValidator(validator);
-    hight_input_sizer->Add(m_print_height_input, 0, wxEXPAND | wxLEFT, FromDIP(5));
-    horizontal_sizer->Add(hight_input_sizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(5));
+    horizontal_sizer->Add(m_print_height_input, 0, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 }
@@ -2770,11 +2844,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_height_limit(wxWindow *parent)
 {
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *optionSizer = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_type_text = new wxStaticText(parent, wxID_ANY, _L("Layer height limits"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    optionSizer->Add(static_type_text, 0, wxEXPAND | wxALL, 0);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Layer height limits"));
 
     wxBoxSizer *input_sizer = new wxBoxSizer(wxHORIZONTAL);
 
@@ -2785,9 +2855,9 @@ wxBoxSizer *CreatePrinterPresetDialog::create_height_limit(wxWindow *parent)
     wxTextValidator validator(wxFILTER_INCLUDE_CHAR_LIST);
     validator.SetCharIncludes("0123456789."); 
     m_print_min_height_input->GetTextCtrl()->SetValidator(validator);
-    min_size_sizer->AddSpacer(5); 
+    min_size_sizer->AddSpacer(FromDIP(5));
     min_size_sizer->Add(m_print_min_height_input, 0, wxEXPAND | wxRIGHT, 0);
-    min_size_sizer->AddSpacer(10); 
+    min_size_sizer->AddSpacer(FromDIP(10));
     input_sizer->Add(min_size_sizer, 0, wxEXPAND | wxALL , 0);
 
     wxBoxSizer *max_size_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -2795,11 +2865,11 @@ wxBoxSizer *CreatePrinterPresetDialog::create_height_limit(wxWindow *parent)
     max_size_sizer->Add(maxLabel, 0, wxALIGN_CENTER_VERTICAL, 0);
     m_print_max_height_input = new TextInput(parent, "", "mm", wxEmptyString, wxDefaultPosition, PRINTER_SPACE_SIZE, wxTE_PROCESS_ENTER);
     m_print_max_height_input->GetTextCtrl()->SetValidator(validator);
-    max_size_sizer->AddSpacer(5); 
-    max_size_sizer->Add(m_print_max_height_input, 0, wxEXPAND | wxLIGHT, 0);
+    max_size_sizer->AddSpacer(FromDIP(5));
+    max_size_sizer->Add(m_print_max_height_input, 0, wxEXPAND, 0);
     input_sizer->Add(max_size_sizer, 0, wxEXPAND | wxALL , 0);
 
-    horizontal_sizer->Add(input_sizer, 0, wxEXPAND | wxALL , FromDIP(10));
+    horizontal_sizer->Add(input_sizer, 0, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 }
@@ -2808,10 +2878,7 @@ wxBoxSizer* CreatePrinterPresetDialog::create_displacement_distance(wxWindow *pa
 {
     wxBoxSizer* horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxStaticText* static_type_text = new wxStaticText(parent, wxID_ANY, _L("Retract"), wxDefaultPosition, wxDefaultSize);
-    horizontal_sizer->Add(static_type_text, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP(10));
-
-    horizontal_sizer->AddSpacer(85);
+    add_printer_field_label(parent, *horizontal_sizer, _L("Retract"));
 
     wxBoxSizer* input_sizer = new wxBoxSizer(wxHORIZONTAL);
 
@@ -2823,50 +2890,11 @@ wxBoxSizer* CreatePrinterPresetDialog::create_displacement_distance(wxWindow *pa
     m_print_length_input->GetTextCtrl()->SetValidator(validator);
     input_sizer->Add(m_print_length_input, 0, wxEXPAND | wxRIGHT, FromDIP(5));
 
-    horizontal_sizer->Add(input_sizer, 1, wxEXPAND | wxALL, 0);
+    horizontal_sizer->Add(input_sizer, 1, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 }
 
-wxBoxSizer *CreatePrinterPresetDialog::create_page1_btns_item(wxWindow *parent)
-{
-    wxBoxSizer *bSizer_button = new wxBoxSizer(wxHORIZONTAL);
-    bSizer_button->Add(0, 0, 1, wxEXPAND, 0);
-
-    StateColor btn_bg_green(std::pair<wxColour, int>(wxColour(0, 137, 123), StateColor::Pressed), std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Hovered),
-                            std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal));
-
-    m_button_OK = new Button(parent, _L("OK"));
-    m_button_OK->SetBackgroundColor(btn_bg_green);
-    m_button_OK->SetBorderColor(*wxWHITE);
-    m_button_OK->SetTextColor(wxColour(0xFFFFFE));
-    m_button_OK->SetFont(Label::Body_12);
-    m_button_OK->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_OK->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_OK->SetCornerRadius(FromDIP(12));
-    bSizer_button->Add(m_button_OK, 0, wxRIGHT, FromDIP(10));
-
-    m_button_OK->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
-        if (!validate_input_valid()) return;
-        show_page2();
-        });
-
-    StateColor btn_bg_white(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-                            std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
-
-    m_button_page1_cancel = new Button(parent, _L("Cancel"));
-    m_button_page1_cancel->SetBackgroundColor(btn_bg_white);
-    m_button_page1_cancel->SetBorderColor(wxColour(38, 46, 48));
-    m_button_page1_cancel->SetFont(Label::Body_12);
-    m_button_page1_cancel->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_page1_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_page1_cancel->SetCornerRadius(FromDIP(12));
-    bSizer_button->Add(m_button_page1_cancel, 0, wxRIGHT, FromDIP(10));
-
-    m_button_page1_cancel->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) { EndModal(wxID_CANCEL); });
-
-    return bSizer_button;
-}
 static std::string last_directory = "";
 void CreatePrinterPresetDialog::load_texture() {
     wxFileDialog       dialog(this, _L("Choose a file to import bed texture from (PNG/SVG):"), last_directory, "", file_wildcards(FT_TEX), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
@@ -2952,8 +2980,7 @@ bool CreatePrinterPresetDialog::load_system_and_user_presets_with_curr_model(Pre
     }
     if (m_printer_preset_vendor_selected.id.empty() || m_printer_preset_model_selected.id.empty()) {
         BOOST_LOG_TRIVIAL(info) << "selected id is not find";
-        MessageDialog dlg(this, _L("Preset path is not find, please reselect vendor."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-        dlg.ShowModal();
+        show_printer_preset_message(this, _L("Preset path is not find, please reselect vendor."), wxYES_NO);
         return false;
     }
 
@@ -2973,9 +3000,7 @@ bool CreatePrinterPresetDialog::load_system_and_user_presets_with_curr_model(Pre
 
         if (preset_path.empty()) {
             BOOST_LOG_TRIVIAL(info) << "Preset path is not find";
-            MessageDialog dlg(this, _L("Preset path is not find, please reselect vendor."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                              wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("Preset path is not find, please reselect vendor."), wxYES_NO);
             return false;
         }
 
@@ -2984,9 +3009,7 @@ bool CreatePrinterPresetDialog::load_system_and_user_presets_with_curr_model(Pre
                                                              ForwardCompatibilitySubstitutionRule::EnableSilent);
         } catch (...) {
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "load vendor fonfigs form json failed";
-            MessageDialog dlg(this, _L("The printer model was not found, please reselect."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                              wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("The printer model was not found, please reselect."), wxYES_NO);
             return false;
         }
 
@@ -3011,8 +3034,7 @@ bool CreatePrinterPresetDialog::load_system_and_user_presets_with_curr_model(Pre
         varient = model_varient.substr(index_at + 3, index_nozzle - index_at - 4);
     } else {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "get nozzle failed";
-        MessageDialog dlg(this, _L("The nozzle diameter is not fond, place reselect."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-        dlg.ShowModal();
+        show_printer_preset_message(this, _L("The nozzle diameter is not fond, place reselect."), wxYES_NO);
         return false;
     }
 
@@ -3022,8 +3044,7 @@ bool CreatePrinterPresetDialog::load_system_and_user_presets_with_curr_model(Pre
     if (temp_printer_preset) {
         m_printer_preset = new Preset(*temp_printer_preset);
     } else {
-        MessageDialog dlg(this, _L("The printer preset is not fond, place reselect."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-        dlg.ShowModal();
+        show_printer_preset_message(this, _L("The printer preset is not fond, place reselect."), wxYES_NO);
         return false;
     }
 
@@ -3038,9 +3059,7 @@ bool CreatePrinterPresetDialog::load_system_and_user_presets_with_curr_model(Pre
         }
         if (preset_path.empty()) {
             BOOST_LOG_TRIVIAL(info) << "Preset path is not find";
-            MessageDialog dlg(this, _L("Preset path is not find, please reselect vendor."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                              wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("Preset path is not find, please reselect vendor."), wxYES_NO);
             return false;
         }
         try {
@@ -3048,9 +3067,7 @@ bool CreatePrinterPresetDialog::load_system_and_user_presets_with_curr_model(Pre
                                                              ForwardCompatibilitySubstitutionRule::EnableSilent);
         } catch (...) {
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "load template vendor configs form json failed";
-            MessageDialog dlg(this, _L("The printer model was not found, please reselect."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                              wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("The printer model was not found, please reselect."), wxYES_NO);
             return false;
         }
     }
@@ -3148,21 +3165,13 @@ void CreatePrinterPresetDialog::generate_process_presets_data(std::vector<Preset
 
 void CreatePrinterPresetDialog::update_preset_list_size()
 {
-    m_scrolled_preset_window->Freeze();
-    m_preset_template_panel->SetSizerAndFit(m_filament_sizer);
-    m_preset_template_panel->SetMinSize(wxSize(FromDIP(660), -1));
-    m_preset_template_panel->SetSize(wxSize(FromDIP(660), -1));
-    int width = m_preset_template_panel->GetSize().GetWidth();
-    int height = m_preset_template_panel->GetSize().GetHeight();
-    m_scrolled_preset_window->SetMinSize(wxSize(std::min(1500, width + FromDIP(26)), std::min(600, height)));
-    m_scrolled_preset_window->SetMaxSize(wxSize(std::min(1500, width + FromDIP(26)), std::min(600, height)));
-    m_scrolled_preset_window->SetSize(wxSize(std::min(1500, width + FromDIP(26)), std::min(600, height)));
-    m_page2->SetSizerAndFit(m_page2_sizer);
-    Layout();
-    Fit();
-    Refresh();
-    adjust_dialog_in_screen(this);
-    m_scrolled_preset_window->Thaw();
+    if (!m_preset_template_panel)
+        return;
+    m_preset_template_panel->SetMinSize(wxSize(FromDIP(660), m_filament_sizer->CalcMin().y));
+    m_preset_template_panel->InvalidateBestSize();
+    m_preset_template_panel->Layout();
+    m_scrolled_preset_window->FitInside();
+    fit_current_page();
 }
 
 wxBoxSizer *CreatePrinterPresetDialog::create_radio_item(wxString title, wxWindow *parent, wxString tooltip, std::vector<std::pair<RadioBox *, wxString>> &radiobox_list)
@@ -3204,10 +3213,10 @@ wxBoxSizer* CreatePrinterPresetDialog::create_previous_page_combox(wxWindow *par
     wxBoxSizer* comboBox_sizer = new wxBoxSizer(wxHORIZONTAL);
     m_printer_vendor_page2 = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, PRINTER_PRESET_VENDOR_SIZE, 0, nullptr, wxCB_READONLY);
     m_printer_vendor_page2->SetValue(_L("Select Vendor"));
-    m_printer_vendor_page2->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+    m_printer_vendor_page2->SetLabelColor(printer_prompt_colour());
 
-    m_printer_model_page2 = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, PRINTER_PRESET_MODEL_SIZE, 0, nullptr, wxCB_READONLY);
-    m_printer_model_page2->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+    m_printer_model_page2 = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(264, 28)), 0, nullptr, wxCB_READONLY);
+    m_printer_model_page2->SetLabelColor(printer_prompt_colour());
     m_printer_model_page2->SetValue(_L("Select Model"));
 
     comboBox_sizer->Add(m_printer_vendor_page2, 0, wxEXPAND, 0);
@@ -3217,12 +3226,17 @@ wxBoxSizer* CreatePrinterPresetDialog::create_previous_page_combox(wxWindow *par
 
 void CreatePrinterPresetDialog::select_curr_radiobox(std::vector<std::pair<RadioBox *, wxString>> &radiobox_list, int btn_idx)
 {
+    // Keep the existing checkbox selections when the active source is clicked again.
+    if (&radiobox_list == &m_create_presets_btns && radiobox_list.at(btn_idx).first->GetValue() &&
+        !m_filament_preset.empty() && !m_process_preset.empty())
+        return;
+
+    wxWindowUpdateLocker updates(this);
     int len = radiobox_list.size();
     for (int i = 0; i < len; ++i) {
         if (i == btn_idx) {
             radiobox_list[i].first->SetValue(true);
             wxString curr_selected_type = radiobox_list[i].second;
-            this->Freeze();
             if (curr_selected_type == m_create_type.base_template) {
                 if (m_printer_model->GetValue() == _L("Select Model")) {
                     m_filament_preset_template_sizer->Clear(true);
@@ -3237,7 +3251,7 @@ void CreatePrinterPresetDialog::select_curr_radiobox(std::vector<std::pair<Radio
                     m_printer_vendor_page2->Enable(false);
                     m_printer_model_page2->Enable(false);
                 }
-                m_page2->SetSizerAndFit(m_page2_sizer);
+                m_page2->Layout();
             } else if (curr_selected_type == m_create_type.base_curr_printer) {
                 if (m_printer_model->GetValue() == _L("Select Model")) {
                     m_filament_preset_template_sizer->Clear(true);
@@ -3252,7 +3266,7 @@ void CreatePrinterPresetDialog::select_curr_radiobox(std::vector<std::pair<Radio
                     m_printer_vendor_page2->Enable(true);
                     m_printer_model_page2->Enable(true);
                 }
-                m_page2->SetSizerAndFit(m_page2_sizer);
+                m_page2->Layout();
             } else if (curr_selected_type == m_create_type.create_printer) {
                 m_select_printer->Hide();
                 m_printer_info_pane_nozzle->Hide();
@@ -3268,7 +3282,7 @@ void CreatePrinterPresetDialog::select_curr_radiobox(std::vector<std::pair<Radio
                     m_select_vendor->Show();
                     m_select_model->Show();
                 }
-                m_page1->SetSizerAndFit(m_page1_sizer);
+                m_page1->Layout();
             } else if (curr_selected_type == m_create_type.create_nozzle) {
                 //set_current_visible_printer();
                 set_current_visible_printer_new();
@@ -3281,9 +3295,8 @@ void CreatePrinterPresetDialog::select_curr_radiobox(std::vector<std::pair<Radio
                 m_printer_info_panel->Hide();
                 m_printer_info_pane_nozzle->Show();
                 m_select_printer->Show();
-                m_page1->SetSizerAndFit(m_page1_sizer);
+                m_page1->Layout();
             }
-            this->Thaw();
         } else {
             radiobox_list[i].first->SetValue(false);
         }
@@ -3294,53 +3307,34 @@ void CreatePrinterPresetDialog::select_curr_radiobox(std::vector<std::pair<Radio
 
 void CreatePrinterPresetDialog::create_printer_page2(wxWindow *parent)
 {
-    this->SetBackgroundColour(*wxWHITE);
-
     m_page2_sizer = new wxBoxSizer(wxVERTICAL);
 
-    //m_page2_sizer->Add(create_printer_preset_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_page2_sizer->Add(create_presets_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_page2_sizer->Add(create_presets_template_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-    m_page2_sizer->Add(create_page2_btns_item(parent), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(5));
-
-    parent->SetSizerAndFit(m_page2_sizer);
-    Layout();
-    Fit();
-
-    wxGetApp().UpdateDlgDarkUI(this);
+    m_page2_sizer->Add(create_presets_item(parent), 0, wxEXPAND | wxBOTTOM, FromDIP(12));
+    m_page2_sizer->Add(create_presets_template_item(parent), 1, wxEXPAND);
+    parent->SetSizer(m_page2_sizer);
 }
 
 wxBoxSizer *CreatePrinterPresetDialog::create_printer_preset_item(wxWindow *parent)
 {
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer        = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_vendor_text = new wxStaticText(parent, wxID_ANY, _L("Reference Template"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_vendor_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Reference Template"));
 
     wxBoxSizer *  vertical_sizer = new wxBoxSizer(wxVERTICAL);
-    // wxStaticText *combobox_title = new wxStaticText(parent, wxID_ANY, m_create_type.base_curr_printer, wxDefaultPosition, wxDefaultSize, 0);
-    // combobox_title->SetFont(::Label::Body_13);
-    // auto size = combobox_title->GetTextExtent(m_create_type.base_curr_printer);
-    // combobox_title->SetMinSize(wxSize(size.x + FromDIP(4), -1));
-    // combobox_title->Wrap(-1);
-    // vertical_sizer->Add(combobox_title, 0, wxEXPAND | wxALL, 0);
 
     wxBoxSizer *comboBox_sizer = new wxBoxSizer(wxHORIZONTAL);
     m_printer_vendor           = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, PRINTER_PRESET_VENDOR_SIZE, 0, nullptr, wxCB_READONLY);
     m_printer_vendor->SetValue(_L("Select Vendor"));
-    m_printer_vendor->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+    m_printer_vendor->SetLabelColor(printer_prompt_colour());
     comboBox_sizer->Add(m_printer_vendor, 0, wxEXPAND, 0);
-    m_printer_model = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, PRINTER_PRESET_MODEL_SIZE, 0, nullptr, wxCB_READONLY);
-    m_printer_model->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+    m_printer_model = new ComboBox(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(264, 28)), 0, nullptr, wxCB_READONLY);
+    m_printer_model->SetLabelColor(printer_prompt_colour());
     m_printer_model->SetValue(_L("Select Model"));
 
     comboBox_sizer->Add(m_printer_model, 0, wxEXPAND | wxLEFT, FromDIP(10));
     vertical_sizer->Add(comboBox_sizer, 0, wxEXPAND | wxTOP, 0);
 
-    horizontal_sizer->Add(vertical_sizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    horizontal_sizer->Add(vertical_sizer, 0, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 
@@ -3350,11 +3344,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_presets_item(wxWindow *parent)
 {
     wxBoxSizer *horizontal_sizer = new wxBoxSizer(wxHORIZONTAL);
 
-    wxBoxSizer *  optionSizer        = new wxBoxSizer(wxVERTICAL);
-    wxStaticText *static_serial_text = new wxStaticText(parent, wxID_ANY, _L("Presets"), wxDefaultPosition, wxDefaultSize);
-    optionSizer->Add(static_serial_text, 0, wxEXPAND | wxALL, 0);
-    optionSizer->SetMinSize(OPTION_SIZE);
-    horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    add_printer_field_label(parent, *horizontal_sizer, _L("Presets"), true);
 
     wxBoxSizer *radioBoxSizer = new wxBoxSizer(wxVERTICAL);
 
@@ -3367,7 +3357,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_presets_item(wxWindow *parent)
     radioBoxSizer->Add(radioBoxAndCombox, 0, wxEXPAND | wxALL, 0);
     radioBoxSizer->Add(create_radio_item(m_create_type.base_template, parent, wxEmptyString, m_create_presets_btns), 0, wxEXPAND | wxTOP, FromDIP(10));
 
-    horizontal_sizer->Add(radioBoxSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    horizontal_sizer->Add(radioBoxSizer, 0, wxALIGN_CENTER_VERTICAL);
 
     return horizontal_sizer;
 }
@@ -3376,38 +3366,36 @@ wxBoxSizer *CreatePrinterPresetDialog::create_presets_template_item(wxWindow *pa
 {
     wxBoxSizer *vertical_sizer = new wxBoxSizer(wxVERTICAL);
 
-    m_scrolled_preset_window = new wxScrolledWindow(parent);
-    m_scrolled_preset_window->SetScrollRate(5, 5);
-    m_scrolled_preset_window->SetBackgroundColour(*wxWHITE);
-    //m_scrolled_preset_window->SetMinSize(wxSize(FromDIP(1500), FromDIP(-1)));
-    m_scrolled_preset_window->SetMaxSize(wxSize(FromDIP(1500), FromDIP(-1)));
-    m_scrolled_preset_window->SetSize(wxSize(FromDIP(1500), FromDIP(-1)));
+    m_scrolled_preset_window = new DialogStyle::ScrollView(parent);
+    m_scrolled_preset_window->SetScrollRate(FromDIP(12), FromDIP(12));
+    m_scrolled_preset_window->SetBackgroundColour(DialogStyle::Surface());
     m_scrooled_preset_sizer = new wxBoxSizer(wxHORIZONTAL);
 
     m_preset_template_panel = new wxPanel(m_scrolled_preset_window);
-    m_preset_template_panel->SetSize(wxSize(-1, -1));
-    m_preset_template_panel->SetBackgroundColour(PRINTER_LIST_COLOUR);
+    m_preset_template_panel->SetBackgroundColour(DialogStyle::Sidebar());
     m_preset_template_panel->SetMinSize(wxSize(FromDIP(660), -1));
     m_filament_sizer              = new wxBoxSizer(wxVERTICAL);
     wxStaticText *static_filament_preset_text = new wxStaticText(m_preset_template_panel, wxID_ANY, _L("Filament Preset Template"), wxDefaultPosition, wxDefaultSize);
-    m_filament_sizer->Add(static_filament_preset_text, 0, wxEXPAND | wxALL, FromDIP(5));
+    static_filament_preset_text->SetFont(Label::Head_14);
+    m_filament_sizer->Add(static_filament_preset_text, 0, wxEXPAND | wxALL, FromDIP(10));
     m_filament_preset_panel          = new wxPanel(m_preset_template_panel);
     m_filament_preset_template_sizer = new wxGridSizer(3, FromDIP(5), FromDIP(5));
-    m_filament_preset_panel->SetSize(PRESET_TEMPLATE_SIZE);
+    m_filament_preset_panel->SetBackgroundColour(DialogStyle::Sidebar());
+    m_filament_preset_panel->SetForegroundColour(DialogStyle::Text());
     m_filament_preset_panel->SetSizer(m_filament_preset_template_sizer);
     m_filament_sizer->Add(m_filament_preset_panel, 0, wxEXPAND | wxALL, FromDIP(5));
     
     wxBoxSizer *hori_filament_btn_sizer = new wxBoxSizer(wxHORIZONTAL);
     wxPanel *   filament_btn_panel      = new wxPanel(m_preset_template_panel);
-    filament_btn_panel->SetBackgroundColour(FILAMENT_OPTION_COLOUR);
+    filament_btn_panel->SetBackgroundColour(DialogStyle::Chrome());
     wxStaticText *filament_sel_all_text = new wxStaticText(filament_btn_panel, wxID_ANY, _L("Select All"), wxDefaultPosition, wxDefaultSize);
-    filament_sel_all_text->SetForegroundColour(SELECT_ALL_OPTION_COLOUR);
+    filament_sel_all_text->SetForegroundColour(wxGetApp().dark_mode() ? wxColour("#54DA8B") : wxColour("#087C42"));
     filament_sel_all_text->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) { 
         select_all_preset_template(m_filament_preset); 
         e.Skip();
         });
     wxStaticText *filament_desel_all_text = new wxStaticText(filament_btn_panel, wxID_ANY, _L("Deselect All"), wxDefaultPosition, wxDefaultSize);
-    filament_desel_all_text->SetForegroundColour(SELECT_ALL_OPTION_COLOUR);
+    filament_desel_all_text->SetForegroundColour(wxGetApp().dark_mode() ? wxColour("#54DA8B") : wxColour("#087C42"));
     filament_desel_all_text->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
         deselect_all_preset_template(m_filament_preset);
         e.Skip();
@@ -3418,13 +3406,15 @@ wxBoxSizer *CreatePrinterPresetDialog::create_presets_template_item(wxWindow *pa
     m_filament_sizer->Add(filament_btn_panel, 0, wxEXPAND, 0);
     
     wxPanel *split_panel = new wxPanel(m_preset_template_panel, wxID_ANY, wxDefaultPosition, wxSize(-1, FromDIP(10)));
-    split_panel->SetBackgroundColour(wxColour(*wxWHITE));
+    split_panel->SetBackgroundColour(DialogStyle::Surface());
     m_filament_sizer->Add(split_panel, 0, wxEXPAND, 0);
 
     wxStaticText *static_process_preset_text = new wxStaticText(m_preset_template_panel, wxID_ANY, _L("Process Preset Template"), wxDefaultPosition, wxDefaultSize);
-    m_filament_sizer->Add(static_process_preset_text, 0, wxEXPAND | wxALL, FromDIP(5));
+    static_process_preset_text->SetFont(Label::Head_14);
+    m_filament_sizer->Add(static_process_preset_text, 0, wxEXPAND | wxALL, FromDIP(10));
     m_process_preset_panel = new wxPanel(m_preset_template_panel);
-    m_process_preset_panel->SetSize(PRESET_TEMPLATE_SIZE);
+    m_process_preset_panel->SetBackgroundColour(DialogStyle::Sidebar());
+    m_process_preset_panel->SetForegroundColour(DialogStyle::Text());
     m_process_preset_template_sizer = new wxGridSizer(3, FromDIP(5), FromDIP(5));
     m_process_preset_panel->SetSizer(m_process_preset_template_sizer);
     m_filament_sizer->Add(m_process_preset_panel, 0, wxEXPAND | wxALL, FromDIP(5));
@@ -3432,15 +3422,15 @@ wxBoxSizer *CreatePrinterPresetDialog::create_presets_template_item(wxWindow *pa
 
     wxBoxSizer *hori_process_btn_sizer = new wxBoxSizer(wxHORIZONTAL);
     wxPanel *   process_btn_panel      = new wxPanel(m_preset_template_panel);
-    process_btn_panel->SetBackgroundColour(FILAMENT_OPTION_COLOUR);
+    process_btn_panel->SetBackgroundColour(DialogStyle::Chrome());
     wxStaticText *process_sel_all_text = new wxStaticText(process_btn_panel, wxID_ANY, _L("Select All"), wxDefaultPosition, wxDefaultSize);
-    process_sel_all_text->SetForegroundColour(SELECT_ALL_OPTION_COLOUR);
+    process_sel_all_text->SetForegroundColour(wxGetApp().dark_mode() ? wxColour("#54DA8B") : wxColour("#087C42"));
     process_sel_all_text->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
         select_all_preset_template(m_process_preset);
         e.Skip();
     });
     wxStaticText *process_desel_all_text = new wxStaticText(process_btn_panel, wxID_ANY, _L("Deselect All"), wxDefaultPosition, wxDefaultSize);
-    process_desel_all_text->SetForegroundColour(SELECT_ALL_OPTION_COLOUR);
+    process_desel_all_text->SetForegroundColour(wxGetApp().dark_mode() ? wxColour("#54DA8B") : wxColour("#087C42"));
     process_desel_all_text->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
         deselect_all_preset_template(m_process_preset);
         e.Skip();
@@ -3452,46 +3442,40 @@ wxBoxSizer *CreatePrinterPresetDialog::create_presets_template_item(wxWindow *pa
 
     m_preset_template_panel->SetSizer(m_filament_sizer);
     m_scrooled_preset_sizer->Add(m_preset_template_panel, 0, wxEXPAND | wxALL, 0);
-    m_scrolled_preset_window->SetSizerAndFit(m_scrooled_preset_sizer);
-    vertical_sizer->Add(m_scrolled_preset_window, 0, wxEXPAND | wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    m_scrolled_preset_window->SetSizer(m_scrooled_preset_sizer);
+    vertical_sizer->Add(DialogStyle::ScrollArea(*m_scrolled_preset_window, true), 1, wxEXPAND);
 
     return vertical_sizer;
 }
 
-wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
+wxPanel *CreatePrinterPresetDialog::create_footer()
 {
-    wxBoxSizer *bSizer_button = new wxBoxSizer(wxHORIZONTAL);
-    bSizer_button->Add(0, 0, 1, wxEXPAND, 0);
+    auto *footer = new wxPanel(this);
+    DialogStyle::StyleFooter(*footer);
+    auto *actions = new wxBoxSizer(wxHORIZONTAL);
+    auto add_action = [&](const wxString &label, bool primary = false) {
+        auto *button = new Button(footer, label);
+        DialogStyle::StyleAction(*button, primary);
+        actions->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(8));
+        return button;
+    };
 
-    StateColor btn_bg_green(std::pair<wxColour, int>(wxColour(0, 137, 123), StateColor::Pressed), std::pair<wxColour, int>(wxColour(38, 166, 154), StateColor::Hovered),
-                            std::pair<wxColour, int>(wxColour(0, 150, 136), StateColor::Normal));
+    m_button_page2_back = add_action(_L("Back Page 1"));
+    actions->AddStretchSpacer();
+    m_cancel_button = add_action(_L("Cancel"));
+    m_next_button = add_action(_L("Next"), true);
+    m_button_create = add_action(_L("Create"), true);
+    actions->PrependSpacer(FromDIP(4));
+    actions->AddSpacer(FromDIP(12));
+    DialogStyle::SetFooterActions(*footer, actions);
 
-    StateColor btn_bg_white(std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed), std::pair<wxColour, int>(wxColour(238, 238, 238), StateColor::Hovered),
-                            std::pair<wxColour, int>(*wxWHITE, StateColor::Normal));
-
-    m_button_page2_back = new Button(parent, _L("Back Page 1"));
-    m_button_page2_back->SetBackgroundColor(btn_bg_white);
-    m_button_page2_back->SetBorderColor(wxColour(38, 46, 48));
-    m_button_page2_back->SetFont(Label::Body_12);
-    m_button_page2_back->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_page2_back->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_page2_back->SetCornerRadius(FromDIP(12));
-    bSizer_button->Add(m_button_page2_back, 0, wxRIGHT, FromDIP(10));
-
-    m_button_page2_back->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) { show_page1(); });
-
-    m_button_create = new Button(parent, _L("Create"));
-    m_button_create->SetBackgroundColor(btn_bg_green);
-    m_button_create->SetBorderColor(*wxWHITE);
-    m_button_create->SetTextColor(wxColour(0xFFFFFE));
-    m_button_create->SetFont(Label::Body_12);
-    m_button_create->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_create->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_create->SetCornerRadius(FromDIP(12));
-    bSizer_button->Add(m_button_create, 0, wxRIGHT, FromDIP(10));
-
-    m_button_create->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) {
-
+    m_cancel_button->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { EndModal(wxID_CANCEL); });
+    m_button_page2_back->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { show_page1(); });
+    m_next_button->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+        if (validate_input_valid())
+            show_page2();
+    });
+    m_button_create->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
         PresetBundle *preset_bundle = wxGetApp().preset_bundle;
         const wxString curr_selected_printer_type = curr_create_printer_type();
         const wxString curr_selected_preset_type  = curr_create_preset_type();
@@ -3504,16 +3488,14 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
 
         // Confirm if the printer preset exists
         if (!m_printer_preset) {
-            MessageDialog dlg(this, _L("You have not yet chosen which printer preset to create based on. Please choose the vendor and model of the printer"),
-                              wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this,
+                _L("You have not yet chosen which printer preset to create based on. Please choose the vendor and model of the printer"), wxYES);
             return;
         }
 
         if (!save_printable_area_config(m_printer_preset)) {
-            MessageDialog dlg(this, _L("You have entered an illegal input in the printable area section on the first page. Please check before creating it."),
-                              wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this,
+                _L("You have entered an illegal input in the printable area section on the first page. Please check before creating it."), wxYES);
             show_page1();
             return;
         }
@@ -3529,12 +3511,10 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
         }
         if (curr_selected_printer_type == m_create_type.create_printer) {
             if (m_can_not_find_vendor_combox->GetValue()) {
-                std::string custom_vendor = into_u8(m_custom_vendor_text_ctrl->GetValue());
-                std::string custom_model  = into_u8(m_custom_model_text_ctrl->GetValue());
+                std::string custom_vendor = into_u8(m_custom_vendor_text_ctrl->GetTextCtrl()->GetValue());
+                std::string custom_model  = into_u8(m_custom_model_text_ctrl->GetTextCtrl()->GetValue());
                 if (custom_vendor.empty() || custom_model.empty()) {
-                    MessageDialog dlg(this, _L("The custom printer or model is not inputed, place input."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                                      wxYES | wxYES_DEFAULT | wxCENTRE);
-                    dlg.ShowModal();
+                    show_printer_preset_message(this, _L("The custom printer or model is not inputed, place input."), wxYES);
                     show_page1();
                     return;
                 }
@@ -3546,23 +3526,26 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
                 printer_preset_name = custom_vendor + " " + custom_model + " " + nozzle_diameter;
                 printer_model_name  = custom_vendor + " " + custom_model;
             } else {
-                std::string vender_name = into_u8(m_select_vendor->GetStringSelection());
-                std::string model_name  = into_u8(m_select_model->GetStringSelection());
-                printer_preset_name     = vender_name + " " + model_name + " " + nozzle_diameter;
-                printer_model_name      = vender_name + " " + model_name;
-                
+                printer_model_name = selected_printer_model();
+                if (printer_model_name.empty()) {
+                    show_page1();
+                    return;
+                }
+                printer_preset_name = printer_model_name + " " + nozzle_diameter;
+                // System presets cannot be overwritten. Keep the model ID unchanged for compatibility.
+                const Preset *existing = preset_bundle->printers.find_preset(printer_preset_name, false, true);
+                if (existing && (existing->is_system || existing->is_default))
+                    printer_preset_name += " - Custom";
             }
         }
         printer_nozzle_name = nozzle_diameter.substr(0, nozzle_diameter.find(" nozzle"));
 
         // Confirm if the printer preset has a duplicate name
         if (!rewritten && preset_bundle->printers.find_preset(printer_preset_name)) {
-            MessageDialog dlg(this,
-                              _L("The printer preset you created already has a preset with the same name. Do you want to overwrite it?\n\tYes: Overwrite the printer preset with the "
-                                 "same name, and filament and process presets with the same preset name will be recreated \nand filament and process presets without the same preset name will be reserve.\n\tCancel: Do not create a preset, return to the "
-                                 "creation interface."),
-                              wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxCANCEL | wxYES_DEFAULT | wxCENTRE);
-            int           res = dlg.ShowModal();
+            const int res = show_printer_preset_message(this,
+                _L("The printer preset you created already has a preset with the same name. Do you want to overwrite it?\n\tYes: Overwrite the printer preset with the "
+                "same name, and filament and process presets with the same preset name will be recreated \nand filament and process presets without the same preset name will be reserve.\n\tCancel: Do not create a preset, return to the "
+                "creation interface."), wxYES | wxCANCEL);
             if (res == wxID_YES) {
                 rewritten = true;
             } else {
@@ -3580,8 +3563,7 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
             }
         }
         if (selected_filament_presets.empty() && !filament_preset_is_exist) {
-            MessageDialog dlg(this, _L("You need to select at least one filament preset."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("You need to select at least one filament preset."), wxYES);
             return;
         }
 
@@ -3595,10 +3577,10 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
             }
         }
         if (selected_process_presets.empty() && !process_preset_is_exist) {
-            MessageDialog dlg(this, _L("You need to select at least one process preset."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("You need to select at least one process preset."), wxYES);
             return;
         }
+
 
         std::vector<std::string> successful_preset_names;
         if (curr_selected_preset_type == m_create_type.base_template) {
@@ -3610,10 +3592,8 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
                 if (!create_preset_result) {
                     std::string message;
                     for (const std::string &failure : failures) { message += "\t" + failure + "\n"; }
-                    MessageDialog dlg(this, _L("Create filament presets failed. As follows:\n") + from_u8(message) + _L("\nDo you want to rewrite it?"),
-                                      wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                                      wxYES | wxYES_DEFAULT | wxCENTRE);
-                    int res = dlg.ShowModal();
+                    const int res = show_printer_preset_message(this,
+                        _L("Create filament presets failed. As follows:\n") + from_u8(message) + _L("\nDo you want to rewrite it?"), wxYES);
                     if (wxID_YES == res) {
                         create_preset_result = preset_bundle->filaments.clone_presets_for_printer(selected_filament_presets, failures, printer_preset_name,
                                                                                                               get_filament_id, true);
@@ -3636,10 +3616,8 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
                 if (!create_preset_result) {
                     std::string message;
                     for (const std::string &failure : failures) { message += "\t" + failure + "\n"; }
-                    MessageDialog dlg(this, _L("Create process presets failed. As follows:\n") + from_u8(message) + _L("\nDo you want to rewrite it?"),
-                                      wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                                      wxYES | wxYES_DEFAULT | wxCENTRE);
-                    int res = dlg.ShowModal();
+                    const int res = show_printer_preset_message(this,
+                        _L("Create process presets failed. As follows:\n") + from_u8(message) + _L("\nDo you want to rewrite it?"), wxYES);
                     if (wxID_YES == res) {
                         create_preset_result = preset_bundle->prints.clone_presets_for_printer(selected_process_presets, failures, printer_preset_name, get_filament_id, true);
                     } else {
@@ -3659,10 +3637,8 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
                     for (const std::string& failure : failures) {
                         message += "\t" + failure + "\n";
                     }
-                    MessageDialog dlg(this, _L("Create filament presets failed. As follows:\n") + from_u8(message) + _L("\nDo you want to rewrite it?"),
-                                      wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                                      wxYES | wxYES_DEFAULT | wxCENTRE);
-                    int           res = dlg.ShowModal();
+                    const int res = show_printer_preset_message(this,
+                        _L("Create filament presets failed. As follows:\n") + from_u8(message) + _L("\nDo you want to rewrite it?"), wxYES);
                     if (wxID_YES == res) {
                         create_preset_result = preset_bundle->filaments.clone_presets_for_printer(selected_filament_presets, failures, printer_preset_name, get_filament_id, true);
                     } else {
@@ -3681,8 +3657,8 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
                     for (const std::string& failure : failures) {
                         message += "\t" + failure + "\n";
                     }
-                    MessageDialog dlg(this, _L("Create process presets failed. As follows:\n") + from_u8(message) + _L("\nDo you want to rewrite it?"), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-                    int           res = dlg.ShowModal();
+                    const int res = show_printer_preset_message(this,
+                        _L("Create process presets failed. As follows:\n") + from_u8(message) + _L("\nDo you want to rewrite it?"), wxYES);
                     if (wxID_YES == res) {
                         create_preset_result = preset_bundle->prints.clone_presets_for_printer(selected_process_presets, failures, printer_preset_name, get_filament_id, true);
                     } else {
@@ -3726,32 +3702,18 @@ wxBoxSizer *CreatePrinterPresetDialog::create_page2_btns_item(wxWindow *parent)
         preset_bundle->printers.save_current_preset(printer_preset_name, true, false, m_printer_preset);
         preset_bundle->update_compatible(PresetSelectCompatibleType::Always);
         EndModal(wxID_OK);
-        
-        });
-
-    m_button_page2_cancel = new Button(parent, _L("Cancel"));
-    m_button_page2_cancel->SetBackgroundColor(btn_bg_white);
-    m_button_page2_cancel->SetBorderColor(wxColour(38, 46, 48));
-    m_button_page2_cancel->SetFont(Label::Body_12);
-    m_button_page2_cancel->SetSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_page2_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_page2_cancel->SetCornerRadius(FromDIP(12));
-    bSizer_button->Add(m_button_page2_cancel, 0, wxRIGHT, FromDIP(10));
-
-    m_button_page2_cancel->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &e) { EndModal(wxID_CANCEL); });
-
-    return bSizer_button;
+    });
+    return footer;
 }
 
 void CreatePrinterPresetDialog::show_page1()
 {
+    wxWindowUpdateLocker updates(this);
     m_step_1->SetBitmap(create_scaled_bitmap("step_1", this, 20));
     m_step_2->SetBitmap(create_scaled_bitmap("step_2_ready", this, 20));
-    m_page1->Show();
     m_page2->Hide();
-    Refresh();
-    Layout();
-    Fit();
+    m_page1->Show();
+    fit_current_page();
 }
 
 void CreatePrinterPresetDialog::update_current_printer_text()
@@ -3805,19 +3767,34 @@ void CreatePrinterPresetDialog::show_page2()
         update_current_printer_text();
     }
 
+    wxWindowUpdateLocker updates(this);
     m_step_1->SetBitmap(create_scaled_bitmap("step_is_ok", this, 20));
     m_step_2->SetBitmap(create_scaled_bitmap("step_2", this, 20));
-    m_page2->Show();
     m_page1->Hide();
-    Refresh();
-    Layout();
-    Fit();
+    m_page2->Show();
+    update_preset_list_size();
+}
+
+std::string CreatePrinterPresetDialog::selected_printer_model() const
+{
+    const int category = m_select_vendor->GetSelection();
+    if (category < 0 || size_t(category) >= m_printer_categories.size())
+        return {};
+    return m_printer_categories[category].model_name(m_select_model->GetSelection());
 }
 
 bool CreatePrinterPresetDialog::data_init()
 { 
-    //VendorMap vendors;
     wxArrayString exist_vendor_choice = get_exist_vendor_choices(m_vendors);
+    if (m_type == 0) {
+        auto *loader = ProfileFamilyLoader::get_instance();
+        loader->wait_until_loaded();
+        m_printer_categories = printer_creation_catalog(loader->machine_list(), m_vendors);
+        wxArrayString labels;
+        for (const auto &category : m_printer_categories)
+            labels.Add(from_u8(category.label));
+        m_select_vendor->Set(labels);
+    }
 
     std::string nozzle_type = into_u8(m_nozzle_diameter->GetStringSelection());
     size_t      index_mm = nozzle_type.find(" mm");
@@ -3833,10 +3810,10 @@ bool CreatePrinterPresetDialog::data_init()
     m_printer_model->Bind(wxEVT_COMBOBOX, &CreatePrinterPresetDialog::on_preset_model_value_change, this);
 
     m_printer_vendor->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent e) {
-        m_printer_vendor->SetLabelColor(*wxBLACK);
+        m_printer_vendor->SetLabelColor(printer_selection_colour());
         m_printer_model->Clear();
         m_printer_model->SetValue(_L("Select Model"));
-        m_printer_model->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+        m_printer_model->SetLabelColor(printer_prompt_colour());
         m_printer_preset_vendor_selected = VendorProfile{};
         m_printer_preset_model_selected = VendorProfile::PrinterModel{};
 
@@ -3845,8 +3822,7 @@ bool CreatePrinterPresetDialog::data_init()
         if (iterator != m_vendors.end()) {
             m_printer_preset_vendor_selected = iterator->second;
         } else {
-            MessageDialog dlg(this, _L("Vendor is not find, please reselect."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("Vendor is not find, please reselect."), wxYES_NO);
             return;
         }
 
@@ -3854,8 +3830,7 @@ bool CreatePrinterPresetDialog::data_init()
         m_nozzle_diameter->GetStringSelection().BeforeFirst(' ').ToDouble(&diameter);
         wxArrayString printer_preset_model = printer_preset_sort_with_nozzle_diameter(m_printer_preset_vendor_selected, float(diameter));
         if (printer_preset_model.size() == 0) {
-            MessageDialog dlg(this, _L("Current vendor has no models, please reselect."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("Current vendor has no models, please reselect."), wxYES);
             return;
         }
         m_printer_model->Set(printer_preset_model);
@@ -3873,7 +3848,7 @@ bool CreatePrinterPresetDialog::data_init()
 
     if (m_type == 1) {
         m_select_printer->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent &event) {
-            m_select_printer->SetLabelColor(*wxBLACK);
+            m_select_printer->SetLabelColor(printer_selection_colour());
             const std::string selected_name = into_u8(m_select_printer->GetStringSelection());
             const auto selected = m_printer_name_to_preset.find(selected_name);
             if (selected != m_printer_name_to_preset.end() && selected->second != nullptr) {
@@ -3889,7 +3864,7 @@ bool CreatePrinterPresetDialog::data_init()
     }
 
     m_select_printer->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent e) {
-        m_select_printer->SetLabelColor(*wxBLACK);
+        m_select_printer->SetLabelColor(printer_selection_colour());
 
         update_nozzle_data_new();
 
@@ -3917,7 +3892,7 @@ bool CreatePrinterPresetDialog::data_init()
             {
                 m_printer_preset_vendor_selected = vendor.second;
 
-                m_printer_vendor->SetLabelColor(*wxBLACK);
+                m_printer_vendor->SetLabelColor(printer_selection_colour());
                 m_printer_vendor->SetSelection(idex);
                
                 break;
@@ -3984,7 +3959,7 @@ bool CreatePrinterPresetDialog::data_init_vendor_and_model()
         if (iterator != m_vendors.end())
         {
             m_printer_preset_vendor_selected = iterator->second;
-            m_printer_vendor_page2->SetLabelColor(*wxBLACK);
+            m_printer_vendor_page2->SetLabelColor(printer_selection_colour());
             m_printer_vendor_page2->SetStringSelection(curr_selected_vendor);
         }
 
@@ -4013,7 +3988,7 @@ bool CreatePrinterPresetDialog::data_init_vendor_and_model()
     m_printer_model_page2->Bind(wxEVT_COMBOBOX, &CreatePrinterPresetDialog::on_preset_model_page2_value_change, this);
     m_printer_vendor_page2->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent e) 
     {
-        m_printer_vendor_page2->SetLabelColor(*wxBLACK);
+        m_printer_vendor_page2->SetLabelColor(printer_selection_colour());
 
         VendorProfile  printer_preset_vendor_selected;
         std::string   curr_selected_vendor = into_u8(m_printer_vendor_page2->GetStringSelection());
@@ -4024,16 +3999,14 @@ bool CreatePrinterPresetDialog::data_init_vendor_and_model()
         }
         else
         {
-            MessageDialog dlg(this, _L("Vendor is not find, please reselect."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES_NO | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("Vendor is not find, please reselect."), wxYES_NO);
             return;
         }
 
         wxArrayString printer_preset_model = printer_preset_sort_with_nozzle_diameter(m_printer_preset_vendor_selected, m_nozzle);
         if (printer_preset_model.size() == 0)
         {
-            MessageDialog dlg(this, _L("Current vendor has no models, please reselect."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("Current vendor has no models, please reselect."), wxYES);
             return;
         }
         m_printer_model_page2->Set(printer_preset_model);
@@ -4097,6 +4070,7 @@ void CreatePrinterPresetDialog::set_current_visible_printer_new()
         selected_index = 0;
     if (selected_index != wxNOT_FOUND) {
         m_select_printer->SetSelection(selected_index);
+        m_select_printer->SetLabelColor(printer_selection_colour());
         const std::string preset_name = into_u8(m_select_printer->GetStringSelection());
         const auto selected = m_printer_name_to_preset.find(preset_name);
         if (selected != m_printer_name_to_preset.end()) {
@@ -4366,8 +4340,7 @@ void CreatePrinterPresetDialog::update_presets_list(bool just_template, bool isU
     const std::deque<Preset> &filament_presets = temp_preset_bundle.filaments.get_presets();
     const std::deque<Preset> &process_presets  = temp_preset_bundle.prints.get_presets();
 
-    // clear filament preset window sizer
-    m_preset_template_panel->Freeze();
+    wxWindowUpdateLocker updates(m_preset_template_panel);
     clear_preset_combobox();
 
     // update filament preset window sizer
@@ -4395,8 +4368,6 @@ void CreatePrinterPresetDialog::update_presets_list(bool just_template, bool isU
     }
 
     select_all_preset_template(m_process_preset);
-
-    m_preset_template_panel->Thaw();
 }
 
 void CreatePrinterPresetDialog::clear_preset_combobox()
@@ -4514,54 +4485,43 @@ bool CreatePrinterPresetDialog::validate_input_valid()
     if (curr_selected_printer_type == m_create_type.create_printer) {
         std::string vendor_name, model_name;
         if (m_can_not_find_vendor_combox->GetValue()) {
-            vendor_name = into_u8(m_custom_vendor_text_ctrl->GetValue());
-            model_name  = into_u8(m_custom_model_text_ctrl->GetValue());
+            vendor_name = into_u8(m_custom_vendor_text_ctrl->GetTextCtrl()->GetValue());
+            model_name  = into_u8(m_custom_model_text_ctrl->GetTextCtrl()->GetValue());
 
         } else {
             vendor_name = into_u8(m_select_vendor->GetStringSelection());
-            model_name  = into_u8(m_select_model->GetStringSelection());
+            model_name  = selected_printer_model();
         }
         if ((vendor_name.empty() || model_name.empty())) {
-            MessageDialog dlg(this, _L("You have not selected the vendor and model or inputed the custom vendor and model."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                              wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("You have not selected the vendor and model or inputed the custom vendor and model."), wxYES);
             return false;
         }
 
         vendor_name = remove_special_key(vendor_name);
         model_name  = remove_special_key(model_name);
         if (vendor_name.empty() || model_name.empty()) {
-            MessageDialog dlg(this, _L("There may be escape characters in the custom printer vendor or model. Please delete and re-enter."),
-                              wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("There may be escape characters in the custom printer vendor or model. Please delete and re-enter."), wxYES);
             return false;
         }
         boost::algorithm::trim(vendor_name);
         boost::algorithm::trim(model_name);
         if (vendor_name.empty() || model_name.empty()) {
-            MessageDialog dlg(this, _L("All inputs in the custom printer vendor or model are spaces. Please re-enter."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                              wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("All inputs in the custom printer vendor or model are spaces. Please re-enter."), wxYES);
             return false;
         }
 
         if (check_printable_area() == false) {
-            MessageDialog dlg(this, _L("Please check bed printable shape and origin input."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("Please check bed printable shape and origin input."), wxYES);
             return false;
         }
     } else if (curr_selected_printer_type == m_create_type.create_nozzle) {
         wxString printer_name = m_select_printer->GetStringSelection();
         if (printer_name.empty()) {
-            MessageDialog dlg(this, _L("You have not yet selected the printer to replace the nozzle, please choose."), wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"),
-                              wxYES | wxYES_DEFAULT | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("You have not yet selected the printer to replace the nozzle, please choose."), wxYES);
             return false;
         }
         if (m_nozzle_diameter->GetStringSelection().empty()) {
-            MessageDialog dlg(this, _L("All supported nozzle variants already exist in the selected printer preset."),
-                              wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info"), wxOK | wxCENTRE);
-            dlg.ShowModal();
+            show_printer_preset_message(this, _L("All supported nozzle variants already exist in the selected printer preset."), wxOK);
             return false;
         }
     }
@@ -4571,7 +4531,7 @@ bool CreatePrinterPresetDialog::validate_input_valid()
 
 void CreatePrinterPresetDialog::on_preset_model_value_change(wxCommandEvent &e)
 {
-    m_printer_model->SetLabelColor(*wxBLACK);
+    m_printer_model->SetLabelColor(printer_selection_colour());
     if (m_printer_preset_vendor_selected.models.empty()) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " selected vendor has no models, and the vendor is: " << m_printer_preset_vendor_selected.id;
         return;
@@ -4584,7 +4544,7 @@ void CreatePrinterPresetDialog::on_preset_model_value_change(wxCommandEvent &e)
         if (!load_system_and_user_presets_with_curr_model(temp_preset_bundle, just_template, true)) {
             m_printer_model->SetSelection(wxNOT_FOUND);
             m_printer_model->SetValue(_L("Select Model"));
-            m_printer_model->SetLabelColor(DEFAULT_PROMPT_TEXT_COLOUR);
+            m_printer_model->SetLabelColor(printer_prompt_colour());
             m_printer_preset_model_selected = VendorProfile::PrinterModel{};
             return;
         }
@@ -4619,7 +4579,7 @@ void CreatePrinterPresetDialog::on_preset_model_value_change(wxCommandEvent &e)
 void CreatePrinterPresetDialog::on_preset_model_page2_value_change(wxCommandEvent &e)
 {
 
-    m_printer_model_page2->SetLabelColor(*wxBLACK);
+    m_printer_model_page2->SetLabelColor(printer_selection_colour());
     if (m_printer_preset_vendor_selected.models.empty()) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " selected vendor has no models, and the vendor is: " << m_printer_preset_vendor_selected.id;
         return;
@@ -4638,7 +4598,9 @@ void CreatePrinterPresetDialog::on_preset_model_page2_value_change(wxCommandEven
     rewritten = false;
 
     update_current_printer_text();
-    update_preset_list_size();
+    // show_page2 sizes the list after loading the initial reference model.
+    if (m_page2->IsShown())
+        update_preset_list_size();
 
     e.Skip();
 }
@@ -4683,7 +4645,7 @@ CreatePresetSuccessfulDialog::CreatePresetSuccessfulDialog(wxWindow *parent, con
     horizontal_sizer->Add(0, 0, 0, wxLEFT, FromDIP(30));
 
     wxBoxSizer *success_bitmap_sizer = new wxBoxSizer(wxVERTICAL);
-    wxStaticBitmap *success_bitmap       = new wxStaticBitmap(this,wxID_ANY, create_scaled_bitmap("create_success", nullptr, FromDIP(24)));
+    wxStaticBitmap *success_bitmap       = new wxStaticBitmap(this,wxID_ANY, create_scaled_bitmap("create_success", nullptr, bitmap_px_cnt(24, this)));
     success_bitmap_sizer->Add(success_bitmap, 0, wxEXPAND, 0);
     horizontal_sizer->Add(success_bitmap_sizer, 0, wxEXPAND | wxALL, FromDIP(5));
 
@@ -4781,53 +4743,76 @@ void CreatePresetSuccessfulDialog::on_dpi_changed(const wxRect &suggested_rect) 
 namespace {
 wxColour export_panel_colour()
 {
-    return wxGetApp().dark_mode() ? wxColour("#4B4B4D") : wxColour("#FFFFFF");
+    return DialogStyle::Surface();
 }
 
 wxColour export_section_colour()
 {
-    return wxGetApp().dark_mode() ? wxColour("#474749") : wxColour("#F5F5F5");
+    return DialogStyle::Sidebar();
 }
 
 wxColour export_row_colour()
 {
-    return wxGetApp().dark_mode() ? wxColour("#3E3E40") : wxColour("#EEEEEE");
+    return DialogStyle::Chrome();
 }
 
 wxColour export_text_colour()
 {
-    return wxGetApp().dark_mode() ? wxColour("#FFFFFF") : wxColour("#262626");
+    return DialogStyle::Text();
 }
 
-StateColor export_button_text_colour(bool selected)
+wxSize wrap_export_name(wxDC& dc, int width, const wxString& name, wxString& wrapped)
 {
-    // Button applies the global dark-mode mapping when painting. In dark mode,
-    // use the mapped text base color instead of passing white, which is mapped
-    // to the window background color.
-    if (wxGetApp().dark_mode())
-        return StateColor(*wxBLACK);
-    return StateColor(selected ? *wxWHITE : wxColour("#262626"));
+    // Keep the printer and nozzle suffix together when it fits on the next line.
+    const auto separator = name.find(" @");
+    if (separator != wxString::npos && dc.GetTextExtent(name).x > width) {
+        wrapped = name;
+        wrapped[separator] = '\n';
+        const wxSize extent = dc.GetMultiLineTextExtent(wrapped);
+        if (extent.x <= width)
+            return extent;
+    }
+    return Label::split_lines(dc, std::max(1, width), name, wrapped);
+}
+
+// A flexible name must contribute only its height to the row's minimum size.
+// This keeps the next wrap independent of the previous text width.
+void wrap_export_label(wxStaticText* label, const wxString& text, int width)
+{
+    wxClientDC dc(label);
+    dc.SetFont(label->GetFont());
+    wxString wrapped;
+    const wxSize extent = wrap_export_name(dc, width - label->FromDIP(2), text, wrapped);
+    label->SetLabelText(wrapped);
+    label->SetMinSize(wxSize(0, extent.y + label->FromDIP(2)));
 }
 } // namespace
 
 int ExportCheckbox::s_proportion = 1;
 ExportCheckbox::ExportCheckbox(wxWindow* parent, Preset* preset) : wxPanel(parent, wxID_ANY)
 {
-    this->SetMinSize(wxSize(FromDIP(350), FromDIP(28)));
-    this->SetBackgroundColour(export_row_colour());
-    wxBoxSizer* mainBoxSize = new wxBoxSizer(wxHORIZONTAL);
-    this->SetSizer(mainBoxSize);
-    ::CheckBox* checkbox = new ::CheckBox(this);
-    this->checkbox       = checkbox;
-    mainBoxSize->Add(checkbox, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(2));
-    wxStaticText* preset_name_str = new wxStaticText(this, wxID_ANY, wxString::FromUTF8(preset->name), wxDefaultPosition, wxDefaultSize,
-                                                     wxST_NO_AUTORESIZE | wxST_ELLIPSIZE_END);
-    preset_name_str->SetForegroundColour(export_text_colour());
-    wxToolTip* toolTip = new wxToolTip(wxString::FromUTF8(preset->name));
-    preset_name_str->SetToolTip(toolTip);
-    mainBoxSize->Add(preset_name_str, 0, wxALIGN_CENTER_VERTICAL|wxALL, FromDIP(5));
     this->preset = preset;
     proportion   = s_proportion++;
+    SetMinSize(wxSize(0, FromDIP(28)));
+    SetBackgroundColour(export_row_colour());
+    auto* row = new wxBoxSizer(wxHORIZONTAL);
+    SetSizer(row);
+    checkbox = new ::CheckBox(this);
+    checkbox->SetMinSize(FromDIP(wxSize(24, 24)));
+    row->Add(checkbox, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(4));
+
+    m_name = new wxStaticText(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxST_NO_AUTORESIZE);
+    m_name->SetFont(Label::Body_14);
+    m_name->SetForegroundColour(export_text_colour());
+    m_name->SetToolTip(wxString::FromUTF8(preset->name));
+    m_name->SetMinSize(wxSize(0, 0));
+    row->Add(m_name, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP(5));
+}
+
+void ExportCheckbox::wrapName(int width)
+{
+    wrap_export_label(m_name, wxString::FromUTF8(preset->name), width - GetSizer()->GetMinSize().x);
+    SetMinSize(wxSize(0, std::max(FromDIP(28), m_name->GetMinSize().y + FromDIP(6))));
 }
 
 int ParamCheckbox::s_proportion = 1;
@@ -4856,8 +4841,8 @@ class HoveableCheckbox : public wxPanel
     int                      m_state      = 0; // 0-未选中，1-选中，2-半选中
     bool                     m_bClicked   = false;
     wxPoint                  m_clickedPos = wxPoint();
-    wxRect                   m_rtCheckbox = wxRect(FromDIP(5), FromDIP(5), FromDIP(16), FromDIP(16));
-    bool                     m_ellipsize  = true;
+    wxRect                   m_rtCheckbox;
+    wxString                 m_wrappedLabel;
     int                      m_round      = 2;
     wxString                 m_label;
     std::function<void(int)> m_funcItemCheckedCb = nullptr;
@@ -4924,6 +4909,15 @@ public:
         m_bSelected = bSelected;
         Refresh();
     }
+    void wrapName(wxDC& dc, int width)
+    {
+        m_rtCheckbox = wxRect(FromDIP(5), 0, FromDIP(16), FromDIP(16));
+        const int available = width - m_rtCheckbox.GetRight() - FromDIP(10);
+        const wxSize extent = wrap_export_name(dc, available, m_label, m_wrappedLabel);
+        const int height = std::max(FromDIP(28), extent.y + FromDIP(6));
+        m_rtCheckbox.y = (height - m_rtCheckbox.height) / 2;
+        SetMinSize(wxSize(0, height));
+    }
     void OnPaint(wxPaintEvent& e)
     {
         int        width  = GetClientSize().GetWidth();
@@ -4937,7 +4931,7 @@ public:
             if (m_bHoved || m_bSelected)
                 memDC.SetPen(wxPen(wxColour("#17CC5F"), 1, wxPENSTYLE_SOLID));
             else
-                memDC.SetPen(wxPen(wxColour("#17CC5F"), 1, wxTRANSPARENT));
+                memDC.SetPen(*wxTRANSPARENT_PEN);
             memDC.DrawRectangle(wxRect(0, 0, width, height));
 
             // 画checkbox
@@ -4950,11 +4944,11 @@ public:
                     } else if (m_state == 1) {
                         gc->SetBrush(wxBrush(wxColour("#17CC5F"), wxBRUSHSTYLE_SOLID));
                         gc->DrawRoundedRectangle(m_rtCheckbox.x, m_rtCheckbox.y, m_rtCheckbox.width, m_rtCheckbox.height, m_round);
-                        gc->SetPen(wxPen(wxColour("#FFFFFF"), 2, wxPENSTYLE_SOLID));
-                        wxPoint2DDouble points[3] = {{m_rtCheckbox.x + 3.007, m_rtCheckbox.y + 7.147},
-                                                     {m_rtCheckbox.x + 6.441, m_rtCheckbox.y + 10.998},
-                                                     {m_rtCheckbox.x + 12.996, m_rtCheckbox.y + 4.113}};
-                        gc->DrawLines(3, points);
+                        gc->Translate(m_rtCheckbox.x, m_rtCheckbox.y);
+                        gc->Scale(m_rtCheckbox.width / 16.0, m_rtCheckbox.height / 16.0);
+                        gc->SetPen(gc->CreatePen(wxGraphicsPenInfo(*wxWHITE, 1.8).Cap(wxCAP_ROUND)));
+                        const wxPoint2DDouble tick[]{{4, 8}, {7, 11}, {12, 5}};
+                        gc->StrokeLines(3, tick);
                     }
                     delete gc;
                 }
@@ -4967,32 +4961,13 @@ public:
                 memDC.DrawRectangle(m_rtCheckbox);
             }
 
-            //wxFont font(12, wxFONTFAMILY_DEFAULT, wxFONTSTYLE_NORMAL, wxFONTWEIGHT_NORMAL);
-            //memDC.SetFont(font);
             if (m_state == 1) {
                 memDC.SetTextForeground(wxColour("#17CC5F"));
             } else {
                 memDC.SetTextForeground(export_text_colour());
             }
-            wxString text = m_label;
-            wxPoint  textPos(m_rtCheckbox.GetRight() + FromDIP(5), FromDIP(5));
-            int      maxWidth = width - textPos.x - 25;
-            if (m_ellipsize) {
-                wxSize textSize = memDC.GetTextExtent(text);
-                if (textSize.GetWidth() > maxWidth) {
-                    int len = text.Length();
-                    while (memDC.GetTextExtent(text.Left(len)).GetWidth() > maxWidth) {
-                        len--;
-                    }
-                    wxString ellipsisText = text.Left(len) + "...";
-
-                    memDC.DrawText(ellipsisText, textPos);
-                } else {
-                    memDC.DrawText(text, textPos);
-                }
-            } else {
-                memDC.DrawText(text, textPos);
-            }
+            const int left = m_rtCheckbox.GetRight() + FromDIP(5);
+            memDC.DrawLabel(m_wrappedLabel, wxRect(left, 0, width - left, height), wxALIGN_CENTER_VERTICAL);
         }
     }
     void setItemCheckedCb(std::function<void(int)> funcItemCheckedCb) { m_funcItemCheckedCb = funcItemCheckedCb; }
@@ -5006,7 +4981,6 @@ ExportMidPanel::ExportMidPanel(wxWindow* parent)
     this->SetBackgroundColour(export_panel_colour());
     //  创建头
     wxBoxSizer* bkBoxSizer = new wxBoxSizer(wxVERTICAL);
-    m_bkBoxSizer           = bkBoxSizer;
     this->SetSizer(bkBoxSizer);
 
     wxBoxSizer* pSttSizer = new wxBoxSizer(wxHORIZONTAL);
@@ -5022,18 +4996,21 @@ ExportMidPanel::ExportMidPanel(wxWindow* parent)
     pSttSizer->Add(pSttText, 0, wxLeft | wxALIGN_CENTER_VERTICAL, FromDIP(0));
     bkBoxSizer->Add(pSttSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(0));
 
-    wxScrolledWindow* scrolledWindow = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
+    wxScrolledWindow* scrolledWindow = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
     m_scrolledWindow                 = scrolledWindow;
-    scrolledWindow->SetMinSize(wxSize(FromDIP(218), FromDIP(590)));
+    scrolledWindow->SetMinSize(wxSize(1, 1));
     scrolledWindow->SetBackgroundColour(export_panel_colour());
-    scrolledWindow->SetScrollRate(5, 5);
+    scrolledWindow->SetScrollRate(0, FromDIP(5));
 
     wxBoxSizer* sizer_body = new wxBoxSizer(wxVERTICAL);
     m_mainBoxSizer         = sizer_body;
 
     scrolledWindow->SetSizer(sizer_body);
-    bkBoxSizer->Add(scrolledWindow);
-
+    bkBoxSizer->Add(DialogStyle::ScrollArea(*scrolledWindow), 1, wxEXPAND);
+    scrolledWindow->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+        event.Skip();
+        updateCtrlSize();
+    });
 }
 ExportMidPanel::~ExportMidPanel() {}
 
@@ -5073,19 +5050,19 @@ void ExportMidPanel::updatePrinterPresets(const std::unordered_map<std::string, 
                 }
             }
             m_stPrinterPresets.lstPresets.push_back(pTreeDataNode);
-            m_mainBoxSizer->Add(pTreeDataNode->sizer);
+            m_mainBoxSizer->Add(pTreeDataNode->sizer, 0, wxEXPAND);
         }
     } else {
         for (const auto& item : m_stPrinterPresets.lstPresets) {
             size_t itemCount = item->sizer->GetItemCount();
             for (size_t i = 0; i < itemCount; ++i) {
-                item->sizer->Show(size_t(i));
+                item->sizer->Show(i, i == 0 || item->isExpanded);
                 if (bFirstTreeLineDataNode) {
                     bFirstTreeLineDataNode = false;
                     pFirstTreeLineDataNode = *(item->lstTreeLineDataNode.begin());
                 }
             }
-            m_mainBoxSizer->Add(item->sizer);
+            m_mainBoxSizer->Add(item->sizer, 0, wxEXPAND);
         }
     }
     if (pFirstTreeLineDataNode != nullptr) {
@@ -5101,13 +5078,7 @@ void ExportMidPanel::updatePrinterPresets(const std::unordered_map<std::string, 
         STTreeLineDataNode node;
         m_rightPanel->updatePresets(&node);
     }
-    m_mainBoxSizer->Layout();
-    m_scrolledWindow->Layout();
-    m_bkBoxSizer->Layout();
     updateCtrlSize();
-    m_mainBoxSizer->Layout();
-    m_scrolledWindow->Layout();
-    m_bkBoxSizer->Layout();
 }
 void ExportMidPanel::updateFilamentPresets(const std::unordered_map<std::string, std::list<STLineDataNode*>>& mapFilamentPresets)
 {
@@ -5141,19 +5112,19 @@ void ExportMidPanel::updateFilamentPresets(const std::unordered_map<std::string,
                 }
             }
             m_stFilamentPresets.lstPresets.push_back(pTreeDataNode);
-            m_mainBoxSizer->Add(pTreeDataNode->sizer);
+            m_mainBoxSizer->Add(pTreeDataNode->sizer, 0, wxEXPAND);
         }
     } else {
         for (const auto& item : m_stFilamentPresets.lstPresets) {
             size_t itemCount = item->sizer->GetItemCount();
             for (size_t i = 0; i < itemCount; ++i) {
-                item->sizer->Show(size_t(i));
+                item->sizer->Show(i, i == 0 || item->isExpanded);
                 if (bFirstTreeLineDataNode) {
                     bFirstTreeLineDataNode = false;
                     pFirstTreeLineDataNode = *(item->lstTreeLineDataNode.begin());
                 }
             }
-            m_mainBoxSizer->Add(item->sizer);
+            m_mainBoxSizer->Add(item->sizer, 0, wxEXPAND);
         }
     }
     if (pFirstTreeLineDataNode != nullptr) {
@@ -5169,13 +5140,7 @@ void ExportMidPanel::updateFilamentPresets(const std::unordered_map<std::string,
         STTreeLineDataNode node;
         m_rightPanel->updatePresets(&node);
     }
-    m_mainBoxSizer->Layout();
-    m_scrolledWindow->Layout();
-    m_bkBoxSizer->Layout();
     updateCtrlSize();
-    m_mainBoxSizer->Layout();
-    m_scrolledWindow->Layout();
-    m_bkBoxSizer->Layout();
 }
 void ExportMidPanel::updateProcessPresets(const std::unordered_map<std::string, std::list<STLineDataNode*>>& mapProcessPresets)
 {
@@ -5210,7 +5175,7 @@ void ExportMidPanel::updateProcessPresets(const std::unordered_map<std::string, 
                 }
             }
             m_stProcessPresets.lstPresets.push_back(pTreeDataNode);
-            m_mainBoxSizer->Add(pTreeDataNode->sizer);
+            m_mainBoxSizer->Add(pTreeDataNode->sizer, 0, wxEXPAND);
         }
     } else {
         for (const auto& item : m_stProcessPresets.lstPresets) {
@@ -5226,7 +5191,7 @@ void ExportMidPanel::updateProcessPresets(const std::unordered_map<std::string, 
                     pFirstTreeLineDataNode = *(item->lstTreeLineDataNode.begin());
                 }
             }
-            m_mainBoxSizer->Add(item->sizer);
+            m_mainBoxSizer->Add(item->sizer, 0, wxEXPAND);
         }
     }
     if (pFirstTreeLineDataNode != nullptr) {
@@ -5242,14 +5207,7 @@ void ExportMidPanel::updateProcessPresets(const std::unordered_map<std::string, 
         STTreeLineDataNode node;
         m_rightPanel->updatePresets(&node);
     }
-    m_mainBoxSizer->Layout();
-    m_scrolledWindow->Layout();
-    m_bkBoxSizer->Layout();
     updateCtrlSize();
-    m_mainBoxSizer->Layout();
-    m_scrolledWindow->Layout();
-    m_bkBoxSizer->Layout();
-
 }
 
 void ExportMidPanel::getCheckedPrinterPresets(std::list<std::shared_ptr<ExportMidPanel::STLineDataNode>>& lstCheckedPrinterPresets) {
@@ -5539,15 +5497,13 @@ ExportMidPanel::STTreeDataNode* ExportMidPanel::createTreeNode(wxString nodeName
     stTreeDataNode->sizer          = bk;
     wxPanel*    panel = new wxPanel(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                                  wxTAB_TRAVERSAL | wxBG_STYLE_COLOUR);
-    stTreeDataNode->panel = panel;
-    panel->SetMinSize(wxSize(FromDIP(216), FromDIP(28)));
     panel->SetBackgroundColour(export_row_colour());
-    bk->Add(panel, 1, wxEXPAND | wxALL, FromDIP(0));
+    bk->Add(panel, 0, wxEXPAND);
     //  创建头
     wxBoxSizer* sizer = new wxBoxSizer(wxHORIZONTAL);
     panel->SetSizer(sizer);
     ::CheckBox* checkbox = new ::CheckBox(panel);
-    //checkbox->SetHalfChecked(true);
+    checkbox->SetMinSize(FromDIP(wxSize(24, 24)));
     checkbox->setItemClickedCb([checkbox, stTreeDataNode, this]() -> void {
         for (auto itemTreeLineDataNode : stTreeDataNode->lstTreeLineDataNode) {
             ExportMidPanel::STTreeLineDataNode* stTreeLineDataNode = itemTreeLineDataNode;
@@ -5566,42 +5522,32 @@ ExportMidPanel::STTreeDataNode* ExportMidPanel::createTreeNode(wxString nodeName
         }
         funcRightPanelItemCheckedCb(checkbox->GetValue());
     });
-    sizer->Add(checkbox, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, 5);
+    sizer->Add(checkbox, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(2));
 
-    wxStaticText* preset_name_str = new wxStaticText(panel, wxID_ANY, nodeName);
-    preset_name_str->Wrap(-1);
-    preset_name_str->SetMinSize(wxSize(FromDIP(138), FromDIP(28)));
-    preset_name_str->SetForegroundColour(export_text_colour());
-    wxToolTip* toolTip = new wxToolTip(nodeName);
-    preset_name_str->SetToolTip(toolTip);
-    sizer->Add(preset_name_str, 0, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(4));
-    wxButton* btnRight = new wxButton(panel, wxID_ANY, "^", wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
-    btnRight->SetSize(wxSize(FromDIP(24), FromDIP(24)));
-    btnRight->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
-    btnRight->SetForegroundColour(export_text_colour());
-    btnRight->SetBackgroundColour(export_row_colour());
-    btnRight->Bind(wxEVT_LEFT_DOWN, [stTreeDataNode, this](wxMouseEvent& e) {
-        if (stTreeDataNode->isExpanded) {
-            stTreeDataNode->isExpanded = false;
-            size_t count              = stTreeDataNode->sizer->GetItemCount();
-            for (size_t i = 1; i < count; ++i)
-                stTreeDataNode->sizer->Hide(i);
-        } else {
-            stTreeDataNode->isExpanded = true;
-            size_t count              = stTreeDataNode->sizer->GetItemCount();
-            for (size_t i = 1; i < count; ++i)
-                stTreeDataNode->sizer->Show(i);
-        }
-        m_mainBoxSizer->Layout();
-        m_scrolledWindow->Layout();
-        m_bkBoxSizer->Layout();
+    auto* label = new wxStaticText(panel, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxST_NO_AUTORESIZE);
+    stTreeDataNode->label = label;
+    label->SetFont(Label::Body_14);
+    label->SetMinSize(wxSize(0, 0));
+    label->SetForegroundColour(export_text_colour());
+    label->SetToolTip(nodeName);
+    sizer->Add(label, 1, wxLEFT | wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(4));
+
+    const auto toggleIcon = [](bool expanded) {
+        return wxString::FromUTF8(panel_disclosure_icon(!expanded, wxGetApp().dark_mode()));
+    };
+    auto* toggle = new Button(panel, wxEmptyString, toggleIcon(stTreeDataNode->isExpanded), wxBORDER_NONE, panel_disclosure_icon_size);
+    toggle->SetPaddingSize(wxSize(0, 0));
+    toggle->SetMinSize(FromDIP(wxSize(24, 24)));
+    toggle->SetBorderWidth(0);
+    toggle->SetBackgroundColor(export_row_colour());
+    toggle->Bind(wxEVT_BUTTON, [this, stTreeDataNode, toggle, toggleIcon](wxCommandEvent&) {
+        stTreeDataNode->isExpanded = !stTreeDataNode->isExpanded;
+        toggle->SetIcon(toggleIcon(stTreeDataNode->isExpanded));
+        for (auto* row : stTreeDataNode->lstTreeLineDataNode)
+            stTreeDataNode->sizer->Show(row->sizer, stTreeDataNode->isExpanded);
         updateCtrlSize();
-        m_mainBoxSizer->Layout();
-        m_scrolledWindow->Layout();
-        m_bkBoxSizer->Layout();
     });
-    sizer->Add(0, 0, 1, wxEXPAND, 5);
-    sizer->Add(btnRight, 0, wxRight | wxALIGN_CENTER_VERTICAL, 0);
+    sizer->Add(toggle, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(2));
 
     return stTreeDataNode;
 }
@@ -5613,9 +5559,7 @@ ExportMidPanel::STTreeLineDataNode* ExportMidPanel::createCheckbox(const STLineD
     stTreeLineDataNode->name_ascii         = from_u8(pSTLineDataNode->name);
     wxBoxSizer*         sizer              = new wxBoxSizer(wxHORIZONTAL);
     stTreeLineDataNode->sizer              = sizer;
-    sizer->SetMinSize(wxSize(FromDIP(124), FromDIP(28)));
     HoveableCheckbox* checkbox = new HoveableCheckbox(m_scrolledWindow, wxString::FromUTF8(pSTLineDataNode->name));
-    checkbox->SetMinSize(wxSize(FromDIP(216), FromDIP(28)));
     stTreeLineDataNode->checkbox = checkbox;
     { /*
         for (auto item : pSTLineDataNode->lstPrinterPresetParam) {
@@ -5678,76 +5622,33 @@ ExportMidPanel::STTreeLineDataNode* ExportMidPanel::createCheckbox(const STLineD
          m_rightPanel->updatePresets(stTreeLineDataNode);
         e.Skip();
      });
-    sizer->Add(checkbox, 0, wxLEFT, FromDIP(0));
+    sizer->Add(checkbox, 1, wxEXPAND);
     return stTreeLineDataNode;
 }
 
 void ExportMidPanel::updateCtrlSize()
 {
-    if (m_index == 0) {
-        if (m_scrolledWindow->HasScrollbar(wxVERTICAL)) {
-            for (const auto& item : m_stPrinterPresets.lstPresets) {
-                item->panel->SetMinSize(wxSize(FromDIP(198), FromDIP(28)));
-                item->panel->SetMaxSize(wxSize(FromDIP(198), FromDIP(28)));
-                for (auto item2 : item->lstTreeLineDataNode) {
-                    item2->checkbox->SetMinSize(wxSize(FromDIP(198), FromDIP(28)));
-                }
-                item->sizer->Layout();
-            }
-        } else {
-            for (const auto& item : m_stPrinterPresets.lstPresets) {
-                item->panel->SetMinSize(wxSize(FromDIP(216), FromDIP(28)));
-                item->panel->SetMaxSize(wxSize(FromDIP(216), FromDIP(28)));
-                for (auto item2 : item->lstTreeLineDataNode) {
-                    item2->checkbox->SetMinSize(wxSize(FromDIP(216), FromDIP(28)));
-                }
-                item->sizer->Layout();
-            }
-        }
+    const int width = m_scrolledWindow->GetClientSize().x;
+    if (width <= 0 || m_index < 0)
+        return;
 
-    } else if (m_index == 1) {
-        if (m_scrolledWindow->HasScrollbar(wxVERTICAL)) {
-            for (const auto& item : m_stFilamentPresets.lstPresets) {
-                item->panel->SetMinSize(wxSize(FromDIP(198), FromDIP(28)));
-                item->panel->SetMaxSize(wxSize(FromDIP(198), FromDIP(28)));
-                for (auto item2 : item->lstTreeLineDataNode) {
-                    item2->checkbox->SetMinSize(wxSize(FromDIP(198), FromDIP(28)));
-                }
-                item->sizer->Layout();
-            }
-        } else {
-            for (const auto& item : m_stFilamentPresets.lstPresets) {
-                item->panel->SetMinSize(wxSize(FromDIP(216), FromDIP(28)));
-                item->panel->SetMaxSize(wxSize(FromDIP(216), FromDIP(28)));
-                for (auto item2 : item->lstTreeLineDataNode) {
-                    item2->checkbox->SetMinSize(wxSize(FromDIP(216), FromDIP(28)));
-                }
-                item->sizer->Layout();
-            }
+    const auto& presets = m_index == 0 ? m_stPrinterPresets : (m_index == 1 ? m_stFilamentPresets : m_stProcessPresets);
+    wxClientDC dc(m_scrolledWindow);
+    dc.SetFont(Label::Body_12);
+    for (auto* group : presets.lstPresets) {
+        auto* header = group->label->GetParent();
+        if (header->IsShown()) {
+            wrap_export_label(group->label, group->name, width - header->GetSizer()->GetMinSize().x);
+            header->SetMinSize(wxSize(0, std::max(FromDIP(28), group->label->GetMinSize().y + FromDIP(6))));
         }
-    } else if (m_index == 2) {
-        if (m_scrolledWindow->HasScrollbar(wxVERTICAL)) {
-            for (const auto& item : m_stProcessPresets.lstPresets) {
-                item->panel->SetMinSize(wxSize(FromDIP(198), FromDIP(28)));
-                item->panel->SetMaxSize(wxSize(FromDIP(198), FromDIP(28)));
-                for (auto item2 : item->lstTreeLineDataNode) {
-                    item2->checkbox->SetMinSize(wxSize(FromDIP(198), FromDIP(28)));
-                }
-                item->sizer->Layout();
-            }
-        } else {
-            for (const auto& item : m_stProcessPresets.lstPresets) {
-                item->panel->SetMinSize(wxSize(FromDIP(216), FromDIP(28)));
-                item->panel->SetMaxSize(wxSize(FromDIP(216), FromDIP(28)));
-                for (auto item2 : item->lstTreeLineDataNode) {
-                    item2->checkbox->SetMinSize(wxSize(FromDIP(216), FromDIP(28)));
-                }
-                item->sizer->Layout();
-            }
+        if (group->isExpanded) {
+            for (auto* row : group->lstTreeLineDataNode)
+                row->checkbox->wrapName(dc, width);
         }
     }
+    m_scrolledWindow->FitInside();
+    m_scrolledWindow->Layout();
 }
-
 
 ExportRightPanel::ExportRightPanel(wxWindow* parent, wxString titleName)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxBORDER_SIMPLE)
@@ -5757,7 +5658,6 @@ ExportRightPanel::ExportRightPanel(wxWindow* parent, wxString titleName)
     this->SetBackgroundColour(export_section_colour());
     //  创建头
     wxBoxSizer* bkBoxSizer = new wxBoxSizer(wxVERTICAL);
-    m_mainBoxSizer         = bkBoxSizer;
     this->SetSizer(bkBoxSizer);
     //  添加标题
     wxBoxSizer* pSttSizer = new wxBoxSizer(wxHORIZONTAL);
@@ -5771,87 +5671,50 @@ ExportRightPanel::ExportRightPanel(wxWindow* parent, wxString titleName)
     pSttSizer->Add(pSttText, 0, wxLeft | wxALIGN_CENTER_VERTICAL, FromDIP(0));
     bkBoxSizer->Add(pSttSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(0));
 
-    wxScrolledWindow* scrolledWindow = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
+    wxScrolledWindow* scrolledWindow = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
     m_scrolledWindow                 = scrolledWindow;
-    scrolledWindow->SetMinSize(wxSize(FromDIP(534), FromDIP(480)));
+    scrolledWindow->SetMinSize(wxSize(1, 1));
     scrolledWindow->SetBackgroundColour(export_panel_colour());
-    scrolledWindow->SetScrollRate(5, 5);
+    scrolledWindow->SetScrollRate(0, FromDIP(5));
 
-    wxBoxSizer* sizer_body = new wxBoxSizer(wxVERTICAL);
-    m_midDataBoxSizer      = sizer_body;
+    m_midDataBoxSizer = new wxBoxSizer(wxVERTICAL);
+    const wxString titles[] = {_L("Printer Preset Param"), _L("Filament Preset Param"), _L("Process Preset Param")};
+    wxClientDC dc(this);
+    dc.SetFont(Label::Body_12);
+    int titleWidth = 0;
+    for (const auto& title : titles)
+        titleWidth = std::max(titleWidth, dc.GetTextExtent(title).x);
+    titleWidth = std::min(FromDIP(140), titleWidth + FromDIP(8));
 
-    //  创建打印机预设参数
-    {
-        wxPanel*    panel = new wxPanel(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxBORDER_SIMPLE);
-        m_stPrinterPresetParam.panel       = panel;
-        panel->SetSize(wxSize(FromDIP(140), FromDIP(28)));
-        panel->SetMinSize(wxSize(FromDIP(140), FromDIP(28)));
+    auto addGroup = [this, titleWidth](STListNode& group, const wxString& title) {
+        auto* panel = new wxPanel(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxBORDER_SIMPLE);
+        group.panel = panel;
         panel->SetBackgroundColour(export_section_colour());
-        wxBoxSizer* panelSizer = new wxBoxSizer(wxHORIZONTAL); 
-        m_stPrinterPresetParam.mainBoxSize = panelSizer;
-        panel->SetSizer(panelSizer);
-        
-        wxStaticText* stt = new wxStaticText(panel, wxID_ANY, _L("Printer Preset Param"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
-        stt->SetFont(Label::Body_12);
-        stt->SetSize(wxSize(FromDIP(140), FromDIP(28)));
-        stt->SetMinSize(wxSize(FromDIP(140), FromDIP(28)));
-        stt->SetForegroundColour(export_text_colour());
-        stt->SetBackgroundColour(export_section_colour());
-        m_stPrinterPresetParam.mainBoxSize->Add(stt, 0, wxALIGN_CENTER | wxALL, FromDIP(5));
+        group.mainBoxSize = new wxBoxSizer(wxHORIZONTAL);
+        panel->SetSizer(group.mainBoxSize);
 
-        m_stPrinterPresetParam.contentBoxSize = new wxBoxSizer(wxVERTICAL);
-        m_stPrinterPresetParam.mainBoxSize->Add(m_stPrinterPresetParam.contentBoxSize);
-        m_midDataBoxSizer->Add(panel, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(5));
-    }
-    //  创建耗材预设参数
-    {
-        wxPanel* panel = new wxPanel(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxBORDER_SIMPLE);
-        m_stFilamentPresetParam.panel = panel;
-        panel->SetSize(wxSize(FromDIP(140), FromDIP(28)));
-        panel->SetMinSize(wxSize(FromDIP(140), FromDIP(28)));
-        panel->SetBackgroundColour(export_section_colour());
-        wxBoxSizer* panelSizer             = new wxBoxSizer(wxHORIZONTAL);
-        m_stFilamentPresetParam.mainBoxSize = panelSizer;
-        panel->SetSizer(panelSizer);
+        auto* label = new wxStaticText(panel, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                                       wxALIGN_CENTER_HORIZONTAL | wxST_NO_AUTORESIZE);
+        label->SetFont(Label::Body_12);
+        label->SetForegroundColour(export_text_colour());
+        wrap_export_label(label, title, titleWidth);
+        label->SetMinSize(wxSize(titleWidth, label->GetMinSize().y));
+        group.mainBoxSize->Add(label, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(5));
 
-        wxStaticText* stt = new wxStaticText(panel, wxID_ANY, _L("Filament Preset Param"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
-        stt->SetFont(Label::Body_12);
-        stt->SetSize(wxSize(FromDIP(140), FromDIP(28)));
-        stt->SetMinSize(wxSize(FromDIP(140), FromDIP(28)));
-        stt->SetForegroundColour(export_text_colour());
-        stt->SetBackgroundColour(export_section_colour());
-        m_stFilamentPresetParam.mainBoxSize->Add(stt, 0, wxALIGN_CENTER|wxALL, FromDIP(5));
+        group.contentBoxSize = new wxBoxSizer(wxVERTICAL);
+        group.mainBoxSize->Add(group.contentBoxSize, 1, wxALIGN_CENTER_VERTICAL);
+        m_midDataBoxSizer->Add(panel, 0, wxEXPAND | wxALL, FromDIP(5));
+    };
+    addGroup(m_stPrinterPresetParam, titles[0]);
+    addGroup(m_stFilamentPresetParam, titles[1]);
+    addGroup(m_stProcessPresetParam, titles[2]);
 
-        m_stFilamentPresetParam.contentBoxSize = new wxBoxSizer(wxVERTICAL);
-        m_stFilamentPresetParam.mainBoxSize->Add(m_stFilamentPresetParam.contentBoxSize);
-        m_midDataBoxSizer->Add(panel, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(5));
-    }
-    //  创建工艺预设参数
-    {
-        wxPanel* panel = new wxPanel(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL | wxBORDER_SIMPLE);
-        m_stProcessPresetParam.panel = panel;
-        panel->SetSize(wxSize(FromDIP(140), FromDIP(28)));
-        panel->SetMinSize(wxSize(FromDIP(140), FromDIP(28)));
-        panel->SetBackgroundColour(export_section_colour());
-        wxBoxSizer* panelSizer              = new wxBoxSizer(wxHORIZONTAL);
-        m_stProcessPresetParam.mainBoxSize = panelSizer;
-        panel->SetSizer(panelSizer);
-
-        wxStaticText* stt = new wxStaticText(panel, wxID_ANY, _L("Process Preset Param"), wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER);
-        stt->SetFont(Label::Body_12);
-        stt->SetSize(wxSize(FromDIP(140), FromDIP(28)));
-        stt->SetMinSize(wxSize(FromDIP(140), FromDIP(28)));
-        stt->SetForegroundColour(export_text_colour());
-        stt->SetBackgroundColour(export_section_colour());
-        m_stProcessPresetParam.mainBoxSize->Add(stt, 0, wxALIGN_CENTER | wxALL, FromDIP(5));
-
-        m_stProcessPresetParam.contentBoxSize = new wxBoxSizer(wxVERTICAL);
-        m_stProcessPresetParam.mainBoxSize->Add(m_stProcessPresetParam.contentBoxSize);
-        m_midDataBoxSizer->Add(panel, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(5));
-    }
-
-    scrolledWindow->SetSizer(sizer_body);
-    bkBoxSizer->Add(scrolledWindow);
+    scrolledWindow->SetSizer(m_midDataBoxSizer);
+    bkBoxSizer->Add(DialogStyle::ScrollArea(*scrolledWindow), 1, wxEXPAND);
+    scrolledWindow->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+        event.Skip();
+        layoutPresets();
+    });
 
     //  添加底部按钮
     wxBoxSizer* pBottomBox = new wxBoxSizer(wxHORIZONTAL);
@@ -5923,67 +5786,46 @@ void ExportRightPanel::updatePresets(ExportMidPanel::STTreeLineDataNode* pLineDa
         }
     }
 
-    // printer
-    size_t oldCount = m_stPrinterPresetParam.contentBoxSize->GetItemCount();
-    for (size_t i = 0; i < oldCount; ++i) {
-        m_stPrinterPresetParam.contentBoxSize->Hide(size_t(0));
-        m_stPrinterPresetParam.contentBoxSize->Detach(0);
-    }
-    int index = 0;
-    for (auto item : pLineDataNode->lstPrinterPresetParam) {
-        m_stPrinterPresetParam.contentBoxSize->Add(item);
-        if (item->preset->is_system) {// 如果是系统预设，则不显示，但进行导出
-            m_stPrinterPresetParam.contentBoxSize->Hide(size_t(index));
-            m_stPrinterPresetParam.contentBoxSize->Detach(index);
-            continue;
+    auto showGroup = [](STListNode& group, const std::list<ExportCheckbox*>& rows, bool hideSystem = false) {
+        group.contentBoxSize->ShowItems(false);
+        group.contentBoxSize->Clear(false);
+        for (auto* row : rows) {
+            // System printers still participate in the export, but have no visible row.
+            if (hideSystem && row->preset->is_system) {
+                row->Hide();
+                continue;
+            }
+            group.contentBoxSize->Add(row, 0, wxEXPAND);
+            row->Show();
         }
-        index++;
-    }
-    m_stPrinterPresetParam.contentBoxSize->ShowItems(true);
-    size_t count = m_stPrinterPresetParam.contentBoxSize->GetItemCount();
-    if (count > 0) {
-        m_stPrinterPresetParam.panel->SetMinSize(wxSize(FromDIP(140), FromDIP(28 * count)));
-        m_midDataBoxSizer->Show(size_t(0));
-    } else
-        m_midDataBoxSizer->Hide(size_t(0));
-
-    //  filament
-    oldCount = m_stFilamentPresetParam.contentBoxSize->GetItemCount();
-    for (size_t i = 0; i < oldCount; ++i) {
-        m_stFilamentPresetParam.contentBoxSize->Hide(size_t(0));
-        m_stFilamentPresetParam.contentBoxSize->Detach(0);
-    }
-    for (const auto& item : pLineDataNode->lstFilamentPresetParam) {
-        m_stFilamentPresetParam.contentBoxSize->Add(item);
-    }
-    m_stFilamentPresetParam.contentBoxSize->ShowItems(true);
-    count = m_stFilamentPresetParam.contentBoxSize->GetItemCount();
-    if (count > 0) {
-        m_stFilamentPresetParam.panel->SetMinSize(wxSize(FromDIP(140), FromDIP(28 * count)));
-        m_midDataBoxSizer->Show(size_t(1));
-    } else
-        m_midDataBoxSizer->Hide(size_t(1));
-
-    // process
-    oldCount = m_stProcessPresetParam.contentBoxSize->GetItemCount();
-    for (size_t i = 0; i < oldCount; ++i) {
-        m_stProcessPresetParam.contentBoxSize->Hide(size_t(0));
-        m_stProcessPresetParam.contentBoxSize->Detach(0);
-    }
-    for (const auto& item : pLineDataNode->lstProcessPresetParam) {
-        m_stProcessPresetParam.contentBoxSize->Add(item);
-    }
-    m_stProcessPresetParam.contentBoxSize->ShowItems(true);
-    count = m_stProcessPresetParam.contentBoxSize->GetItemCount();
-    if (count > 0) {
-        m_stProcessPresetParam.panel->SetMinSize(wxSize(FromDIP(140), FromDIP(28 * count)));
-        m_midDataBoxSizer->Show(size_t(2));
-    } else
-        m_midDataBoxSizer->Hide(size_t(2));
-
-    m_midDataBoxSizer->Layout();
-    m_mainBoxSizer->Layout();
+        group.panel->Show(!group.contentBoxSize->IsEmpty());
+    };
+    showGroup(m_stPrinterPresetParam, pLineDataNode->lstPrinterPresetParam, true);
+    showGroup(m_stFilamentPresetParam, pLineDataNode->lstFilamentPresetParam);
+    showGroup(m_stProcessPresetParam, pLineDataNode->lstProcessPresetParam);
+    layoutPresets();
 }
+
+void ExportRightPanel::layoutPresets()
+{
+    const int width = m_scrolledWindow->GetClientSize().x;
+    if (width <= 0)
+        return;
+
+    for (auto* group : {&m_stPrinterPresetParam, &m_stFilamentPresetParam, &m_stProcessPresetParam}) {
+        if (!group->panel->IsShown())
+            continue;
+        const int margin = m_midDataBoxSizer->GetItem(group->panel)->GetBorder();
+        const int clientWidth = group->panel->WindowToClientSize(wxSize(width - 2 * margin, -1)).x;
+        const int rowWidth = clientWidth - group->mainBoxSize->GetMinSize().x;
+        for (auto* item : group->contentBoxSize->GetChildren())
+            static_cast<ExportCheckbox*>(item->GetWindow())->wrapName(rowWidth);
+        group->panel->SetMinClientSize(wxSize(0, group->mainBoxSize->GetMinSize().y));
+    }
+    m_scrolledWindow->FitInside();
+    m_scrolledWindow->Layout();
+}
+
 void ExportRightPanel::setExportBtnClicked(std::function<void()> funcExportBtnClicked) { m_funcExportBtnClicked = funcExportBtnClicked; }
 void ExportRightPanel::setCancelBtnClicked(std::function<void()> funcCancelBtnClicked) { m_funcCancleBtnClicked = funcCancelBtnClicked; }
 
@@ -6119,21 +5961,21 @@ void ExportConfigsDialog::exportPresets()
     onBtnFilamentClicked();
     onBtnProcessClicked();
     onBtnPrinterClicked();
-    m_stPrinterPresets.bClicked = true;
-    m_stPrinterPresets.pBtnPresets->SetTextColor(export_button_text_colour(true));
-    m_stPrinterPresets.pBtnPresets->SetBackgroundColor(wxColour("#18CC5C"));
 
     this->Center();
     this->ShowModal();
 }
 
-void ExportConfigsDialog::on_dpi_changed(const wxRect &suggested_rect) {
-    m_button_ok->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetMaxSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_ok->SetCornerRadius(FromDIP(12));
-    m_button_cancel->SetMinSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetMaxSize(wxSize(FromDIP(58), FromDIP(24)));
-    m_button_cancel->SetCornerRadius(FromDIP(12));
+void ExportConfigsDialog::on_dpi_changed(const wxRect &suggested_rect)
+{
+    // The three-column bundle view owns its actions in ExportRightPanel.
+    for (auto* button : {m_button_ok, m_button_cancel}) {
+        if (button) {
+            button->SetMinSize(FromDIP(wxSize(58, 24)));
+            button->SetMaxSize(FromDIP(wxSize(58, 24)));
+            button->SetCornerRadius(FromDIP(12));
+        }
+    }
     Layout();
 }
 
@@ -6318,13 +6160,7 @@ wxBoxSizer *ExportConfigsDialog::create_radio_item(wxString title, wxWindow *par
 mz_bool ExportConfigsDialog::initial_zip_archive(mz_zip_archive &zip_archive, const std::string &file_path)
 {
     mz_zip_zero_struct(&zip_archive);
-    mz_bool status;
-
-    // Initialize the ZIP file to write to the structure, using memory storage
-
-    std::string export_dir = encode_path(file_path.c_str());
-    status                 = mz_zip_writer_init_file(&zip_archive, export_dir.c_str(), 0);
-    return status;
+    return mz_zip_writer_init_file(&zip_archive, file_path.c_str(), 0);
 }
 
 ExportConfigsDialog::ExportCase ExportConfigsDialog::save_zip_archive_to_file(mz_zip_archive &zip_archive)
@@ -6357,7 +6193,7 @@ ExportConfigsDialog::ExportCase ExportConfigsDialog::save_presets_to_zip(const s
         std::string preset_name = config_path.first;
 
         // Add a file to the ZIP file
-        status = mz_zip_writer_add_file(&zip_archive, (preset_name).c_str(), encode_path(config_path.second.c_str()).c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
+        status = mz_zip_writer_add_file(&zip_archive, (preset_name).c_str(), config_path.second.c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
         // status = mz_zip_writer_add_mem(&zip_archive, ("printer/" + printer_preset->name + ".json").c_str(), json_contents, strlen(json_contents), MZ_DEFAULT_COMPRESSION);
         if (MZ_FALSE == status) {
             BOOST_LOG_TRIVIAL(info) << preset_name << " Filament preset failed to add file to ZIP archive";
@@ -6492,7 +6328,7 @@ ExportConfigsDialog::ExportCase ExportConfigsDialog::archive_preset_bundle_to_fi
 
             // Add a file to the ZIP file
             std::string printer_config_file_name = "printer/" + printer_file_path.filename().string();
-            status = mz_zip_writer_add_file(&zip_archive, printer_config_file_name.c_str(), encode_path(preset_path.c_str()).c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
+            status = mz_zip_writer_add_file(&zip_archive, printer_config_file_name.c_str(), preset_path.c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
             //status = mz_zip_writer_add_mem(&zip_archive, ("printer/" + printer_preset->name + ".json").c_str(), json_contents, strlen(json_contents), MZ_DEFAULT_COMPRESSION);
             if (MZ_FALSE == status) {
                 BOOST_LOG_TRIVIAL(info) << printer_preset->name << " Failed to add file to ZIP archive";
@@ -6514,7 +6350,7 @@ ExportConfigsDialog::ExportCase ExportConfigsDialog::archive_preset_bundle_to_fi
                     }
 
                     std::string filament_config_file_name = "filament/" + filament_file_path.filename().string();
-                    status = mz_zip_writer_add_file(&zip_archive, filament_config_file_name.c_str(), encode_path(filament_preset_path.c_str()).c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
+                    status = mz_zip_writer_add_file(&zip_archive, filament_config_file_name.c_str(), filament_preset_path.c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
                     if (MZ_FALSE == status) {
                         BOOST_LOG_TRIVIAL(info) << preset->name << " Failed to add file to ZIP archive";
                         mz_zip_writer_end(&zip_archive);
@@ -6536,7 +6372,7 @@ ExportConfigsDialog::ExportCase ExportConfigsDialog::archive_preset_bundle_to_fi
                     }
 
                     std::string process_config_file_name = "process/" + process_file_path.filename().string();
-                    status = mz_zip_writer_add_file(&zip_archive, process_config_file_name.c_str(), encode_path(process_preset_path.c_str()).c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
+                    status = mz_zip_writer_add_file(&zip_archive, process_config_file_name.c_str(), process_preset_path.c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
                     if (MZ_FALSE == status) {
                         BOOST_LOG_TRIVIAL(info) << preset->name << " Failed to add file to ZIP archive";
                         mz_zip_writer_end(&zip_archive);
@@ -6619,7 +6455,7 @@ ExportConfigsDialog::ExportCase ExportConfigsDialog::archive_filament_bundle_to_
                 }
                 // Add a file to the ZIP file
                 std::string file_name = printer_vendor + "/" + filament_preset->name + ".json";
-                status                = mz_zip_writer_add_file(&zip_archive, file_name.c_str(), encode_path(preset_path.c_str()).c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
+                status                = mz_zip_writer_add_file(&zip_archive, file_name.c_str(), preset_path.c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
                 // status = mz_zip_writer_add_mem(&zip_archive, ("printer/" + printer_preset->name + ".json").c_str(), json_contents, strlen(json_contents), MZ_DEFAULT_COMPRESSION);
                 if (MZ_FALSE == status) {
                     BOOST_LOG_TRIVIAL(info) << filament_preset->name << " Failed to add file to ZIP archive";
@@ -6807,29 +6643,18 @@ wxBoxSizer* ExportConfigsDialog::create_left_navigation(wxWindow* parent)
     pSttSizer->Add(pSttText, 0, wxLeft | wxALIGN_CENTER_VERTICAL, FromDIP(0));
     vertical_sizer->Add(pSttSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(0));
 
-    auto add_navigation = [this, panel, vertical_sizer](STPresets& presets, const wxString& label,
-                                                        void (ExportConfigsDialog::*on_click)()) {
-        Button* button = new Button(panel, label);
-        presets.pBtnPresets = button;
-        button->SetFont(Label::Body_12);
-        button->SetMinSize(wxSize(FromDIP(124), FromDIP(28)));
-        button->SetCornerRadius(0);
-        button->SetBorderWidth(0);
-        button->SetTextColor(export_button_text_colour(false));
-        button->SetBackgroundColor(export_panel_colour());
-        button->Bind(wxEVT_BUTTON, [this, button, on_click](wxCommandEvent&) {
-            for (STPresets* item : {&m_stPrinterPresets, &m_stFilamentPresets, &m_stProcessPresets}) {
-                item->bClicked = item->pBtnPresets == button;
-                item->pBtnPresets->SetBackgroundColor(item->bClicked ? wxColour("#18CC5C") : export_panel_colour());
-                item->pBtnPresets->SetTextColor(export_button_text_colour(item->bClicked));
-            }
-            (this->*on_click)();
-        });
+    auto add_navigation = [this, panel, vertical_sizer](const wxString& label, void (ExportConfigsDialog::*on_click)()) {
+        // Keep the dialog's automatic action styling from freezing the initial selection.
+        auto* button = new Button(panel, label, wxEmptyString, wxBORDER_NONE);
+        DialogStyle::StyleToggleAction(*button);
+        button->SetMinSize(FromDIP(wxSize(124, 28)));
+        button->Bind(wxEVT_BUTTON, [this, on_click](wxCommandEvent&) { (this->*on_click)(); });
         vertical_sizer->Add(button, 0, wxEXPAND | wxALL, FromDIP(1));
+        return button;
     };
-    add_navigation(m_stPrinterPresets, _L("Printer Presets"), &ExportConfigsDialog::onBtnPrinterClicked);
-    add_navigation(m_stFilamentPresets, _L("Filament Presets"), &ExportConfigsDialog::onBtnFilamentClicked);
-    add_navigation(m_stProcessPresets, _L("Process Presets"), &ExportConfigsDialog::onBtnProcessClicked);
+    m_presetButtons = {add_navigation(_L("Printer Presets"), &ExportConfigsDialog::onBtnPrinterClicked),
+                       add_navigation(_L("Filament Presets"), &ExportConfigsDialog::onBtnFilamentClicked),
+                       add_navigation(_L("Process Presets"), &ExportConfigsDialog::onBtnProcessClicked)};
 
     return bk;
 }
@@ -6874,6 +6699,14 @@ wxBoxSizer* ExportConfigsDialog::create_right_export_context(wxWindow* parent)
 
     return vertical_sizer;
 }
+
+void ExportConfigsDialog::setActivePresetType(int index)
+{
+    m_index = index;
+    for (size_t i = 0; i < m_presetButtons.size(); ++i)
+        m_presetButtons[i]->SetValue(static_cast<int>(i) == m_index);
+}
+
 void ExportConfigsDialog::onBtnPrinterClicked()
 {
     if (m_index == 0)
@@ -6917,7 +6750,7 @@ void ExportConfigsDialog::onBtnPrinterClicked()
         mapPrinterPresets["System Preset Param"] = lstSystemPresets;
     }
     m_exportMidPanel->updatePrinterPresets(mapPrinterPresets);
-    m_index = 0;
+    setActivePresetType(0);
 }
 void ExportConfigsDialog::onBtnFilamentClicked()
 {
@@ -6958,7 +6791,7 @@ void ExportConfigsDialog::onBtnFilamentClicked()
         }
     }
     m_exportMidPanel->updateFilamentPresets(mapPrinterPresets);
-    m_index = 1;
+    setActivePresetType(1);
     // m_midpanel->updateFilamentPresets(m_mapFilamentPresets);
 }
 void ExportConfigsDialog::onBtnProcessClicked()
@@ -6991,7 +6824,7 @@ void ExportConfigsDialog::onBtnProcessClicked()
         }
     }
     m_exportMidPanel->updateProcessPresets(mapPrinterPresets);
-    m_index = 2;
+    setActivePresetType(2);
 }
 void                            ExportConfigsDialog::cancelExport() { EndModal(wxID_CANCEL); }
 ExportConfigsDialog::ExportCase ExportConfigsDialog::archivePresetToFile() {
@@ -7054,7 +6887,7 @@ ExportConfigsDialog::ExportCase ExportConfigsDialog::archivePresetToFile() {
                     config_paths.push_back(std::make_pair(preset_name, preset_path));
 
                     status = mz_zip_writer_add_file(&zip_archive, preset_name.c_str(),
-                                                    encode_path(preset_path.c_str()).c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
+                                                    preset_path.c_str(), NULL, 0, MZ_DEFAULT_COMPRESSION);
                     if (MZ_FALSE == status) {
                         BOOST_LOG_TRIVIAL(info) << printer_preset->name << " Failed to add file to ZIP archive";
                         mz_zip_writer_end(&zip_archive);
@@ -7077,7 +6910,7 @@ ExportConfigsDialog::ExportCase ExportConfigsDialog::archivePresetToFile() {
                     std::string preset_name = "filament/" + filament_preset->name + ".json";
                     config_paths.push_back(std::make_pair(preset_name, preset_path));
 
-                    status = mz_zip_writer_add_file(&zip_archive, preset_name.c_str(), encode_path(preset_path.c_str()).c_str(), NULL, 0,
+                    status = mz_zip_writer_add_file(&zip_archive, preset_name.c_str(), preset_path.c_str(), NULL, 0,
                                                     MZ_DEFAULT_COMPRESSION);
                     if (MZ_FALSE == status) {
                         BOOST_LOG_TRIVIAL(info) << filament_preset->name << " Failed to add file to ZIP archive";
@@ -7101,7 +6934,7 @@ ExportConfigsDialog::ExportCase ExportConfigsDialog::archivePresetToFile() {
                     std::string preset_name = "process/" + process_preset->name + ".json";
                     config_paths.push_back(std::make_pair(preset_name, preset_path));
 
-                    status = mz_zip_writer_add_file(&zip_archive, preset_name.c_str(), encode_path(preset_path.c_str()).c_str(), NULL, 0,
+                    status = mz_zip_writer_add_file(&zip_archive, preset_name.c_str(), preset_path.c_str(), NULL, 0,
                                                     MZ_DEFAULT_COMPRESSION);
                     if (MZ_FALSE == status) {
                         BOOST_LOG_TRIVIAL(info) << process_preset->name << " Failed to add file to ZIP archive";
@@ -7314,7 +7147,7 @@ wxBoxSizer *ExportConfigsDialog::create_select_printer(wxWindow *parent)
     optionSizer->Add(m_serial_text, 0, wxEXPAND | wxALL, 0);
     optionSizer->SetMinSize(OPTION_SIZE);
     horizontal_sizer->Add(optionSizer, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
-    m_scrolled_preset_window = new wxScrolledWindow(parent);
+    m_scrolled_preset_window = new DialogStyle::ScrollView(parent);
     m_scrolled_preset_window->SetScrollRate(5, 5);
     m_scrolled_preset_window->SetBackgroundColour(PRINTER_LIST_COLOUR);
     m_scrolled_preset_window->SetMaxSize(wxSize(FromDIP(660), FromDIP(400)));
@@ -7331,7 +7164,7 @@ wxBoxSizer *ExportConfigsDialog::create_select_printer(wxWindow *parent)
     scrolled_window->Add(m_presets_window, 0, wxEXPAND, 0);
     m_scrolled_preset_window->SetSizerAndFit(scrolled_window);
 
-    horizontal_sizer->Add(m_scrolled_preset_window, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(10));
+    horizontal_sizer->Add(DialogStyle::ScrollArea(*m_scrolled_preset_window, true), 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(10));
 
     return horizontal_sizer;
 }
@@ -7560,9 +7393,9 @@ EditFilamentPresetDialog::EditFilamentPresetDialog(wxWindow *parent, FilamentInf
     m_note_text->Hide();
     m_main_sizer->Add(create_button_sizer(), 0, wxEXPAND | wxALL, 0);
 
+    this->SetSizer(m_main_sizer);
     update_preset_tree();
 
-    this->SetSizer(m_main_sizer);
     this->Layout();
     this->Fit();
     wxGetApp().UpdateDlgDarkUI(this);
@@ -7630,7 +7463,8 @@ void EditFilamentPresetDialog::update_preset_tree()
     m_preset_tree_window->SetMinSize(wxSize(std::min(1000, width + width_extend), std::min(400, height + height_extend)));
     m_preset_tree_window->SetMaxSize(wxSize(std::min(1000, width + width_extend), std::min(400, height + height_extend)));
     m_preset_tree_window->SetSize(wxSize(std::min(1000, width + width_extend), std::min(400, height + height_extend)));
-    this->SetSizerAndFit(m_main_sizer);
+    // DialogWindow may wrap m_main_sizer when shown. Keep the current root sizer.
+    GetSizer()->SetSizeHints(this);
     
     this->Layout();
     this->Fit();
@@ -7744,50 +7578,9 @@ void EditFilamentPresetDialog::edit_preset()
         return;
     }
 
-    // edit preset
-    //m_need_edit_preset = filament_presets[m_need_edit_preset_index];
-    //wxGetApp().params_dialog()->set_editing_filament_id(m_filament_id);
-
     m_need_edit_preset = filament_presets[m_need_edit_preset_index];
-    if(!m_need_edit_preset) 
-    {
-        return;
-    }
-
-    const std::string strName = m_need_edit_preset->name;
-    Tab* tab = wxGetApp().get_tab(Preset::Type::TYPE_FILAMENT);
-    if(!tab)  
-    {
-        return;
-    }
-
-    if(tab->GetParent() == wxGetApp().params_panel())
-    {
-        wxGetApp().mainframe->select_tab(MainFrame::tp3DEditor);
-    }
-    else
-    {
-#ifndef __APPLE__
-        wxGetApp().params_dialog()->Popup();
-#endif
-    }
-    tab->restore_last_select_item();
-
-
-    if(wxGetApp().get_tab(Preset::Type::TYPE_FILAMENT)->select_preset(strName))
-    {
-        wxGetApp().get_tab(Preset::Type::TYPE_FILAMENT)->get_combo_box()->set_filament_idx(0);
-    }
-    else
-    {
-        wxGetApp().params_dialog()->Hide();
-    }
-    
-    wxGetApp().params_dialog()->set_editing_filament_id(m_filament_id);
-    wxGetApp().params_dialog()->panel()->OnPanelShowInit(m_selected_printer);
-
-
-    EndModal(wxID_EDIT);
+    if (m_need_edit_preset)
+        EndModal(wxID_EDIT);
 }
 
 wxBoxSizer *EditFilamentPresetDialog::create_filament_basic_info()
@@ -7886,7 +7679,7 @@ wxBoxSizer *EditFilamentPresetDialog::create_add_filament_btn()
 wxBoxSizer *EditFilamentPresetDialog::create_preset_tree_sizer()
 {
     wxBoxSizer *filament_preset_tree_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_preset_tree_window = new wxScrolledWindow(this);
+    m_preset_tree_window = new DialogStyle::ScrollView(this);
     m_preset_tree_window->SetScrollRate(5, 5);
     m_preset_tree_window->SetBackgroundColour(PRINTER_LIST_COLOUR);
     m_preset_tree_window->SetMinSize(wxSize(-1, FromDIP(400)));
@@ -7900,7 +7693,7 @@ wxBoxSizer *EditFilamentPresetDialog::create_preset_tree_sizer()
     wxBoxSizer* m_preset_tree_window_sizer = new wxBoxSizer(wxVERTICAL);
     m_preset_tree_window_sizer->Add(m_preset_tree_panel, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(10));
     m_preset_tree_window->SetSizerAndFit(m_preset_tree_window_sizer);
-    filament_preset_tree_sizer->Add(m_preset_tree_window, 0, wxEXPAND | wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    filament_preset_tree_sizer->Add(DialogStyle::ScrollArea(*m_preset_tree_window, true), 0, wxEXPAND | wxALL, FromDIP(10));
 
     return filament_preset_tree_sizer;
 }
@@ -8336,11 +8129,11 @@ void PresetTree::edit_preset(std::string printer_name, int need_edit_preset_inde
 }
 
 // BBS: fix scroll to tip view
-class DetailScrolledWindow : public wxScrolledWindow
+class DetailScrolledWindow : public DialogStyle::ScrollView
 {
 public:
     DetailScrolledWindow(wxWindow* parent)
-        : wxScrolledWindow(parent,
+        : DialogStyle::ScrollView(parent,
             wxID_ANY,
             wxDefaultPosition,
             wxDefaultSize,
@@ -8536,11 +8329,11 @@ SelectPrinterPresetPanel::SelectPrinterPresetPanel(nlohmann::json& profile_json,
     wxBoxSizer * right_sizer = new wxBoxSizer(wxVERTICAL);
     right_sizer->Add(type_sizer, 0, wxALIGN_CENTER);
     right_sizer->AddSpacer(10 * em_unit(this) / 10);
-    right_sizer->Add(m_detail_view, 4, wxEXPAND);
+    right_sizer->Add(DialogStyle::ScrollArea(*m_detail_view, true), 4, wxEXPAND);
 
     wxBoxSizer* sizer_data = new wxBoxSizer(wxHORIZONTAL);
     sizer_data->AddSpacer(10 * em_unit(this) / 10);
-    sizer_data->Add(vendor_veiw, 1, wxEXPAND);
+    sizer_data->Add(DialogStyle::ScrollArea(*vendor_veiw, true), 1, wxEXPAND);
     sizer_data->AddSpacer(5 * em_unit(this) / 10);
     sizer_data->Add(right_sizer, 4, wxEXPAND);
     sizer_data->AddSpacer(10 * em_unit(this) / 10);

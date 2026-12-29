@@ -1,5 +1,6 @@
 #ifdef __linux__
 #include "DesktopIntegrationDialog.hpp"
+#include "Widgets/DialogWindow.hpp"
 #include "GUI_App.hpp"
 #include "GUI.hpp"
 #include "format.hpp"
@@ -620,7 +621,7 @@ void DesktopIntegrationDialog::undo_downloader_registration()
 }
 
 DesktopIntegrationDialog::DesktopIntegrationDialog(wxWindow *parent)
-: wxDialog(parent, wxID_ANY, _(L("Desktop Integration")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE|wxRESIZE_BORDER)
+: DialogWindow(parent, wxID_ANY, _(L("Desktop Integration")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE|wxRESIZE_BORDER)
 {
 	bool can_undo = DesktopIntegrationDialog::is_integrated();
 

@@ -2,6 +2,7 @@
 #define slic3r_GLGizmoMmuSegmentation_hpp_
 
 #include "GLGizmoPainterBase.hpp"
+#include "slic3r/GUI/GpuSurfacePaint/Integration/FilamentChangePolicy.hpp"
 
 namespace Slic3r::GUI {
 
@@ -71,6 +72,22 @@ public:
 
     void data_changed(bool is_serializing) override;
 
+    void request_add_filament() { request_filament_change(true); }
+
+    // Caller has appended palette IDs without remapping existing paint states.
+    // Refresh colors and import limits without replacing selectors/Page/history.
+    void on_filament_palette_appended();
+    // Called after exact publication and a completed ID remap.
+    // remap[old_id - 1] is the new 1-based filament ID, or zero if removed.
+    void on_filament_ids_remapped(const std::vector<unsigned int>& remap);
+    // Publish accepted paint, then remap IDs and rebuild the active session.
+    // The callback is synchronous and returns whether the palette changed.
+    void remap_filaments_in_place(std::function<bool()> mutation, bool physical_tail_removal = false);
+    bool is_applying_filament_remap() const { return m_filament_remap_applying; }
+    // Saving waits for publication too. Hold presentation only while replacing the display.
+    bool filament_remap_pending() const;
+    bool hold_filament_remap_frame() const;
+
     void render_triangles(const Selection& selection) const override;
 
     // TriangleSelector::serialization/deserialization now supports up to 255 different states (EnforcerBlockerType::ExtruderMax).
@@ -89,12 +106,12 @@ protected:
     ColorRGBA get_cursor_hover_color() const override;
     void on_set_state() override;
 
-    EnforcerBlockerType get_left_button_state_type() const override { return EnforcerBlockerType(m_selected_extruder_idx + 1); }
+    EnforcerBlockerType get_left_button_state_type() const override;
     EnforcerBlockerType get_right_button_state_type() const override { return EnforcerBlockerType(-1); }
 
     void on_render_input_window(float x, float y, float bottom_limit, bool force_update_pos = false) override;
     std::string on_get_name() const override;
-    void show_tooltip_information(float caption_max, float x, float y);
+    void show_tooltip_information();
     bool on_is_selectable() const override;
     bool on_is_activable() const override;
 
@@ -112,6 +129,7 @@ protected:
     // BBS
     wchar_t                           m_current_tool = 0;
     bool                              m_detect_geometry_edge = true;
+    float                             m_last_edge_detection_smart_fill_angle = 30.f;
 
     static const constexpr float      CursorRadiusMin = 0.1f; // cannot be zero
 
@@ -133,6 +151,20 @@ private:
     // BBS
     void update_triangle_selectors_colors();
     void init_extruders_data();
+    bool can_append_filament_palette() const;
+    void request_filament_change(bool add);
+    GpuPaintFilamentChangeRequestGate m_filament_change_requests;
+    GpuPaintFilamentChangeRequestGate m_filament_remap_requests;
+    bool m_filament_palette_update_only = false;
+    bool m_filament_remap_applying = false;
+
+    void update_front_view_radian();
+    void change_camera_view_angle();
+    bool  m_is_front_view = false;
+    float m_front_view_radian = 0.0f;
+    std::vector<unsigned int> selectable_filament_ids() const;
+    unsigned int selected_filament_id() const;
+    void ensure_selected_filament_is_visible();
 
     // This map holds all translated description texts, so they can be easily referenced during layout calculations
     // etc. When language changes, GUI is recreated and this class constructed again, so the change takes effect.

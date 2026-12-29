@@ -1,6 +1,7 @@
 #ifndef slic3r_SupportMaterial_hpp_
 #define slic3r_SupportMaterial_hpp_
 
+#include <functional>
 #include "Flow.hpp"
 #include "PrintConfig.hpp"
 #include "Slicing.hpp"
@@ -56,6 +57,7 @@ class PrintObjectSupportMaterial
 {
 public:
 	PrintObjectSupportMaterial(const PrintObject *object, const SlicingParameters &slicing_params);
+    static coordf_t resolved_xy_distance(const PrintObjectConfig &config);
 
 	// Is raft enabled?
 	bool 		has_raft() 					const { return m_slicing_params.has_raft(); }
@@ -69,7 +71,17 @@ public:
 	// Generate support material for the object.
 	// New support layers will be added to the object,
 	// with extrusion paths and islands filled in for each support layer.
-	void 		generate(PrintObject &object);
+    // Finalize/filter top contact heights before their supporting columns are
+    // projected. Removing a contact afterwards would leave orphan base demand.
+    using TopContactFilter = std::function<void(SupportGeneratorLayersPtr &)>;
+    // Receive the complete native layer geometry before installing layers or paths.
+    // The arrays share temporary storage and must be copied by a retaining consumer.
+    using NativeLayerConsumer = std::function<void(const SupportGeneratorLayersPtr &bottom,
+        const SupportGeneratorLayersPtr &top, const SupportGeneratorLayersPtr &base,
+        const SupportGeneratorLayersPtr &interface, const SupportGeneratorLayersPtr &transition)>;
+    void generate(PrintObject &object,
+                  const TopContactFilter &prepare_top_contacts = {},
+                  const NativeLayerConsumer &consume_layers = {});
 
 private:
 	std::vector<Polygons> buildplate_covered(const PrintObject &object) const;
@@ -125,10 +137,7 @@ private:
 	    SupportGeneratorLayersPtr         &support_layers,
 	    const coordf_t       gap_extra_above,
 	    const coordf_t       gap_extra_below,
-	    const coordf_t       gap_xy,
-		const bool			 use_xy_distance_overhang = false,
-		double               threshold_rad = 0.0f,
-		const coordf_t       xy_distance_overhang = 0.0f
+	    const coordf_t       gap_xy
 	) const;
 
 /*
@@ -145,6 +154,7 @@ private:
 	SlicingParameters	     m_slicing_params;
 	// Various precomputed support parameters to be shared with external functions.
 	SupportParameters   	 m_support_params;
+    bool m_defer_top_contact_adjustments = false;
 };
 
 } // namespace Slic3r

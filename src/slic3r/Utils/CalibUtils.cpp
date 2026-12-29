@@ -776,8 +776,7 @@ void CalibUtils::calib_temptue(const CalibInfo &calib_info, wxString &error_mess
     full_config.apply(filament_config);
     full_config.apply(printer_config);
 
-    process_and_store_3mf(&model, full_config, params, error_message);
-    if (!error_message.empty())
+    if (!process_and_store_3mf(&model, full_config, params, error_message) || !error_message.empty())
         return;
 
     send_to_print(calib_info, error_message);
@@ -852,8 +851,7 @@ void CalibUtils::calib_max_vol_speed(const CalibInfo &calib_info, wxString &erro
     full_config.apply(filament_config);
     full_config.apply(printer_config);
 
-    process_and_store_3mf(&model, full_config, new_params, error_message);
-    if (!error_message.empty())
+    if (!process_and_store_3mf(&model, full_config, new_params, error_message) || !error_message.empty())
         return;
 
     send_to_print(calib_info, error_message);
@@ -908,8 +906,7 @@ void CalibUtils::calib_VFA(const CalibInfo &calib_info, wxString &error_message)
     full_config.apply(filament_config);
     full_config.apply(printer_config);
 
-    process_and_store_3mf(&model, full_config, params, error_message);
-    if (!error_message.empty())
+    if (!process_and_store_3mf(&model, full_config, params, error_message) || !error_message.empty())
         return;
 
     send_to_print(calib_info, error_message);
@@ -959,8 +956,7 @@ void CalibUtils::calib_retraction(const CalibInfo &calib_info, wxString &error_m
     full_config.apply(filament_config);
     full_config.apply(printer_config);
 
-    process_and_store_3mf(&model, full_config, params, error_message);
-    if (!error_message.empty())
+    if (!process_and_store_3mf(&model, full_config, params, error_message) || !error_message.empty())
         return;
 
     send_to_print(calib_info, error_message);
@@ -990,6 +986,11 @@ bool CalibUtils::get_pa_k_n_value_by_cali_idx(const MachineObject *obj, int cali
 
 bool CalibUtils::process_and_store_3mf(Model *model, const DynamicPrintConfig &full_config, const Calib_Params &params, wxString &error_message)
 {
+    if (has_nozzle_type_parameters(full_config)) {
+        error_message = _L("Calibration is not yet supported for this printer configuration.");
+        return false;
+    }
+
     Pointfs bedfs         = full_config.opt<ConfigOptionPoints>("printable_area")->values;
     double  print_height  = full_config.opt_float("printable_height");
     double  current_width = bedfs[2].x() - bedfs[0].x();
@@ -1143,6 +1144,9 @@ bool CalibUtils::process_and_store_3mf(Model *model, const DynamicPrintConfig &f
 
     store_params.strategy = SaveStrategy::Silence | SaveStrategy::WithGcode | SaveStrategy::SplitModel | SaveStrategy::SkipModel;
 
+    // Thumbnail rendering and plate metadata above only consume memory.
+    // WithGcode packaging is the first consumer of the published G-code file.
+    fff_print->wait_for_gcode_write();
     bool success = Slic3r::store_bbs_3mf(store_params);
 
     store_params.strategy = SaveStrategy::Silence | SaveStrategy::SplitModel | SaveStrategy::WithSliceInfo | SaveStrategy::SkipAuxiliary;

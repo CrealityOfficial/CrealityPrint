@@ -4,6 +4,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <wx/window.h>
 
 #include "GLTexture.hpp"
 #include "Event.hpp"
@@ -334,7 +335,7 @@ namespace ProcessBar {
 		void set_scale(float scale);
 
 		bool is_enabled() const { return m_enabled; }
-		void set_enabled(bool enable) { m_enabled = enable; }
+		void set_enabled(bool enable);
 
 		//BBS: GUI refactor: GLToolbar
 		bool add_item(const GLToolbarItem::Data& data, GLToolbarItem::EType type = GLToolbarItem::Action);

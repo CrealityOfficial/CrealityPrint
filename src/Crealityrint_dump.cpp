@@ -89,7 +89,7 @@ void ErrorReportDialog::sendEmail(wxString zipFilePath) {
         wxString zipFilePath = wxString::Format("%s/CrealityPrint_%s_%s.zip",wxFileName::GetTempDir(),CREALITYPRINT_VERSION,wxDateTime::Now().Format(format1));
         mz_zip_archive archive;
         mz_zip_zero_struct(&archive);
-        mz_bool status = mz_zip_writer_init_file(&archive, zipFilePath.mb_str(), 0);
+        mz_bool status = mz_zip_writer_init_file(&archive, zipFilePath.utf8_str(), 0);
         if (!status) {
             std::cerr << "Failed to create zip file!" << std::endl;
             return "";
@@ -97,13 +97,13 @@ void ErrorReportDialog::sendEmail(wxString zipFilePath) {
         // 添加文件到zip文件
         wxFileName fileName(m_dumpFilePath);
         wxString nameWithExt = fileName.GetFullName();
-        status = mz_zip_writer_add_file(&archive, nameWithExt.mb_str(), m_dumpFilePath.mb_str(), "", 0, MZ_BEST_COMPRESSION);
+        status = mz_zip_writer_add_file(&archive, nameWithExt.utf8_str(), m_dumpFilePath.utf8_str(), "", 0, MZ_BEST_COMPRESSION);
         if (!status) {
             std::cerr << "Failed to add file to zip!" << std::endl;
             mz_zip_writer_end(&archive);
             return "";
         }
-         status = mz_zip_writer_add_file(&archive, "system_info.json", m_systemInfoFilePath.mb_str(), "", 0, MZ_BEST_COMPRESSION);
+         status = mz_zip_writer_add_file(&archive, "system_info.json", m_systemInfoFilePath.utf8_str(), "", 0, MZ_BEST_COMPRESSION);
         if (!status) {
             std::cerr << "Failed to add file to zip!" << std::endl;
             mz_zip_writer_end(&archive);

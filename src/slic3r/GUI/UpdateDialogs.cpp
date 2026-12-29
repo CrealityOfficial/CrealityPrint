@@ -1,5 +1,7 @@
 #include "UpdateDialogs.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "ProfileUpdatePolicy.hpp"
+#include "UpdateParams.hpp"
 #include <wx/display.h>
 
 #include <cstring>
@@ -33,27 +35,30 @@ PresetUpdateDialog::PresetUpdateDialog(wxWindow *parent, std::function<void()> a
                 wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER), m_action(std::move(action)), m_dismissed(std::move(dismissed))
 {
     SetFont(wxGetApp().normal_font());
-    // The system dialog grey is not in StateColor's light/dark map.
-    SetBackgroundColour(*wxWHITE);
+    SetBackgroundColour(DialogStyle::Surface());
     auto *layout = new wxBoxSizer(wxVERTICAL);
     m_heading = new Label(this, GetFont().Scaled(1.25).Bold(), _L("Checking preset updates..."));
     layout->Add(m_heading, 0, wxEXPAND | wxALL, FromDIP(24));
-    m_scroll = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxTAB_TRAVERSAL);
+    m_scroll = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxTAB_TRAVERSAL);
     m_scroll->SetScrollRate(0, FromDIP(12));
     m_scroll->SetMinSize(wxSize(1, 1));
     m_contents = new wxBoxSizer(wxVERTICAL);
     m_scroll->SetSizer(m_contents);
-    layout->Add(m_scroll, 1, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(24));
-    auto *buttons = new wxBoxSizer(wxHORIZONTAL);
+    layout->Add(DialogStyle::ScrollArea(*m_scroll), 1, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(24));
+    layout->AddSpacer(FromDIP(16));
+    auto* footer = new wxPanel(this);
+    DialogStyle::StyleFooter(*footer);
+    auto* buttons = new wxBoxSizer(wxHORIZONTAL);
     buttons->AddStretchSpacer();
-    m_secondary = new Button(this, _L("Remind me later"));
-    m_primary = new Button(this, _L("Immediate Update"));
-    m_secondary->SetMinSize(FromDIP(wxSize(110, 32)));
-    m_primary->SetMinSize(FromDIP(wxSize(130, 32)));
-    buttons->Add(m_secondary, 0, wxRIGHT, FromDIP(12));
-    buttons->Add(m_primary);
-    layout->Add(buttons, 0, wxEXPAND | wxALL, FromDIP(24));
-    SetSizer(layout);
+    m_secondary = new Button(footer, _L("Remind me later"));
+    m_primary = new Button(footer, _L("Immediate Update"));
+    DialogStyle::StyleAction(*m_secondary);
+    DialogStyle::StyleAction(*m_primary, true);
+    buttons->Add(m_secondary, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+    buttons->Add(m_primary, 0, wxALIGN_CENTER_VERTICAL);
+    DialogStyle::SetFooterActions(*footer, buttons, 12);
+    layout->Add(footer, 0, wxEXPAND);
+    SetDialogContentSizer(layout, true);
 
     const int display_index = wxDisplay::GetFromWindow(parent);
     const wxSize available = wxDisplay(display_index == wxNOT_FOUND ? 0u : unsigned(display_index)).GetClientArea().GetSize();
@@ -115,7 +120,11 @@ void PresetUpdateDialog::set_state(State state, const nlohmann::json &packages, 
     if (state == State::Available)
         add_text(_L("Updates are available for the following added printers."), false, 16);
     for (const auto &package : packages) {
-        add_text(wxString::FromUTF8(ProfileUpdatePolicy::profile_name(package)), true, 6);
+        const auto sizes = nsUpdateParams::packageNozzleSizes(package);
+        const auto name = sizes.empty() ? ProfileUpdatePolicy::profile_name(package) : ProfileUpdatePolicy::printer_model(package);
+        add_text(wxString::FromUTF8(name), true, 6);
+        if (!sizes.empty())
+            add_text(_L("Nozzle diameter") + ": " + wxString::FromUTF8(sizes) + " mm", false, 6);
         auto *version = add_text(wxString::Format(state == State::Complete ? _L("Updated to %s") : _L("Target version: %s"),
             wxString::FromUTF8(package.value("showVersion", std::string()))), true, 12);
         m_version_labels.push_back(version);
@@ -143,40 +152,23 @@ void PresetUpdateDialog::set_state(State state, const nlohmann::json &packages, 
 void PresetUpdateDialog::apply_theme()
 {
     m_dark_theme = wxGetApp().dark_mode();
-    // Reset all native surfaces to mapped light colours before conversion. This
-    // also covers labels created after the dialog's initial theme pass.
-    auto reset = [](wxWindow *window) {
-        window->SetBackgroundColour(*wxWHITE);
-        window->SetForegroundColour(wxColour("#262E30"));
-    };
-    reset(this);
-    reset(m_scroll);
-    reset(m_heading);
-    reset(m_primary);
-    reset(m_secondary);
-    for (auto *label : m_labels) reset(label);
-    wxGetApp().UpdateDlgDarkUI(this);
-
-    for (auto *label : m_version_labels)
+    const auto surface = DialogStyle::Surface();
+    const auto text = DialogStyle::Text();
+    SetBackgroundColour(surface);
+    m_scroll->SetBackgroundColour(surface);
+    m_heading->SetBackgroundColour(surface);
+    m_heading->SetForegroundColour(text);
+    for (auto* label : m_labels) {
+        label->SetBackgroundColour(surface);
+        label->SetForegroundColour(text);
+    }
+    for (auto* label : m_version_labels)
         label->SetForegroundColour(m_dark_theme ? wxColour("#35DB7D") : wxColour("#007837"));
 
-    // Button uses StateColor for painting, separately from wxWindow colours.
-    const StateColor text(std::make_pair(wxColour("#6B6B6A"), int(StateColor::Disabled)),
-                          std::make_pair(wxColour("#262E30"), int(StateColor::Normal)));
-    m_secondary->SetTextColor(text);
-    m_secondary->SetBorderColor(StateColor(wxColour("#ACACAC")));
-    m_secondary->SetBackgroundColor(StateColor(
-        std::make_pair(wxColour("#F0F0F1"), int(StateColor::Disabled)),
-        std::make_pair(wxColour("#CECECE"), int(StateColor::Pressed)),
-        std::make_pair(wxColour("#EEEEEE"), int(StateColor::Hovered)),
-        std::make_pair(*wxWHITE, int(StateColor::Normal))));
-    m_primary->SetBackgroundColor(StateColor(
-        std::make_pair(wxColour("#F0F0F1"), int(StateColor::Disabled)),
-        std::make_pair(wxColour("#17CC5F"), int(StateColor::Normal))));
-    m_primary->SetBorderColor(StateColor(wxColour("#ACACAC")));
-    m_primary->SetTextColor(StateColor(
-        std::make_pair(wxColour("#6B6B6A"), int(StateColor::Disabled)),
-        std::make_pair(wxColour("#07110b"), int(StateColor::Normal))));
+    auto* footer = m_primary->GetParent();
+    footer->SetBackgroundColour(DialogStyle::Chrome());
+    footer->Layout();
+    RefreshDialogChrome();
     Refresh();
 }
 
@@ -318,7 +310,7 @@ MsgUpdateConfig::MsgUpdateConfig(const std::vector<Update> &updates, bool force_
 
     m_sizer_right->Add(0, 0, 1, wxTOP, FromDIP(15));
 
-    auto m_scrollwindw_release_note = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(560), FromDIP(430)),wxVSCROLL);
+    auto m_scrollwindw_release_note = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(560), FromDIP(430)),wxVSCROLL);
     m_scrollwindw_release_note->SetScrollRate(0, 5);
     m_scrollwindw_release_note->SetBackgroundColour(wxColour(0xF8, 0xF8, 0xF8));
     m_scrollwindw_release_note->SetMaxSize(wxSize(FromDIP(560), FromDIP(430)));
@@ -356,7 +348,7 @@ MsgUpdateConfig::MsgUpdateConfig(const std::vector<Update> &updates, bool force_
     sizer_button->Add(m_butto_ok, 0, wxALL, 5);
     sizer_button->Add(m_button_cancel, 0, wxALL, 5);
 
-	m_sizer_right->Add(m_scrollwindw_release_note, 0, wxEXPAND | wxRIGHT, FromDIP(20));
+	m_sizer_right->Add(DialogStyle::ScrollArea(*m_scrollwindw_release_note), 0, wxEXPAND | wxRIGHT, FromDIP(20));
     m_sizer_right->Add(sizer_button, 0, wxEXPAND | wxRIGHT, FromDIP(20));
 
     
@@ -471,7 +463,7 @@ MsgUpdateForced::MsgUpdateForced(const std::vector<Update>& updates) :
 		//BBS: use changelog string instead of url
 		if (! update.change_log.empty()) {
 			if (!changelog_textctrl)
-				changelog_textctrl = new wxTextCtrl(this, wxID_ANY, from_u8(update.change_log), wxDefaultPosition,  wxDefaultSize, wxTE_MULTILINE|wxTE_READONLY|wxHSCROLL);
+				changelog_textctrl = DialogStyle::MultilineText(this, from_u8(update.change_log), wxTE_READONLY | wxBORDER_NONE);
 			else
 				changelog_textctrl->AppendText(from_u8(update.change_log));
 		}
@@ -489,7 +481,7 @@ MsgUpdateForced::MsgUpdateForced(const std::vector<Update>& updates) :
 	//BBS: use changelog string instead of url
 	//content_sizer->AddSpacer(2 * VERT_SPACING);
 	if (changelog_textctrl)
-		content_sizer->Add(changelog_textctrl);
+		content_sizer->Add(DialogStyle::ScrollArea(*changelog_textctrl), 1, wxEXPAND);
 
 	add_button(wxID_EXIT, false, wxString::Format(_L("Exit %s"), SLIC3R_APP_FULL_NAME));
 	for (auto ID : { wxID_EXIT, wxID_OK })

@@ -10,6 +10,8 @@
 
 #include "ExPolygon.hpp"
 
+#include <limits>
+
 /* Possible future tasks/optimizations,etc.:
  * - Improve connecting heuristic to favor connecting to shorter trees
  * - Change which node of a tree is the root when that would be better in reconnectRoots.
@@ -63,31 +65,72 @@ Slic3r::SVG draw_two_overhangs_to_svg(size_t ts_layer, const ExPolygons& overhan
 
 namespace Slic3r::FillLightning {
 
+// Detached model regions may mix hollow parts, regular patterns and lightning.
+// Keep a single connected tree, but seed each overhang at its own nozzle spacing.
+static bool uses_lightning(const PrintRegion &region)
+{
+    const auto &config = region.config();
+    return config.sparse_infill_pattern.value == ipLightning && config.sparse_infill_density.value > 0.;
+}
+
+static void append_interior(Polygons &outlines, const LayerRegion &region)
+{
+    for (const Surface &surface : region.fill_surfaces.surfaces)
+        if (surface.surface_type == stInternal || surface.surface_type == stInternalVoid)
+            append(outlines, to_polygons(surface.expolygon));
+}
+
+static Polygons infill_outlines_for_layer(const PrintObject &object, int layer)
+{
+    Polygons outlines;
+    for (const LayerRegion *region : object.get_layer(layer)->regions())
+        if (!object.is_detached_model_geometry() || uses_lightning(region->region()))
+            append_interior(outlines, *region);
+    return outlines;
+}
+
 Generator::Generator(const PrintObject &print_object, const std::function<void()> &throw_on_cancel_callback)
 {
     const PrintConfig         &print_config         = print_object.print()->config();
     const PrintObjectConfig   &object_config        = print_object.config();
-    const PrintRegionConfig   &region_config        = print_object.shared_regions()->all_regions.front()->config();
-    const size_t               nozzle_index         = get_physical_nozzle_index(print_config, region_config.sparse_infill_filament - 1);
-    const double               nozzle_diameter      = print_config.nozzle_diameter.get_at(nozzle_index);
-    const double               default_infill_extrusion_width = Flow::auto_extrusion_width(FlowRole::frInfill, float(nozzle_diameter));
-    // Note: There's not going to be a layer below the first one, so the 'initial layer height' doesn't have to be taken into account.
-    const double               layer_thickness      = scaled<double>(object_config.layer_height.value);
+    const bool multi = multi_nozzle_diameter_mode_enabled(print_config);
+    const double layer_height = multi ? print_object.slicing_parameters().layer_height : object_config.layer_height.value;
+    const double layer_thickness = scaled<double>(layer_height);
 
-    m_infill_extrusion_width = scaled<float>(nozzle_variant_abs_value(region_config.sparse_infill_line_width, nozzle_index, nozzle_diameter));
-    // Orca: fix lightning infill divide by zero when infill line width is set to 0.
-    // firstly attempt to set it to the default line width. If that is not provided either, set it to a sane default
-    // based on the nozzle diameter.
-    if (m_infill_extrusion_width < EPSILON) {
-        const double default_width = nozzle_variant_abs_value(object_config.line_width, nozzle_index, nozzle_diameter);
-        m_infill_extrusion_width = scaled<float>(
-            default_width < EPSILON ?
-            default_infill_extrusion_width :
-            default_width
-        );
+    RegionsByRadius regions_by_radius;
+    if (print_object.is_detached_model_geometry()) {
+        m_supporting_radius = 0;
+        for (size_t i = 0; i < print_object.num_printing_regions(); ++i) {
+            const PrintRegion &region = print_object.printing_region(i);
+            if (!uses_lightning(region)) continue;
+            const coord_t width = region.flow(print_object, frInfill, layer_height, false).scaled_width();
+            const double radius = width * 100. / region.config().sparse_infill_density.value;
+            if (!(radius >= 1. && radius <= std::numeric_limits<coord_t>::max()))
+                throw InvalidArgument("Invalid lightning infill spacing for the sparse nozzle.");
+            regions_by_radius[coord_t(radius)].push_back(i);
+            // Reconnect propagated branches with the smallest active support radius.
+            if (m_supporting_radius == 0 || coord_t(radius) < m_supporting_radius) {
+                m_infill_extrusion_width = float(width);
+                m_supporting_radius = coord_t(radius);
+            }
+        }
+        if (m_supporting_radius == 0)
+            throw InvalidArgument("No active sparse lightning region in the model.");
+    } else {
+        const PrintRegion &region = print_object.printing_region(0);
+        const PrintRegionConfig &config = region.config();
+        const size_t nozzle_index = get_physical_nozzle_index(print_config, config.sparse_infill_filament - 1);
+        const double nozzle_diameter = print_config.nozzle_diameter.get_at(nozzle_index);
+        m_infill_extrusion_width = scaled<float>(nozzle_variant_abs_value(config.sparse_infill_line_width, nozzle_index, nozzle_diameter));
+        if (multi)
+            m_infill_extrusion_width = scaled<float>(region.flow(print_object, frInfill, layer_height, false).width());
+        if (m_infill_extrusion_width < EPSILON) {
+            const double default_width = nozzle_variant_abs_value(object_config.line_width, nozzle_index, nozzle_diameter);
+            m_infill_extrusion_width = scaled<float>(default_width < EPSILON ?
+                Flow::auto_extrusion_width(frInfill, float(nozzle_diameter)) : default_width);
+        }
+        m_supporting_radius = coord_t(m_infill_extrusion_width) * 100 / config.sparse_infill_density;
     }
-    
-    m_supporting_radius = coord_t(m_infill_extrusion_width) * 100 / region_config.sparse_infill_density;
 
     const double lightning_infill_overhang_angle      = M_PI / 4; // 45 degrees
     const double lightning_infill_prune_angle         = M_PI / 4; // 45 degrees
@@ -97,7 +140,7 @@ Generator::Generator(const PrintObject &print_object, const std::function<void()
     m_straightening_max_distance                      = coord_t(layer_thickness * std::tan(lightning_infill_straightening_angle));
 
     generateInitialInternalOverhangs(print_object, throw_on_cancel_callback);
-    generateTrees(print_object, throw_on_cancel_callback);
+    generateTrees(print_object, regions_by_radius, throw_on_cancel_callback);
 }
 
 Generator::Generator(PrintObject* m_object, std::vector<Polygons>& contours, std::vector<Polygons>& overhangs, const std::function<void()> &throw_on_cancel_callback, float density)
@@ -109,9 +152,14 @@ Generator::Generator(PrintObject* m_object, std::vector<Polygons>& contours, std
     const double               nozzle_diameter      = print_config.nozzle_diameter.get_at(nozzle_index);
     const double               default_infill_extrusion_width = Flow::auto_extrusion_width(FlowRole::frInfill, float(nozzle_diameter));
     // Note: There's not going to be a layer below the first one, so the 'initial layer height' doesn't have to be taken into account.
-    const double               layer_thickness      = scaled<double>(object_config.layer_height.value);
+    const bool                 multi = multi_nozzle_diameter_mode_enabled(print_config);
+    const double               layer_height = multi ? m_object->slicing_parameters().layer_height : object_config.layer_height.value;
+    const double               layer_thickness = scaled<double>(layer_height);
 
     m_infill_extrusion_width = scaled<float>(nozzle_variant_abs_value(region_config.sparse_infill_line_width, nozzle_index, nozzle_diameter));
+    if (multi)
+        m_infill_extrusion_width = scaled<float>(resolve_model_flow_width(*m_object,
+            *m_object->shared_regions()->all_regions.front(), frInfill, false).flow(float(layer_height)).width());
     // Orca: fix lightning infill divide by zero when infill line width is set to 0.
     // firstly attempt to set it to the default line width. If that is not provided either, set it to a sane default
     // based on the nozzle diameter.
@@ -157,11 +205,7 @@ void Generator::generateInitialInternalOverhangs(const PrintObject &print_object
     //Iterate from top to bottom, to subtract the overhang areas above from the overhang areas on the layer below, to get only overhang in the top layer where it is overhanging.
     for (int layer_nr = int(print_object.layers().size()) - 1; layer_nr >= 0; --layer_nr) {
         throw_on_cancel_callback();
-        Polygons infill_area_here;
-        for (const LayerRegion* layerm : print_object.get_layer(layer_nr)->regions())
-            for (const Surface& surface : layerm->fill_surfaces.surfaces)
-                if (surface.surface_type == stInternal || surface.surface_type == stInternalVoid)
-                    append(infill_area_here, to_polygons(surface.expolygon));
+        Polygons infill_area_here = infill_outlines_for_layer(print_object, layer_nr);
 
         //Remove the part of the infill area that is already supported by the walls.
         Polygons overhang = diff(offset(infill_area_here, -float(m_wall_supporting_radius)), infill_area_above);
@@ -177,7 +221,8 @@ const Layer& Generator::getTreesForLayer(const size_t& layer_id) const
     return m_lightning_layers[layer_id];
 }
 
-void Generator::generateTrees(const PrintObject &print_object, const std::function<void()> &throw_on_cancel_callback)
+void Generator::generateTrees(const PrintObject &print_object, const RegionsByRadius &regions_by_radius,
+                              const std::function<void()> &throw_on_cancel_callback)
 {
     const auto _locator_cell_size = locator_cell_size();
     m_lightning_layers.resize(print_object.layers().size());
@@ -187,10 +232,7 @@ void Generator::generateTrees(const PrintObject &print_object, const std::functi
     // For-each layer from top to bottom:
     for (int layer_id = int(print_object.layers().size()) - 1; layer_id >= 0; layer_id--) {
         throw_on_cancel_callback();
-        for (const LayerRegion *layerm : print_object.get_layer(layer_id)->regions())
-            for (const Surface &surface : layerm->fill_surfaces.surfaces)
-                if (surface.surface_type == stInternal || surface.surface_type == stInternalVoid)
-                    append(infill_outlines[layer_id], to_polygons(surface.expolygon));
+        infill_outlines[layer_id] = infill_outlines_for_layer(print_object, layer_id);
     }
 
     // For various operations its beneficial to quickly locate nearby features on the polygon:
@@ -210,7 +252,26 @@ void Generator::generateTrees(const PrintObject &print_object, const std::functi
         // register all trees propagated from the previous layer as to-be-reconnected
         std::vector<NodeSPtr> to_be_reconnected_tree_roots = current_lightning_layer.tree_roots;
 
-        current_lightning_layer.generateNewTrees(m_overhang_per_layer[layer_id], current_outlines, current_outlines_bbox, outlines_locator, m_supporting_radius, m_wall_supporting_radius, throw_on_cancel_callback);
+        const Polygons &overhang = m_overhang_per_layer[layer_id];
+        const auto grow = [&](const Polygons &area, coord_t radius) {
+            current_lightning_layer.generateNewTrees(area, current_outlines, current_outlines_bbox, outlines_locator,
+                                                     radius, m_wall_supporting_radius, throw_on_cancel_callback);
+        };
+        if (regions_by_radius.size() <= 1) {
+            grow(overhang, m_supporting_radius);
+        } else if (!overhang.empty()) {
+            // Split only new support demand. The tree still propagates across
+            // neighbouring lightning regions and changes of nozzle at a height.
+            const auto &regions = print_object.get_layer(layer_id)->regions();
+            for (const auto &[radius, indices] : regions_by_radius) {
+                throw_on_cancel_callback();
+                Polygons area;
+                for (size_t i : indices)
+                    append_interior(area, *regions[i]);
+                if (!area.empty())
+                    grow(intersection(overhang, area), radius);
+            }
+        }
         current_lightning_layer.reconnectRoots(to_be_reconnected_tree_roots, current_outlines, current_outlines_bbox, outlines_locator, m_supporting_radius, m_wall_supporting_radius);
 
         // Initialize trees for next lower layer from the current one.

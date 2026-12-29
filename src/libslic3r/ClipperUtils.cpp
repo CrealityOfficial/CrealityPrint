@@ -1,6 +1,8 @@
 #include "ClipperUtils.hpp"
 #include "Geometry.hpp"
 #include "ShortestPath.hpp"
+#include <tbb/parallel_for.h>
+#include <tbb/blocked_range.h>
 
 // #define CLIPPER_UTILS_DEBUG
 
@@ -406,6 +408,36 @@ Slic3r::Polygons offset(const Slic3r::Polygons &polygons, const float delta, Cli
     { return to_polygons(offset_paths<ClipperLib::Paths>(ClipperUtils::PolygonsProvider(polygons), delta, joinType, miterLimit)); }
 Slic3r::ExPolygons offset_ex(const Slic3r::Polygons &polygons, const float delta, ClipperLib::JoinType joinType, double miterLimit)
     { return PolyTreeToExPolygons(offset_paths<ClipperLib::PolyTree>(ClipperUtils::PolygonsProvider(polygons), delta, joinType, miterLimit)); }
+Slic3r::Polygons shrink_and_union(const Slic3r::Polygons &polygons,
+                                  const float             delta,
+                                  const Slic3r::Polygons &additional_polygons,
+                                  ClipperLib::JoinType    join_type,
+                                  const double            miter_limit)
+{
+    assert(delta > 0.f);
+
+    ClipperLib::Paths raw = raw_offset(ClipperUtils::PolygonsProvider(polygons), -delta, join_type, miter_limit);
+    if (raw.empty())
+        return union_(additional_polygons);
+
+    ClipperLib::Clipper clipper;
+    clipper.AddPaths(raw, ClipperLib::ptSubject, true);
+    clipper.AddPaths(ClipperUtils::PolygonsProvider(additional_polygons), ClipperLib::ptSubject, true);
+    const ClipperLib::IntRect bounds = clipper.GetBounds();
+    clipper.AddPath({{bounds.left - 10, bounds.bottom + 10},
+                     {bounds.right + 10, bounds.bottom + 10},
+                     {bounds.right + 10, bounds.top - 10},
+                     {bounds.left - 10, bounds.top - 10}},
+                    ClipperLib::ptSubject, true);
+    clipper.ReverseSolution(true);
+
+    ClipperLib::Paths result;
+    clipper.Execute(ClipperLib::ctUnion, result, ClipperLib::pftNegative, ClipperLib::pftNegative);
+    remove_outermost_polygon(result);
+    return to_polygons(std::move(result));
+}
+
+
 
 Slic3r::Polygons offset(const Slic3r::Polyline &polyline, const float delta, ClipperLib::JoinType joinType, double miterLimit, ClipperLib::EndType end_type)
     { assert(delta > 0); return to_polygons(clipper_union<ClipperLib::Paths>(raw_offset_polyline(ClipperUtils::SinglePathProvider(polyline.points), delta, joinType, miterLimit, end_type))); }
@@ -518,6 +550,64 @@ static std::pair<ClipperLib::Paths, size_t> expolygons_offset_raw(const ExPolygo
     for (const auto &expoly : expolygons)
         expolygons_collected += offset_expolygon_inner(expoly, delta, joinType, miterLimit, output);
     return std::make_pair(std::move(output), expolygons_collected);
+}
+
+// Only the MMU opt-in APIs use this path. Small inputs use the old loop.
+static std::pair<ClipperLib::Paths, size_t> expolygons_offset_raw_parallel(
+    const ExPolygons& polygons, float delta)
+{
+    size_t points = 0;
+    if (polygons.size() >= 2)
+        for (const auto& polygon : polygons) {
+            points += polygon.contour.points.size();
+            for (const auto& hole : polygon.holes) points += hole.points.size();
+        }
+    if (polygons.size() < 2 || points < 8192)
+        return expolygons_offset_raw(polygons, delta, DefaultJoinType, DefaultMiterLimit);
+
+    // Coarse contiguous batches; bounded metadata, never one TBB task per edge.
+    // Few large polygons must not collapse back into one four-polygon batch.
+    // Keep the existing coarse batching for larger collections.
+    const size_t batches = polygons.size() < 8 ? polygons.size() :
+        std::min(size_t(16), (polygons.size() + 3) / 4);
+    struct Batch { ClipperLib::Paths paths; size_t collected = 0; };
+    std::vector<Batch> results(batches);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, batches, 1), [&](const tbb::blocked_range<size_t>& range) {
+        for (size_t batch = range.begin(); batch < range.end(); ++batch) {
+            auto& result = results[batch];
+            const size_t begin = polygons.size() * batch / batches;
+            const size_t end = polygons.size() * (batch + 1) / batches;
+            for (size_t i = begin; i < end; ++i) {
+                result.collected += offset_expolygon_inner(polygons[i], delta, DefaultJoinType, DefaultMiterLimit, result.paths);
+            }
+        }
+    });
+    ClipperLib::Paths output;
+    size_t paths = 0, collected = 0;
+    for (const auto& result : results) paths += result.paths.size();
+    output.reserve(paths);
+    for (auto& result : results) {
+        collected += result.collected;
+        append(output, std::move(result.paths));
+    }
+    return {std::move(output), collected};
+}
+
+ExPolygons offset_ex_parallel(const ExPolygons& polygons, float delta)
+{
+    auto raw = expolygons_offset_raw_parallel(polygons, delta);
+    return PolyTreeToExPolygons(clipper_union<ClipperLib::PolyTree>(raw.first));
+}
+
+ExPolygons opening_ex_parallel(const ExPolygons& polygons, float delta)
+{
+    assert(delta > 0);
+    // Preserve expolygons_offset's union condition as well as the second offset.
+    // For normal positive opening distances the first offset is negative.
+    auto raw = expolygons_offset_raw_parallel(polygons, -delta);
+    if (-delta > 0 && raw.second > 1)
+        raw.first = clipper_union<ClipperLib::Paths>(raw.first);
+    return PolyTreeToExPolygons(offset_paths<ClipperLib::PolyTree>(raw.first, delta, DefaultJoinType, DefaultMiterLimit));
 }
 
 // See comment on expolygon_offsets_raw. In addition, for positive offset the contours are united.

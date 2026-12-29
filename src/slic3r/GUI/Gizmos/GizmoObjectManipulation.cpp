@@ -588,21 +588,9 @@ static const char* label_scale_values[2][3] = {
 { "##size_x", "##size_y", "##size_z"}
 };
 
-bool GizmoObjectManipulation::reset_button(ImGuiWrapper *imgui_wrapper, float caption_max, float unit_size, float space_size, float end_text_size)
+bool GizmoObjectManipulation::reset_button()
 {
-    bool        pressed   = false;
-    ImTextureID normal_id = m_glcanvas.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_RESET);
-    ImTextureID hover_id  = m_glcanvas.get_gizmos_manager().get_icon_texture_id(GLGizmosManager::MENU_ICON_NAME::IC_TOOLBAR_RESET_HOVER);
-
-    float font_size = ImGui::GetFontSize();
-    ImVec2 button_size = ImVec2(font_size, font_size);
-
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-
-    pressed = ImGui::ImageButton3(normal_id, hover_id, button_size);
-
-    ImGui::PopStyleVar(1);
-    return pressed;
+    return m_glcanvas.get_gizmos_manager().render_tool_reset_button("transform_reset");
 }
 
  float GizmoObjectManipulation::max_unit_size(int number, Vec3d &vec1, Vec3d &vec2,std::string str)
@@ -767,23 +755,9 @@ void GizmoObjectManipulation::do_render_move_window(ImGuiWrapper *imgui_wrapper,
     last_move_input_window_width = ImGui::GetWindowWidth();
     m_last_input_window_height = ImGui::GetWindowHeight();
 
-    ImGui::Dummy(ImVec2(0.0f, 0.0f));
-
-    ImVec4 bt_bgc = ImVec4(110 / 255.0, 110 / 255.0, 115 / 255.0, 1.0);
-    ImVec4 bt_bgc_light = ImVec4(255 / 255.0, 255 / 255.0, 255 / 255.0, 1.0);
-    bool is_dark = wxGetApp().dark_mode();
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGuiWrapper::COL_CREALITY);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGuiWrapper::COL_CREALITY);
-    ImGui::PushStyleColor(ImGuiCol_Button, is_dark ? bt_bgc : bt_bgc_light);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(25, 5));
-    const float h = ImGui::GetFrameHeight();
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, h * 0.5f);
-
-    // calculate button position
-    ImVec2 title_size = ImGui::CalcTextSize(_u8L("Center").c_str());
-    const float btn_width = title_size.x + ImGui::GetStyle().FramePadding.x * 2;
-    const float start_x = (ImGui::GetWindowWidth() - btn_width) / 2;
-    ImGui::SetCursorPosX(start_x);
+    const auto center_label = _u8L("Center");
+    const ImVec2 button_size = ImGui::CalcToolPopupButtonSize(center_label.c_str());
+    ImGui::SetCursorPosX(std::max(ImGui::GetStyle().WindowPadding.x, (ImGui::GetWindowWidth() - button_size.x) * 0.5f));
 
     // judge whether this button disabled
     bool disable_center_button = true;
@@ -796,25 +770,12 @@ void GizmoObjectManipulation::do_render_move_window(ImGuiWrapper *imgui_wrapper,
         }
     }
 
-    // adjust style 
-    if (disable_center_button) {
-        ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.5f);
-    }
-
-    // draw button
-    if (ImGui::Button(_u8L("Center").c_str(), ImVec2(btn_width, h))) {
+    imgui_wrapper->disabled_begin(disable_center_button);
+    if (ImGui::Button(center_label.c_str(), button_size)) {
         wxGetApp().plater()->center_selection();
         on_move_operation_performed();
     }
-
-    // recover style
-    if (disable_center_button) {
-        ImGui::PopStyleVar();
-        ImGui::PopItemFlag();
-    }
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(3);
+    imgui_wrapper->disabled_end();
 
     imgui_wrapper->end();
 
@@ -928,7 +889,7 @@ void GizmoObjectManipulation::do_render_rotate_window(ImGuiWrapper *imgui_wrappe
 
     if (m_show_clear_rotation) {
         ImGui::SameLine(caption_max + 3 * unit_size + 4 * space_size + end_text_size);
-        if (reset_button(imgui_wrapper, caption_max, unit_size, space_size, end_text_size)) { reset_rotation_value(); }
+        if (reset_button()) { reset_rotation_value(); }
     } else {
         ImGui::SameLine(caption_max + 3 * unit_size + 5 * space_size + end_text_size);
         ImGui::InvisibleButton("", ImVec2(ImGui::GetFontSize(), ImGui::GetFontSize()));
@@ -1068,7 +1029,7 @@ void GizmoObjectManipulation::do_render_scale_input_window(ImGuiWrapper* imgui_w
 
     if (m_show_clear_scale) {
         ImGui::SameLine(caption_max + 3 * unit_size + 4 * space_size + end_text_size);
-        if (reset_button(imgui_wrapper, caption_max, unit_size, space_size, end_text_size))
+        if (reset_button())
             reset_scale_value();
     } else {
         ImGui::SameLine(caption_max + 3 * unit_size + 5 * space_size + end_text_size);

@@ -3,12 +3,43 @@
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include <iomanip>
+#include <cstring>
 #include <boost/log/trivial.hpp>
 #include <atomic>
 #include <exception>
 #include <sstream>
 
 namespace Slic3r { namespace GUI {
+
+inline bool is_pa_reset_key(const std::string& key) noexcept
+{
+    const size_t length = key.find('#');
+    return key.compare(0, length, "pressure_advance") == 0 ||
+           key.compare(0, length, "enable_pressure_advance") == 0;
+}
+
+// Temporarily collect only PA reset diagnostics around an explicit user action.
+// No logging setting is changed, and ordinary paint/hover events stay quiet.
+class ScopedPaResetTrace
+{
+public:
+    explicit ScopedPaResetTrace(bool enabled) noexcept : m_enabled(enabled)
+    {
+        if (m_enabled) ++depth();
+    }
+    ~ScopedPaResetTrace() { if (m_enabled) --depth(); }
+    static bool active() noexcept { return depth() != 0; }
+    ScopedPaResetTrace(const ScopedPaResetTrace&) = delete;
+    ScopedPaResetTrace& operator=(const ScopedPaResetTrace&) = delete;
+private:
+    static unsigned& depth() noexcept { static thread_local unsigned value = 0; return value; }
+    bool m_enabled;
+};
+
+inline bool is_pa_reset_operation(const char* operation) noexcept
+{
+    return operation != nullptr && std::strncmp(operation, "PAReset.", 8) == 0;
+}
 
 // Temporary opt-in diagnostics: enabled by log_severity_level=debug/trace.
 // Only copied addresses are retained, so END never dereferences a retired object.
@@ -18,7 +49,9 @@ public:
     static bool enabled() { return Slic3r::get_logging_level() >= 4; }
 
     ParameterSwitchTrace(const char* operation, const void* object, unsigned minimum_level = 4) noexcept
-        : m_enabled(Slic3r::get_logging_level() >= minimum_level), m_operation(operation), m_object(object)
+        : m_enabled(Slic3r::get_logging_level() >= minimum_level ||
+                    (minimum_level <= 4 && ScopedPaResetTrace::active() && is_pa_reset_operation(operation))),
+          m_operation(operation), m_object(object)
     {
         if (!m_enabled)
             return;
@@ -43,7 +76,8 @@ public:
             return;
         try {
             std::ostringstream out;
-            out << "[SwitchCrashDiag:v1] id=" << m_id << " parent=" << m_parent
+            out << (is_pa_reset_operation(m_operation) ? "[PAResetDiag:v2] id=" : "[SwitchCrashDiag:v1] id=")
+                << m_id << " parent=" << m_parent
                 << " op=" << m_operation << " object=" << m_object << " phase=" << phase;
             (out << ... << args);
             BOOST_LOG_TRIVIAL(warning) << out.str();
@@ -71,9 +105,7 @@ private:
 // Temporary diagnostics for row reset; reuse switch trace IDs and flush policy.
 inline bool trace_pa_reset(const std::string& key)
 {
-    if (!ParameterSwitchTrace::enabled()) return false;
-    const auto base = key.substr(0, key.find('#'));
-    return base == "pressure_advance" || base == "enable_pressure_advance";
+    return (ParameterSwitchTrace::enabled() || ScopedPaResetTrace::active()) && is_pa_reset_key(key);
 }
 
 inline void trace_pa_config(const ParameterSwitchTrace& trace, const char* phase,

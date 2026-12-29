@@ -1,4 +1,5 @@
 #include "SeamPlacer.hpp"
+#include "ExtrusionProcessor.hpp"
 
 #include "Polygon.hpp"
 #include "PrintConfig.hpp"
@@ -17,6 +18,7 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
+#include "libslic3r/TextureMapping.hpp"
 
 #include "libslic3r/Geometry/Curves.hpp"
 #include "libslic3r/ShortEdgeCollapse.hpp"
@@ -25,6 +27,7 @@
 #include "libslic3r/Utils.hpp"
 
 #include "libslic3r/ModelVolume.hpp"
+#include "libslic3r/Diagnostics/SeamEvidence.hpp"
 
 //#define DEBUG_FILES
 
@@ -410,10 +413,35 @@ struct GlobalModelInfo {
 }
 ;
 
+// Classic may reduce an individual small ring's width below the region flow.
+// Use the external flow before overhang splitting, including all-overhang rings.
+// Mixed-width/open entities retain their ordinary candidates.
+std::optional<double> v2_reference_external_loop_width(const ExtrusionEntity &entity) {
+  if (!entity.is_loop())
+    return {};
+  const ExtrusionLoop &loop = static_cast<const ExtrusionLoop &>(entity);
+  std::optional<double> width = loop.external_perimeter_reference_width;
+  if (width.has_value() && (!std::isfinite(*width) || *width <= 0.0))
+    return {};
+  for (const ExtrusionPath &path : loop.paths) {
+    if (path.role() != ExtrusionRole::erExternalPerimeter)
+      continue;
+    if (!std::isfinite(path.width) || path.width <= 0.0)
+      return {};
+    const coord_t scaled_width = coord_t(scaled<double>(double(path.width)));
+    if (scaled_width <= 0 ||
+        (width.has_value() && coord_t(scaled<double>(*width)) != scaled_width))
+      return {};
+    width = double(path.width);
+  }
+  return width;
+}
 //Extract perimeter polygons of the given layer
 Polygons extract_perimeter_polygons(const Layer *layer,
                                     std::vector<const LayerRegion*> &corresponding_regions_out,
-                                    std::vector<std::optional<ExtrusionLoopRole>> &corresponding_loop_roles_out) {
+                                    std::vector<std::optional<ExtrusionLoopRole>> &corresponding_loop_roles_out,
+                                    std::vector<std::optional<double>> &corresponding_widths_out,
+                                    std::vector<const ExtrusionEntity *> &corresponding_entities_out) {
   Polygons polygons;
   for (const LayerRegion *layer_region : layer->regions()) {
     for (const ExtrusionEntity *ex_entity : layer_region->perimeters.entities) {
@@ -421,7 +449,13 @@ Polygons extract_perimeter_polygons(const Layer *layer,
         for (const ExtrusionEntity *perimeter : static_cast<const ExtrusionEntityCollection*>(ex_entity)->entities) {
           ExtrusionRole role = perimeter->role();
           if (perimeter->is_loop()) {
-            for (const ExtrusionPath &path : static_cast<const ExtrusionLoop*>(perimeter)->paths) {
+            const ExtrusionLoop &loop = *static_cast<const ExtrusionLoop *>(perimeter);
+            // A bridge role describes support, not whether this is an outer ring.
+            // Keep ordinary slicing's candidate selection unchanged.
+            if (layer_region->perimeter_path_modulation_v2_applied &&
+                loop.external_perimeter_reference_width.has_value())
+              role = ExtrusionRole::erExternalPerimeter;
+            for (const ExtrusionPath &path : loop.paths) {
               if (path.role() == ExtrusionRole::erExternalPerimeter) {
                 role = ExtrusionRole::erExternalPerimeter;
               }
@@ -438,6 +472,9 @@ Polygons extract_perimeter_polygons(const Layer *layer,
             polygons.emplace_back(std::move(p));
             corresponding_regions_out.push_back(layer_region);
             corresponding_loop_roles_out.push_back(loop_role);
+            corresponding_widths_out.push_back(layer_region->perimeter_path_modulation_v2_applied ?
+                v2_reference_external_loop_width(*perimeter) : std::nullopt);
+            corresponding_entities_out.push_back(perimeter);
           }
         }
         if (polygons.empty()) {
@@ -446,6 +483,8 @@ Polygons extract_perimeter_polygons(const Layer *layer,
           polygons.emplace_back(std::move(p));
           corresponding_regions_out.push_back(layer_region);
           corresponding_loop_roles_out.push_back(std::nullopt);
+          corresponding_widths_out.push_back(std::nullopt);
+          corresponding_entities_out.push_back(ex_entity);
         }
       } else {
         std::optional<ExtrusionLoopRole> loop_role;
@@ -457,6 +496,9 @@ Polygons extract_perimeter_polygons(const Layer *layer,
         polygons.emplace_back(std::move(p));
         corresponding_regions_out.push_back(layer_region);
         corresponding_loop_roles_out.push_back(loop_role);
+        corresponding_widths_out.push_back(layer_region->perimeter_path_modulation_v2_applied ?
+            v2_reference_external_loop_width(*ex_entity) : std::nullopt);
+        corresponding_entities_out.push_back(ex_entity);
       }
     }
   }
@@ -466,9 +508,563 @@ Polygons extract_perimeter_polygons(const Layer *layer,
     polygons.emplace_back(Points{ { 0, 0 } });
     corresponding_regions_out.push_back(nullptr);
     corresponding_loop_roles_out.push_back(std::nullopt);
+    corresponding_widths_out.push_back(std::nullopt);
+    corresponding_entities_out.push_back(nullptr);
   }
 
   return polygons;
+}
+
+
+// Plan aligned seams on the original same-flow centerline so texture-dependent
+// corners do not change candidate quality between component layers. Actual
+// extrusion geometry is retained; ambiguous topology keeps its own candidates.
+struct V2ReferenceLayerPlan {
+  Polygons candidates;
+  ExPolygons material;
+  std::vector<std::optional<V2ReferenceRing>> rings;
+  bool ready() const { return !candidates.empty(); }
+};
+
+bool v2_reference_original_material(const Layer *layer, ExPolygons &material) {
+  ExPolygons sources;
+  size_t source_regions = 0;
+  for (const LayerRegion *region : layer->regions()) {
+    if (region == nullptr)
+      continue;
+    const ExPolygons &source = region->unmodulated_raw_slices;
+    if (!source.empty()) {
+      append(sources, source);
+      ++source_regions;
+    } else if (!region->slices.empty()) {
+      // Never silently use a V2-modulated region as an original source.
+      if (region->perimeter_path_modulation_v2_applied)
+        return false;
+      append(sources, to_expolygons(region->slices.surfaces));
+      ++source_regions;
+    }
+  }
+  if (sources.empty())
+    return false;
+  // Match Layer::make_slices(): only a multi-region layer adds its safety offset.
+  material = source_regions == 1 ? std::move(sources) : union_safety_offset_ex(sources);
+  return !material.empty() && std::all_of(material.begin(), material.end(), [](const ExPolygon &polygon) {
+    return polygon.is_valid() && std::isfinite(polygon.area()) && polygon.area() > 0.0;
+  });
+}
+
+// Bound pairwise correspondence work; unusually dense/complex groups keep
+// their actual candidates rather than spending unbounded time in clipping.
+constexpr size_t v2_max_correspondence_pairs = 250000;
+constexpr size_t v2_max_reference_rings = 500;
+constexpr size_t v2_fallback_track_id = std::numeric_limits<size_t>::max();
+
+bool v2_reference_pair_budget(size_t first_count, size_t second_count) {
+  return first_count == 0 || second_count <= v2_max_correspondence_pairs / first_count;
+}
+
+bool v2_reference_overlap_matches(const Polygon &first, const Polygon &second) {
+  if (!first.is_valid() || !second.is_valid() || !get_extents(first).overlap(get_extents(second)))
+    return false;
+  Polygon actual = first;
+  Polygon reference = second;
+  remove_same_neighbor(actual);
+  remove_same_neighbor(reference);
+  if (!actual.is_valid() || !reference.is_valid())
+    return false;
+  actual.make_counter_clockwise();
+  reference.make_counter_clockwise();
+  const double actual_area = actual.area();
+  const double reference_area = reference.area();
+  if (!std::isfinite(actual_area) || !std::isfinite(reference_area) ||
+      actual_area <= 0.0 || reference_area <= 0.0)
+    return false;
+  double common_area = 0.0;
+  for (const ExPolygon &overlap : intersection_ex(Polygons{actual}, Polygons{reference}))
+    common_area += overlap.area();
+  return std::isfinite(common_area) && common_area >= 0.95 * std::min(actual_area, reference_area);
+}
+
+bool v2_reference_material_overlap_matches(const ExPolygon &first, const ExPolygon &second) {
+  if (!first.is_valid() || !second.is_valid() ||
+      !get_extents(first.contour).overlap(get_extents(second.contour)))
+    return false;
+  const double first_area = first.area();
+  const double second_area = second.area();
+  if (!std::isfinite(first_area) || !std::isfinite(second_area) || first_area <= 0.0 || second_area <= 0.0)
+    return false;
+  double common_area = 0.0;
+  for (const ExPolygon &overlap : intersection_ex(ExPolygons{first}, ExPolygons{second}))
+    common_area += overlap.area();
+  return std::isfinite(common_area) && common_area >= 0.95 * std::min(first_area, second_area);
+}
+
+bool v2_reference_has_painted_seam(const PrintObject *po) {
+  const ModelObject *object = po->model_object();
+  return object != nullptr && std::any_of(object->volumes.begin(), object->volumes.end(), [](const ModelVolume *volume) {
+    return volume != nullptr && volume->is_model_part() && volume->is_seam_painted();
+  });
+}
+
+V2ReferenceLayerPlan v2_reference_layer_plan(
+    const PrintObject *po, const Layer *layer, const Polygons &actual,
+    const std::vector<const LayerRegion *> &regions,
+    const std::vector<std::optional<ExtrusionLoopRole>> &roles,
+    const std::vector<std::optional<double>> &widths) {
+  V2ReferenceLayerPlan plan;
+  const SeamPosition strategy = po->config().seam_position.value;
+  if ((strategy != spAligned && strategy != spAlignedBack) ||
+      po->config().wall_generator.value != PerimeterGeneratorType::Classic ||
+      po->print()->config().spiral_mode.value || po->is_fuzzy_skin_painted() ||
+      v2_reference_has_painted_seam(po) || actual.empty() ||
+      actual.size() > v2_max_reference_rings || actual.size() != regions.size() ||
+      actual.size() != roles.size() || actual.size() != widths.size())
+    return plan;
+  if (std::none_of(layer->regions().begin(), layer->regions().end(), [](const LayerRegion *region) {
+        return region != nullptr && region->perimeter_path_modulation_v2_applied;
+      }))
+    return plan;
+
+  if (po != nullptr && po->print()->canceled())
+    throw CanceledException();
+  if (!v2_reference_original_material(layer, plan.material))
+    return {};
+  if (layer->lower_layer != nullptr) {
+    ExPolygons previous_material;
+    if (!v2_reference_original_material(layer->lower_layer, previous_material))
+      return {};
+  }
+
+  plan.candidates = actual;
+  plan.rings.resize(actual.size());
+  std::vector<const LayerRegion *> processed;
+  size_t planned_rings = 0;
+  for (const LayerRegion *first_region : layer->regions()) {
+    if (first_region == nullptr ||
+        std::find(processed.begin(), processed.end(), first_region) != processed.end())
+      continue;
+    if (po != nullptr && po->print()->canceled())
+      throw CanceledException();
+    const PrintRegionConfig &first_config = first_region->region().config();
+    const TextureMappingZone *zone = first_config.wall_filament.value > 0 ?
+        po->print()->texture_mapping_manager().zone_from_runtime_id(unsigned(first_config.wall_filament.value)) : nullptr;
+    if (zone == nullptr || zone->sidewall_options.modulation_mode != TextureMappingModulationMode::PerimeterPathV2)
+      continue;
+
+    // Mirror the compatible perimeter group rather than merging unrelated
+    // owners merely because their polygons happen to overlap.
+    std::vector<const LayerRegion *> group;
+    for (const LayerRegion *region : layer->regions()) {
+      if (region == nullptr || (region->slices.empty() && region->unmodulated_raw_slices.empty()))
+        continue;
+      const PrintRegionConfig &config = region->region().config();
+      const TextureMappingZone *other_zone = config.wall_filament.value > 0 ?
+          po->print()->texture_mapping_manager().zone_from_runtime_id(unsigned(config.wall_filament.value)) : nullptr;
+      if (other_zone == zone && const_cast<Layer *>(layer)->is_perimeter_compatible(first_region->region(), region->region()))
+        group.push_back(region);
+    }
+    append(processed, group);
+    if (group.empty())
+      continue;
+    bool compatible = true;
+    ExPolygons source_material;
+    for (const LayerRegion *region : group) {
+      const PrintRegionConfig &config = region->region().config();
+      if (config.wall_loops.value <= 0 || !region->perimeter_path_modulation_v2_applied ||
+          region->unmodulated_raw_slices.empty() || config.detect_thin_wall.value ||
+          config.fuzzy_skin.value != FuzzySkinType::None || config.seam_slope_type.value != SeamScarfType::None)
+        compatible = false;
+      append(source_material, region->unmodulated_raw_slices);
+    }
+    if (!compatible)
+      continue;
+    // The raw material island is a flow-independent owner. Individual Classic
+    // rings may use different reduced widths, but must retain this ownership.
+    if (group.size() > 1)
+      source_material = offset_ex(source_material, float(ClipperSafetyOffset));
+    std::vector<size_t> contours;
+    std::vector<size_t> holes;
+    for (size_t index = 0; index < actual.size(); ++index) {
+      if (regions[index] == nullptr || !roles[index].has_value() || actual[index].size() < 3 ||
+          std::find(group.begin(), group.end(), regions[index]) == group.end())
+        continue;
+      (((*roles[index] & elrHole) != 0) ? holes : contours).push_back(index);
+    }
+    size_t reference_ring_count = source_material.size();
+    for (const ExPolygon &source : source_material)
+      reference_ring_count += source.holes.size();
+    if (contours.size() + holes.size() > v2_max_reference_rings - planned_rings ||
+        !v2_reference_pair_budget(contours.size() + holes.size(), reference_ring_count) ||
+        !v2_reference_pair_budget(contours.size(), holes.size()))
+      continue;
+    planned_rings += contours.size() + holes.size();
+
+    struct FlowReferences {
+      coord_t scaled_width;
+      std::vector<std::optional<ExPolygons>> parents;
+    };
+    std::vector<FlowReferences> flow_references;
+    auto reference_for = [&source_material, &flow_references](double width, size_t parent) -> const ExPolygon * {
+      const coord_t scaled_width = coord_t(scaled<double>(width));
+      auto found = std::find_if(flow_references.begin(), flow_references.end(), [scaled_width](const FlowReferences &flow) {
+        return flow.scaled_width == scaled_width;
+      });
+      if (found == flow_references.end()) {
+        flow_references.push_back({scaled_width, std::vector<std::optional<ExPolygons>>(source_material.size())});
+        found = std::prev(flow_references.end());
+      }
+      if (!found->parents[parent].has_value())
+        found->parents[parent] = offset_ex(ExPolygons{source_material[parent]}, -0.5f * float(scaled_width));
+      const ExPolygons &offsets = *found->parents[parent];
+      // A flow-specific eroded island that split or vanished has no unique
+      // correspondence. It does not disable the other original islands.
+      return offsets.size() == 1 && offsets.front().is_valid() ? &offsets.front() : nullptr;
+    };
+    std::vector<std::shared_ptr<const ExPolygon>> reference_parents(source_material.size());
+    auto reference_parent = [&source_material, &reference_parents](size_t index) {
+      if (reference_parents[index] == nullptr)
+        reference_parents[index] = std::make_shared<const ExPolygon>(source_material[index]);
+      return reference_parents[index];
+    };
+    // Reconstruct actual parent material including holes. Filled contour-only
+    // overlap would confuse a small island inside a larger island's hole with
+    // the surrounding frame, even though those materials are disjoint.
+    ExPolygons actual_material;
+    for (const size_t index : contours) {
+      Polygon contour = actual[index];
+      remove_same_neighbor(contour);
+      contour.make_counter_clockwise();
+      actual_material.emplace_back(std::move(contour));
+    }
+    std::vector<bool> actual_parent_valid(contours.size(), true);
+    std::vector<std::optional<size_t>> actual_hole_parents(holes.size());
+    for (size_t h = 0; h < holes.size(); ++h) {
+      if ((h % 64) == 0 && po != nullptr && po->print()->canceled())
+        throw CanceledException();
+      const Polygon &hole = actual[holes[h]];
+      double parent_area = std::numeric_limits<double>::max();
+      for (size_t c = 0; c < actual_material.size(); ++c) {
+        const Polygon &contour = actual_material[c].contour;
+        const double area = contour.area();
+        if (area < parent_area && std::all_of(hole.points.begin(), hole.points.end(),
+                                             [&contour](const Point &point) { return contour.contains(point); })) {
+          actual_hole_parents[h] = c;
+          parent_area = area;
+        }
+      }
+      if (!actual_hole_parents[h].has_value()) {
+        // An unowned/crossing hole cannot be silently omitted from material:
+        // only the potentially affected parent contours lose correspondence.
+        for (size_t c = 0; c < actual_material.size(); ++c)
+          if (get_extents(actual_material[c].contour).overlap(get_extents(hole)))
+            actual_parent_valid[c] = false;
+      } else {
+        Polygon normalized_hole = hole;
+        remove_same_neighbor(normalized_hole);
+        normalized_hole.make_clockwise();
+        actual_material[*actual_hole_parents[h]].holes.push_back(std::move(normalized_hole));
+      }
+    }
+    // A parent is accepted only when the real contour and the same-flow
+    // source centerline are a unique pair in both directions.
+    std::vector<std::vector<size_t>> contour_links(contours.size());
+    std::vector<size_t> reference_users(source_material.size(), 0);
+    for (size_t c = 0; c < contours.size(); ++c) {
+      if ((c % 64) == 0 && po->print()->canceled())
+        throw CanceledException();
+      const size_t index = contours[c];
+      if (!actual_parent_valid[c] || !widths[index].has_value())
+        continue;
+      for (size_t r = 0; r < source_material.size(); ++r) {
+        if (!get_extents(actual[index]).overlap(get_extents(source_material[r].contour)))
+          continue;
+        const ExPolygon *reference = reference_for(*widths[index], r);
+        if (reference != nullptr && v2_reference_overlap_matches(actual[index], reference->contour) &&
+            v2_reference_material_overlap_matches(actual_material[c], source_material[r])) {
+          contour_links[c].push_back(r);
+          ++reference_users[r];
+        }
+      }
+    }
+    std::vector<std::optional<size_t>> parents(contours.size());
+    for (size_t c = 0; c < contours.size(); ++c) {
+      if (contour_links[c].size() != 1 || reference_users[contour_links[c].front()] != 1)
+        continue;
+      const size_t r = contour_links[c].front();
+      const size_t index = contours[c];
+      const ExPolygon *reference = reference_for(*widths[index], r);
+      parents[c] = r;
+      plan.candidates[index] = reference->contour;
+      plan.rings[index] = V2ReferenceRing{&regions[index]->region(), actual[index],
+                                        reference->contour, reference_parent(r)};
+    }
+
+    size_t largest_source_holes = 0;
+    for (const ExPolygon &source : source_material)
+      largest_source_holes = std::max(largest_source_holes, source.holes.size());
+    // Hole ownership compares actual, same-flow and raw rings. Bound that
+    // third correspondence dimension before publishing any hole references.
+    if (!v2_reference_pair_budget(holes.size(), largest_source_holes * largest_source_holes))
+      continue;
+    struct HoleLink { size_t parent; size_t source_hole; size_t reference_hole; };
+    std::vector<std::vector<HoleLink>> hole_links(holes.size());
+    std::vector<std::vector<size_t>> hole_users(source_material.size());
+    for (size_t r = 0; r < source_material.size(); ++r)
+      hole_users[r].resize(source_material[r].holes.size(), 0);
+    for (size_t h = 0; h < holes.size(); ++h) {
+      if ((h % 64) == 0 && po->print()->canceled())
+        throw CanceledException();
+      const size_t index = holes[h];
+      if (!actual_hole_parents[h].has_value() || !widths[index].has_value())
+        continue;
+      const size_t parent = *actual_hole_parents[h];
+      if (!parents[parent].has_value())
+        continue;
+      const size_t r = *parents[parent];
+      const ExPolygon *reference = reference_for(*widths[index], r);
+      if (reference == nullptr)
+        continue;
+      for (size_t rh = 0; rh < reference->holes.size(); ++rh) {
+        if (!v2_reference_overlap_matches(actual[index], reference->holes[rh]))
+          continue;
+        // A merged/expanded hole may overlap several raw source holes. Do not
+        // assign it arbitrarily, even when one nearest vertex looks suitable.
+        std::vector<size_t> source_holes;
+        for (size_t sh = 0; sh < source_material[r].holes.size(); ++sh)
+          if (v2_reference_overlap_matches(reference->holes[rh], source_material[r].holes[sh]))
+            source_holes.push_back(sh);
+        if (source_holes.size() != 1 ||
+            !v2_reference_overlap_matches(actual[index], source_material[r].holes[source_holes.front()]))
+          continue;
+        hole_links[h].push_back({r, source_holes.front(), rh});
+        ++hole_users[r][source_holes.front()];
+      }
+    }
+    for (size_t h = 0; h < holes.size(); ++h) {
+      if (hole_links[h].size() != 1)
+        continue;
+      const HoleLink link = hole_links[h].front();
+      if (hole_users[link.parent][link.source_hole] != 1)
+        continue;
+      const size_t index = holes[h];
+      const ExPolygon *reference = reference_for(*widths[index], link.parent);
+      plan.candidates[index] = reference->holes[link.reference_hole];
+      plan.rings[index] = V2ReferenceRing{&regions[index]->region(), actual[index],
+                                        reference->holes[link.reference_hole], reference_parent(link.parent)};
+    }
+  }
+  if (std::none_of(plan.rings.begin(), plan.rings.end(), [](const auto &ring) { return ring.has_value(); }))
+    return {};
+  return plan;
+}
+
+// Reference identities are propagated only through a unique material-island
+// correspondence and a unique same-role ring correspondence in adjacent layers.
+// In particular, an actual split or merge starts new strings rather than linking
+// one child arbitrarily to the preceding parent.
+void v2_reference_assign_tracks(const PrintObject *po, std::vector<PrintObjectSeamData::LayerSeams> &layers) {
+  size_t next_track = 0;
+  std::vector<Perimeter *> previous;
+  ExPolygons previous_material;
+  bool previous_material_valid = false;
+  for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
+    auto &layer = layers[layer_index];
+    if (po != nullptr && po->print()->canceled())
+      throw CanceledException();
+    std::vector<Perimeter *> current;
+    for (Perimeter &perimeter : layer.perimeters) {
+      if (perimeter.v2_reference.has_value())
+        current.push_back(&perimeter);
+      else if (perimeter.v2_track_id == v2_fallback_track_id)
+        perimeter.v2_track_id = next_track++;
+    }
+
+    if (current.empty()) {
+      previous.clear();
+      previous_material.clear();
+      previous_material_valid = false;
+      continue;
+    }
+    ExPolygons current_material;
+    const bool current_material_valid = v2_reference_original_material(po->get_layer(layer_index), current_material);
+    if (!v2_reference_pair_budget(previous.size(), current.size()) ||
+        !v2_reference_pair_budget(current.size(), current.size()) ||
+        !v2_reference_pair_budget(previous.size(), previous.size())) {
+      for (Perimeter *perimeter : current)
+        perimeter->v2_track_id = next_track++;
+      previous = std::move(current);
+      previous_material = std::move(current_material);
+      previous_material_valid = current_material_valid;
+      continue;
+    }
+
+    using Parent = std::pair<const PrintRegion *, const ExPolygon *>;
+    std::vector<Parent> previous_parents;
+    std::vector<Parent> current_parents;
+    auto parent_indices = [](const std::vector<Perimeter *> &perimeters, std::vector<Parent> &parents) {
+      std::vector<size_t> indices;
+      for (const Perimeter *perimeter : perimeters) {
+        const V2ReferenceRing &ring = *perimeter->v2_reference;
+        auto found = std::find_if(parents.begin(), parents.end(), [&ring](const Parent &parent) {
+          return parent.first == ring.region && (parent.second == ring.parent.get() || *parent.second == *ring.parent);
+        });
+        if (found == parents.end()) {
+          indices.push_back(parents.size());
+          parents.emplace_back(ring.region, ring.parent.get());
+        } else {
+          indices.push_back(size_t(found - parents.begin()));
+        }
+      }
+      return indices;
+    };
+    const std::vector<size_t> previous_parent_indices = parent_indices(previous, previous_parents);
+    const std::vector<size_t> current_parent_indices = parent_indices(current, current_parents);
+    auto uniquely_overlaps_material = [po](const std::vector<Parent> &parents, const ExPolygons &material,
+                                          bool material_valid) {
+      std::vector<bool> unique(parents.size(), false);
+      if (!material_valid || !v2_reference_pair_budget(parents.size(), material.size()))
+        return unique;
+      for (size_t p = 0; p < parents.size(); ++p) {
+        if ((p % 64) == 0 && po->print()->canceled())
+          throw CanceledException();
+        size_t matches = 0;
+        for (const ExPolygon &source : material) {
+          if (v2_reference_overlap_matches(parents[p].second->contour, source.contour) &&
+              v2_reference_material_overlap_matches(*parents[p].second, source) && ++matches > 1)
+            break;
+        }
+        unique[p] = matches == 1;
+      }
+      return unique;
+    };
+    const std::vector<bool> current_parent_unique = uniquely_overlaps_material(
+        current_parents, previous_material, previous_material_valid);
+    const std::vector<bool> previous_parent_unique = uniquely_overlaps_material(
+        previous_parents, current_material, current_material_valid);
+    std::vector<std::vector<size_t>> parent_links(current_parents.size());
+    std::vector<size_t> parent_users(previous_parents.size(), 0);
+    for (size_t c = 0; c < current_parents.size(); ++c) {
+      if ((c % 64) == 0 && po != nullptr && po->print()->canceled())
+        throw CanceledException();
+      for (size_t p = 0; p < previous_parents.size(); ++p)
+        if (current_parent_unique[c] && previous_parent_unique[p] &&
+            current_parents[c].first == previous_parents[p].first &&
+            v2_reference_overlap_matches(current_parents[c].second->contour, previous_parents[p].second->contour) &&
+            v2_reference_material_overlap_matches(*current_parents[c].second, *previous_parents[p].second)) {
+          parent_links[c].push_back(p);
+          ++parent_users[p];
+        }
+    }
+
+    // A persistent hole may belong to a unique child when its outer material
+    // island splits. Track that raw hole independently of the outer contour,
+    // while still requiring overlapping material ancestry and a unique match
+    // among *all* source holes, including holes without printable references.
+    auto raw_holes = [](const std::vector<Perimeter *> &perimeters) {
+      std::vector<const Polygon *> holes(perimeters.size(), nullptr);
+      for (size_t p = 0; p < perimeters.size(); ++p) {
+        if (!perimeters[p]->loop_role.has_value() || ((*perimeters[p]->loop_role & elrHole) == 0))
+          continue;
+        const V2ReferenceRing &ring = *perimeters[p]->v2_reference;
+        size_t matches = 0;
+        for (const Polygon &hole : ring.parent->holes)
+          if (v2_reference_overlap_matches(ring.reference, hole)) {
+            holes[p] = &hole;
+            ++matches;
+          }
+        if (matches != 1)
+          holes[p] = nullptr;
+      }
+      return holes;
+    };
+    const std::vector<const Polygon *> current_holes = raw_holes(current);
+    const std::vector<const Polygon *> previous_holes = raw_holes(previous);
+    auto uniquely_overlaps_holes = [po](const std::vector<Perimeter *> &perimeters,
+                                       const std::vector<const Polygon *> &holes,
+                                       const ExPolygons &material, bool material_valid) {
+      std::vector<bool> unique(perimeters.size(), false);
+      size_t source_holes = 0;
+      for (const ExPolygon &source : material)
+        source_holes += source.holes.size();
+      if (!material_valid || !v2_reference_pair_budget(perimeters.size(), source_holes) ||
+          !v2_reference_pair_budget(perimeters.size(), material.size()))
+        return unique;
+      for (size_t p = 0; p < perimeters.size(); ++p) {
+        if ((p % 64) == 0 && po->print()->canceled())
+          throw CanceledException();
+        if (holes[p] == nullptr)
+          continue;
+        size_t matches = 0;
+        for (const ExPolygon &source : material) {
+          if (!v2_reference_material_overlap_matches(*perimeters[p]->v2_reference->parent, source))
+            continue;
+          for (const Polygon &hole : source.holes)
+            if (v2_reference_overlap_matches(*holes[p], hole))
+              ++matches;
+          if (matches > 1)
+            break;
+        }
+        unique[p] = matches == 1;
+      }
+      return unique;
+    };
+    const std::vector<bool> current_hole_unique = uniquely_overlaps_holes(
+        current, current_holes, previous_material, previous_material_valid);
+    const std::vector<bool> previous_hole_unique = uniquely_overlaps_holes(
+        previous, previous_holes, current_material, current_material_valid);
+    std::vector<std::vector<size_t>> links(current.size());
+    std::vector<size_t> users(previous.size(), 0);
+    for (size_t c = 0; c < current.size(); ++c) {
+      const auto &parents = parent_links[current_parent_indices[c]];
+      const bool is_hole = current[c]->loop_role.has_value() && ((*current[c]->loop_role & elrHole) != 0);
+      if (!is_hole && (parents.size() != 1 || parent_users[parents.front()] != 1))
+        continue;
+      for (size_t p = 0; p < previous.size(); ++p) {
+        if (!loop_roles_are_compatible(current[c]->loop_role, previous[p]->loop_role))
+          continue;
+        bool matches;
+        if (is_hole) {
+          matches = current_hole_unique[c] && previous_hole_unique[p] &&
+              current[c]->v2_reference->region == previous[p]->v2_reference->region &&
+              v2_reference_material_overlap_matches(*current[c]->v2_reference->parent, *previous[p]->v2_reference->parent) &&
+              v2_reference_overlap_matches(*current_holes[c], *previous_holes[p]);
+        } else {
+          matches = previous_parent_indices[p] == parents.front() &&
+              v2_reference_overlap_matches(current[c]->v2_reference->reference, previous[p]->v2_reference->reference);
+        }
+        if (matches) {
+          links[c].push_back(p);
+          ++users[p];
+        }
+      }
+    }
+    for (size_t c = 0; c < current.size(); ++c) {
+      if (links[c].size() == 1 && users[links[c].front()] == 1)
+        current[c]->v2_track_id = previous[links[c].front()]->v2_track_id;
+      else
+        current[c]->v2_track_id = next_track++;
+    }
+    previous = std::move(current);
+    previous_material = std::move(current_material);
+    previous_material_valid = current_material_valid;
+  }
+}
+
+// Detached walls preserve each native path's actual dimensions at their band top.
+const ExtrusionPath *first_perimeter_path(const ExtrusionEntity *entity) {
+  if (entity == nullptr)
+    return nullptr;
+  if (const auto *path = dynamic_cast<const ExtrusionPath *>(entity))
+    return path;
+  if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity))
+    return loop->paths.empty() ? nullptr : &loop->paths.front();
+  if (const auto *multi = dynamic_cast<const ExtrusionMultiPath *>(entity))
+    return multi->paths.empty() ? nullptr : &multi->paths.front();
+  if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(entity))
+    for (const ExtrusionEntity *child : collection->entities)
+      if (const ExtrusionPath *path = first_perimeter_path(child))
+        return path;
+  return nullptr;
 }
 
 // Insert SeamCandidates created from perimeter polygons in to the result vector.
@@ -477,6 +1073,7 @@ Polygons extract_perimeter_polygons(const Layer *layer,
 // if Custom Seam modifiers are present, oversamples the polygon if necessary to better fit user intentions
 void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const LayerRegion *region,
                                std::optional<ExtrusionLoopRole> loop_role,
+                               const ExtrusionPath *actual_path,
                                const GlobalModelInfo &global_model_info,
                                PrintObjectSeamData::LayerSeams &result) {
   if (orig_polygon.size() == 0) {
@@ -484,7 +1081,8 @@ void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const
   }
   Polygon polygon = orig_polygon;
   bool was_clockwise = polygon.make_counter_clockwise();
-  float angle_arm_len = region != nullptr ? region->flow(FlowRole::frExternalPerimeter).nozzle_diameter() : 0.5f;
+  float angle_arm_len = actual_path != nullptr ? actual_path->width :
+      region != nullptr ? region->flow(FlowRole::frExternalPerimeter).nozzle_diameter() : 0.5f;
 
   std::vector<float> lengths { };
   for (size_t point_idx = 0; point_idx < polygon.size() - 1; ++point_idx) {
@@ -506,7 +1104,9 @@ void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const
   std::queue<Vec3f> oversampled_points { };
   size_t orig_angle_index = 0;
   perimeter.start_index = result.points.size();
-  perimeter.flow_width = region != nullptr ? region->flow(FlowRole::frExternalPerimeter).width() : 0.0f;
+  perimeter.flow_width = actual_path != nullptr ? actual_path->width :
+      region != nullptr ? region->flow(FlowRole::frExternalPerimeter).width() : 0.0f;
+  perimeter.actual_height = actual_path != nullptr ? actual_path->height : 0.0f;
   perimeter.loop_role = loop_role;
   bool some_point_enforced = false;
   while (!orig_polygon_points.empty() || !oversampled_points.empty()) {
@@ -1062,11 +1662,29 @@ void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerI
                         std::vector<const LayerRegion*> regions;
                         std::vector<std::optional<ExtrusionLoopRole>> loop_roles;
                         //NOTE corresponding region ptr may be null, if the layer has zero perimeters
-                        Polygons polygons = extract_perimeter_polygons(layer, regions, loop_roles);
+                        std::vector<const ExtrusionEntity *> entities;
+                        std::vector<std::optional<double>> widths;
+                        Polygons polygons = extract_perimeter_polygons(layer, regions, loop_roles, widths, entities);
+                        V2ReferenceLayerPlan reference = v2_reference_layer_plan(po, layer, polygons, regions, loop_roles, widths);
+                        const bool has_reference = reference.ready();
+                        if (has_reference)
+                          polygons = std::move(reference.candidates);
                         for (size_t poly_index = 0; poly_index < polygons.size(); ++poly_index) {
                           process_perimeter_polygon(polygons[poly_index], unscaled_z,
                                                     regions[poly_index], loop_roles[poly_index],
+                                                    po->is_detached_model_geometry() ? first_perimeter_path(entities[poly_index]) : nullptr,
                                                     global_model_info, layer_seams);
+                          if (has_reference && reference.rings[poly_index].has_value() &&
+                              !polygons[poly_index].empty()) {
+                            layer_seams.perimeters.back().v2_reference = std::move(reference.rings[poly_index]);
+                            layer_seams.perimeters.back().flow_width = float(*widths[poly_index]);
+                          } else if (has_reference && regions[poly_index] != nullptr &&
+                                     regions[poly_index]->perimeter_path_modulation_v2_applied &&
+                                     loop_roles[poly_index].has_value() && polygons[poly_index].size() >= 3) {
+                            // Fallback rings keep their own real candidates and
+                            // terminate strings instead of borrowing a sibling.
+                            layer_seams.perimeters.back().v2_track_id = v2_fallback_track_id;
+                          }
                         }
                         auto functor = SeamCandidateCoordinateFunctor { layer_seams.points };
                         seam_data.layers[layer_idx].points_tree =
@@ -1075,6 +1693,7 @@ void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerI
                       }
                     }
   );
+  v2_reference_assign_tracks(po, seam_data.layers);
 }
 
 void SeamPlacer::calculate_candidates_visibility(const PrintObject *po,
@@ -1101,7 +1720,8 @@ void SeamPlacer::calculate_overhangs_and_layer_embedding(const PrintObject *po) 
   tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
                     [po, &layers](tbb::blocked_range<size_t> r) {
                       std::unique_ptr<PerimeterDistancer> prev_layer_distancer;
-                      if (r.begin() > 0) { // previous layer exists
+                      std::unordered_map<size_t, std::unique_ptr<PerimeterDistancer>> actual_support;
+                      if (r.begin() > 0 && !po->is_detached_model_geometry()) { // previous layer exists
                         prev_layer_distancer = std::make_unique<PerimeterDistancer>(to_unscaled_linesf(po->layers()[r.begin() - 1]->lslices));
                       }
 
@@ -1113,25 +1733,88 @@ void SeamPlacer::calculate_overhangs_and_layer_embedding(const PrintObject *po) 
                           }
                         };
                         bool should_compute_layer_embedding = regions_with_perimeter > 1;
-                        std::unique_ptr<PerimeterDistancer> current_layer_distancer        = std::make_unique<PerimeterDistancer>(
-                            to_unscaled_linesf(po->layers()[layer_idx]->lslices));
+                        // Detached perimeters use their actual band floor below. The
+                        // current-layer union is needed only for an embedding query.
+                        std::unique_ptr<PerimeterDistancer> current_layer_distancer;
+                        if (!po->is_detached_model_geometry() || (should_compute_layer_embedding && !layers[layer_idx].points.empty()))
+                          current_layer_distancer = std::make_unique<PerimeterDistancer>(
+                              to_unscaled_linesf(po->is_detached_model_geometry() ?
+                                  MultiDiameter::execution_layer_footprint(*po->layers()[layer_idx]) :
+                                  po->layers()[layer_idx]->lslices));
 
+                        // Keep the original current/previous distancers for every
+                        // ordinary layer. Reference candidates alone query original
+                        // same-source material, including the preceding layer.
+                        const bool has_reference = std::any_of(layers[layer_idx].perimeters.begin(),
+                            layers[layer_idx].perimeters.end(), [](const Perimeter &perimeter) {
+                              return perimeter.v2_reference.has_value();
+                            });
+                        std::unique_ptr<PerimeterDistancer> reference_current;
+                        std::unique_ptr<PerimeterDistancer> reference_previous;
+                        if (has_reference) {
+                          ExPolygons original_material;
+                          if (v2_reference_original_material(po->layers()[layer_idx], original_material))
+                            reference_current = std::make_unique<PerimeterDistancer>(to_unscaled_linesf(original_material));
+                          if (layer_idx > 0) {
+                            ExPolygons previous_material;
+                            if (v2_reference_original_material(po->layers()[layer_idx - 1], previous_material))
+                              reference_previous = std::make_unique<PerimeterDistancer>(to_unscaled_linesf(previous_material));
+                          }
+                        }
+                        double previous_floor_z = 0.;
+                        const PerimeterDistancer *previous_floor = nullptr;
                         auto& layer_seams = layers[layer_idx];
                         for (SeamCandidate &perimeter_point : layer_seams.points) {
+                          const bool use_reference = perimeter_point.perimeter.v2_reference.has_value();
+                          const PerimeterDistancer *candidate_previous = use_reference ?
+                              reference_previous.get() : prev_layer_distancer.get();
+                          const PerimeterDistancer *candidate_current = use_reference && reference_current != nullptr ?
+                              reference_current.get() : current_layer_distancer.get();
                           Vec2f point = Vec2f { perimeter_point.position.head<2>() };
-                          if (prev_layer_distancer.get() != nullptr) {
-                            const auto _dist = prev_layer_distancer->distance_from_lines<true>(point.cast<double>());
+                          const PerimeterDistancer *support = candidate_previous;
+                          double actual_height = po->layers()[layer_idx]->height;
+                          if (po->is_detached_model_geometry()) {
+                            support = nullptr;
+                            actual_height = perimeter_point.perimeter.actual_height;
+                            perimeter_point.unsupported_dist = 0.f;
+                            const double floor_z = po->layers()[layer_idx]->print_z - actual_height;
+                            if (actual_height > 0. && floor_z > EPSILON && floor_z == previous_floor_z) {
+                              support = previous_floor;
+                            } else if (actual_height > 0. && floor_z > EPSILON) {
+                              const auto floor = std::lower_bound(po->layers().begin(), po->layers().end(), floor_z - EPSILON,
+                                  [](const Layer *layer, double z) { return layer->print_z < z; });
+                              if (floor != po->layers().end() && std::abs((*floor)->print_z - floor_z) <= EPSILON) {
+                                const size_t floor_idx = size_t(floor - po->layers().begin());
+                                auto cached = actual_support.find(floor_idx);
+                                if (cached == actual_support.end()) {
+                                  ExPolygons footprint = MultiDiameter::execution_layer_footprint(**floor);
+                                  Polygons support_paths;
+                                  for (const SupportLayer *support_layer : po->support_layers())
+                                    if (std::abs(support_layer->print_z - floor_z) <= EPSILON)
+                                      MultiDiameter::append_execution_footprint(support_layer->support_fills, support_paths);
+                                  append(footprint, union_ex(support_paths));
+                                  cached = actual_support.emplace(floor_idx, std::make_unique<PerimeterDistancer>(
+                                      to_unscaled_linesf(union_ex(footprint)))).first;
+                                }
+                                support = cached->second.get();
+                                previous_floor_z = floor_z;
+                                previous_floor = support;
+                              }
+                            }
+                          }
+                          if (support != nullptr) {
+                            const auto _dist = support->distance_from_lines<true>(point.cast<double>());
                             perimeter_point.overhang = _dist
                                                        + 0.65f * perimeter_point.perimeter.flow_width
                                                        - tan(SeamPlacer::overhang_angle_threshold)
-                                                             * po->layers()[layer_idx]->height;
+                                                             * actual_height;
                             perimeter_point.overhang =
                                 perimeter_point.overhang < 0.0f ? 0.0f : perimeter_point.overhang;
                             perimeter_point.unsupported_dist = _dist + 0.4f * perimeter_point.perimeter.flow_width;
                           }
 
                           if (should_compute_layer_embedding) { // search for embedded perimeter points (points hidden inside the print ,e.g. multimaterial join, best position for seam)
-                            perimeter_point.embedded_distance = current_layer_distancer->distance_from_lines<true>(point.cast<double>())
+                            perimeter_point.embedded_distance = candidate_current->distance_from_lines<true>(point.cast<double>())
                                                                 + 0.65f * perimeter_point.perimeter.flow_width;
                           }
                         }
@@ -1154,6 +1837,7 @@ std::optional<std::pair<size_t, size_t>> SeamPlacer::find_next_seam_in_layer(
     const Vec3f &projected_position,
     const size_t layer_idx, const float max_distance,
     const std::optional<ExtrusionLoopRole> &expected_loop_role,
+    const std::optional<size_t> &expected_v2_track_id,
     const SeamPlacerImpl::SeamComparator &comparator) const {
   using namespace SeamPlacerImpl;
   std::vector<size_t> nearby_points_indices = find_nearby_points(*layers[layer_idx].points_tree, projected_position,
@@ -1170,7 +1854,9 @@ std::optional<std::pair<size_t, size_t>> SeamPlacer::find_next_seam_in_layer(
   for (const size_t &nearby_point_index : nearby_points_indices) {
     const SeamCandidate &point = layers[layer_idx].points[nearby_point_index];
     if (point.perimeter.finalized ||
-        !loop_roles_are_compatible(expected_loop_role, point.perimeter.loop_role)) {
+        !loop_roles_are_compatible(expected_loop_role, point.perimeter.loop_role) ||
+        ((expected_v2_track_id.has_value() || point.perimeter.v2_track_id.has_value()) &&
+         expected_v2_track_id != point.perimeter.v2_track_id)) {
       continue;
     }
     if (best_nearby_point_index == std::numeric_limits<size_t>::max() ||
@@ -1253,7 +1939,8 @@ std::vector<std::pair<size_t, size_t>> SeamPlacer::find_seam_string(const PrintO
     projected_position.z() = float(po->get_layer(next_layer)->slice_z);
 
     std::optional<std::pair<size_t, size_t>> maybe_next_seam = find_next_seam_in_layer(
-        layers, projected_position, next_layer, max_distance, expected_loop_role, comparator);
+        layers, projected_position, next_layer, max_distance, expected_loop_role,
+        layers[start_seam.first].points[start_seam.second].perimeter.v2_track_id, comparator);
 
     if (maybe_next_seam.has_value()) {
       // For old macOS (pre 10.14), std::optional does not have .value() method, so the code is using operator*() instead.
@@ -1349,7 +2036,8 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
     } else {
       seam_string = this->find_seam_string(po, { layer_idx, seam_index }, comparator);
       size_t step_size = 1 + seam_string.size() / 20;
-      for (size_t alternative_start = 0; alternative_start < seam_string.size(); alternative_start += step_size) {
+      // skip alternative = 0 because it has been calculate just now.
+      for (size_t alternative_start = step_size; alternative_start < seam_string.size(); alternative_start += step_size) {
         size_t start_layer_idx = seam_string[alternative_start].first;
         size_t seam_idx =
             layers[start_layer_idx].points[seam_string[alternative_start].second].perimeter.seam_index;
@@ -1518,10 +2206,15 @@ void SeamPlacer::align_seam_points(const PrintObject *po, const SeamPlacerImpl::
 }
 
 void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_canceled_func) {
+  const std::vector<const PrintObject *> objects(print.objects().begin(), print.objects().end());
+  init(objects, std::move(throw_if_canceled_func));
+}
+
+void SeamPlacer::init(const std::vector<const PrintObject *> &objects, std::function<void(void)> throw_if_canceled_func) {
   using namespace SeamPlacerImpl;
   m_seam_per_object.clear();
 
-  for (const PrintObject *po : print.objects()) {
+  for (const PrintObject *po : objects) {
     throw_if_canceled_func();
     SeamPosition configured_seam_preference = po->config().seam_position.value;
     SeamComparator comparator { configured_seam_preference };
@@ -1559,6 +2252,9 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
     BOOST_LOG_TRIVIAL(debug)
         << "SeamPlacer: calculate_overhangs and layer embdedding: end";
     throw_if_canceled_func();
+#if defined(SLIC3R_DIAGNOSTICS_FINGERPRINT_ENABLED)
+    Diagnostics::SeamEvidence::capture(*po, m_seam_per_object[po], false);
+#endif
     if (configured_seam_preference != spNearest) { // For spNearest, the seam is picked in the place_seam method with actual nozzle position information
       BOOST_LOG_TRIVIAL(debug)
           << "SeamPlacer: pick_seam_point : start";
@@ -1590,6 +2286,9 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
           << "SeamPlacer: align_seam_points : end";
     }
 
+#if defined(SLIC3R_DIAGNOSTICS_FINGERPRINT_ENABLED)
+    Diagnostics::SeamEvidence::capture(*po, m_seam_per_object[po], true);
+#endif
 #ifdef DEBUG_FILES
     debug_export_points(m_seam_per_object[po].layers, po->bounding_box(), comparator);
 #endif
@@ -1606,8 +2305,11 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop, bool extern
   assert(layer->id() >= po->slicing_parameters().raft_layers());
   const size_t layer_index = layer->id() - po->slicing_parameters().raft_layers();
   const double unscaled_z = layer->slice_z;
+#if defined(SLIC3R_DIAGNOSTICS_FINGERPRINT_ENABLED)
+  Diagnostics::SeamEvidence::Loop seam_evidence(*po, layer_index, loop, last_pos, external_first);
+#endif
 
-  auto get_next_loop_point = [loop](ExtrusionLoop::ClosestPathPoint current) {
+  auto get_next_loop_point = [&loop](ExtrusionLoop::ClosestPathPoint current) {
     current.segment_idx += 1;
     if (current.segment_idx >= loop.paths[current.path_idx].polyline.points.size()) {
       current.path_idx = next_idx_modulo(current.path_idx, loop.paths.size());
@@ -1624,6 +2326,109 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop, bool extern
   // Repeat search until two consecutive points of the loop are found, that result in the same closest_perimeter
   // This is beacuse with arachne, T-Junctions may exist and sometimes the wrong perimeter was chosen
   size_t closest_perimeter_point_index = 0;
+  const Perimeter *matched_reference = nullptr;
+  const bool is_v2_layer = std::any_of(layer->regions().begin(), layer->regions().end(), [](const LayerRegion *region) {
+    return region != nullptr && region->perimeter_path_modulation_v2_applied;
+  });
+  const bool has_reference = is_v2_layer && std::any_of(layer_perimeters.perimeters.begin(),
+      layer_perimeters.perimeters.end(), [](const Perimeter &perimeter) { return perimeter.v2_reference.has_value(); });
+  size_t reference_matches = 0;
+  const bool is_external = has_reference && (loop.external_perimeter_reference_width.has_value() ||
+      std::any_of(loop.paths.begin(), loop.paths.end(), [](const ExtrusionPath &path) {
+        return path.role() == ExtrusionRole::erExternalPerimeter;
+      }));
+  bool is_v2_fallback_loop = false;
+  if (is_external) {
+    const Vec3f first_point = to_3d(unscaled<float>(loop.paths.front().polyline.points.front()), float(unscaled_z));
+    const size_t nearest = find_closest_point(*layer_perimeters.points_tree, first_point,
+        [&layer_perimeters, &loop](size_t index) {
+          const Perimeter &candidate = layer_perimeters.points[index].perimeter;
+          return !candidate.v2_reference.has_value() && loop_roles_are_compatible(loop.loop_role(), candidate.loop_role);
+        });
+    if (nearest != PrintObjectSeamData::SeamCandidatesTree::npos) {
+      const SeamCandidate &candidate = layer_perimeters.points[nearest];
+      is_v2_fallback_loop = candidate.perimeter.v2_track_id.has_value() &&
+          (candidate.position - first_point).squaredNorm() <= sqr(0.0015f);
+    }
+  }
+  if (has_reference) {
+    Polygon actual_loop;
+    loop.collect_points(actual_loop.points);
+    remove_same_neighbor(actual_loop);
+    actual_loop.make_counter_clockwise();
+    for (const Perimeter &perimeter : layer_perimeters.perimeters) {
+      if (!perimeter.v2_reference.has_value()) {
+        if (!is_external || !perimeter.v2_track_id.has_value() ||
+            !loop_roles_are_compatible(loop.loop_role(), perimeter.loop_role))
+          continue;
+        // Fallback candidates were made from this exact actual ring. Their
+        // float/oversampled representation needs a small, bounded tolerance.
+        Polygon fallback;
+        for (size_t index = perimeter.start_index; index < perimeter.end_index; ++index) {
+          const Vec3f &point = layer_perimeters.points[index].position;
+          fallback.points.push_back(Point::new_scale(double(point.x()), double(point.y())));
+        }
+        remove_same_neighbor(fallback);
+        fallback.make_counter_clockwise();
+        if (!fallback.is_valid() || !actual_loop.is_valid())
+          continue;
+        const BoundingBox real_box = get_extents(actual_loop);
+        const BoundingBox fallback_box = get_extents(fallback);
+        const double tolerance = scaled<double>(0.0015);
+        if ((real_box.min - fallback_box.min).cast<double>().cwiseAbs().maxCoeff() > tolerance ||
+            (real_box.max - fallback_box.max).cast<double>().cwiseAbs().maxCoeff() > tolerance)
+          continue;
+        const double area_error = tolerance * std::max(actual_loop.length(), fallback.length());
+        const double maximum_area = std::max(actual_loop.area(), fallback.area());
+        double common_area = 0.0;
+        for (const ExPolygon &common : intersection_ex(Polygons{actual_loop}, Polygons{fallback}))
+          common_area += common.area();
+        if (maximum_area > 0.0 && common_area >= maximum_area - area_error) {
+          matched_reference = &perimeter;
+          ++reference_matches;
+        }
+        continue;
+      }
+      if (!loop_roles_are_compatible(loop.loop_role(), perimeter.loop_role))
+        continue;
+      const V2ReferenceRing &ring = *perimeter.v2_reference;
+      bool matches = false;
+      if (is_external) {
+        // The real loop is a reordered/reversed copy of this stored extrusion
+        // ring. Use whole-ring identity, not its nearest sampled vertex.
+        Polygon reference_actual = ring.actual;
+        remove_same_neighbor(reference_actual);
+        reference_actual.make_counter_clockwise();
+        const double maximum_area = std::max(actual_loop.area(), reference_actual.area());
+        if (maximum_area > 0.0 && v2_reference_overlap_matches(actual_loop, reference_actual)) {
+          double common_area = 0.0;
+          for (const ExPolygon &common : intersection_ex(Polygons{actual_loop}, Polygons{reference_actual}))
+            common_area += common.area();
+          matches = common_area >= (1.0 - 1e-6) * maximum_area;
+        }
+      } else {
+        // Inner walls inherit only their own material island and same-role outer
+        // ring. Including parent holes excludes islands nested inside a frame.
+        matches = v2_reference_overlap_matches(actual_loop, ring.actual) &&
+            std::all_of(actual_loop.points.begin(), actual_loop.points.end(), [&ring](const Point &point) {
+              return ring.parent->contains(point);
+            });
+      }
+      if (matches) {
+        matched_reference = &perimeter;
+        ++reference_matches;
+      }
+    }
+  }
+  if (reference_matches > 1 || (is_v2_fallback_loop && matched_reference == nullptr)) {
+    // No unique ownership: retain this real loop's existing start instead of
+    // borrowing a neighbouring ring's finalized seam.
+    overhang = 0.0f;
+    return;
+  }
+  if (matched_reference != nullptr) {
+    closest_perimeter_point_index = matched_reference->start_index;
+  } else
   { // local space for the closest_perimeter_point_index
     Perimeter *closest_perimeter = nullptr;
     ExtrusionLoop::ClosestPathPoint closest_point{0,0,loop.paths[0].polyline.points[0]};
@@ -1636,13 +2441,23 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop, bool extern
       // Preserve the alignment topology constraint when mapping the real loop back to its perimeter.
       closest_perimeter_point_index = find_closest_point(
           *layer_perimeters.points_tree, to_3d(unscaled_p, float(unscaled_z)),
-          [&layer_perimeters, &loop_role](size_t point_index) {
-            return loop_roles_are_compatible(
-                loop_role, layer_perimeters.points[point_index].perimeter.loop_role);
+          [&layer_perimeters, &loop_role, has_reference](size_t point_index) {
+            const Perimeter &candidate = layer_perimeters.points[point_index].perimeter;
+            return (!has_reference || !candidate.v2_reference.has_value()) &&
+                loop_roles_are_compatible(loop_role, candidate.loop_role);
           });
       if (closest_perimeter_point_index == PrintObjectSeamData::SeamCandidatesTree::npos) {
+        if (has_reference) {
+          overhang = 0.0f;
+          return;
+        }
         closest_perimeter_point_index = find_closest_point(
             *layer_perimeters.points_tree, to_3d(unscaled_p, float(unscaled_z)));
+      }
+      if (has_reference && layer_perimeters.points[closest_perimeter_point_index].perimeter.v2_track_id.has_value() &&
+          !layer_perimeters.points[closest_perimeter_point_index].perimeter.v2_reference.has_value()) {
+        overhang = 0.0f;
+        return;
       }
       if (closest_perimeter != &layer_perimeters.points[closest_perimeter_point_index].perimeter) {
         closest_perimeter = &layer_perimeters.points[closest_perimeter_point_index].perimeter;
@@ -1669,6 +2484,9 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop, bool extern
   }
 
   Point seam_point = Point::new_scale(seam_position.x(), seam_position.y());
+#if defined(SLIC3R_DIAGNOSTICS_FINGERPRINT_ENABLED)
+  seam_evidence.choice(closest_perimeter_point_index, seam_index, seam_position);
+#endif
   overhang = layer_perimeters.points[seam_index].unsupported_dist;
 
   if (loop.role() == ExtrusionRole::erPerimeter) { //Hopefully inner perimeter
@@ -1733,6 +2551,9 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop, bool extern
 
   // Because the G-code export has 1um resolution, don't generate segments shorter than 1.5 microns,
   // thus empty path segments will not be produced by G-code export.
+#if defined(SLIC3R_DIAGNOSTICS_FINGERPRINT_ENABLED)
+  seam_evidence.projected(seam_point);
+#endif
   if (!loop.split_at_vertex(seam_point, scaled<double>(0.0015))) {
     // The point is not in the original loop.
     // Insert it.

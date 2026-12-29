@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <numeric>
 #include <vector>
-#include <initializer_list>
 #include <string>
 #include <regex>
 #include <future>
@@ -34,6 +33,7 @@
 #include "GUI_App.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 #include "libslic3r/Geometry/ConvexHull.hpp"
 #include "BackgroundSlicingProcess.hpp"
 #include "Widgets/Label.hpp"
@@ -62,11 +62,21 @@ static unsigned int GLOBAL_PLATE_INDEX = 0;
 
 static const double LOGICAL_PART_PLATE_GAP = 1. / 5.;
 static const int PARTPLATE_ICON_SIZE = 16;
-static const int PARTPLATE_EDIT_PLATE_NAME_ICON_SIZE = 12;
+static constexpr int PARTPLATE_BELT_EDIT_ICON_SIZE = 12;
 
-static const int PARTPLATE_ICON_GAP_TOP = 8;
+// The plate uses half a geometry unit per design pixel.
+static constexpr double PARTPLATE_EDIT_ICON_GAP_TOP = 10.0 / 2.0;
 static const int PARTPLATE_ICON_GAP_LEFT = 8;
 static const int PARTPLATE_ICON_GAP_Y = 5;
+// The 32 px design button maps to 16 units in the plate geometry.
+static constexpr int PARTPLATE_ACTION_GAP_LEFT = 6;
+static constexpr int PARTPLATE_ACTION_INSET_TOP = 4;
+static constexpr int PARTPLATE_ACTION_PITCH = 24;
+// The visible panel overlaps the plate by 16 design pixels at the rounded corner.
+static constexpr int PARTPLATE_ACTION_PANEL_OVERLAP = 8;
+static constexpr int PARTPLATE_ACTION_PANEL_RIGHT_EXTENT = 28;
+static constexpr int PARTPLATE_ACTION_PANEL_HEIGHT = 240 / 2;
+static constexpr double PARTPLATE_ACTION_PANEL_SHADOW_PADDING = 3.0 / 2.0;
 
 static const int PARTPLATE_TEXT_OFFSET_X1 = 3;
 static const int PARTPLATE_TEXT_OFFSET_X2 = 1;
@@ -86,6 +96,102 @@ namespace GUI { void NotifyAIChatSceneChanged(); }
 namespace GUI {
 
 class Bed3D;
+
+// Body tool ownership is shared with PrintApply. Plate membership, support
+// and structured/custom tool changes remain the caller's responsibility.
+static void append_object_body_extruders(
+    std::vector<int> &extruders, const ModelObject &object,
+    const DynamicPrintConfig &global_config, const TextureMappingManager &texture_mapping)
+{
+    const std::vector<unsigned int> body_extruders =
+        collect_object_body_runtime_filaments(object, global_config, texture_mapping);
+    extruders.insert(extruders.end(), body_extruders.begin(), body_extruders.end());
+}
+
+static TextureMappingManager texture_mapping_snapshot_from_config(const DynamicPrintConfig &config)
+{
+    std::vector<std::string> colors;
+    if (const ConfigOptionStrings *option = config.option<ConfigOptionStrings>("filament_colour"))
+        colors = option->values;
+    const ConfigOptionFloats *diameters = config.option<ConfigOptionFloats>("filament_diameter");
+    const size_t num_physical = diameters != nullptr ? diameters->values.size() : colors.size();
+    colors.resize(num_physical, "#26A69A");
+    MixedFilamentManager mixed_snapshot;
+    mixed_snapshot.load_custom_entries(config.has("mixed_filament_definitions") ?
+        config.opt_string("mixed_filament_definitions") : std::string(), colors);
+    TextureMappingManager texture_snapshot;
+    texture_snapshot.load_definitions(config.has("texture_mapping_definitions") ?
+        config.opt_string("texture_mapping_definitions") : std::string(),
+        texture_mapping_id_context(num_physical, mixed_snapshot));
+    return texture_snapshot;
+}
+
+// Structured/custom tool-change UI remains a physical-or-FullSpectrum path.
+// TextureMapping runtime IDs are spatial assignments and must never be exposed
+// here as direct machine tools.
+static size_t structured_tool_filaments_count(const PresetBundle *bundle,
+                                              size_t fallback_num_physical)
+{
+    if (bundle == nullptr)
+        return fallback_num_physical;
+    return bundle->mixed_filaments.total_filaments(
+        bundle->filament_presets.size());
+}
+
+static size_t structured_tool_filaments_count(
+    const DynamicPrintConfig &config)
+{
+    size_t num_physical = 0;
+    if (const ConfigOptionFloats *diameters =
+            config.option<ConfigOptionFloats>("filament_diameter");
+        diameters != nullptr && !diameters->values.empty())
+        num_physical = diameters->values.size();
+
+    std::vector<std::string> colors;
+    if (const ConfigOptionStrings *color_option =
+            config.option<ConfigOptionStrings>("filament_colour"))
+        colors = color_option->values;
+    if (num_physical == 0)
+        num_physical = colors.size();
+    colors.resize(num_physical, "#26A69A");
+
+    MixedFilamentManager mixed_filaments;
+    if (const ConfigOptionString *definitions =
+            config.option<ConfigOptionString>("mixed_filament_definitions");
+        definitions != nullptr && !definitions->value.empty())
+        mixed_filaments.load_custom_entries(definitions->value, colors);
+    return mixed_filaments.total_filaments(num_physical);
+}
+
+static std::vector<int> potential_physical_extruders_from_runtime_ids(
+    const std::vector<int> &runtime_ids_1based,
+    bool                    already_physical)
+{
+    if (already_physical)
+        return runtime_ids_1based;
+
+    const PresetBundle *bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr)
+        return {};
+
+    std::vector<unsigned int> runtime_ids;
+    runtime_ids.reserve(runtime_ids_1based.size());
+    for (const int runtime_id_1based : runtime_ids_1based)
+        if (runtime_id_1based > 0)
+            runtime_ids.emplace_back(static_cast<unsigned int>(runtime_id_1based));
+
+    const PhysicalFilamentCandidateResolution resolved =
+        resolve_runtime_filament_candidates(runtime_ids,
+                                             bundle->filament_presets.size(),
+                                             bundle->mixed_filaments,
+                                             bundle->texture_mapping);
+    std::vector<int> physical_ids;
+    physical_ids.reserve(resolved.physical_ids_1based.size());
+    for (const unsigned int physical_id_1based : resolved.physical_ids_1based)
+        physical_ids.emplace_back(static_cast<int>(physical_id_1based));
+    std::sort(physical_ids.begin(), physical_ids.end());
+    return physical_ids;
+}
 
 static const ConfigOption* find_config_option(std::initializer_list<const ConfigBase*> configs, const char* key)
 {
@@ -135,6 +241,16 @@ static void append_role_extruders(std::vector<int>& extruders, std::initializer_
         const int extruder = config_int(configs, "solid_infill_filament");
         if (is_explicit_role_filament(extruder))
             extruders.push_back(extruder);
+    }
+}
+
+static void append_support_extruders(std::vector<int>& extruders, std::initializer_list<const ConfigBase*> configs)
+{
+    const auto* support = find_config_option(configs, "enable_support");
+    if ((support && support->getBool()) || config_int(configs, "raft_layers") > 0) {
+        for (const char* key : {"support_filament", "support_interface_filament"})
+            if (const int id = config_int(configs, key); id > 0)
+                extruders.push_back(id);
     }
 }
 
@@ -565,19 +681,56 @@ static void init_raycaster_from_model(PickingModel& model)
     model.mesh_raycaster = std::make_unique<MeshRaycaster>(std::make_shared<const TriangleMesh>(std::move(its)));
 }
 
+static int plate_grid_step(double shorter_side_mm)
+{
+    const int units = static_cast<int>(shorter_side_mm / 500.0);
+    return units > 1 ? (units + 1) * 10 : 10;
+}
+
+// Keep the original plate artwork: the front right corner is square.
+// Use local coordinates for the radii so all copies of a plate look alike.
+static bool round_plate_grid(const Pointfs& shape, const Vec2d& position, ExPolygon& grid)
+{
+    if (shape.size() != 4)
+        return false;
+    const Vec2d& bl = shape[0];
+    const Vec2d& br = shape[1];
+    const Vec2d& tr = shape[2];
+    const Vec2d& tl = shape[3];
+    if (bl.x() != tl.x() || br.x() != tr.x() || bl.y() != br.y() || tl.y() != tr.y())
+        return false;
+
+    const auto rear_radius = [](const Vec2d& p) {
+        return double(std::max(5, std::min(int(p.x()) % 10, int(p.y()) % 10)));
+    };
+    const double left = rear_radius(tl);
+    const double right = rear_radius(tr);
+    if (tr.x() - bl.x() <= left + right || tr.y() - bl.y() <= std::max(left + 5.0, right))
+        return false;
+
+    grid.contour.points.clear();
+    const auto arc = [&](const Vec2d& center, double radius, double start) {
+        constexpr int segments = 7;
+        for (int i = 0; i <= segments; ++i) {
+            const double angle = start + i * (0.5 * PI / segments);
+            const Vec2d point = position + center + radius * Vec2d(std::cos(angle), std::sin(angle));
+            grid.contour.append({scale_(point.x()), scale_(point.y())});
+        }
+    };
+    arc(bl + Vec2d(5.0, 5.0), 5.0, PI);
+    grid.contour.append({scale_(br.x() + position.x()), scale_(br.y() + position.y())});
+    arc(tr - Vec2d(right, right), right, 0.0);
+    arc(tl + Vec2d(left, -left), left, 0.5 * PI);
+    return true;
+}
+
 void PartPlate::calc_gridlines(const ExPolygon& poly, const BoundingBox& pp_bbox) {
     m_gridlines.reset();
     m_gridlines_bolder.reset();
 
 	Polylines axes_lines, axes_lines_bolder;
 	int count = 0;
-	int step  = 10;
-	// Orca: use 500 x 500 bed size as baseline.
-    auto      grid_counts = pp_bbox.size() / ((coord_t) scale_(step * 50));
-    // if the grid is too dense, we increase the step
-    if (grid_counts.minCoeff() > 1) {
-        step = static_cast<int>(grid_counts.minCoeff() + 1) * 10;
-    }
+    const int step = plate_grid_step(unscale<double>(pp_bbox.size().minCoeff()));
     for (coord_t x = pp_bbox.min(0); x <= pp_bbox.max(0); x += scale_(step)) {
 		Polyline line;
 		line.append(Point(x, pp_bbox.min(1)));
@@ -594,7 +747,6 @@ void PartPlate::calc_gridlines(const ExPolygon& poly, const BoundingBox& pp_bbox
 		Polyline line;
 		line.append(Point(pp_bbox.min(0), y));
 		line.append(Point(pp_bbox.max(0), y));
-		axes_lines.push_back(line);
 
 		if ( (count % 5) == 0 )
 			axes_lines_bolder.push_back(line);
@@ -685,9 +837,8 @@ int PartPlate::calc_vertex_for_plate_name_edit_icon(int w,PickingModel &model) {
     model.reset();
 	auto    bed_ext = get_extents(m_shape);
 	ExPolygon poly;
-	int ypos  = bed_ext[3](1)+PARTPLATE_ICON_GAP_TOP;
-	float     offset_x = 1;
-	wxCoord sz = PARTPLATE_EDIT_PLATE_NAME_ICON_SIZE;
+    const double ypos = bed_ext.max.y() + PARTPLATE_EDIT_ICON_GAP_TOP;
+    const int sz = wxGetApp().preset_bundle->machine_is_belt() ? PARTPLATE_BELT_EDIT_ICON_SIZE : PARTPLATE_ICON_SIZE;
 	poly.contour.append({scale_(w), scale_(ypos)});
     poly.contour.append({scale_(w + sz), scale_(ypos)});
     poly.contour.append({scale_(w + sz), scale_(ypos+sz)});
@@ -715,58 +866,93 @@ void PartPlate::calc_vertex_for_name_background(int w, int h,GLModel& buffer) {
         BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "Unable to generate geometry buffers for icons\n";
 }
 
-void PartPlate::calc_vertex_for_icons(int index, PickingModel& model, bool reverse_position_y /* = false*/)
+Vec2d PartPlate::action_panel_anchor() const
+{
+    const auto bounds = get_extents(m_shape);
+    Vec2d anchor = bounds[2];
+    if (m_plater && m_plater->get_build_volume_type() == BuildVolume_Type::Circle)
+        anchor.y() -= std::max(0.0, (bounds.size().y() - PARTPLATE_ACTION_PANEL_HEIGHT) / 2);
+    return anchor;
+}
+
+void PartPlate::calc_vertex_for_icons(int index, PickingModel& model, bool reverse_position_y)
 {
     model.reset();
+    Vec2d p = action_panel_anchor();
+    if (reverse_position_y) {
+        p.x() += PARTPLATE_ICON_GAP_LEFT;
+        p.y() = index * (PARTPLATE_ICON_SIZE + PARTPLATE_ICON_GAP_Y);
+    } else {
+        p.x() += PARTPLATE_ACTION_GAP_LEFT;
+        p.y() -= PARTPLATE_ACTION_INSET_TOP + index * PARTPLATE_ACTION_PITCH;
+    }
 
-	ExPolygon poly;
-	auto bed_ext = get_extents(m_shape);
-    Vec2d p = bed_ext[2];
-	if (m_plater && m_plater->get_build_volume_type() == BuildVolume_Type::Circle)
-		p[1] -= std::max(0.0, (bed_ext.size()(1) - 5 * PARTPLATE_ICON_SIZE - 4 * PARTPLATE_ICON_GAP_Y - PARTPLATE_ICON_GAP_TOP) / 2);
-    
-	p(0) += PARTPLATE_ICON_GAP_LEFT;
-    if (reverse_position_y)
-        p(1) = index * (PARTPLATE_ICON_SIZE + PARTPLATE_ICON_GAP_Y);
-    else
-		p(1) -= index * (PARTPLATE_ICON_SIZE + PARTPLATE_ICON_GAP_Y);
-	poly.contour.append({ scale_(p(0)), scale_(p(1) - PARTPLATE_ICON_SIZE) });
-	poly.contour.append({ scale_(p(0) + PARTPLATE_ICON_SIZE), scale_(p(1) - PARTPLATE_ICON_SIZE) });
-	poly.contour.append({ scale_(p(0) + PARTPLATE_ICON_SIZE), scale_(p(1))});
-	poly.contour.append({ scale_(p(0)), scale_(p(1)) });
-
-	if (!init_model_from_poly(model.model, poly, GROUND_Z))
-		BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "Unable to generate geometry buffers for icons\n";
-
-	init_raycaster_from_model(model);
+    ExPolygon poly;
+    poly.contour.append({scale_(p.x()), scale_(p.y() - PARTPLATE_ICON_SIZE)});
+    poly.contour.append({scale_(p.x() + PARTPLATE_ICON_SIZE), scale_(p.y() - PARTPLATE_ICON_SIZE)});
+    poly.contour.append({scale_(p.x() + PARTPLATE_ICON_SIZE), scale_(p.y())});
+    poly.contour.append({scale_(p.x()), scale_(p.y())});
+    if (!init_model_from_poly(model.model, poly, GROUND_Z))
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "Unable to generate geometry buffers for icons\n";
+    init_raycaster_from_model(model);
 }
 
-void PartPlate::calc_vertex_for_icons_background(GLModel &buffer)
+void PartPlate::calc_vertex_for_icons_background()
 {
-    buffer.reset(); 
-
-	ExPolygon poly;
-	auto bed_ext = get_extents(m_shape);
-    Vec2d p = bed_ext[2];
-
-	poly.contour.append({ scale_(p(0) + PARTPLATE_ICON_GAP_LEFT), scale_(p(1) - 5 * (PARTPLATE_ICON_SIZE + PARTPLATE_ICON_GAP_Y) - PARTPLATE_ICON_GAP_TOP) });
-	poly.contour.append({ scale_(p(0) + PARTPLATE_ICON_GAP_LEFT + PARTPLATE_ICON_SIZE), scale_(p(1) - 5 * (PARTPLATE_ICON_SIZE + PARTPLATE_ICON_GAP_Y)- PARTPLATE_ICON_GAP_TOP) });
-	poly.contour.append({ scale_(p(0) + PARTPLATE_ICON_GAP_LEFT + PARTPLATE_ICON_SIZE), scale_(p(1) - PARTPLATE_ICON_GAP_TOP)});
-	poly.contour.append({ scale_(p(0) + PARTPLATE_ICON_GAP_LEFT), scale_(p(1) - PARTPLATE_ICON_GAP_TOP) });
-
-	if (!init_model_from_poly(buffer, poly, GROUND_Z+0.0001))
-		BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "Unable to generate geometry buffers for icons\n";
+    m_action_panel.reset();
+    const Vec2d anchor = action_panel_anchor();
+    const double left = anchor.x() - PARTPLATE_ACTION_PANEL_OVERLAP;
+    const double right = anchor.x() + PARTPLATE_ACTION_PANEL_RIGHT_EXTENT + PARTPLATE_ACTION_PANEL_SHADOW_PADDING;
+    const double top = anchor.y();
+    const double bottom = top - PARTPLATE_ACTION_PANEL_HEIGHT - PARTPLATE_ACTION_PANEL_SHADOW_PADDING;
+    ExPolygon poly;
+    poly.contour.append({scale_(left), scale_(bottom)});
+    poly.contour.append({scale_(right), scale_(bottom)});
+    poly.contour.append({scale_(right), scale_(top)});
+    poly.contour.append({scale_(left), scale_(top)});
+    // Recess the backplate so the beveled bed frame occludes the overlap.
+    constexpr float panel_depth = 0.5f;
+    if (!init_model_from_poly(m_action_panel, poly, GROUND_Z - panel_depth))
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "Unable to generate geometry buffers for the plate action panel\n";
 }
 
-void PartPlate::render_background(bool onlybody)
+namespace {
+struct PlateGridColors {
+    ColorRGBA top, bottom, minor, major;
+};
+
+const PlateGridColors& plate_grid_colors(bool selected = true)
 {
-	// draw background
-	glsafe(::glDepthMask(GL_FALSE));
-	m_selected;
-	//ColorRGBA color = GuiDispConfig().getGuiDispColor(GuiDispConfig::e_ct_inter);
-    //m_action_icon[e_at_unlock_triangle].model.set_color(color);
-   // m_action_icon[e_at_unlock_triangle].model.render();
-	glsafe(::glDepthMask(GL_TRUE));
+    static const PlateGridColors dark {
+        {35.f / 255.f, 40.f / 255.f, 48.f / 255.f, 1.f},
+        {41.f / 255.f, 47.f / 255.f, 55.f / 255.f, 1.f},
+        {57.f / 255.f, 64.f / 255.f, 75.f / 255.f, 0.5f},
+        {72.f / 255.f, 81.f / 255.f, 94.f / 255.f, 0.5f}
+    };
+    static const PlateGridColors light {
+        {238.f / 255.f, 240.f / 255.f, 245.f / 255.f, 1.f},
+        {231.f / 255.f, 233.f / 255.f, 240.f / 255.f, 1.f},
+        {182.f / 255.f, 186.f / 255.f, 198.f / 255.f, 1.f},
+        {185.f / 255.f, 189.f / 255.f, 202.f / 255.f, 1.f}
+    };
+    static const PlateGridColors light_unselected {
+        light.top, light.bottom,
+        {136.f / 255.f, 139.f / 255.f, 147.f / 255.f, 1.f},
+        {53.f / 255.f, 56.f / 255.f, 65.f / 255.f, 1.f}
+    };
+    if (wxGetApp().dark_mode())
+        return dark;
+    return selected ? light : light_unselected;
+}
+}
+
+void PartPlate::render_background()
+{
+    auto& surface = m_action_icon[e_at_unlock_triangle].model;
+    glsafe(::glDepthMask(GL_FALSE));
+    surface.set_color(plate_grid_colors().top);
+    surface.render();
+    glsafe(::glDepthMask(GL_TRUE));
 }
 
 void PartPlate::render_logo_texture(GLTexture &logo_texture, GLModel& logo_buffer, bool bottom)
@@ -814,6 +1000,48 @@ void PartPlate::render_logo_texture(GLTexture &logo_texture, GLModel& logo_buffe
 			shader->stop_using();
 		}
 	}
+}
+
+void PartPlate::render_size_label(const Vec2d& top_left, double text_height)
+{
+    const Vec2d size = get_extents(m_shape).size();
+    const std::string label = std::to_string(std::lround(size.x())) + "\xC3\x97" +
+                              std::to_string(std::lround(size.y())) + " mm";
+    const bool is_dark = m_partplate_list->m_is_dark;
+    if (label != m_size_label_text || m_size_label_texture.get_id() == 0 || m_size_label_dark != is_dark) {
+        m_size_label_texture.reset();
+        m_size_label_model.reset();
+        wxFont font = Label::Body_14;
+        // Rasterize for close-up views. The quad below keeps the height in plate units.
+        font.SetPixelSize(wxSize(0, 160));
+        const wxColour ink = is_dark ? wxColour(0xA5, 0xAD, 0xBA) : wxColour(0x32, 0x36, 0x40);
+        if (!m_size_label_texture.generate_from_text(label, font, *wxBLACK, ink, true))
+            return;
+        glsafe(::glBindTexture(GL_TEXTURE_2D, m_size_label_texture.get_id()));
+        glsafe(::glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, -0.5f));
+        glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+        m_size_label_text = label;
+        m_size_label_dark = is_dark;
+    }
+
+    if (!m_size_label_model.is_initialized() || m_size_label_top_left != top_left ||
+        m_size_label_height != text_height) {
+        const double scale = text_height / m_size_label_texture.m_original_height;
+        const double right = top_left.x() + scale * m_size_label_texture.get_width();
+        const double bottom = top_left.y() - scale * m_size_label_texture.get_height();
+        ExPolygon quad;
+        quad.contour.append({scale_(top_left.x()), scale_(bottom)});
+        quad.contour.append({scale_(right), scale_(bottom)});
+        quad.contour.append({scale_(right), scale_(top_left.y())});
+        quad.contour.append({scale_(top_left.x()), scale_(top_left.y())});
+        m_size_label_model.reset();
+        if (!init_model_from_poly(m_size_label_model, quad, GROUND_Z))
+            return;
+        m_size_label_top_left = top_left;
+        m_size_label_height = text_height;
+    }
+
+    render_logo_texture(m_size_label_texture, m_size_label_model, false);
 }
 
 void PartPlate::render_logo(bool bottom, int verder)
@@ -908,6 +1136,14 @@ void PartPlate::render_logo(bool bottom, int verder)
 				{
                     auto tex = DispConfig().getTexture(tindex);
                     render_logo_texture(*tex, *(part.buffer), bottom);
+                    if ((tindex == DispConfig::e_tt_bed_smooth || tindex == DispConfig::e_tt_bed_texture) &&
+                        boost::algorithm::iends_with(tex->get_source(), ".svg")) {
+                        // Match the label box on the front rim, to the left of the logo.
+                        const double text_height = part.w * (22.58 / 732.0);
+                        const Vec2d top_left = part.offset + Vec2d(part.x + part.w * 0.235,
+                            part.y + part.h * 0.079 + text_height * 0.5);
+                        render_size_label(top_left, text_height);
+                    }
 				}
             }
 		}
@@ -1007,22 +1243,23 @@ void PartPlate::render_exclude_area() {
 }*/
 
 void PartPlate::render_grid(bool bottom) {
-	//glsafe(::glEnable(GL_MULTISAMPLE));
-	// draw grid
-	glsafe(::glEnable(GL_LINE_SMOOTH));
-	glsafe(::glLineWidth(1.0f * m_scale_factor));
-    ColorRGBA color;
-	if (bottom)
-        color = LINE_BOTTOM_COLOR;
-	else {
-		auto ct = m_selected ? DispConfig::e_ct_lineSel : DispConfig::e_ct_line;
-		auto cc = DispConfig().getColor(ct);
-		color.r(cc.x); color.g(cc.y); color.b(cc.z); color.a(cc.w);
-	}
-    m_gridlines.set_color(color);
+    const auto& colors = plate_grid_colors(m_selected);
+    ColorRGBA minor = bottom ? LINE_BOTTOM_COLOR : colors.minor;
+    ColorRGBA major = bottom ? LINE_BOTTOM_COLOR : colors.major;
+    const bool inactive_surface = !bottom && !m_selected;
+    if (inactive_surface) {
+        minor.a(0.5f);
+        major.a(0.5f);
+    }
+
+    glsafe(::glEnable(GL_LINE_SMOOTH));
+    glsafe(::glLineWidth(m_scale_factor));
+    m_gridlines.set_color(minor);
     m_gridlines.render();
-	glsafe(::glLineWidth(2.0f * m_scale_factor));
-    m_gridlines_bolder.set_color(color);
+    if (!inactive_surface) {
+        glsafe(::glLineWidth((bottom ? 2.0f : 1.6f) * m_scale_factor));
+    }
+    m_gridlines_bolder.set_color(major);
     m_gridlines_bolder.render();
 }
 
@@ -1102,6 +1339,59 @@ void PartPlate::render_icons(bool bottom, bool only_name, int hover_id)
         glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 
         if (!only_name) {
+            const bool is_current_plate = m_plate_index == m_partplate_list->get_curr_plate_index();
+            const bool dark = m_partplate_list->m_is_dark;
+            Transform3d edit_view = camera.get_view_matrix();
+            if (is_current_plate && m_plater)
+                edit_view = edit_view * m_plater->bed().plate_name_edit_transform();
+            Transform3d action_view = camera.get_view_matrix();
+            if (is_current_plate && m_plater && !machine_is_belt)
+                action_view = action_view * m_plater->bed().plate_action_transform();
+            auto load_action_texture = [this](const char* filename, bool panel = false) -> GLTexture& {
+                auto& texture = m_partplate_list->m_plate_action_textures[filename];
+                if (texture.get_id() != 0)
+                    return texture;
+
+                const std::string path = resources_dir() + "/images/" + filename;
+                // Plate controls can cover many more pixels as the camera zooms in.
+                const bool loaded = !panel && boost::algorithm::iends_with(path, ".svg")
+                    ? texture.load_from_svg_file(path, true, false, true, 0, 256)
+                    : texture.load_from_png_svg_file(path, true, false, true);
+                if (loaded) {
+                    glsafe(::glBindTexture(GL_TEXTURE_2D, texture.get_id()));
+                    if (panel) {
+                        // Keep the left edge of the panel out of the opposite gutter.
+                        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+                        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+                    } else {
+                        // Preserve fine strokes between mip levels in oblique views.
+                        glsafe(::glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, -0.5f));
+                    }
+                    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+                }
+                return texture;
+            };
+            GLTexture* action_circle = nullptr;
+            if (is_current_plate && !machine_is_belt) {
+                auto& panel = load_action_texture(dark ? "plate_action_panel.svg" : "plate_action_panel_light.svg", true);
+                if (panel.get_id() != 0) {
+                    Transform3d panel_view = camera.get_view_matrix();
+                    if (m_plater)
+                        panel_view = panel_view * m_plater->bed().plate_action_transform(true);
+                    shader->set_uniform("view_model_matrix", panel_view);
+                    const GLboolean depth_test = ::glIsEnabled(GL_DEPTH_TEST);
+                    glsafe(::glEnable(GL_DEPTH_TEST));
+                    shader->set_uniform("plate_action_backplate", true);
+                    render_icon_texture(m_action_panel, panel);
+                    shader->set_uniform("plate_action_backplate", false);
+                    if (!depth_test)
+                        glsafe(::glDisable(GL_DEPTH_TEST));
+                    shader->set_uniform("view_model_matrix", camera.get_view_matrix());
+                }
+            }
+            if (!machine_is_belt)
+                action_circle = &load_action_texture(dark ? "plate_action_circle.svg" : "plate_action_circle_light.svg");
+            const auto* canvas = hover_id >= 0 && m_plater ? m_plater->get_current_canvas3D() : nullptr;
 			
              const std::string s_u8l[] = {
                 _u8L("Edit current plate name"), _u8L("Remove current plate (if not last one)"), _u8L("Arrange objects on current plate"),
@@ -1125,25 +1415,80 @@ void PartPlate::render_icons(bool bottom, bool only_name, int hover_id)
                     if (bshow == false)
                         continue;
 				}
+                const Transform3d& button_view = i == e_at_edit ? edit_view : action_view;
+                if (i == e_at_edit || i == e_at_close)
+                    shader->set_uniform("view_model_matrix", button_view);
                 auto& md = m_action_icon[i].model;
 				bool hover = hover_id == i;
-                int offset = i;
-                if (i == e_at_lock) {
-                    if (m_locked)
-                        offset = DispConfig::e_tt_lock -DispConfig::e_tt_edit;
-                } else if (i == e_at_set) {
-					bool edited = m_config.keys().size() > 0;
-                    if (edited) {
-                        offset = DispConfig::e_tt_setting_dirty - DispConfig::e_tt_edit;
-					}
-				}
-                        
-				auto btype = DispConfig::TextureType(DispConfig::e_tt_edit + offset);
-				auto tex = DispConfig().getTexture(btype, hover, m_selected);
-				render_icon_texture(md, *tex);
+                auto texture_type = DispConfig::TextureType(DispConfig::e_tt_edit + i);
+                if (i == e_at_lock && m_locked)
+                    texture_type = DispConfig::e_tt_lock;
+                else if (i == e_at_set && !m_config.keys().empty())
+                    texture_type = DispConfig::e_tt_setting_dirty;
+
+                const bool dark_edit = dark && i == e_at_edit;
+                GLTexture* surface = action_circle;
+                if (dark_edit && !machine_is_belt)
+                    surface = &load_action_texture("plate_edit_circle_dark.svg");
+
+                GLTexture* glyph = nullptr;
+                if (surface && surface->get_id() != 0) {
+                    static constexpr const char* glyphs[] = {
+                        "plate_action_edit.png", "plate_action_close.svg", "plate_action_arrange.svg",
+                        "plate_action_orient.svg", "plate_action_unlock.svg", "plate_action_setting.svg"
+                    };
+                    const char* filename = texture_type == DispConfig::e_tt_lock ? "plate_action_lock.png" :
+                        texture_type == DispConfig::e_tt_setting_dirty ? "plate_action_setting_dirty.svg" : glyphs[i - e_at_edit];
+                    auto& texture = load_action_texture(filename);
+                    if (texture.get_id() != 0)
+                        glyph = &texture;
+                }
+                const bool padded_surface = glyph && (!dark || dark_edit) && md.is_initialized();
+                const bool show_feedback = hover && (dark || padded_surface);
+                if (show_feedback) {
+                    const bool pressed = canvas && canvas->is_plate_action_pressed(PLATE_BASE_ID - picking_id_component(i));
+                    const float feedback = dark ? (pressed ? -0.14f : 0.06f) : (pressed ? -0.06f : 0.20f);
+                    shader->set_uniform("plate_action_feedback", feedback);
+                }
+                if (padded_surface) {
+                    // The texture has 4 px of shadow padding around the 32 px button.
+                    const Vec3d center = md.get_bounding_box().center();
+                    Transform3d surface_view = button_view;
+                    surface_view.translate(center);
+                    surface_view.scale(Vec3d(40.0 / 32.0, 40.0 / 32.0, 1.0));
+                    surface_view.translate(-center);
+                    shader->set_uniform("view_model_matrix", surface_view);
+                    if (show_feedback)
+                        shader->set_uniform("plate_action_padded_surface", true);
+                    render_icon_texture(md, *surface);
+                    if (show_feedback)
+                        shader->set_uniform("plate_action_padded_surface", false);
+                    shader->set_uniform("view_model_matrix", button_view);
+                } else {
+                    auto* base = glyph ? surface : DispConfig().getTexture(texture_type, hover && !dark, m_selected);
+                    const bool dark_surface_feedback = dark && glyph && show_feedback;
+                    if (dark_surface_feedback)
+                        shader->set_uniform("plate_action_dark_surface", true);
+                    render_icon_texture(md, *base);
+                    if (dark_surface_feedback)
+                        shader->set_uniform("plate_action_dark_surface", false);
+                }
+                if (show_feedback)
+                    shader->set_uniform("plate_action_feedback", 0.0f);
+                if (glyph) {
+                    const bool tint_light_glyph = !dark && texture_type != DispConfig::e_tt_lock &&
+                        texture_type != DispConfig::e_tt_setting_dirty;
+                    const int glyph_tint = tint_light_glyph ? 1 : dark_edit ? 2 : 0;
+                    if (glyph_tint != 0)
+                        shader->set_uniform("plate_action_glyph_tint", glyph_tint);
+                    render_icon_texture(md, *glyph);
+                    if (glyph_tint != 0)
+                        shader->set_uniform("plate_action_glyph_tint", 0);
+                }
                 if (hover)
 					show_tooltip(s_u8l[i]);
 			}
+            shader->set_uniform("view_model_matrix", camera.get_view_matrix());
         }
 
         if (!m_name.empty()) {
@@ -1425,7 +1770,7 @@ const BoundingBoxf3& PartPlate::color_bed_exclude_area(bool* valid)
     m_cache_is_multi_color = false;
 
 	m_color_bed_exclude_area = BoundingBoxf3();
-    bool is_multi_color = fff_print()->object_used_extruders().size() > 1;
+    bool is_multi_color = get_potential_physical_extruders().size() > 1;
 	if (!is_multi_color)
 		return m_color_bed_exclude_area;
 
@@ -1492,11 +1837,6 @@ void PartPlate::check_gcode_path_contain_in_bed()
 
 	const BuildVolume& bed_build_volume = wxGetApp().plater()->build_volume();
 
-	bool contained_in_bed = false;
-
-	//use convex_hull for toolpath outside check
-	Points pts;
-
 	m_gcode_paths_bounding_box = BoundingBoxf3();
 
 	// extract approximate paths bounding box from result
@@ -1504,7 +1844,7 @@ void PartPlate::check_gcode_path_contain_in_bed()
 		if (move.type == EMoveType::Extrude && move.extrusion_role != erCustom && move.width != 0.0f && move.height != 0.0f) {
 			m_gcode_paths_bounding_box.merge(move.position.cast<double>());
 			//use convex_hull for toolpath outside check
-			pts.emplace_back(Point(scale_(move.position.x()), scale_(move.position.y())));
+			//pts.emplace_back(Point(scale_(move.position.x()), scale_(move.position.y())));
 		}
 	}
 
@@ -1518,7 +1858,7 @@ void PartPlate::check_gcode_path_contain_in_bed()
 			for (int i = 0; i < move.interpolation_points.size(); i++) {
 				m_gcode_paths_bounding_box.merge(move.interpolation_points[i].cast<double>());
 				//use convex_hull for toolpath outside check
-				pts.emplace_back(Point(scale_(move.interpolation_points[i].x()), scale_(move.interpolation_points[i].y())));
+				//pts.emplace_back(Point(scale_(move.interpolation_points[i].x()), scale_(move.interpolation_points[i].y())));
 			}
 		//}
 	}
@@ -1539,11 +1879,56 @@ void PartPlate::check_gcode_path_contain_in_bed()
 	 //   }
 
 	// use convex_hull for toolpath outside check
-    contained_in_bed = bed_build_volume.all_paths_inside(*m_gcode_result, m_gcode_paths_bounding_box);
+    bool contained_in_bed = bed_build_volume.all_paths_inside(*m_gcode_result, m_gcode_paths_bounding_box);
 
     if (contained_in_bed) {
         const std::vector<BoundingBoxf3>& exclude_bounding_box = get_exclude_areas();
         if (exclude_bounding_box.size() > 0) {
+
+			// use convex_hull for toolpath outside check
+            Points pts;
+#if 0 
+			for (const GCodeProcessorResult::MoveVertex& move : m_gcode_result->moves) {
+                if (move.type == EMoveType::Extrude && move.extrusion_role != erCustom && move.width != 0.0f && move.height != 0.0f) {
+                    // use convex_hull for toolpath outside check
+                     pts.emplace_back(Point(scale_(move.position.x()), scale_(move.position.y())));
+                }
+            }
+
+			for (const GCodeProcessorResult::MoveVertex& move : m_gcode_result->moves) {
+                // continue if not arc path
+                if (!move.is_arc_move_with_interpolation_points())
+                    continue;
+
+                if (move.type == EMoveType::Extrude && move.width != 0.0f && move.height != 0.0f)
+                    for (int i = 0; i < move.interpolation_points.size(); i++) {
+                        
+                        // use convex_hull for toolpath outside check
+                        pts.emplace_back(Point(scale_(move.interpolation_points[i].x()), scale_(move.interpolation_points[i].y())));
+                    }
+                //}
+            }
+#else
+            for (const GCodeProcessorResult::MoveVertex& move : m_gcode_result->moves) {
+                bool valid_extrude = (move.type == EMoveType::Extrude && move.width != 0.0f && move.height != 0.0f);
+                if (valid_extrude && move.extrusion_role != erCustom) {
+                    // use convex_hull for toolpath outside check
+                    pts.emplace_back(Point(scale_(move.position.x()), scale_(move.position.y())));
+                }
+
+				// continue if not arc path
+                if (!move.is_arc_move_with_interpolation_points())
+                    continue;
+
+                if (valid_extrude) {
+                    for (int i = 0; i < move.interpolation_points.size(); i++) {
+                        // use convex_hull for toolpath outside check
+                        pts.emplace_back(Point(scale_(move.interpolation_points[i].x()), scale_(move.interpolation_points[i].y())));
+                    }
+                }
+            }
+#endif
+		
             int             index;
             Slic3r::Polygon convex_hull_2d = Slic3r::Geometry::convex_hull(std::move(pts));
             for (index = 0; index < exclude_bounding_box.size(); index++) {
@@ -1596,7 +1981,21 @@ std::vector<int> PartPlate::get_model_volume_extruders() const
 	return plate_extruders;
 }
 
-std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode) const
+std::set<int> PartPlate::printable_object_indices() const
+{
+    std::set<int> objects;
+    for (const auto& [object_id, instance_id] : obj_to_instance_set) {
+        if (object_id < 0 || size_t(object_id) >= m_model->objects.size() || objects.count(object_id) != 0)
+            continue;
+        const ModelObject& object = *m_model->objects[size_t(object_id)];
+        if (object.printable && instance_id >= 0 && size_t(instance_id) < object.instances.size() &&
+            object.instances[size_t(instance_id)]->printable && contain_instance_totally(object_id, instance_id))
+            objects.insert(object_id);
+    }
+    return objects;
+}
+
+std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode, bool printable_instances_only) const
 {
 	std::vector<int> plate_extruders;
 	// if gcode.3mf file
@@ -1614,30 +2013,26 @@ std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode) const
 	bool glb_support = glb_config.opt_bool("enable_support");
     glb_support |= glb_config.opt_int("raft_layers") > 0;
     double max_model_height = 0.0;
+    const auto printable_objects = printable_instances_only ? printable_object_indices() : std::set<int>{};
+    if (printable_instances_only && printable_objects.empty())
+        return plate_extruders;
 
 	for (int obj_idx = 0; obj_idx < m_model->objects.size(); obj_idx++) {
-		if (!contain_instance_totally(obj_idx, 0))
+		if (printable_instances_only ? printable_objects.count(obj_idx) == 0 : !contain_instance_totally(obj_idx, 0))
 			continue;
 
 		ModelObject* mo = m_model->objects[obj_idx];
+        if (mo->instances.empty() || (!printable_instances_only && !mo->instances.front()->printable))
+            continue;
         BoundingBoxf3 bbox = mo->bounding_box_exact();
         max_model_height = std::max(max_model_height, bbox.size().z());
-        append_role_extruders(plate_extruders, {&glb_config, &mo->config.get()});
-		for (ModelVolume* mv : mo->volumes) {
-			std::vector<int> volume_extruders = mv->get_extruders();
-			plate_extruders.insert(plate_extruders.end(), volume_extruders.begin(), volume_extruders.end());
-            if (mv->is_model_part() || mv->is_modifier())
-                append_role_extruders(plate_extruders, {&glb_config, &mo->config.get(), &mv->config.get()});
-		}
+        append_object_body_extruders(plate_extruders, *mo, glb_config,
+                                     wxGetApp().preset_bundle->texture_mapping);
 
-		// layer range
-        for (auto layer_range : mo->layer_config_ranges) {
-            if (layer_range.second.has("extruder")) {
-                if (auto id = layer_range.second.option("extruder")->getInt(); id > 0)
-					plate_extruders.push_back(id);
-			}
-		    append_role_extruders(plate_extruders, {&glb_config, &mo->config.get(), &layer_range.second.get()});
-		}
+        if (printable_instances_only) {
+            append_support_extruders(plate_extruders, {&glb_config, &mo->config.get()});
+            continue;
+        }
 
 		bool obj_support = false;
 		const ConfigOption* obj_support_opt = mo->config.option("enable_support");
@@ -1675,12 +2070,16 @@ std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode) const
 
 	if (conside_custom_gcode) {
 		//BBS
-        int nums_extruders = 0;
-        if (const ConfigOptionStrings *color_option = dynamic_cast<const ConfigOptionStrings *>(wxGetApp().preset_bundle->project_config.option("filament_colour"))) {
-            nums_extruders = wxGetApp().preset_bundle->mixed_filaments.total_filaments(color_option->values.size());
+        const PresetBundle *bundle = wxGetApp().preset_bundle;
+        const int nums_extruders = int(structured_tool_filaments_count(
+            bundle, bundle != nullptr ? bundle->filament_presets.size() : 0));
+        if (nums_extruders > 0) {
 			if (m_model->plates_custom_gcodes.find(m_plate_index) != m_model->plates_custom_gcodes.end()) {
 				for (auto item : m_model->plates_custom_gcodes.at(m_plate_index).gcodes) {
-					if (item.type == CustomGCode::Type::ToolChange && item.extruder <= nums_extruders && item.print_z <= max_model_height + 1e-6)
+					if (item.type == CustomGCode::Type::ToolChange &&
+                        item.extruder > 0 &&
+                        item.extruder <= nums_extruders &&
+                        item.print_z <= max_model_height + 1e-6)
 						plate_extruders.push_back(item.extruder);
 				}
 			}
@@ -1693,9 +2092,23 @@ std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode) const
 	return plate_extruders;
 }
 
+std::vector<int> PartPlate::get_potential_physical_extruders(bool conside_custom_gcode) const
+{
+    return potential_physical_extruders_from_runtime_ids(
+        get_extruders(conside_custom_gcode), m_model->objects.empty());
+}
+
+std::vector<int> PartPlate::get_potential_physical_extruders_without_support(
+    bool conside_custom_gcode) const
+{
+    return potential_physical_extruders_from_runtime_ids(
+        get_extruders_without_support(conside_custom_gcode), m_model->objects.empty());
+}
+
 std::vector<int> PartPlate::get_extruders_under_cli(bool conside_custom_gcode, DynamicPrintConfig& full_config) const
 {
     std::vector<int> plate_extruders;
+    const TextureMappingManager texture_snapshot = texture_mapping_snapshot_from_config(full_config);
 
     // if 3mf file
     int glb_support_intf_extr = full_config.opt_int("support_interface_filament");
@@ -1716,22 +2129,7 @@ std::vector<int> PartPlate::get_extruders_under_cli(bool conside_custom_gcode, D
             if (!instance->printable)
                 continue;
 
-            append_role_extruders(plate_extruders, {&full_config, &object->config.get()});
-            for (ModelVolume* mv : object->volumes) {
-                std::vector<int> volume_extruders = mv->get_extruders();
-                plate_extruders.insert(plate_extruders.end(), volume_extruders.begin(), volume_extruders.end());
-                if (mv->is_model_part() || mv->is_modifier())
-                    append_role_extruders(plate_extruders, {&full_config, &object->config.get(), &mv->config.get()});
-            }
-
-            // layer range
-            for (auto layer_range : object->layer_config_ranges) {
-                if (layer_range.second.has("extruder")) {
-                    if (auto id = layer_range.second.option("extruder")->getInt(); id > 0)
-                        plate_extruders.push_back(id);
-                }
-                append_role_extruders(plate_extruders, {&full_config, &object->config.get(), &layer_range.second.get()});
-            }
+            append_object_body_extruders(plate_extruders, *object, full_config, texture_snapshot);
 
             bool obj_support = false;
             const ConfigOption* obj_support_opt = object->config.option("enable_support");
@@ -1770,14 +2168,14 @@ std::vector<int> PartPlate::get_extruders_under_cli(bool conside_custom_gcode, D
 
     if (conside_custom_gcode) {
         //BBS
-        int nums_extruders = 0;
-        if (const ConfigOptionStrings *color_option = dynamic_cast<const ConfigOptionStrings *>(full_config.option("filament_colour"))) {
-            nums_extruders = wxTheApp && wxGetApp().preset_bundle
-                ? wxGetApp().preset_bundle->mixed_filaments.total_filaments(color_option->values.size())
-                : static_cast<int>(color_option->values.size());
+        const int nums_extruders =
+            int(structured_tool_filaments_count(full_config));
+        if (nums_extruders > 0) {
             if (m_model->plates_custom_gcodes.find(m_plate_index) != m_model->plates_custom_gcodes.end()) {
                 for (auto item : m_model->plates_custom_gcodes.at(m_plate_index).gcodes) {
-                    if (item.type == CustomGCode::Type::ToolChange && item.extruder <= nums_extruders)
+                    if (item.type == CustomGCode::Type::ToolChange &&
+                        item.extruder > 0 &&
+                        item.extruder <= nums_extruders)
                         plate_extruders.push_back(item.extruder);
                 }
             }
@@ -1809,36 +2207,23 @@ std::vector<int> PartPlate::get_extruders_without_support(bool conside_custom_gc
 			continue;
 
 		ModelObject* mo = m_model->objects[obj_idx];
-        append_role_extruders(plate_extruders, {&glb_config, &mo->config.get()});
-		for (ModelVolume* mv : mo->volumes) {
-			std::vector<int> volume_extruders = mv->get_extruders();
-			plate_extruders.insert(plate_extruders.end(), volume_extruders.begin(), volume_extruders.end());
-            if (mv->is_model_part() || mv->is_modifier())
-                append_role_extruders(plate_extruders, {&glb_config, &mo->config.get(), &mv->config.get()});
-		}
-
-		// layer range
-        for (auto layer_range : mo->layer_config_ranges) {
-            if (layer_range.second.has("extruder")) {
-                // BBS: actually when user doesn't change filament by height range(value is default 0), height range should not save key
-                // "extruder". Don't know why height range always save key "extruder" because of no change(should only save difference)...
-                // Add protection here to avoid overflow
-                auto value = layer_range.second.option("extruder")->getInt();
-                if (value > 0)
-                    plate_extruders.push_back(value);
-            }
-            append_role_extruders(plate_extruders, {&glb_config, &mo->config.get(), &layer_range.second.get()});
-        }
+        if (mo->instances.empty() || !mo->instances.front()->printable)
+            continue;
+        append_object_body_extruders(plate_extruders, *mo, glb_config,
+                                     wxGetApp().preset_bundle->texture_mapping);
 	}
 
 	if (conside_custom_gcode) {
 		//BBS
-		int nums_extruders = 0;
-		if (const ConfigOptionStrings* color_option = dynamic_cast<const ConfigOptionStrings*>(wxGetApp().preset_bundle->project_config.option("filament_colour"))) {
-			nums_extruders = wxGetApp().preset_bundle->mixed_filaments.total_filaments(color_option->values.size());
+        const PresetBundle *bundle = wxGetApp().preset_bundle;
+        const int nums_extruders = int(structured_tool_filaments_count(
+            bundle, bundle != nullptr ? bundle->filament_presets.size() : 0));
+        if (nums_extruders > 0) {
 			if (m_model->plates_custom_gcodes.find(m_plate_index) != m_model->plates_custom_gcodes.end()) {
 				for (auto item : m_model->plates_custom_gcodes.at(m_plate_index).gcodes) {
-					if (item.type == CustomGCode::Type::ToolChange && item.extruder <= nums_extruders)
+					if (item.type == CustomGCode::Type::ToolChange &&
+                        item.extruder > 0 &&
+                        item.extruder <= nums_extruders)
 						plate_extruders.push_back(item.extruder);
 				}
 			}
@@ -1849,6 +2234,34 @@ std::vector<int> PartPlate::get_extruders_without_support(bool conside_custom_gc
 	auto it_end = std::unique(plate_extruders.begin(), plate_extruders.end());
 	plate_extruders.resize(std::distance(plate_extruders.begin(), it_end));
 	return plate_extruders;
+}
+
+std::vector<int> PartPlate::get_filament_constraint_model_extruders() const
+{
+    std::vector<int> extruders;
+    const auto* bundle = wxGetApp().preset_bundle;
+    if (m_model == nullptr || bundle == nullptr)
+        return extruders;
+    const DynamicPrintConfig& global = bundle->prints.get_edited_preset().config;
+    for (const int object_id : printable_object_indices()) {
+        const ModelObject* object = m_model->objects[size_t(object_id)];
+        for (const ModelVolume* volume : object->volumes) {
+            if (!volume->is_model_part() && !volume->is_modifier())
+                continue;
+            const auto volume_extruders = volume->get_extruders();
+            extruders.insert(extruders.end(), volume_extruders.begin(), volume_extruders.end());
+            append_role_extruders(extruders, {&global, &object->config.get(), &volume->config.get()});
+        }
+        for (const auto& range : object->layer_config_ranges) {
+            if (const auto* extruder = range.second.get().option<ConfigOptionInt>("extruder"))
+                if (extruder->value > 0)
+                    extruders.emplace_back(extruder->value);
+            append_role_extruders(extruders, {&global, &object->config.get(), &range.second.get()});
+        }
+    }
+    std::sort(extruders.begin(), extruders.end());
+    extruders.erase(std::unique(extruders.begin(), extruders.end()), extruders.end());
+    return extruders;
 }
 
 std::vector<int> PartPlate::get_used_extruders()
@@ -1879,6 +2292,74 @@ WipeTowerPreview PartPlate::estimate_wipe_tower_preview(const DynamicPrintConfig
     return wipe_tower_preview_input(config, plate_extruder_size, use_global_objects).estimate();
 }
 
+static bool tower_shape_matches(const DynamicPrintConfig& current, const DynamicPrintConfig& sliced, bool allow_rotation)
+{
+    // Inactive plates may keep valid results until their next background apply.
+    // Compare shape inputs, not backend-derived values such as retraction overrides.
+    static const std::set<std::string> shape_keys {
+        "printer_model", "printer_variant", "printable_area", "bed_exclude_area", "nozzle_diameter",
+        "enable_prime_tower", "single_extruder_multi_material", "purge_in_prime_tower",
+        "prime_volume", "timelapse_type", "single_color_time_flush_tower", "time_flush_interval", "time_flush_gcode",
+        "layer_height", "initial_layer_print_height",
+        "filament_diameter", "filament_flow_ratio", "filament_shrink", "filament_shrinkage_compensation_z",
+        "filament_minimal_purge_on_wipe_tower", "filament_adhesiveness_category", "filament_type",
+        "filament_map", "multi_nozzle_diameter_mode", "filament_is_support", "filament_soluble",
+        "filament_ids",
+        "line_width", "outer_wall_line_width", "print_flow_ratio", "min_layer_height", "max_layer_height",
+        "single_extruder_multi_material_priming", "first_layer_sequence_choice", "other_layers_sequence_choice",
+        "max_bridge_length", "filament_pre_flush_volume",
+        "filament_pre_flush_tower_time",
+        "filament_pre_flush_tower_volume",
+        "filament_ramming_parameters", "enable_filament_ramming", "wiping_volumes_extruders",
+        "print_sequence", "first_layer_print_sequence", "other_layers_print_sequence", "other_layers_print_sequence_nums",
+        "bottom_fill_flush_layers", "top_fill_flush_layers", "enable_mixed_color_sublayer", "mixed_filament_definitions"
+    };
+    for (const auto& key : current.keys()) {
+        // Positions are applied when loading the mesh; other plates' positions do not change its shape.
+        if (key == "wipe_tower_x" || key == "wipe_tower_y" || (allow_rotation && key == "wipe_tower_rotation_angle"))
+            continue;
+        if (shape_keys.count(key) == 0 && !boost::starts_with(key, "prime_tower_") &&
+            !boost::starts_with(key, "wipe_tower_") && !boost::starts_with(key, "filament_wipe_tower_") &&
+            !boost::starts_with(key, "flush_"))
+            continue;
+        const ConfigOption* old_option = sliced.option(key);
+        if (old_option == nullptr || *old_option != *current.option(key))
+            return false;
+    }
+    return true;
+}
+
+bool PartPlate::can_reuse_wipe_tower_preview(const DynamicPrintConfig& current) const
+{
+    return is_slice_result_valid() && m_print && m_print->is_step_done(psWipeTower) &&
+        tower_shape_matches(current, m_print->full_print_config(), false);
+}
+
+bool PartPlate::can_keep_native_tower_preview(const DynamicPrintConfig& current) const
+{
+    // Applying a position edit invalidates the toolpath without rebuilding the tower.
+    if (!m_native_tower_timestamp || !m_print || m_apply_invalid)
+        return false;
+    const auto step = m_print->step_state_with_timestamp(psWipeTower);
+    return step.state == PrintStateBase::DONE && step.timestamp == m_native_tower_timestamp &&
+        tower_shape_matches(current, m_print->full_print_config(), false);
+}
+
+bool PartPlate::discard_stale_native_tower_preview()
+{
+    if (!m_native_tower_timestamp ||
+        (m_print && m_print->step_state_with_timestamp(psWipeTower).timestamp == m_native_tower_timestamp))
+        return false;
+    m_native_tower_timestamp = 0;
+    return true;
+}
+
+std::shared_ptr<const WipeTowerPreview> PartPlate::outside_bed_tower_preview(const DynamicPrintConfig& current) const
+{
+    auto preview = m_print ? m_print->outside_bed_tower_preview() : nullptr;
+    return preview && tower_shape_matches(current, m_print->full_print_config(), true) ? preview : nullptr;
+}
+
 WipeTowerPreviewInput PartPlate::wipe_tower_preview_input(const DynamicPrintConfig& config, int plate_extruder_size, bool use_global_objects) const
 {
     DynamicPrintConfig merged = config;
@@ -1888,8 +2369,16 @@ WipeTowerPreviewInput PartPlate::wipe_tower_preview_input(const DynamicPrintConf
     double layer_height = merged.opt_float("layer_height");
     double max_height = 0.;
     double max_layer_height = layer_height;
+    const bool multi_diameter = is_multi_diameter_execution_candidate(print_config);
+    bool simple_stack = multi_diameter;
+    std::vector<const ModelInstance*> stack_candidates;
+    const size_t num_physical = print_config.filament_diameter.size();
+    auto colors = print_config.filament_colour.values;
+    colors.resize(num_physical, "#26A69A");
     MixedFilamentManager mixed;
-    mixed.load_custom_entries(print_config.mixed_filament_definitions.value, print_config.filament_colour.values);
+    mixed.load_custom_entries(print_config.mixed_filament_definitions.value, colors);
+    TextureMappingManager texture;
+    texture.load_definitions(print_config.texture_mapping_definitions.value, texture_mapping_id_context(num_physical, mixed));
     std::map<unsigned int, double> physical_max_z;
     auto include_layer_height = [&layer_height, &max_layer_height](double height) {
         if (std::isfinite(height) && height > EPSILON) {
@@ -1903,12 +2392,17 @@ WipeTowerPreviewInput PartPlate::wipe_tower_preview_input(const DynamicPrintConf
         bool on_plate = false;
         double object_height = 0.;
         for (size_t inst_idx = 0; inst_idx < object->instances.size(); ++inst_idx) {
-            if (!object->instances[inst_idx]->is_printable() ||
-                (!use_global_objects && !contain_instance_totally(int(obj_idx), int(inst_idx))))
+            const ModelInstance* instance = object->instances[inst_idx];
+            // is_printable() includes the active plate's print_volume_state. For a
+            // per-plate preview, test containment against the plate being estimated.
+            const bool printable = use_global_objects ? instance->is_printable() :
+                object->printable && instance->printable && contain_instance_totally(int(obj_idx), int(inst_idx));
+            if (!printable)
                 continue;
             const double max_z = object->instances.size() == 1 ? object->bounding_box_exact().max.z() :
                                                                  object->instance_bounding_box(inst_idx).max.z();
             object_height = std::max(object_height, max_z - m_origin.z());
+            if (simple_stack) stack_candidates.push_back(instance);
             on_plate = true;
         }
         if (!on_plate)
@@ -1917,31 +2411,22 @@ WipeTowerPreviewInput PartPlate::wipe_tower_preview_input(const DynamicPrintConf
         // Bound each physical filament by the objects that actually use it.
         // Painting, modifiers and supports conservatively use the full object
         // height; a taller object in another color must not extend this one.
-        std::vector<int> object_ids;
-        append_role_extruders(object_ids, {&merged, &object->config.get()});
-        for (const ModelVolume* volume : object->volumes) {
-            append(object_ids, volume->get_extruders());
-            if (volume->is_model_part() || volume->is_modifier())
-                append_role_extruders(object_ids, {&merged, &object->config.get(), &volume->config.get()});
-        }
-        for (const auto& range : object->layer_config_ranges) {
-            if (const auto* option = range.second.option("extruder"))
-                if (option->getInt() > 0)
-                    object_ids.push_back(option->getInt());
-            append_role_extruders(object_ids, {&merged, &object->config.get(), &range.second.get()});
-        }
-        const std::initializer_list<const ConfigBase*> configs = {&merged, &object->config.get()};
-        const auto* support = find_config_option(configs, "enable_support");
-        if ((support && support->getBool()) || config_int(configs, "raft_layers") > 0) {
+        auto object_ids = collect_object_body_runtime_filaments(*object, merged, texture);
+        const auto effective_option = [&](const char* key) {
+            const ConfigOption* option = object->config.option(key);
+            return option ? option : static_cast<const ConfigBase&>(merged).option(key);
+        };
+        const auto* support = effective_option("enable_support");
+        const auto* raft_layers = effective_option("raft_layers");
+        const auto* enforced = effective_option("enforce_support_layers");
+        if ((support && support->getBool()) || (raft_layers && raft_layers->getInt() > 0) ||
+            (multi_diameter && enforced && enforced->getInt() > 0)) {
+            simple_stack = false;
             for (const char* key : {"support_filament", "support_interface_filament"})
-                if (const int id = config_int(configs, key); id > 0)
-                    object_ids.push_back(id);
+                if (const auto* option = effective_option(key); option && option->getInt() > 0)
+                    object_ids.push_back(unsigned(option->getInt()));
         }
-        std::vector<unsigned int> logical_object_ids;
-        for (int id : object_ids)
-            if (id > 0)
-                logical_object_ids.push_back(unsigned(id));
-        for (unsigned int id : mixed.expand_filament_usage(logical_object_ids, print_config.filament_diameter.size()).physical_filament_ids)
+        for (unsigned int id : resolve_runtime_filament_candidates(object_ids, num_physical, mixed, texture).physical_ids_1based)
             physical_max_z[id] = std::max(physical_max_z[id], object_height);
         if (const auto* option = object->config.option("layer_height"))
             include_layer_height(option->getFloat());
@@ -1957,7 +2442,13 @@ WipeTowerPreviewInput PartPlate::wipe_tower_preview_input(const DynamicPrintConf
     for (int id : ids)
         if (id > 0)
             logical_ids.push_back(unsigned(id));
-    auto physical_ids = mixed.expand_filament_usage(logical_ids, print_config.filament_diameter.size()).physical_filament_ids;
+    auto physical_ids = resolve_runtime_filament_candidates(logical_ids, num_physical, mixed, texture).physical_ids_1based;
+    if (multi_diameter && !use_global_objects && (plate_extruder_size == 0 || size_t(plate_extruder_size) == physical_ids.size())) {
+        // Keep explicit support/raft roles from the merged plate settings, including forced support layers.
+        for (const auto& item : physical_max_z) physical_ids.push_back(item.first);
+        sort_remove_duplicates(physical_ids);
+        plate_extruder_size = int(physical_ids.size());
+    }
     if (plate_extruder_size == 0)
         plate_extruder_size = int(physical_ids.size());
     else if (size_t(plate_extruder_size) != physical_ids.size())
@@ -1967,21 +2458,12 @@ WipeTowerPreviewInput PartPlate::wipe_tower_preview_input(const DynamicPrintConf
         if (use_global_objects || plate_id == m_plate_index)
             for (const auto& item : custom.gcodes)
                 custom_toolchanges |= item.type == CustomGCode::Type::ToolChange;
-    // Above the second-highest filament only one color remains. Keep the
-    // configured extra wipe layers at that transition, as ToolOrdering does.
-    // Smooth timelapse and manual tool changes can still need a full-height tower.
-    if (print_config.timelapse_type.value != TimelapseType::tlSmooth && !custom_toolchanges &&
-        physical_ids.size() >= 2 && physical_max_z.size() == physical_ids.size() &&
-        std::all_of(physical_ids.begin(), physical_ids.end(), [&](unsigned int id) { return physical_max_z.count(id) != 0; })) {
-        std::vector<double> heights;
-        for (unsigned int id : physical_ids)
-            heights.push_back(physical_max_z.at(id));
-        std::sort(heights.begin(), heights.end(), std::greater<double>());
-        const int extra_layers = print_config.wipe_tower_no_sparse_layers.value ? 1 :
-            std::max(1, print_config.wipe_tower_extra_interlayer_wipe_layers.value);
-        max_height = std::min(max_height, heights[1] + extra_layers * max_layer_height);
-    }
-    return {std::move(print_config), size_t(std::max(0, plate_extruder_size)), layer_height, max_height, std::move(physical_ids)};
+    if (!simple_stack) stack_candidates.clear();
+    WipeTowerPreviewInput input{std::move(print_config), size_t(std::max(0, plate_extruder_size)),
+                                layer_height, max_height, std::move(physical_ids)};
+    input.prepare_for_plate(merged, physical_max_z, max_layer_height, custom_toolchanges, stack_candidates);
+    input.set_mixed_sublayer_groups(merged, mixed, logical_ids);
+    return input;
 }
 
 arrangement::ArrangePolygon PartPlate::estimate_wipe_tower_polygon(const DynamicPrintConfig& config, int plate_index, int plate_extruder_size, bool use_global_objects) const
@@ -1995,9 +2477,15 @@ std::function<arrangement::ArrangePolygon()> PartPlate::prepare_wipe_tower_polyg
     auto input = wipe_tower_preview_input(config, plate_extruder_size, use_global_objects);
     const Vec2d position(config.option<ConfigOptionFloats>("wipe_tower_x")->get_at(plate_index),
                          config.option<ConfigOptionFloats>("wipe_tower_y")->get_at(plate_index));
-    return [input = std::move(input), position, plate_index] {
+    DynamicPrintConfig merged = config;
+    merged.apply(m_config);
+    auto sliced = use_global_objects ? nullptr : outside_bed_tower_preview(merged);
+    if (!sliced && !use_global_objects && can_reuse_wipe_tower_preview(merged))
+        sliced = m_print->sliced_execution_tower_preview();
+    return [input = std::move(input), sliced, position, plate_index] {
         arrangement::ArrangePolygon polygon;
-        polygon.poly.contour = input.estimate().footprint(input.config.wipe_tower_rotation_angle.value, position);
+        const double angle = input.config.wipe_tower_rotation_angle.value;
+        polygon.poly.contour = sliced ? sliced->footprint(angle, position) : input.estimate().footprint(angle, position);
         polygon.bed_idx = plate_index;
         polygon.setter = nullptr;
         polygon.translation = {0, 0};
@@ -2027,6 +2515,7 @@ void PartPlate::clear(bool clear_sliced_result)
 	obj_to_instance_set.clear();
 	instance_outside_set.clear();
 	if (clear_sliced_result) {
+		m_native_tower_timestamp = 0;
 		m_ready_for_slice = true;
 		update_slice_result_valid_state(false);
 	}
@@ -2138,7 +2627,7 @@ void PartPlate::generate_plate_name_texture()
         auto*    font = &Label::Head_32;
         if (!m_name_texture.generate_from_text_string(text.ToUTF8().data(), *font, *wxBLACK, {125, 125, 130, 0xff}))
             BOOST_LOG_TRIVIAL(error) << "PartPlate::generate_plate_name_texture(): generate_from_text_string() failed";
-        if (!m_name_texture_dark.generate_from_text_string(text.ToUTF8().data(), *font, *wxBLACK, {203,203,203, 0xff}))
+        if (!m_name_texture_dark.generate_from_text_string(text.ToUTF8().data(), *font, *wxBLACK, {0xB2, 0xBA, 0xC6, 0xff}))
             BOOST_LOG_TRIVIAL(error) << "PartPlate::generate_plate_name_texture(): generate_from_text_string() failed";
 
         ExPolygon poly;
@@ -2468,7 +2957,7 @@ bool PartPlate::intersect_instance(int obj_id, int instance_id, BoundingBoxf3* b
 		ModelObject* object = m_model->objects[obj_id];
 		ModelInstance* instance = object->instances[instance_id];
 		BoundingBoxf3 instance_box = bounding_box? *bounding_box: object->instance_convex_hull_bounding_box(instance_id);
-		result = get_plate_box().intersects(instance_box);
+		result = instance->intersects_plate(get_plate_box(), instance_box);
 	}
 	else
 	{
@@ -2914,76 +3403,6 @@ void PartPlate::generate_logo_polygon(ExPolygon &logo_polygon)
 	}
 }
 
-void PartPlate::generate_print_polygon(ExPolygon &print_polygon)
-{
-	auto compute_points = [&print_polygon](Vec2d& center, double radius, double start_angle, double stop_angle, int count)
-	{
-		double angle, angle_steps;
-		angle_steps = (stop_angle - start_angle) / (count - 1);
-		for(int j = 0; j < count; j++ )
-		{
-			double angle = start_angle + j * angle_steps;
-			double x = center(0) + ::cos(angle) * radius;
-			double y = center(1) + ::sin(angle) * radius;
-			print_polygon.contour.append({ scale_(x), scale_(y) });
-		}
-	};
-
-	int points_count = 8;
-	if (m_shape.size() == 4)
-	{
-			//rectangle case
-			for (int i = 0; i < 4; i++)
-			{
-				const Vec2d& p = m_shape[i];
-				Vec2d center;
-				double start_angle, stop_angle, angle_steps, radius_x, radius_y, radius;
-				switch (i) {
-					case 0:
-						radius = 5.f;
-						center(0) = p(0) + radius;
-						center(1) = p(1) + radius;
-						start_angle = PI;
-						stop_angle = 1.5 * PI;
-						compute_points(center, radius, start_angle, stop_angle, points_count);
-						break;
-					case 1:
-						print_polygon.contour.append({ scale_(p(0)), scale_(p(1)) });
-						break;
-					case 2:
-						radius_x = (int)(p(0)) % 10;
-                        radius_y = (int)(p(1)) % 10;
-						radius = (radius_x > radius_y)?radius_y: radius_x;
-						if (radius < 5.0)
-							radius = 5.f;
-						center(0) = p(0) - radius;
-						center(1) = p(1) - radius;
-						start_angle = 0;
-						stop_angle = 0.5 * PI;
-						compute_points(center, radius, start_angle, stop_angle, points_count);
-						break;
-					case 3:
-                        radius_x = (int)(p(0)) % 10;
-						radius_y = (int)(p(1)) % 10;
-						radius = (radius_x > radius_y)?radius_y: radius_x;
-						if (radius < 5.0)
-							radius = 5.f;
-						center(0) = p(0) + radius;
-						center(1) = p(1) - radius;
-						start_angle = 0.5 * PI;
-						stop_angle = PI;
-						compute_points(center, radius, start_angle, stop_angle, points_count);
-						break;
-				}
-			}
-	}
-	else {
-		for (const Vec2d& p : m_shape) {
-			print_polygon.contour.append({ scale_(p(0)), scale_(p(1)) });
-		}
-	}
-}
-
 void PartPlate::generate_exclude_polygon(ExPolygon &exclude_polygon)
 {
 	auto compute_exclude_points = [&exclude_polygon](Vec2d& center, double radius, double start_angle, double stop_angle, int count)
@@ -3076,11 +3495,18 @@ bool PartPlate::set_shape(const Pointfs& shape, const Pointfs& exclude_areas, Ve
 			BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":Unable to create logo triangles\n";
 
 		ExPolygon poly;
-		generate_print_polygon(poly);
-        m_action_icon[e_at_unlock_triangle].reset();
-        if (!init_model_from_poly(m_action_icon[e_at_unlock_triangle].model, poly, GROUND_Z))
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":Unable to create plate triangles\n";
-        init_raycaster_from_model(m_action_icon[e_at_unlock_triangle]);
+        for (const Vec2d& point : m_shape)
+            poly.contour.append({ scale_(point.x()), scale_(point.y()) });
+        // Picking uses the exact printable polygon. Only the surface and the
+        // fallback grid lines follow the rounded visual contour.
+        auto& surface = m_action_icon[e_at_unlock_triangle];
+        calc_triangles(poly);
+        init_raycaster_from_model(surface);
+        if (round_plate_grid(shape, position, poly)) {
+            surface.model.reset();
+            if (!init_model_from_poly(surface.model, poly, GROUND_Z))
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":Unable to create rounded plate surface\n";
+        }
 
 		ExPolygon exclude_poly;
 		generate_exclude_polygon(exclude_poly);
@@ -3094,7 +3520,10 @@ bool PartPlate::set_shape(const Pointfs& shape, const Pointfs& exclude_areas, Ve
 
 			for (int i=e_at_close;i<=e_at_set;++i)
                 calc_vertex_for_icons(i - 1, m_action_icon[i], machine_is_belt);
-            //calc_vertex_for_icons_background(m_right_top);
+            if (machine_is_belt)
+                m_action_panel.reset();
+            else
+                calc_vertex_for_icons_background();
 
 			calc_vertex_for_number(false, m_plate_idx_icon);
 
@@ -3170,11 +3599,36 @@ void PartPlate::render(const Transform3d& view_matrix, const Transform3d& projec
         shader->set_uniform("view_model_matrix", view_matrix);
         shader->set_uniform("projection_matrix", projection_matrix);
 
-        if (!bottom) {
-            //render_background(only_body);
-            render_exclude_area();
+        bool grid_on_surface = false;
+        if (!bottom && m_selected) {
+            auto* surface_shader = wxGetApp().get_shader("plate_surface");
+            if (surface_shader) {
+                const auto& bounds = m_action_icon[e_at_unlock_triangle].model.get_bounding_box();
+                shader->stop_using();
+                surface_shader->start_using();
+                surface_shader->set_uniform("view_model_matrix", view_matrix);
+                surface_shader->set_uniform("projection_matrix", projection_matrix);
+                surface_shader->set_uniform("plate_y_bounds", Vec2f(float(bounds.min.y()), float(bounds.max.y())));
+                surface_shader->set_uniform("grid_origin", Vec2f(float(bounds.min.x()), float(bounds.min.y())));
+                surface_shader->set_uniform("grid_step", float(plate_grid_step(std::min(bounds.size().x(), bounds.size().y()))));
+                const auto& colors = plate_grid_colors();
+                surface_shader->set_uniform("plate_top_color", colors.top);
+                surface_shader->set_uniform("plate_bottom_color", colors.bottom);
+                surface_shader->set_uniform("minor_grid_color", colors.minor);
+                surface_shader->set_uniform("major_grid_color", colors.major);
+                surface_shader->set_uniform("grid_visible", show_grid);
+                surface_shader->set_uniform("grid_scale", float(m_scale_factor));
+                grid_on_surface = show_grid;
+                render_background();
+                surface_shader->stop_using();
+                shader->start_using();
+            } else {
+                render_background();
+            }
         }
-		if (show_grid)
+        if (!bottom)
+            render_exclude_area();
+		if (show_grid && !grid_on_surface)
 			render_grid(bottom);
 
         render_height_limit(mode);
@@ -3234,6 +3688,11 @@ void PartPlate::update_slice_result_valid_state(bool valid)
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": plate %1% , update slice result from %2% to %3%") % m_plate_index %m_slice_result_valid %valid;
     m_slice_result_valid = valid;
+    if (valid && m_print) {
+        const auto step = m_print->step_state_with_timestamp(psWipeTower);
+        m_native_tower_timestamp = step.state == PrintStateBase::DONE && !m_print->uses_multi_diameter_execution() &&
+            m_print->wipe_tower_data().wipe_tower_mesh_data ? step.timestamp : 0;
+    }
     if (valid && m_gcode_result && m_gcode_result->moves.size() > 0)
         m_slice_percent = 100.0f;
     else {
@@ -3313,10 +3772,16 @@ int PartPlate::load_gcode_from_file(const std::string& filename)
 	// process gcode
 	DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config();
 	full_config.apply(m_config, true);
-	m_print->apply(*m_model, full_config);
-	//BBS: need to apply two times, for after the first apply, the m_print got its object,
-	//which will affect the config when new_full_config.normalize_fdm(used_filaments);
-	m_print->apply(*m_model, full_config);
+	{
+		// Print::apply snapshots the active plate's custom G-code. Seed each imported
+		// print with its own plate so selecting it later won't invalidate the file.
+		const int previous_plate = m_model->curr_plate_index;
+		ScopeGuard restore_plate([this, previous_plate] { m_model->curr_plate_index = previous_plate; });
+		m_model->curr_plate_index = m_plate_index;
+		m_print->apply(*m_model, full_config);
+		// The first apply populates print objects used by normalize_fdm on the second pass.
+		m_print->apply(*m_model, full_config);
+	}
 
 	// BBS: use backup path to save temp gcode
     // auto path = get_tmp_gcode_path();
@@ -3575,6 +4040,16 @@ void PartPlate::print() const
 }
 
 //when in the only gcode mode, the gcode_result may be possibly not loaded in memory
+bool PartPlate::has_tower_overlap() const
+{
+    // The preview data can be unloaded when another plate is selected.
+    const auto blocks_output = [](const ConflictResultOpt &conflict) {
+        return conflict && conflict->path_overlap && conflict->_obj1 == nullptr;
+    };
+    return (m_gcode_result && blocks_output(m_gcode_result->conflict_result)) ||
+           (m_print && blocks_output(m_print->get_conflict_result()));
+}
+
 bool PartPlate::is_slice_result_valid_and_loaded() const
 {
 	if(m_slice_result_valid && m_gcode_result) {
@@ -3717,6 +4192,7 @@ void PartPlateList::generate_icon_textures()
 
 void PartPlateList::release_icon_textures()
 {
+    m_plate_action_textures.clear();
 	m_logo_texture.reset();
 	for (int i = 0;i < MAX_PLATE_COUNT; i++) {
 		m_idx_textures[i].reset();
@@ -4279,6 +4755,18 @@ std::set<int> PartPlateList::get_extruders(bool conside_custom_gcode) const
         extruder_ids.insert(plate_extruders.begin(), plate_extruders.end());
     }
 
+    return extruder_ids;
+}
+
+std::set<int> PartPlateList::get_potential_physical_extruders(bool conside_custom_gcode) const
+{
+    std::set<int> extruder_ids;
+    const int plate_count = get_plate_count();
+    for (int i = 0; i < plate_count; ++i) {
+        const std::vector<int> plate_extruders =
+            m_plate_list[size_t(i)]->get_potential_physical_extruders(conside_custom_gcode);
+        extruder_ids.insert(plate_extruders.begin(), plate_extruders.end());
+    }
     return extruder_ids;
 }
 
@@ -5573,43 +6061,23 @@ int PartPlateList::rebuild_plates_after_deserialize(std::vector<bool>& previous_
 	int plate_width = m_plate_width;
 	int plate_depth = m_plate_depth;
 
-	// Prefer the printable area (build volume) extents for bed size. The bed "extended" bounding box
-	// may include the visual bed model, which can be larger than the printable area and cause drift.
-	const ConfigOptionPoints* printable_area = nullptr;
-	if (config != nullptr)
-		printable_area = config->opt<ConfigOptionPoints>("printable_area");
-	if (printable_area == nullptr && wxGetApp().preset_bundle != nullptr)
-		printable_area = wxGetApp().preset_bundle->full_config().opt<ConfigOptionPoints>("printable_area");
-
-	if (printable_area != nullptr && printable_area->size() > 0) {
-		double min_x = std::numeric_limits<double>::infinity();
-		double min_y = std::numeric_limits<double>::infinity();
-		double max_x = -std::numeric_limits<double>::infinity();
-		double max_y = -std::numeric_limits<double>::infinity();
-
-		for (size_t i = 0; i < printable_area->size(); ++i) {
-			const auto pt = printable_area->get_at(i);
-			min_x = std::min(min_x, static_cast<double>(pt.x()));
-			min_y = std::min(min_y, static_cast<double>(pt.y()));
-			max_x = std::max(max_x, static_cast<double>(pt.x()));
-			max_y = std::max(max_y, static_cast<double>(pt.y()));
-		}
-
-		plate_width = static_cast<int>(std::lround(max_x - min_x));
-		plate_depth = static_cast<int>(std::lround(max_y - min_y));
-	} else if (this->m_plater != nullptr && this->m_plater->bed().build_volume().valid()) {
-		const BoundingBoxf3 bed_bbox = this->m_plater->bed().build_volume().bounding_volume();
-		const Vec3d         bed_size = bed_bbox.size();
-		plate_width = static_cast<int>(std::lround(bed_size.x()));
-		plate_depth = static_cast<int>(std::lround(bed_size.y()));
-	} else {
-		BoundingBoxf3 bed_bbox = this->m_plater->get_bed_extended_bounding_box();
-		Vec3d  max = bed_bbox.max;
-		Vec3d  min = bed_bbox.min;
-		plate_width = max.x() - min.x() - Bed3D::Axes::DefaultTipRadius;
-		plate_depth = max.y() - min.y() - Bed3D::Axes::DefaultTipRadius;
+	// Keep the restored dimensions if no printable geometry is available. The rendered frame may be larger.
+	DynamicPrintConfig fallback_config;
+	const ConfigOptionPoints* printable_area = config->opt<ConfigOptionPoints>("printable_area");
+	if (printable_area == nullptr && wxGetApp().preset_bundle != nullptr) {
+		fallback_config = wxGetApp().preset_bundle->full_config();
+		printable_area = fallback_config.opt<ConfigOptionPoints>("printable_area");
 	}
 
+	if (printable_area != nullptr && printable_area->size() > 0) {
+		const Vec2d bed_size = get_extents(printable_area->values).size();
+		plate_width = static_cast<int>(std::lround(bed_size.x()));
+		plate_depth = static_cast<int>(std::lround(bed_size.y()));
+	} else if (m_plater->bed().build_volume().valid()) {
+		const Vec3d bed_size = m_plater->bed().build_volume().bounding_volume().size();
+		plate_width = static_cast<int>(std::lround(bed_size.x()));
+		plate_depth = static_cast<int>(std::lround(bed_size.y()));
+	}
 
 	if ((m_plate_width != plate_width) || (m_plate_depth != plate_depth) || (m_plate_height != plate_height)) {
 		m_plate_width = plate_width;
@@ -5804,7 +6272,8 @@ int PartPlateList::store_to_3mf_structure(PlateDataPtrs& plate_data_list, bool w
 			%i %m_plate_list[i]->m_gcode_result->filename % with_slice_info %m_plate_list[i]->is_slice_result_valid()%plate_data_item->objects_and_instances.size();
 
 		if (with_slice_info) {
-			if (m_plate_list[i]->get_slice_result() && m_plate_list[i]->is_slice_result_valid()) {
+			if (m_plate_list[i]->get_slice_result() && m_plate_list[i]->is_slice_result_valid() &&
+                !m_plate_list[i]->has_tower_overlap()) {
 				// BBS only include current palte_idx
 				if (plate_idx == i || plate_idx == PLATE_CURRENT_IDX || plate_idx == PLATE_ALL_IDX) {
 					//load calibration thumbnail
@@ -5868,6 +6337,8 @@ int PartPlateList::load_from_3mf_structure(PlateDataPtrs& plate_data_list)
 		}
 		m_plate_list[index]->m_locked = plate_data_list[i]->locked;
 		m_plate_list[index]->config()->apply(plate_data_list[i]->config);
+        // Plate settings cannot override the selected printer's capability.
+        m_plate_list[index]->config()->erase("prime_tower_toolchange_at_start");
 		m_plate_list[index]->set_plate_name(plate_data_list[i]->plate_name);
 		if (plate_data_list[i]->plate_index != index)
 		{
@@ -6033,12 +6504,9 @@ void PartPlateList::BedTextureInfo::TexturePart::update_buffer()
 	rectangle.push_back(Vec2d(x, y+h));
 	ExPolygon poly;
 
-	for (int i = 0; i < 4; i++) {
-		const Vec2d & p = rectangle[i];
-		for (auto& p : rectangle) {
-			Vec2d pp = Vec2d(p.x() + offset.x(), p.y() + offset.y());
-			poly.contour.append({ scale_(pp(0)), scale_(pp(1)) });
-		}
+	for (const Vec2d& corner : rectangle) {
+		const Vec2d p = corner + offset;
+		poly.contour.append({scale_(p.x()), scale_(p.y())});
 	}
 
 	if (!buffer)

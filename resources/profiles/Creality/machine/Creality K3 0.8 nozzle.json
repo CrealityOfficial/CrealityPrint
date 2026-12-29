@@ -1,0 +1,47 @@
+{
+    "default_filament_profile": [
+        "CR-PETG @Creality K3 0.8 nozzle"
+    ],
+    "default_print_profile": "0.40mm Standard @Creality K3 0.8 nozzle",
+    "deretraction_speed": [
+        "30"
+    ],
+    "from": "system",
+    "inherits": "Creality K3",
+    "instantiation": "true",
+    "max_layer_height": [
+        "0.56",
+        "0.56",
+        "0.56",
+        "0.56"
+    ],
+    "min_layer_height": [
+        "0.16",
+        "0.16",
+        "0.16",
+        "0.16"
+    ],
+    "name": "Creality K3 0.8 nozzle",
+    "nozzle_diameter": [
+        "0.8",
+        "0.8",
+        "0.8",
+        "0.8"
+    ],
+    "printer_model": "Creality K3",
+    "printer_variant": "0.8",
+    "retract_length_toolchange": [
+        "3"
+    ],
+    "retraction_length": [
+        "2"
+    ],
+    "retraction_minimum_travel": [
+        "2"
+    ],
+    "retraction_speed": [
+        "30"
+    ],
+    "setting_id": "CPM-3f3260290ff8a7aaf9f69487a8358604",
+    "type": "machine"
+}

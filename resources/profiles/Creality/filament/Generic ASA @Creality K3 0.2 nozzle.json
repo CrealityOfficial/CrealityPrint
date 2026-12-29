@@ -1,0 +1,16 @@
+{
+    "alias": "Generic ASA",
+    "compatible_printers": [
+        "Creality K3 0.2 nozzle"
+    ],
+    "filament_id": "00007",
+    "filament_max_volumetric_speed": [
+        "2"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_asa_k3",
+    "instantiation": "true",
+    "name": "Generic ASA @Creality K3 0.2 nozzle",
+    "setting_id": "CPF-688ed58bcfb2e49957e257d4a8efa2d9",
+    "type": "filament"
+}

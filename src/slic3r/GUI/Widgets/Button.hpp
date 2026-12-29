@@ -11,8 +11,12 @@ class Button : public StaticBox
     wxSize paddingSize;
     ScalableBitmap active_icon;
     ScalableBitmap inactive_icon;
+    ScalableBitmap trailing_icon;
+    wxBitmap       custom_bitmap;
 
     StateColor   text_color;
+    wxString     subtitle;
+    wxColour     subtitle_color;
 
     bool pressedDown = false;
     bool m_selected  = true;
@@ -20,6 +24,10 @@ class Button : public StaticBox
     bool isCenter = true;
     bool isFtBold = false;
     bool iconAtTextTopRight = false;
+    bool useCustomContentLayout = false;
+    int  contentLeftMarginDIP = 0;
+    int  iconTextGapDIP = 0;
+    int  trailingRightMarginDIP = 0;
 
     static const int buttonWidth = 200;
     static const int buttonHeight = 50;
@@ -37,7 +45,27 @@ public:
 
     void SetIcon(const wxString& icon);
 
+    // Use a caller-provided bitmap instead of a resource-backed icon. This is
+    // useful for content-generated previews which cannot be represented by an
+    // SVG from the application resources.
+    void SetBitmap(const wxBitmap& bitmap);
+    const wxBitmap& GetIconBitmap() const { return custom_bitmap.IsOk() ? custom_bitmap : active_icon.bmp(); }
+    bool HasAccentFill()
+    {
+        const auto colour = background_color.colorForStatesNoDark(StateColor::Normal);
+        return colour.IsOk() && colour.Green() > colour.Red() && colour.Green() > colour.Blue();
+    }
+    bool HasCustomContent() const { return useCustomContentLayout || iconAtTextTopRight || !subtitle.empty() || trailing_icon.bmp().IsOk(); }
+
     void SetInactiveIcon(const wxString& icon);
+
+    void SetTrailingIcon(const wxString& icon, int iconSize = 20);
+
+    // Fixed left-to-right layout used by richer list buttons: leading bitmap,
+    // label/subtitle and an optional trailing resource icon. Values are DIP.
+    void SetContentLayout(int leftMargin, int iconTextGap, int trailingRightMargin);
+
+    void SetSubtitle(const wxString& text, const wxColour& color);
 
     void SetIconAtTextTopRight(bool enabled);
 

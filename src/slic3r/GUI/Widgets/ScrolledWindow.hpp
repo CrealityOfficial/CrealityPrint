@@ -43,3 +43,52 @@ private:
     void OnSize(wxSizeEvent &WXUNUSED(event));
     void OnScroll(wxScrollWinEvent &event);
 };
+
+#include <chrono>
+#include <wx/scrolwin.h>
+#include <wx/timer.h>
+
+namespace Slic3r::GUI {
+
+class SettingsScrolledWindow : public wxScrolledWindow
+{
+public:
+    using wxScrolledWindow::wxScrolledWindow;
+
+    enum class ScrollBackground { Fixed, Solid };
+
+    // The track is a sibling so it stays fixed while the viewport scrolls.
+    void AttachScrollbar(wxWindow* bar, int page_divisor = 1, bool preset_sidebar = false,
+                         ScrollBackground background = ScrollBackground::Fixed);
+    bool HasVerticalOverflow() const;
+    void RefreshScrollbar();
+    bool Layout() override;
+
+protected:
+    bool HandlePixelScrollWheel(wxMouseEvent& event);
+    void MovePage(int direction);
+    int TargetScrollY() const;
+    void RequestScrollY(int position);
+    void ScrollWindow(int dx, int dy, const wxRect* rect = nullptr) override;
+
+private:
+    void ApplyPendingScroll();
+    void CancelPendingScroll();
+    int VerticalUnit() const;
+    int MaxScrollY() const;
+    int TrackHeight() const;
+    wxRect ThumbRect() const;
+
+    wxWindow* m_scrollbar = nullptr;
+    wxRect m_last_thumb;
+    int m_page_divisor = 1;
+    int m_wheel_remainder = 0;
+    int m_thumb_anchor = 0;
+    bool m_preset_editor = false;
+    bool m_repaint_on_scroll = false;
+    int m_pending_scroll_y = -1;
+    wxTimer m_scroll_frame_timer;
+    std::chrono::steady_clock::time_point m_last_scroll_frame;
+};
+
+} // namespace Slic3r::GUI

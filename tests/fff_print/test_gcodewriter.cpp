@@ -6,6 +6,86 @@
 
 using namespace Slic3r;
 
+TEST_CASE("In-tower lifts match the ascent of a normal travel without consuming it", "[GCodeWriter][tower_z_sync][in_tower_lift]")
+{
+    const auto type = GENERATE(LiftType::LazyLift, LiftType::SpiralLift);
+    const double distance = GENERATE(1., 60.);
+    const double hop = GENERATE(0.2, 0.8);
+    const double speed_limit = GENERATE(0., 80.);
+    CAPTURE(static_cast<int>(type), distance, hop, speed_limit);
+    GCodeWriter writer;
+    writer.config.z_hop.values = {hop};
+    writer.config.travel_slope.values = {6.};
+    writer.config.travel_speed.values = {230.};
+    writer.config.travel_speed_z.values = {15.};
+    writer.config.retract_lift_above.values = {0.};
+    writer.config.retract_lift_below.values = {0.};
+    writer.set_extruders({0});
+    writer.set_extruder(0);
+    writer.set_is_first_layer(false);
+    writer.set_auto_travel_acceleration_suppressed(true);
+    writer.set_xy_offset(310., 0.);
+    const Pointfs bed{{0., 0.}, {260., 0.}, {260., 260.}, {0., 260.}};
+    const Vec3d from(100., 110., 1.);
+    const Vec3d target(from.x() + distance, from.y(), from.z() + hop);
+    writer.set_position_on_plate(from);
+    writer.set_current_position_clear(true);
+    writer.lift(type);
+
+    const std::string approach = writer.preview_lift_to(from, target, type, speed_limit, bed);
+    REQUIRE(writer.get_position_on_plate() == from);
+    REQUIRE(writer.get_zhop() == 0.);
+    REQUIRE_FALSE(approach.empty());
+
+    // Ignore explanatory comments but compare the complete motion and feed rate.
+    size_t lift_end = 0;
+    const Vec3d destination = writer.get_position() + Vec3d(distance, 0., 0.);
+    const std::string travel = writer.travel_to_xyz(destination, "", speed_limit, &lift_end);
+    REQUIRE(lift_end > 0);
+    auto commands = [](std::string s) {
+        s = s.substr(0, s.find(';'));
+        s.erase(s.find_last_not_of(" \r\n") + 1);
+        return s;
+    };
+    REQUIRE(commands(approach) == commands(travel.substr(0, lift_end)));
+    REQUIRE(writer.get_zhop() == Approx(hop));
+}
+
+TEST_CASE("A 90 degree in-tower lift uses only Z for both automatic lift types", "[GCodeWriter][in_tower_lift][vertical_tower_lift]")
+{
+    GCodeWriter writer;
+    writer.config.travel_slope.values = {90.};
+    writer.config.travel_speed_z.values = {15.};
+    writer.set_extruders({0});
+    writer.set_extruder(0);
+    const Pointfs bed{{0., 0.}, {260., 0.}, {260., 260.}, {0., 260.}};
+    const Vec3d from(100., 110., 1.);
+    const Vec3d target(120., 240., 1.4);
+    const auto type = GENERATE(LiftType::LazyLift, LiftType::SpiralLift);
+    const std::string lift = writer.preview_lift_to(from, target, type, 0., bed);
+    CHECK(lift.find("G1 Z1.4 F900") == 0);
+    CHECK(lift == writer.preview_lift_to(from, target, LiftType::NormalLift, 0., bed));
+}
+
+TEST_CASE("In-tower lifts respect the actual starting Z and printable boundary", "[GCodeWriter][tower_z_sync][in_tower_lift]")
+{
+    GCodeWriter writer;
+    writer.config.travel_slope.values = {3.};
+    writer.config.travel_speed_z.values = {15.};
+    writer.set_extruders({0});
+    writer.set_extruder(0);
+    const Pointfs bed{{0., 0.}, {260., 0.}, {260., 260.}, {0., 260.}};
+    const Vec3d from(1., 30., 2.);
+    const Vec3d target(1., 100., 2.4);
+    for (const auto type : {LiftType::LazyLift, LiftType::SpiralLift}) {
+        REQUIRE(writer.preview_lift_to(from, Vec3d(10., 10., 2.), type, 0., bed).empty());
+        REQUIRE(writer.preview_lift_to(from, Vec3d(10., 10., 1.), type, 0., bed).empty());
+    }
+    // Travelling along +Y puts the centre of the counterclockwise helix outside the left edge.
+    const std::string safe = writer.preview_lift_to(from, target, LiftType::SpiralLift, 0., bed);
+    REQUIRE(safe.find("G1 Z2.4 F900") == 0);
+}
+
 TEST_CASE("Tower Z synchronization allows travel hops at accumulated layer heights", "[GCodeWriter][tower_z_sync]")
 {
     const auto lift_type = GENERATE(LiftType::NormalLift, LiftType::LazyLift, LiftType::SpiralLift);

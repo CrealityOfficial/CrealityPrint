@@ -1,0 +1,80 @@
+{
+    "alias": "Generic PLA-CF",
+    "compatible_printers": [
+        "Creality K3 0.4 nozzle"
+    ],
+    "complete_print_exhaust_fan_speed": [
+        "80"
+    ],
+    "cool_plate_temp": [
+        "55"
+    ],
+    "cool_plate_temp_initial_layer": [
+        "55"
+    ],
+    "cool_special_cds_fan_speed": [
+        "0"
+    ],
+    "during_print_exhaust_fan_speed": [
+        "60"
+    ],
+    "eng_plate_temp": [
+        "55"
+    ],
+    "eng_plate_temp_initial_layer": [
+        "55"
+    ],
+    "filament_cost": [
+        "30"
+    ],
+    "filament_density": [
+        "1.21"
+    ],
+    "filament_deretraction_speed": [
+        "40"
+    ],
+    "filament_end_gcode": [
+        "; filament end gcode \n"
+    ],
+    "filament_flow_ratio": [
+        "0.96"
+    ],
+    "filament_id": "00006",
+    "filament_max_volumetric_speed": [
+        "18"
+    ],
+    "filament_retract_before_wipe": [
+        "70%"
+    ],
+    "filament_retraction_length": [
+        "1"
+    ],
+    "filament_retraction_minimum_travel": [
+        "1"
+    ],
+    "filament_retraction_speed": [
+        "40"
+    ],
+    "filament_start_gcode": [
+        "; filament start gcode\n{if (position[2] > first_layer_height) }\nM104 S[nozzle_temperature]\n{else} \nM104 S[first_layer_temperature]\n{endif}"
+    ],
+    "filament_vendor": [
+        "Generic"
+    ],
+    "filament_wipe_distance": [
+        "2"
+    ],
+    "filament_z_hop_types": [
+        "Slope Lift"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_pla_cf_k3",
+    "instantiation": "true",
+    "material_flow_temp_graph": "[[0.5,200],[1.1,200],[1.2,220]]",
+    "name": "Generic PLA-CF @Creality K3 0.4 nozzle",
+    "pressure_advance": [
+        "0.038"
+    ],
+    "setting_id": "CPF-c04d3e83ec8c43e79d28a2a28f60420f",
+    "type": "filament"
+}

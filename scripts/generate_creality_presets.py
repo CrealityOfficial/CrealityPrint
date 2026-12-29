@@ -2,10 +2,13 @@ import os
 import sys, getopt
 import tempfile
 import shutil
+import time
 import ParamPackUtil
 import json
 from PIL import Image
 from datetime import datetime
+from pathlib import Path
+import native_preset_bundle as NativePresetBundle
 
 DEPRECATED_FILAMENT_KEYS = {
     "dont_slow_down_outer_wall",
@@ -200,13 +203,195 @@ def delete_png_folder(directory_path):
         file_path = os.path.join(directory_path, file_name)
         if file_name.endswith('_cover.png') and os.path.isfile(file_path):
             os.remove(file_path)
-def make_parameter_package(server_id, engine_version):
+def _replace_generated_path(source, target):
+    # Windows scanners can briefly hold newly written preset files open.
+    for attempt in range(8):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == 7:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
+def make_parameter_package(server_id, engine_version, profiles_dir=None):
+    """Generate in staging, then replace the vendor directory and index together."""
+    working_path = working_path_from_ci(sys.path[0])
+    default_profiles = Path(working_path).resolve().parents[1] / "resources" / "profiles"
+    destination_root = Path(profiles_dir).resolve() if profiles_dir else default_profiles
+    destination_root.mkdir(parents=True, exist_ok=True)
+    destination = destination_root / "Creality"
+    if destination.is_symlink() or destination.resolve().parent != destination_root:
+        raise ValueError("Output vendor directory must stay inside the profiles directory")
+    with tempfile.TemporaryDirectory(prefix=".creality-generation-", dir=destination_root) as temporary:
+        staging = Path(temporary)
+        assert staging.resolve().is_relative_to(destination_root)
+        seed = destination if destination.exists() else Path(__file__).resolve().parents[1] / "resources/profiles/Creality"
+        staged_vendor = staging / "Creality"
+        shutil.copytree(seed, staged_vendor)
+        _make_parameter_package(server_id, engine_version, staging)
+        backup = destination_root / (staging.name + "-previous")
+        moved_old = installed_new = False
+        try:
+            if destination.exists():
+                _replace_generated_path(destination, backup)
+                moved_old = True
+            _replace_generated_path(staged_vendor, destination)
+            installed_new = True
+            _replace_generated_path(staging / "Creality.json", destination_root / "Creality.json")
+        except Exception:
+            # The backup is outside TemporaryDirectory so a failed restore can
+            # never cause automatic cleanup to delete the original resources.
+            try:
+                if installed_new:
+                    shutil.rmtree(destination)
+                if moved_old:
+                    _replace_generated_path(backup, destination)
+            except Exception as restore_error:
+                raise RuntimeError(f"Cannot restore generated profiles; backup retained at {backup}") from restore_error
+            raise
+        else:
+            if moved_old:
+                try:
+                    shutil.rmtree(backup)
+                except OSError as error:
+                    print(f"warning: profiles generated; cannot remove backup {backup}: {error}")
+    return destination_root
+
+
+def _validate_generated_index(index, vendor_dir):
+    paths = set()
+    for group, kind in NativePresetBundle.GROUPS.items():
+        names = set()
+        for entry in index[group]:
+            relative = entry['sub_path']
+            NativePresetBundle.profile_path(relative, kind)
+            if relative.casefold() in paths or entry['name'] in names:
+                raise ValueError(f"Duplicate generated preset: {entry}")
+            paths.add(relative.casefold())
+            names.add(entry['name'])
+            # Legacy shared templates keep their existing JSON loading semantics.
+            # Native profiles have already passed duplicate-key and hash checks.
+            data = json.loads((Path(vendor_dir) / relative).read_bytes())
+            if data.get('name') != entry['name'] or data.get('type') != kind:
+                raise ValueError(f"Generated preset identity mismatch: {relative}")
+
+
+def _clear_native_receipts(vendor_dir):
+    # Remove only paths recorded in prior native manifests from the staged copy.
+    root = Path(vendor_dir).resolve()
+    receipt_dir = root / '.packages'
+    if not receipt_dir.exists():
+        return
+    for receipt in receipt_dir.glob('*.json'):
+        manifest = NativePresetBundle.read_json(receipt.read_bytes())
+        if manifest.get('format') != 'creality-native-preset-bundle':
+            continue
+        for group, kind in NativePresetBundle.GROUPS.items():
+            for entry in manifest[group]:
+                target = root / NativePresetBundle.profile_path(entry['sub_path'], kind)
+                if not target.resolve().is_relative_to(root):
+                    raise ValueError(f"Native receipt path escapes output: {target}")
+                if target.is_file():
+                    target.unlink()
+        receipt.unlink()
+
+
+def _copy_local_presets(source, target, index, generated, models):
+    # Match complete profile names so that e.g. "K3 Max" stays independent of "K3".
+    machine_names = set(models)
+    for entry in index["machine_model_list"]:
+        if entry["name"] in models:
+            path = NativePresetBundle.profile_path(entry["sub_path"], "machine_model")
+            model = json.loads((source / path).read_bytes())
+            for diameter in model["nozzle_diameter"].split(";"):
+                machine_names.add(f"{entry['name']} {diameter.strip()} nozzle")
+
+    for group, kind in NativePresetBundle.GROUPS.items():
+        entries = {entry["name"]: entry for entry in index[group]}
+        existing = {entry["name"] for entry in generated[group]}
+        selected = set()
+        for name in entries:
+            if kind in ("machine", "machine_model"):
+                matches = name in machine_names
+            else:
+                matches = name.rpartition("@")[2].strip() in machine_names
+            if not matches:
+                continue
+            # Copy ancestors too, preserving their order in the local index.
+            while name and name not in existing and name not in selected:
+                entry = entries[name]
+                path = NativePresetBundle.profile_path(entry["sub_path"], kind)
+                raw = (source / path).read_bytes()
+                profile = json.loads(raw)
+                # Local fallback profiles can come from a manual sync. Keep colourless files byte-identical.
+                if kind == "filament" and profile.get("default_filament_colour") not in (None, "", '""', [""]):
+                    del profile["default_filament_colour"]
+                    raw = (json.dumps(profile, ensure_ascii=False, indent=4) + "\n").encode("utf-8")
+                (target / path).write_bytes(raw)
+                selected.add(name)
+                name = profile.get("inherits")
+        generated[group].extend(entry for entry in index[group] if entry["name"] in selected)
+
+
+def _restore_local_models(catalog, versions, generated, target):
+    missing = ParamPackUtil.multi_config_required_models() - {
+        printer["printerIntName"] for printer in catalog["printerList"]
+    }
+    if not missing:
+        return
+
+    source = Path(__file__).resolve().parents[1] / "resources/profiles/Creality"
+    local = json.loads((source / "machineList.json").read_bytes())
+    local_versions = json.loads((source / "profile_version.json").read_bytes())["Creality"]
+    index = json.loads(source.with_suffix(".json").read_bytes())
+    models = set()
+    series_ids = set()
+    for printer in local["printerList"]:
+        printer_id = printer["printerIntName"]
+        if printer_id not in missing:
+            continue
+        model = NativePresetBundle.printer_model(printer)
+        records = [item for item in local_versions if item["name"] == model]
+        if not records or not any(entry["name"] == model for entry in index["machine_model_list"]):
+            raise ValueError(f"Incomplete local presets for {printer_id} ({model})")
+        if model not in models:
+            print(f"Using local presets for {printer_id} ({model})")
+            models.add(model)
+            versions.extend(records)
+            cover = source / (model + "_cover.png")
+            if cover.is_file():
+                shutil.copyfile(cover, target / cover.name)
+        # The bundled catalog is for discovery. It must never advertise an old ZIP.
+        printer["zipUrl"] = ""
+        printer.pop("isMultiConfigInOne", None)
+        package_versions = {(item.get("package_version"), item["showVersion"]) for item in records}
+        if len(package_versions) != 1:
+            raise ValueError(f"Inconsistent local package versions for {printer_id}")
+        package_version, printer["showVersion"] = package_versions.pop()
+        if package_version:
+            printer["version"] = package_version
+            printer["includedNozzleDiameters"] = sorted(item["nozzleDiameter"][0] for item in records)
+        catalog["printerList"].append(printer)
+        series_ids.add(printer["seriesId"])
+
+    if models:
+        _copy_local_presets(source, target, index, generated, models)
+        series = catalog.setdefault("series", [])
+        existing = {item["id"] for item in series}
+        missing_series = series_ids - existing
+        series.extend(item for item in local["series"] if item["id"] in missing_series)
+
+
+def _make_parameter_package(server_id, engine_version, profiles_dir):
     working_path = working_path_from_ci(sys.path[0])
     print(f"make_parameter_package {working_path}")
-    out_path = os.path.join(working_path,"..","..","resources","profiles", f"Creality") 
+    out_path = os.path.join(profiles_dir, "Creality")
     if not os.path.exists(out_path):
         os.makedirs(out_path)
     
+    _clear_native_receipts(out_path)
     if os.path.exists(os.path.join(out_path,"machine")):
         delete_json_folder(os.path.join(out_path,"machine"))
 
@@ -219,12 +404,17 @@ def make_parameter_package(server_id, engine_version):
     delete_png_folder(out_path)
 
     machine_json_file = os.path.join(os.path.join(working_path,f"server_{server_id}","orca","default"),"machineList.json")
-    creality_json_file = os.path.join(os.path.join(working_path,"..","..","resources","profiles"),f"Creality.json")
-    shutil.copy(machine_json_file, os.path.join(out_path,"machineList.json"))
+    creality_json_file = os.path.join(profiles_dir, "Creality.json")
     
     # Parse machineList.json
     with open(machine_json_file, 'r', encoding='utf-8') as file:
         machine_data = json.load(file)
+    machine_data["printerList"] = ParamPackUtil.filter_preset_packages(machine_data["printerList"])
+    catalog = dict(machine_data, printerList=[dict(printer) for printer in machine_data["printerList"]])
+
+    package_root = os.path.join(working_path, f"server_{server_id}", "orca", "default", "parampack")
+    native_bundles = NativePresetBundle.select_native_bundles(
+        machine_data.get('printerList', []), lambda printer: parameter_package_path(printer, package_root))
 
     creality_list = []
     for printer in machine_data.get('printerList', []):
@@ -234,16 +424,17 @@ def make_parameter_package(server_id, engine_version):
                 printer_name = printer_name
             else:
                 printer_name = "Creality "+printer_name
+        if printer_name in native_bundles:
+            continue
         creality_list.append({
             "name": printer_name,
             "showVersion": printer.get("showVersion"),
             "nozzleDiameter": printer.get("nozzleDiameter")
         })
 
-    # Save to profile_version.json
-    profile_version_file = os.path.join(out_path, "profile_version.json")
-    with open(profile_version_file, 'w', encoding='utf-8') as file:
-        json.dump({"Creality": creality_list}, file, indent=4)
+    for printer, bundle in native_bundles.values():
+        creality_list.extend(bundle.version_entries(printer.get("showVersion")))
+
     
     creality_data = {
         "name": "Creality",
@@ -365,7 +556,7 @@ def make_parameter_package(server_id, engine_version):
         }
     ]
     with open(machine_json_file, 'r',encoding='utf-8') as file:
-        data = json.load(file)
+        data = machine_data
         printerList = data["printerList"]
         default_materials_map = {}
         for printer in printerList:
@@ -378,7 +569,9 @@ def make_parameter_package(server_id, engine_version):
             printer["name"] = printer_name
 
         package_root = os.path.join(working_path, f"server_{server_id}", "orca", "default", "parampack")
-        printers_to_generate = select_printers_to_generate(printerList, package_root)
+        legacy_printers = [p for p in printerList if p["name"] not in native_bundles]
+        printers_to_generate = select_printers_to_generate(legacy_printers, package_root)
+        printers_to_generate += [printer for printer, bundle in native_bundles.values()]
         for printer in printers_to_generate:
             printer_name = printer["name"]
             #print(f"---------------------process printer {printer_name}")
@@ -387,6 +580,17 @@ def make_parameter_package(server_id, engine_version):
                 continue
             # if printer["printerIntName"] != "Sermoon D3 Pro":
             #    continue
+            if printer_name in native_bundles:
+                _, bundle = native_bundles[printer_name]
+                bundle.install(out_path, printer.get("zipUrl", ""))
+                for group in NativePresetBundle.GROUPS:
+                    creality_data[group].extend(bundle.index_entries(group))
+                cover = os.path.join(working_path, f"server_{server_id}", "orca", "default",
+                                     "machineImages", printer["printerIntName"] + ".png")
+                if os.path.isfile(cover):
+                    with Image.open(cover) as img:
+                        img.save(os.path.join(out_path, printer_name + "_cover.png"))
+                continue
             if os.path.exists(param_pack_dir):
                 machine_path,process_path,filament_path,default_materials,bed_type = process_param_pack(printer,param_pack_dir, out_path)
                 
@@ -409,8 +613,14 @@ def make_parameter_package(server_id, engine_version):
                 #shutil.copy2(os.path.join(working_path,f"server_{server_id}","orca","default","machineImages",printer["printerIntName"]+".png"), os.path.join(out_path,printer["name"]+"_cover.png"))
                 #break
         file.close()
-        machine_model_path = process_machine_model_json(printerList, default_materials_map, out_path)
+        machine_model_path = process_machine_model_json(legacy_printers, default_materials_map, out_path)
         creality_data["machine_model_list"] = creality_data["machine_model_list"] + machine_model_path
+    _restore_local_models(catalog, creality_list, creality_data, Path(out_path))
+    with open(os.path.join(out_path, "machineList.json"), 'w', encoding='utf-8') as file:
+        json.dump(catalog, file, ensure_ascii=False)
+    with open(os.path.join(out_path, "profile_version.json"), 'w', encoding='utf-8') as file:
+        json.dump({"Creality": creality_list}, file, indent=4)
+    _validate_generated_index(creality_data, out_path)
     with open(creality_json_file, 'w', encoding='utf-8') as f:
         json.dump(creality_data, f, ensure_ascii=False, indent=4)
     #for root, dirs, files in os.walk(os.path.join(working_path,"server_{server_id}","orca","default")):
@@ -420,8 +630,6 @@ def make_parameter_package(server_id, engine_version):
 
 def process_machine_model_json(printerList, default_materials_map, out_path):
     sub_paths = []    
-    working_path = working_path_from_ci(sys.path[0])
-    out_path = os.path.join(working_path,"..","..","resources","profiles", f"Creality") 
     machine_model_data = {
         "type": "machine_model",
         "name": "Creality CR-6 Max",
@@ -740,14 +948,24 @@ def main():
     engine_version = '2.2.3'
     app_version = '7.2.0.5226'
     use_local_package = 0
+    environment = None
+    profiles_dir = None
     argv = sys.argv[1:]
     try:
-        opts, args = getopt.getopt(argv, '-d-c-t:-b:-n:-p:-v:')
+        opts, args = getopt.getopt(argv, 'dct:b:n:p:v:e:h', ['env=', 'output-dir=', 'help'])
         print("getopt.getopt -> :" + str(opts))
     except getopt.GetoptError:
         print("create.py -t <type>")
         sys.exit(2)
     for opt, arg in opts:
+        if opt in ('-h', '--help'):
+            print("generate_creality_presets.py [-b Beta|Release|Alpha|Dev] [-n engine-version] "
+                  "[-v app-version] [--env prod|pre|dev] [--output-dir profiles-directory]")
+            return
+        if opt in ('-e', '--env'):
+            environment = arg
+        if opt == '--output-dir':
+            profiles_dir = arg
         if opt in ('-b'):
             build_type = arg
         if opt in ('-n'):
@@ -758,8 +976,9 @@ def main():
             app_version = arg
     working_path = working_path_from_ci(sys.path[0])
     print("[cmake/ci] working path :" + working_path)
-    ParamPackUtil.downloadParamPack(working_path, build_type, engine_type, engine_version, app_version)
-    make_parameter_package(0, engine_version)
+    ParamPackUtil.downloadParamPack(working_path, build_type, engine_type, engine_version, app_version,
+                                   environment=environment)
+    make_parameter_package(0, engine_version, profiles_dir=profiles_dir)
     #make_parameter_package(1)
 
 if __name__ == "__main__":

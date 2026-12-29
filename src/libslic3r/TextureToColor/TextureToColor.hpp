@@ -55,6 +55,21 @@ struct PreparedTextureColorData {
     }
 };
 
+// 先计算受预算约束的完整细分轮数，进度估计与实际执行共用同一结果。
+// 已超过预算的输入保持原网格；除法检查避免面数乘四溢出。
+inline std::size_t texture_oversampling_iterations(std::size_t face_count, const TextureToColorSettings& settings)
+{
+    std::size_t iterations = 0;
+    while (face_count > 0 && face_count <= settings.oversampling_max_face_count / 4) {
+        if (settings.oversampling_iters > 0 ? iterations >= settings.oversampling_iters
+                                          : face_count >= settings.oversampling_min_face_count)
+            break;
+        face_count *= 4;
+        ++iterations;
+    }
+    return iterations;
+}
+
 /**
  * @brief 将纹理贴图转换为网格面片颜色, 并通过聚类和光顺生成可用于多色打印的着色网格
  *

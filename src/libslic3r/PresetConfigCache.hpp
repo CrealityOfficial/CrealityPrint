@@ -14,6 +14,11 @@ namespace Slic3r {
 
 class DynamicPrintConfig;
 
+// Wait for all asynchronous cache writes while worker threads are still available.
+// The caller must ensure no new writes are scheduled after draining begins.
+// Command-line shutdown uses this before the containing DLL enters process detach.
+void wait_for_preset_config_cache_writes();
+
 // Persistent cache for the expensive JSON-to-DynamicPrintConfig parsing step.
 // Preset inheritance and collection construction intentionally remain outside
 // the cache so their behavior stays identical to an uncached startup. System

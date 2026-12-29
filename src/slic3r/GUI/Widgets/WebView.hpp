@@ -3,11 +3,17 @@
 
 #include <wx/webview.h>
 
+class wxDialog;
+
 class WebView
 {
 public:
-    static wxWebView *CreateWebView(wxWindow *parent, wxString const &url);
+    // On Windows the first URL may need to wait for the asynchronous WebView2 backend.
+    enum class NavigationMode { Default, WaitForBackend };
+    static wxWebView *CreateWebView(wxWindow *parent, wxString const &url,
+                                   NavigationMode navigation_mode = NavigationMode::Default);
     static bool ConfigureHardwareAccelerationForMjpeg(wxWebView *webView);
+    static void ApplyDialogTheme(wxDialog &dialog, bool is_dark);
 #if wxUSE_WEBVIEW_EDGE
     static bool CheckWebViewRuntime();
     static bool DownloadAndInstallWebViewRuntime();

@@ -5,6 +5,7 @@
 
 #include <condition_variable>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +29,7 @@ public:
         std::string tenant_id = "default";
         std::string client_id;
         std::string session_id;
+        std::string api_base;
     };
 
     struct StatusSnapshot {
@@ -60,6 +62,7 @@ public:
     bool Start(const Config& config);
     void Stop();
     bool Publish(const std::string& topic, const Json& payload, int qos = 1);
+    // Only model image results return on enqueue. Other responses wait for delivery.
     bool PublishToolResponse(const std::string& kind, const Json& payload, int qos = 1);
     StatusSnapshot GetStatus() const;
 
@@ -74,6 +77,7 @@ private:
     bool ConnectClient(std::unique_ptr<MQTTClient>* out_client, std::string* error_message, std::string* error_code);
     bool SubscribeClient(MQTTClient* client, std::string* error_message, std::string* error_code);
     void InitialConnect(unsigned long long generation);
+    void PublishCaptures();
     void StopConnectThread();
     void HandleIncomingMessage(const std::string& topic, const std::string& payload);
     void HandleConnectionLost(const std::string& cause);
@@ -90,7 +94,9 @@ private:
 private:
     mutable std::mutex m_mutex;
     std::condition_variable m_reconnect_cv;
-    std::unique_ptr<MQTTClient> m_client;
+    std::shared_ptr<MQTTClient> m_client;
+    struct Capture;
+    std::list<Capture> m_captures;
     std::thread m_connect_thread;
     std::thread m_reconnect_thread;
     Config m_config;

@@ -252,6 +252,8 @@ namespace IMGUIZMO_NAMESPACE
       TEXT_SHADOW,
       FACE,
       FACE_SELECT,
+      FACE_FRONT_SHADE,
+      FACE_HOVER,
       COUNT
    };
 
@@ -291,6 +293,7 @@ namespace IMGUIZMO_NAMESPACE
 
       char AxisLabels[Axis::Axis_COUNT][32];
       char FaceLabels[FACES::FACES_COUNT][32];
+      float FaceLabelSize = 8.f; // Screen pixels before projection onto a face.
    };
 
    IMGUI_API Style& GetStyle();

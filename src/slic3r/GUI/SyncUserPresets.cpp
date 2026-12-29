@@ -8,6 +8,8 @@
 #include "LoginTip.hpp"
 #include "ParamsDialog.hpp"
 #include "slic3r/GUI/FileDownloader.hpp"
+#include "slic3r/GUI/print_manage/AppMgr.hpp"
+#include "slic3r/GUI/print_manage/AppUtils.hpp"
 namespace Slic3r { 
 namespace GUI {
 SyncUserPresets::SyncUserPresets(){
@@ -57,9 +59,11 @@ int SyncUserPresets::startup()
 
 void SyncUserPresets::shutdown()
 {
-    BOOST_LOG_TRIVIAL(warning) << "SyncUserPresets shutdown";
+    // The singleton destructor may run after Boost.Log has been torn down.
+    // A repeated shutdown must return before touching the logging runtime.
     if (!m_bRunning.load() && !m_thread.joinable())
         return;
+    BOOST_LOG_TRIVIAL(warning) << "SyncUserPresets shutdown";
     m_bRunning.store(false);
     m_bSync.store(false);
     std::unique_lock<std::mutex> lock(m_mutexQuit);
@@ -253,7 +257,18 @@ void SyncUserPresets::onRun()
                 wxGetApp().CallAfter([=]() { 
                     if (accountGeneration != m_accountGeneration.load())
                         return;
-                    wxGetApp().run_script(response_js); 
+                    wxGetApp().run_script(response_js);
+                    // The library uses an independent WebView. Forward only the
+                    // preset payload, on the UI thread, after the account check.
+                    const auto user = wxGetApp().get_user();
+                    if (!user.bLogin)
+                        return;
+                    auto response = nlohmann::json::parse(jsonData);
+                    response["userId"] = user.userId;
+                    DM::Apps apps;
+                    DM::AppMgr::Ins().GetAppsByName("FilamentMgrView", apps);
+                    for (const auto& app : apps)
+                        DM::AppUtils::PostMsg(app.browser, response);
                 });
             } else if (cmd == ENSyncCmd::ENSC_SYNC_CONFIG_TO_CXCLOUD) {
                 if (!canSyncToCXCloud()) {

@@ -1,11 +1,18 @@
 #include <cassert>
 
+#include "LegacyK3Project.hpp"
+#include "NozzlePreset.hpp"
 #include "PresetBundle.hpp"
 #include "PresetConfigCache.hpp"
 #include "FlushVolCalc.hpp"
+#include "FDM/MachineVender.hpp"
 #include "MaterialListManager.hpp"
 #include "MixedFilament.hpp"  // 添加这行
+#include "TextureMapping.hpp"
+#include "VirtualFilamentResolver.hpp"
 #include "PrintConfig.hpp"
+#include "PrintHostConfig.hpp"
+#include "I18N.hpp"
 #include "libslic3r.h"
 #include "Utils.hpp"
 #include "Model.hpp"
@@ -14,7 +21,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <iomanip>
+#include <locale>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <fstream>
@@ -40,6 +50,27 @@
 
 namespace Slic3r {
 
+bool preserve_project_owned_options(DynamicConfig &destination, const ConfigBase &project)
+{
+    bool changed = false;
+    const auto copy_option = [&](const char *key, const ConfigOption *source) {
+        if (source == nullptr || source->is_nil())
+            return;
+        const ConfigOption *current = destination.option(key);
+        if (current == nullptr || *current != *source) {
+            destination.set_key_value(key, source->clone());
+            changed = true;
+        }
+    };
+    if (const auto *bed = project.option<ConfigOptionEnum<BedType>>("curr_bed_type");
+        bed != nullptr && bed->value != btDefault && bed->value != btCount)
+        copy_option("curr_bed_type", bed);
+    if (const auto *matrix = project.option<ConfigOptionFloats>("transmittance_matrix");
+        matrix != nullptr && !matrix->values.empty())
+        copy_option("transmittance_matrix", matrix);
+    return changed;
+}
+
 static std::vector<std::string> s_project_options {
     "flush_volumes_vector", 
     "transmittance_matrix", 
@@ -52,6 +83,9 @@ static std::vector<std::string> s_project_options {
     "filament_colour_type",
     "filament_map_mode",
     "filament_map",
+    "multi_nozzle_diameter_mode",
+    "filament_diameter_map",
+    "filament_replacement_pending",
     "filament_volume_map",
     "filament_map_2",
     "wipe_tower_x",
@@ -75,12 +109,37 @@ static std::vector<std::string> s_project_options {
     "mixed_filament_advanced_dithering",
     "mixed_filament_surface_indentation",
     "mixed_filament_definitions",
+    // ImageMap Texture Mapping is project-scoped. The definitions key affects
+    // slicing; global settings contains preview-only state.
+    "texture_mapping_definitions",
+    "texture_mapping_global_settings",
     "mixed_color_layer_height_a",
     "mixed_color_layer_height_b",
     "dithering_z_step_size",
     "dithering_local_z_mode",
     "dithering_step_painted_zones_only",
 };
+
+static void load_texture_mapping_global_settings(PresetBundle &bundle)
+{
+    const ConfigOptionString *option =
+        bundle.project_config.option<ConfigOptionString>(
+            "texture_mapping_global_settings");
+    const TextureMappingGlobalSettingsLoadResult result =
+        bundle.texture_mapping_global_settings.load(
+            option != nullptr ? option->value : std::string());
+    for (const std::string &diagnostic : result.diagnostics)
+        BOOST_LOG_TRIVIAL(warning) << diagnostic;
+
+    // Global settings are display-only. Unlike definitions, malformed or
+    // future data is deliberately replaced by the safe canonical defaults.
+    if (result.recovered_to_defaults()) {
+        bundle.project_config
+            .option<ConfigOptionString>(
+                "texture_mapping_global_settings", true)->value =
+                    bundle.texture_mapping_global_settings.serialize();
+    }
+}
 
 //BBS: add BBL as default
 const char *PresetBundle::BBL_BUNDLE = "Custom";
@@ -156,6 +215,7 @@ PresetBundle::PresetBundle()
     this->printers.select_preset(0);
 
     this->project_config.apply_only(FullPrintConfig::defaults(), s_project_options);
+    load_texture_mapping_global_settings(*this);
     this->project_config.option<ConfigOptionInts>("variant_index", true)->values = {0};
     this->project_config.option<ConfigOptionStrings>("variant_id", true)->values = {""};
 }
@@ -167,6 +227,14 @@ PresetBundle::PresetBundle(const PresetBundle &rhs)
 
 PresetBundle& PresetBundle::operator=(const PresetBundle &rhs)
 {
+    if (this == &rhs)
+        return *this;
+    const std::string calibrate_printer_name = rhs.calibrate_printer == nullptr ? std::string() : rhs.calibrate_printer->name;
+    std::vector<std::string> calibrate_filament_names;
+    for (const Preset *preset : rhs.calibrate_filaments)
+        if (preset != nullptr) calibrate_filament_names.push_back(preset->name);
+    m_last_filament_id_remap.clear();
+    m_last_filament_palette_append = {};
     prints              = rhs.prints;
     sla_prints          = rhs.sla_prints;
     filaments           = rhs.filaments;
@@ -185,9 +253,30 @@ PresetBundle& PresetBundle::operator=(const PresetBundle &rhs)
     lastFilamentPresets = rhs.lastFilamentPresets;
     filament_ams_list   = rhs.filament_ams_list;
     ams_multi_color_filment = rhs.ams_multi_color_filment;
-    calibrate_printer   = rhs.calibrate_printer;
-    calibrate_filaments = rhs.calibrate_filaments;
+    calibrate_printer = calibrate_printer_name.empty() ? nullptr : printers.find_preset(calibrate_printer_name, false);
+    calibrate_filaments.clear();
+    for (const std::string &name : calibrate_filament_names)
+        if (const Preset *preset = filaments.find_preset(name, false)) calibrate_filaments.insert(preset);
     project_config      = rhs.project_config;
+    m_nozzle_project_sources = rhs.m_nozzle_project_sources;
+    m_project_nozzle_printer = rhs.m_project_nozzle_printer;
+    m_nozzle_printer_switch_states = rhs.m_nozzle_printer_switch_states;
+    m_nozzle_printer_edits = rhs.m_nozzle_printer_edits;
+    m_extruder_mode_drafts = rhs.m_extruder_mode_drafts;
+    m_nozzle_process_edits = rhs.m_nozzle_process_edits;
+    m_nozzle_filament_edits = rhs.m_nozzle_filament_edits;
+    m_single_nozzle_printer = rhs.m_single_nozzle_printer;
+    m_single_nozzle_process = rhs.m_single_nozzle_process;
+    m_single_nozzle_targets = rhs.m_single_nozzle_targets;
+    m_single_nozzle_filaments = rhs.m_single_nozzle_filaments;
+    m_single_nozzle_mapping = rhs.m_single_nozzle_mapping;
+    m_single_nozzle_flows = rhs.m_single_nozzle_flows;
+    m_multi_nozzle_printer = rhs.m_multi_nozzle_printer;
+    m_multi_nozzle_process = rhs.m_multi_nozzle_process;
+    m_multi_nozzle_targets = rhs.m_multi_nozzle_targets;
+    m_multi_nozzle_filaments = rhs.m_multi_nozzle_filaments;
+    m_multi_nozzle_mapping = rhs.m_multi_nozzle_mapping;
+    m_multi_nozzle_flows = rhs.m_multi_nozzle_flows;
     m_preserve_project_filament_mapping = rhs.m_preserve_project_filament_mapping;
     m_project_filament_mapping_pending = rhs.m_project_filament_mapping_pending;
     m_pending_filament_mapping_mode = rhs.m_pending_filament_mapping_mode;
@@ -197,6 +286,8 @@ PresetBundle& PresetBundle::operator=(const PresetBundle &rhs)
     obsolete_presets    = rhs.obsolete_presets;
     m_errors            = rhs.m_errors;
     mixed_filaments     = rhs.mixed_filaments;
+    texture_mapping     = rhs.texture_mapping;
+    texture_mapping_global_settings = rhs.texture_mapping_global_settings;
 
     // Adjust Preset::vendor pointers to point to the copied vendors map.
     prints       .update_vendor_ptrs_after_copy(this->vendors);
@@ -210,7 +301,32 @@ PresetBundle& PresetBundle::operator=(const PresetBundle &rhs)
 
 void PresetBundle::reset(bool delete_files)
 {
+    m_last_filament_id_remap.clear();
+    m_last_filament_palette_append = {};
+    m_project_nozzle_printer.clear();
+    m_nozzle_project_sources.clear();
+    m_nozzle_printer_switch_states.clear();
+    m_nozzle_printer_edits.clear();
+    m_extruder_mode_drafts.clear();
+    m_nozzle_process_edits.clear();
+    m_nozzle_filament_edits.clear();
+    m_single_nozzle_printer.clear();
+    m_single_nozzle_process.clear();
+    m_single_nozzle_targets.clear();
+    m_single_nozzle_filaments.clear();
+    m_single_nozzle_mapping.clear();
+    m_single_nozzle_flows.clear();
+    m_multi_nozzle_printer.clear();
+    m_multi_nozzle_process.clear();
+    m_multi_nozzle_targets.clear();
+    m_multi_nozzle_filaments.clear();
+    m_multi_nozzle_mapping.clear();
+    m_multi_nozzle_flows.clear();
     m_project_filament_mapping_pending = false;
+    project_config.erase("filament_replacement_pending");
+    // Calibration selections point into the collections being replaced.
+    calibrate_printer = nullptr;
+    calibrate_filaments.clear();
     // Clear the existing presets, delete their respective files.
     this->vendors.clear();
     this->prints       .reset(delete_files);
@@ -302,6 +418,11 @@ void PresetBundle::copy_files(const std::string& from)
 PresetsConfigSubstitutions PresetBundle::load_presets(AppConfig &config, ForwardCompatibilitySubstitutionRule substitution_rule,
                                                       const PresetPreferences& preferred_selection/* = PresetPreferences()*/)
 {
+    // Loading the first vendor replaces the printer collection.
+    const bool reloading_printer = !printers.get_edited_preset().is_default;
+    const PrinterSelection previous_printer = printer_selection(reloading_printer);
+    const auto previous_bundle = previous_printer.installed_nozzles.empty() ? nullptr : std::make_unique<PresetBundle>(*this);
+
     // First load the vendor specific system presets.
     PresetsConfigSubstitutions substitutions;
     std::string errors_cummulative;
@@ -328,9 +449,8 @@ PresetsConfigSubstitutions PresetBundle::load_presets(AppConfig &config, Forward
     this->update_multi_material_filament_presets();
     this->update_compatible(PresetSelectCompatibleType::Never);
 
-    this->load_selections(config, preferred_selection);
-
-    set_calibrate_printer("");
+    if (load_selections(config, preferred_selection, reloading_printer ? &previous_printer : nullptr, previous_bundle.get()))
+        set_calibrate_printer("");
 
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" finished, returned substitutions %1%")%substitutions.size();
@@ -378,6 +498,31 @@ bool merge_profile_edits(const DynamicPrintConfig &base, const DynamicPrintConfi
             if (*probe != *old_value)
                 new_vector->set_at(user_value, i, i);
         }
+    }
+    return true;
+}
+
+// Nozzle switches cache complete editors, including defaults the user never changed.
+bool merge_cached_nozzle_edits(const PresetCollection &previous, const PresetCollection &next,
+                              std::map<std::string, DynamicPrintConfig> &edits, std::string &reason)
+{
+    for (auto it = edits.begin(); it != edits.end();) {
+        const Preset *old = previous.find_preset_baseline(it->first);
+        if (!old || it->first == previous.get_selected_preset_name() || old->config == it->second) {
+            // The active editor has already been merged separately.
+            it = edits.erase(it);
+            continue;
+        }
+        const Preset *replacement = next.find_preset_baseline(it->first);
+        if (!replacement) {
+            reason = "Edited nozzle preset removed: " + it->first;
+            return false;
+        }
+        DynamicPrintConfig merged = replacement->config;
+        if (!merge_profile_edits(old->config, it->second, merged, reason))
+            return false;
+        it->second = std::move(merged);
+        ++it;
     }
     return true;
 }
@@ -437,7 +582,10 @@ bool PresetBundle::apply_profile_update(const PresetBundle &updated, std::string
     candidate.filaments.update_vendor_ptrs_after_copy(candidate.vendors);
     if (!restore_profile_edits(printers, candidate.printers, reason) ||
         !restore_profile_edits(prints, candidate.prints, reason) ||
-        !restore_profile_edits(filaments, candidate.filaments, reason))
+        !restore_profile_edits(filaments, candidate.filaments, reason) ||
+        !merge_cached_nozzle_edits(printers, candidate.printers, candidate.m_nozzle_printer_edits, reason) ||
+        !merge_cached_nozzle_edits(prints, candidate.prints, candidate.m_nozzle_process_edits, reason) ||
+        !merge_cached_nozzle_edits(filaments, candidate.filaments, candidate.m_nozzle_filament_edits, reason))
         return false;
 
     // Compare both defaults and edited values. User edits must not hide a change
@@ -616,9 +764,8 @@ bool PresetBundle::is_cx_vendor()
 
 bool PresetBundle::use_bbl_network()
 {
-    const auto cfg             = printers.get_edited_preset().config;
-    const bool use_bbl_network = is_bbl_vendor() && !cfg.opt_bool("bbl_use_printhost");
-    return use_bbl_network;
+    const auto* use_host = printers.get_edited_preset().config.option<ConfigOptionBool>("bbl_use_printhost");
+    return is_bbl_vendor() && !(use_host && use_host->value);
 }
 
 bool PresetBundle::use_bbl_device_tab() {
@@ -630,9 +777,7 @@ bool PresetBundle::use_bbl_device_tab() {
         return true;
     }
 
-    const auto cfg = printers.get_edited_preset().config;
-    // Use bbl device tab if printhost webui url is not set 
-    return cfg.opt_string("print_host_webui").empty();
+    return PrintHostConfig::webui(printers.get_edited_preset().config).empty();
 }
 
 //BBS: load project embedded presets
@@ -654,10 +799,264 @@ void PresetBundle::migrate_preset_references(DynamicPrintConfig &config) const
             name = filaments.canonical_preset_name(name);
 }
 
+namespace {
+
+void validate_nozzle_project_values(const DynamicPrintConfig &config);
+
+// Portable projects exclude these connection values in both the combined
+// config and embedded sources. Other host options remain ordinary parameters.
+constexpr const char *project_connection_options[] = {
+    "print_host", "print_host_webui", "printhost_apikey", "printhost_cafile",
+    "printhost_user", "printhost_password", "printhost_port"
+};
+
+bool is_project_connection_option(const std::string &key)
+{
+    for (const char *option : project_connection_options)
+        if (key == option)
+            return true;
+    return false;
+}
+
+void clear_project_connection_options(DynamicPrintConfig &config)
+{
+    for (const char *key : project_connection_options)
+        config.erase(key);
+}
+
+bool is_nozzle_project_source_metadata(const std::string &key)
+{
+    return key == "filament_self_index" || key == "compatible_printers" || key == "compatible_prints" ||
+           key == "compatible_printers_condition" || key == "compatible_prints_condition" || key == "inherits";
+}
+
+// A missing slicing setting can use its preset default. Hardware identities,
+// row selectors and material restrictions describe how to interpret the table.
+bool can_default_nozzle_project_setting(NozzleParameterTable table, NozzleTypeParameterStorage storage,
+                                        const std::string &key, const ConfigOption &preset_default)
+{
+    switch (storage) {
+    case NozzleTypeParameterStorage::Type:
+    case NozzleTypeParameterStorage::TypeAndMode:
+        return true;
+    case NozzleTypeParameterStorage::Common: {
+        if (table == NozzleParameterTable::Printer)
+            return key != "printer_model" && key != "printer_variant" && key != "printer_technology" &&
+                   key != "silent_mode" && key != "machine_limits_per_nozzle";
+        const auto &constraints = filament_constraint_keys();
+        return table != NozzleParameterTable::Filament ||
+               (key != "filament_type" && key != "filament_diameter" &&
+                std::find(constraints.begin(), constraints.end(), key) == constraints.end());
+    }
+    case NozzleTypeParameterStorage::Other: {
+        // The filament aggregate stores one value per slot for ordinary non-type vectors.
+        const auto *values = dynamic_cast<const ConfigOptionVectorBase *>(&preset_default);
+        return table == NozzleParameterTable::Filament && values != nullptr && values->size() == 1;
+    }
+    default:
+        return false;
+    }
+}
+
+void complete_nozzle_project_preset(DynamicPrintConfig &config, const PresetCollection &collection, NozzleParameterTable table)
+{
+    DynamicPrintConfig defaults = collection.default_preset().config;
+    prepare_nozzle_type_parameter_defaults(defaults, table, &config);
+    for (const std::string &key : defaults.keys()) {
+        if (config.has(key) || is_nozzle_project_source_metadata(key) || is_project_connection_option(key))
+            continue;
+        const ConfigOption &value = *defaults.option(key);
+        if (can_default_nozzle_project_setting(table, nozzle_type_parameter_storage(table, key), key, value))
+            config.set_key_value(key, value.clone());
+    }
+}
+
+bool same_nozzle_project_filament_baseline(const Preset &existing, const Preset &source, const PresetCollection &filaments)
+{
+    if (!has_nozzle_type_parameters(existing.config) || existing.filament_id != source.filament_id)
+        return false;
+    if (existing.config.keys() == source.config.keys())
+        return existing.config.diff(source.config).empty();
+    // An installed project baseline includes defaults introduced since the archive was written.
+    DynamicPrintConfig baseline = source.config;
+    complete_nozzle_project_preset(baseline, filaments, NozzleParameterTable::Filament);
+    return existing.config.keys() == baseline.keys() && existing.config.diff(baseline).empty();
+}
+
+bool can_reuse_nozzle_project_filament(const Preset &existing, const Preset &source, const PresetCollection &filaments)
+{
+    if (!has_nozzle_type_parameters(existing.config) || existing.filament_id.empty() ||
+        source.filament_id.empty() || existing.filament_id != source.filament_id)
+        return false;
+    // Local resources remain the reset baseline even if their version changed.
+    // A previous project's source is reusable only when its archived baseline matches.
+    return !existing.is_project_embedded || same_nozzle_project_filament_baseline(existing, source, filaments);
+}
+
+void append_system_nozzle_rows(const PresetBundle &system_rows, const Preset &preset,
+                              DynamicPrintConfig &config, NozzleParameterTable table)
+{
+    const char *row_key = nozzle_type_parameter_key(table);
+    if (!config.has(row_key))
+        return;
+    const PresetCollection &collection = table == NozzleParameterTable::Printer ? system_rows.printers :
+                                         table == NozzleParameterTable::Process ? system_rows.prints : system_rows.filaments;
+    const auto find_baseline = [&](const std::string &name) {
+        return collection.find_preset_baseline(collection.canonical_preset_name(name));
+    };
+    const Preset *baseline = find_baseline(preset.name);
+    if (baseline == nullptr || !baseline->is_system) {
+        // Embedded files are flattened. The aggregate retains the project's explicit parent.
+        const auto *parent = config.option<ConfigOptionString>("inherits");
+        std::string name = parent == nullptr ? std::string() : parent->value;
+        std::set<std::string> visited{preset.name};
+        while (!name.empty() && visited.insert(name).second) {
+            baseline = find_baseline(name);
+            if (baseline == nullptr || baseline->is_system)
+                break;
+            name = baseline->inherits();
+        }
+    }
+    if (baseline == nullptr || !baseline->is_system || baseline->is_project_embedded)
+        return;
+    if (preset.vendor && baseline->vendor && preset.vendor->id != baseline->vendor->id)
+        return;
+    const auto *rows = baseline->config.option<ConfigOptionStrings>(row_key);
+    if (rows == nullptr || rows->empty())
+        return;
+    if (table == NozzleParameterTable::Printer) {
+        for (const char *key : {"printer_model", "printer_variant"}) {
+            const auto *project = config.option<ConfigOptionString>(key);
+            const auto *system = baseline->config.option<ConfigOptionString>(key);
+            if (project == nullptr || project->value.empty() || system == nullptr || project->value != system->value)
+                return;
+        }
+    } else {
+        if (table == NozzleParameterTable::Filament && (preset.filament_id.empty() || preset.filament_id != baseline->filament_id))
+            return;
+        const auto *project = config.option<ConfigOptionStrings>("compatible_printers");
+        const auto *system = baseline->config.option<ConfigOptionStrings>("compatible_printers");
+        const auto *project_condition = config.option<ConfigOptionString>("compatible_printers_condition");
+        const auto *system_condition = baseline->config.option<ConfigOptionString>("compatible_printers_condition");
+        if (system_condition && !system_condition->value.empty() &&
+            (project_condition == nullptr || project_condition->value != system_condition->value))
+            return;
+        if (project == nullptr || project->empty()) {
+            if ((system != nullptr && !system->empty()) || system_condition == nullptr || system_condition->value.empty())
+                return;
+        } else if (system == nullptr || !std::all_of(project->values.begin(), project->values.end(), [&](const std::string &name) {
+                       return std::find(system->values.begin(), system->values.end(), name) != system->values.end();
+                   })) {
+            return;
+        }
+    }
+    append_missing_nozzle_type_rows(config, baseline->config, table, rows->values);
+}
+
+} // namespace
+
 PresetsConfigSubstitutions PresetBundle::load_project_embedded_presets(std::vector<Preset*> project_presets, ForwardCompatibilitySubstitutionRule substitution_rule)
 {
-    for (Preset *preset : project_presets)
-        migrate_preset_references(preset->config);
+    PresetBundle prepared(*this);
+    auto substitutions = prepared.load_project_embedded_presets_impl(std::move(project_presets), substitution_rule, *this);
+    *this = prepared;
+    return substitutions;
+}
+
+PresetsConfigSubstitutions PresetBundle::load_project_embedded_presets_in_place(
+    std::vector<Preset*> project_presets, ForwardCompatibilitySubstitutionRule substitution_rule)
+{
+    // Typed presets need an unchanged source for append_system_nozzle_rows().
+    // Legacy presets never read system_rows, so the temporary bundle can serve both roles.
+    if (std::any_of(project_presets.begin(), project_presets.end(), [](const Preset *preset) {
+            return has_nozzle_type_parameters(preset->config);
+        }))
+        return load_project_embedded_presets(std::move(project_presets), substitution_rule);
+
+    return load_project_embedded_presets_impl(std::move(project_presets), substitution_rule, *this);
+}
+
+PresetsConfigSubstitutions PresetBundle::load_project_embedded_presets_impl(std::vector<Preset*> project_presets,
+                                                                              ForwardCompatibilitySubstitutionRule substitution_rule,
+                                                                              const PresetBundle &system_rows)
+{
+    m_project_nozzle_printer.clear();
+    m_nozzle_project_sources.clear();
+    m_nozzle_printer_switch_states.clear();
+    m_nozzle_printer_edits.clear();
+    m_extruder_mode_drafts.clear();
+    m_nozzle_process_edits.clear();
+    m_nozzle_filament_edits.clear();
+    m_single_nozzle_printer.clear();
+    m_single_nozzle_process.clear();
+    m_multi_nozzle_printer.clear();
+    m_multi_nozzle_process.clear();
+    invalidate_nozzle_mode_selection_snapshots();
+    std::vector<Preset*> legacy_presets;
+    std::set<std::pair<int, std::string>> loaded_types;
+    for (Preset *preset : project_presets) {
+        if (!has_nozzle_type_parameters(preset->config)) {
+            migrate_preset_references(preset->config);
+            legacy_presets.push_back(preset);
+            continue;
+        }
+        if (preset->name.empty() || !loaded_types.emplace(int(preset->type), preset->name).second)
+            throw ConfigurationError("Duplicate or unnamed type project preset");
+        PresetCollection *collection = nullptr;
+        std::map<std::string, DynamicPrintConfig> *edits = nullptr;
+        NozzleParameterTable table = NozzleParameterTable::Printer;
+        if (preset->type == Preset::TYPE_PRINTER) {
+            collection = &printers; edits = &m_nozzle_printer_edits;
+        } else if (preset->type == Preset::TYPE_PRINT) {
+            collection = &prints; edits = &m_nozzle_process_edits; table = NozzleParameterTable::Process;
+        } else if (preset->type == Preset::TYPE_FILAMENT) {
+            collection = &filaments; edits = &m_nozzle_filament_edits; table = NozzleParameterTable::Filament;
+        } else {
+            throw ConfigurationError("Unsupported type project preset category");
+        }
+        if (!preset->inherits().empty())
+            throw ConfigurationError("Type project presets must contain resolved complete tables");
+        DynamicPrintConfig complete = preset->config;
+        clear_project_connection_options(complete);
+        if (table == NozzleParameterTable::Printer)
+            complete.erase("wait_for_temperature_after_toolchange");
+        else if (table == NozzleParameterTable::Process)
+            for (const char *key : {"material_flow_dependent_temperature", "material_flow_temp_graph", "purge_in_prime_tower"})
+                complete.erase(key);
+        validate_nozzle_type_parameter_table(complete, table);
+        validate_nozzle_project_values(complete);
+        if (table == NozzleParameterTable::Filament)
+            validate_filament_constraint_cardinality(complete, 1);
+        Preset source = *preset;
+        source.config = complete;
+        source.vendor = nullptr;
+        const auto source_key = std::make_pair(source.type, source.name);
+        // Keep the original keys for aggregate integrity checks. Editable presets, including
+        // inactive project materials, need today's defaults when selected or reset later.
+        m_nozzle_project_sources.emplace(source_key, std::move(source));
+        complete_nozzle_project_preset(complete, *collection, table);
+        auto &editable = (*edits)[preset->name];
+        editable = complete;
+        append_system_nozzle_rows(system_rows, *preset, editable, table);
+        Preset *existing = collection->find_preset_baseline(preset->name);
+        if (existing != nullptr && preset->type == Preset::TYPE_FILAMENT &&
+            !can_reuse_nozzle_project_filament(*existing, m_nozzle_project_sources.at(source_key), filaments))
+            throw ConfigurationError("Conflicting project material requires restoring its configuration and sources together: " + preset->name);
+        if (existing != nullptr && !has_nozzle_type_parameters(existing->config))
+            throw ConfigurationError("Project preset conflicts with a different parameter format: " + preset->name);
+        if (existing == nullptr) {
+            DynamicPrintConfig source = complete;
+            existing = &collection->load_preset("", preset->name, std::move(source), false, preset->version);
+            existing->is_project_embedded = true;
+            existing->is_external = true;
+            existing->is_system = false;
+            existing->vendor = nullptr;
+            existing->alias = preset->alias;
+            existing->filament_id = preset->filament_id;
+        }
+        existing->is_visible = true;
+    }
+    project_presets = std::move(legacy_presets);
     // First load the vendor specific system presets.
     PresetsConfigSubstitutions substitutions;
     std::string errors_cummulative;
@@ -696,9 +1095,267 @@ PresetsConfigSubstitutions PresetBundle::load_project_embedded_presets(std::vect
     return substitutions;
 }
 
+void PresetBundle::restore_nozzle_type_project(const std::string &path, const DynamicPrintConfig &config, Semver version,
+                                               const std::vector<Preset*> &presets)
+{
+    restore_nozzle_type_project(path, config, version, presets, nullptr);
+}
+
+void PresetBundle::restore_nozzle_type_project(const std::string &path, const DynamicPrintConfig &config, Semver version,
+                                               const std::vector<Preset*> &presets, const PresetBundle *system_rows)
+{
+    if (!has_nozzle_type_parameters(config))
+        throw ConfigurationError("Expected a type-based nozzle project");
+    for (const Preset *preset : presets)
+        if (preset == nullptr)
+            throw ConfigurationError("Missing embedded project preset");
+    PresetBundle prepared(*this);
+    DynamicPrintConfig project = config;
+    std::vector<std::unique_ptr<Preset>> owned_sources;
+    std::vector<Preset*> sources;
+    std::set<std::pair<Preset::Type, std::string>> source_names;
+    std::set<std::string> reserved_material_names;
+    for (Preset *preset : presets) {
+        if (preset->type == Preset::TYPE_FILAMENT)
+            reserved_material_names.insert(preset->name);
+        if (has_nozzle_type_parameters(preset->config)) {
+            if (preset->name.empty() || !source_names.emplace(preset->type, preset->name).second)
+                throw ConfigurationError("Duplicate or unnamed type project preset");
+            owned_sources.emplace_back(new Preset(*preset));
+            clear_project_connection_options(owned_sources.back()->config);
+            sources.push_back(owned_sources.back().get());
+        } else {
+            sources.push_back(preset);
+        }
+    }
+    std::map<std::string, std::string> material_names;
+    std::string project_name = boost::filesystem::path(path).stem().string();
+    if (project_name.empty()) project_name = "project";
+    for (const auto &source : owned_sources) {
+        if (source->type != Preset::TYPE_FILAMENT) continue;
+        const Preset *existing = prepared.filaments.find_preset_baseline(source->name);
+        if (existing == nullptr || can_reuse_nozzle_project_filament(*existing, *source, prepared.filaments)) continue;
+        for (size_t index = 0;; ++index) {
+            const std::string candidate = source->name + (index == 0 ? "" : "-" + std::to_string(index)) +
+                                          "(" + project_name + ")";
+            if (reserved_material_names.count(candidate) != 0 ||
+                prepared.filaments.find_preset_baseline(candidate) != nullptr)
+                continue;
+            reserved_material_names.insert(candidate);
+            material_names.emplace(source->name, candidate);
+            break;
+        }
+    }
+    const auto rewrite_name = [&](std::string &name) {
+        const auto renamed = material_names.find(name);
+        if (renamed != material_names.end()) name = renamed->second;
+    };
+    const auto rewrite_names = [&](DynamicPrintConfig &values, const char *key) {
+        if (auto *names = values.option<ConfigOptionStrings>(key))
+            for (std::string &name : names->values) rewrite_name(name);
+    };
+    rewrite_names(project, "filament_settings_id");
+    rewrite_names(project, "default_filament_profile");
+    if (auto *inherits = project.option<ConfigOptionStrings>("inherits_group")) {
+        const auto *materials = project.option<ConfigOptionStrings>("filament_settings_id");
+        if (materials != nullptr && inherits->size() == materials->size() + 2)
+            for (size_t slot = 0; slot < materials->size(); ++slot)
+                rewrite_name(inherits->values[slot + 1]);
+    }
+    for (const auto &source : owned_sources) {
+        if (source->type == Preset::TYPE_FILAMENT) {
+            rewrite_name(source->name);
+            rewrite_names(source->config, "filament_settings_id");
+            if (auto *inherits = source->config.option<ConfigOptionString>("inherits"))
+                rewrite_name(inherits->value);
+        } else if (source->type == Preset::TYPE_PRINTER) {
+            rewrite_names(source->config, "default_filament_profile");
+        }
+    }
+    const PresetBundle &row_sources = system_rows == nullptr ? *this : *system_rows;
+    prepared.load_project_embedded_presets_impl(sources, ForwardCompatibilitySubstitutionRule::Disable, row_sources);
+    prepared.load_nozzle_type_project_config(path, project, version, row_sources);
+    *this = prepared;
+}
+
+namespace {
+// Legacy single-row user filaments already name their drive and flow. Expose
+// that row to an explicitly linked K3 without rewriting the original preset
+// or its editor cache. A diameter-indexed table needs a separate migration.
+class FilamentRecipeView
+{
+public:
+    FilamentRecipeView(const PresetBundle &bundle, const Preset &preset)
+        : FilamentRecipeView(bundle, preset, bundle.nozzle_type_filament_config(preset),
+                             bundle.printers.get_edited_preset().config) {}
+
+    FilamentRecipeView(const PresetBundle &bundle, const Preset &preset, const DynamicPrintConfig &source,
+                       const DynamicPrintConfig &printer)
+        : m_source(source)
+    {
+        if (preset.type != Preset::TYPE_FILAMENT || !preset.is_user() || preset.is_external ||
+            has_nozzle_type_parameters(source) || !has_nozzle_type_parameters(printer))
+            return;
+        const auto *model = printer.option<ConfigOptionString>("printer_model");
+        const auto *names = source.option<ConfigOptionStrings>("compatible_printers");
+        const auto *types = source.option<ConfigOptionStrings>("filament_extruder_variant");
+        const auto *indices = source.option<ConfigOptionInts>("filament_nozzle_variant");
+        if (!model || model->value != "Creality K3" || !names || names->empty() ||
+            !types || types->size() != 1 || !indices || indices->size() != 1 || indices->values.front() != 0)
+            return;
+        const bool linked = std::any_of(names->values.begin(), names->values.end(), [&](const std::string &name) {
+            const Preset *machine = bundle.printers.find_preset_baseline(name);
+            const auto *other = machine ? machine->config.option<ConfigOptionString>("printer_model") : nullptr;
+            return other && other->value == model->value && has_nozzle_type_parameters(machine->config);
+        });
+        if (!linked)
+            return;
+        try {
+            validate_filament_variant_table(source);
+            auto &recipe = m_recipe.emplace(source);
+            recipe.erase("filament_extruder_variant");
+            recipe.erase("filament_nozzle_variant");
+            recipe.set_key_value("filament_nozzle_types", types->clone());
+            validate_nozzle_type_parameter_table(recipe, NozzleParameterTable::Filament, &printer);
+        } catch (const ConfigurationError &) {
+            // Keep malformed spare presets incompatible without blocking the entire menu.
+            m_recipe.reset();
+        }
+    }
+
+    const DynamicPrintConfig &get() const { return m_recipe ? *m_recipe : m_source; }
+
+private:
+    const DynamicPrintConfig &m_source;
+    std::optional<DynamicPrintConfig> m_recipe;
+};
+} // namespace
+
 //BBS: get current project embedded presets
 std::vector<Preset*> PresetBundle::get_current_project_embedded_presets()
 {
+    const bool active_types = has_nozzle_type_parameters(printers.get_edited_preset().config);
+    std::set<std::string> printer_names, process_names, filament_names;
+    PresetCollection *collections[] = {&printers, &prints, &filaments};
+    const auto names_for = [&](Preset::Type type) -> std::set<std::string>& {
+        return type == Preset::TYPE_PRINTER ? printer_names :
+               type == Preset::TYPE_PRINT ? process_names : filament_names;
+    };
+    if (active_types) {
+        printer_names.insert(printers.get_selected_preset_name());
+        process_names.insert(prints.get_selected_preset_name());
+        filament_names.insert(filament_presets.begin(), filament_presets.end());
+    }
+    // Project-owned sources survive switching to an ordinary printer as well.
+    // Merely visiting a preset in the UI does not add it to this set.
+    for (const auto &entry : m_nozzle_project_sources)
+        names_for(entry.first.first).insert(entry.first.second);
+    for (const PresetCollection *collection : collections)
+        for (const Preset &preset : collection->get_presets())
+            if (preset.is_project_embedded && has_nozzle_type_parameters(preset.config))
+                names_for(preset.type).insert(preset.name);
+    if (active_types || !printer_names.empty() || !process_names.empty() || !filament_names.empty()) {
+        const auto find_source = [&](const PresetCollection &collection, const std::string &name) -> const Preset* {
+            const auto embedded = m_nozzle_project_sources.find(std::make_pair(collection.type(), name));
+            if (embedded != m_nozzle_project_sources.end()) return &embedded->second;
+            const Preset *source = collection.find_preset_baseline(name);
+            if (source == nullptr) throw ConfigurationError("Missing project source preset: " + name);
+            return source;
+        };
+        const auto current_config = [&](const PresetCollection &collection, const std::string &name,
+                                        const std::map<std::string, DynamicPrintConfig> &edits) -> const DynamicPrintConfig& {
+            if (name == collection.get_selected_preset_name()) return collection.get_edited_preset().config;
+            const auto edited = edits.find(name);
+            return edited == edits.end() ? find_source(collection, name)->config : edited->second;
+        };
+        const std::string active_model = printer_model_identity(printers.get_edited_preset());
+        const auto add_machines = [&](const DynamicPrintConfig &config) {
+            const ConfigOption *option = config.option("compatible_printers");
+            const auto *names = dynamic_cast<const ConfigOptionStrings *>(option);
+            if (option != nullptr && names == nullptr)
+                throw ConfigurationError("compatible_printers: expected a list of preset names");
+            if (names != nullptr && !names->empty()) {
+                for (const std::string &name : names->values) {
+                    const Preset *machine = printers.find_preset_baseline(name);
+                    if (machine != nullptr && has_nozzle_type_parameters(machine->config) &&
+                        printer_model_identity(*machine) == active_model)
+                        printer_names.insert(name);
+                }
+            } else {
+                // Conditions need the authored diameter contexts even on a machine
+                // without local resources. Only source baselines are added here.
+                for (const Preset &machine : printers.get_presets())
+                    if (!machine.is_default && has_nozzle_type_parameters(machine.config) &&
+                        printer_model_identity(machine) == active_model)
+                        printer_names.insert(machine.name);
+            }
+        };
+        for (const std::string &name : filament_names)
+            add_machines(current_config(filaments, name, m_nozzle_filament_edits));
+        for (const std::string &name : process_names)
+            add_machines(current_config(prints, name, m_nozzle_process_edits));
+
+        std::vector<std::unique_ptr<Preset>> owned;
+        const auto append_sources = [&](PresetCollection &collection, const std::set<std::string> &names,
+                                        const std::map<std::string, DynamicPrintConfig> &edits) {
+            for (const std::string &name : names) {
+                const Preset *source = find_source(collection, name);
+                const bool project_owned = source->is_project_embedded ||
+                    m_nozzle_project_sources.count(std::make_pair(source->type, name)) != 0;
+                const bool active = active_types && (source->type == Preset::TYPE_FILAMENT
+                    ? std::find(filament_presets.begin(), filament_presets.end(), name) != filament_presets.end()
+                    : name == collection.get_selected_preset_name());
+                const DynamicPrintConfig &current = active || project_owned
+                    ? current_config(collection, name, edits) : source->config;
+                std::unique_ptr<Preset> copy(new Preset(*source));
+                // The main config owns current values. Embed the source baseline for active presets;
+                // inactive project-owned presets keep their values in their existing embedded file.
+                if (!active) copy->config = current;
+                if (active && source->type == Preset::TYPE_FILAMENT && !has_nozzle_type_parameters(source->config)) {
+                    const FilamentRecipeView baseline(*this, *source, source->config, printers.get_edited_preset().config);
+                    copy->config = baseline.get();
+                }
+                // Per-preset compatibility lists cannot be flattened into the combined main config.
+                for (const char *key : {"compatible_printers", "compatible_prints"})
+                    if (const ConfigOption *option = current.option(key))
+                        copy->config.set_key_value(key, option->clone());
+                if (copy->type == Preset::TYPE_PRINT)
+                    for (const char *key : {"material_flow_dependent_temperature", "material_flow_temp_graph", "purge_in_prime_tower"})
+                        copy->config.erase(key);
+                // Embedded identities must match the source name even when the
+                // baseline leaves its settings ID empty.
+                if (copy->type == Preset::TYPE_PRINTER)
+                    copy->config.opt_string("printer_settings_id", true) = copy->name;
+                else if (copy->type == Preset::TYPE_PRINT)
+                    copy->config.opt_string("print_settings_id", true) = copy->name;
+                else if (copy->type == Preset::TYPE_FILAMENT)
+                    copy->config.option<ConfigOptionStrings>("filament_settings_id", true)->values = {copy->name};
+                copy->config.set_key_value("inherits", new ConfigOptionString());
+                clear_project_connection_options(copy->config);
+                copy->config.erase("process_variant_source_indices");
+                copy->is_project_embedded = true;
+                copy->is_external = true;
+                copy->is_system = false;
+                copy->vendor = nullptr;
+                owned.push_back(std::move(copy));
+            }
+        };
+        append_sources(printers, printer_names, m_nozzle_printer_edits);
+        append_sources(prints, process_names, m_nozzle_process_edits);
+        append_sources(filaments, filament_names, m_nozzle_filament_edits);
+        // Ordinary embedded presets retain their established serialization path.
+        for (PresetCollection *collection : collections)
+            for (Preset *preset : collection->get_project_embedded_presets()) {
+                std::unique_ptr<Preset> copy(preset);
+                // The serialized diff may omit its unchanged type identity. Inspect the source.
+                const Preset *source = collection->find_preset(copy->name, false);
+                if (source != nullptr && !has_nozzle_type_parameters(source->config))
+                    owned.push_back(std::move(copy));
+            }
+        std::vector<Preset*> result;
+        for (auto &preset : owned) result.push_back(preset.release());
+        return result;
+    }
     std::vector<Preset*> project_presets;
 
     project_presets = this->prints.get_project_embedded_presets();
@@ -717,8 +1374,23 @@ std::vector<Preset*> PresetBundle::get_current_project_embedded_presets()
 //BBS: reset project embedded presets
 void PresetBundle::reset_project_embedded_presets()
 {
+    project_config.erase("filament_replacement_pending");
+    m_project_nozzle_printer.clear();
+    m_nozzle_project_sources.clear();
+    m_nozzle_printer_switch_states.clear();
+    // A new project must not retain return selections or edits of removed embedded sources.
+    m_nozzle_printer_edits.clear();
+    m_extruder_mode_drafts.clear();
+    m_nozzle_process_edits.clear();
+    m_nozzle_filament_edits.clear();
+    m_single_nozzle_printer.clear();
+    m_single_nozzle_process.clear();
+    m_multi_nozzle_printer.clear();
+    m_multi_nozzle_process.clear();
+    invalidate_nozzle_mode_selection_snapshots();
     std::string prefer_printer;
     Preset& current_printer = this->printers.get_selected_preset();
+    const bool had_type_parameters = has_nozzle_type_parameters(current_printer.config);
     ConfigOption* inherits = current_printer.config.option("inherits");
     if (inherits) {
         prefer_printer = dynamic_cast<ConfigOptionString *>(inherits)->value;
@@ -734,8 +1406,16 @@ void PresetBundle::reset_project_embedded_presets()
         else
            this->printers.select_preset(this->printers.first_visible_idx());
 
-        //this->update_multi_material_filament_presets();
-        this->update_compatible(PresetSelectCompatibleType::Never);
+        // A hidden parent makes select_preset_by_name fall back to the first
+        // visible printer. Its tabs must not see the removed project's nozzle
+        // choices or type-based process and filament presets during reset.
+        if (had_type_parameters && !has_nozzle_type_parameters(printers.get_edited_preset().config)) {
+            reset_project_nozzle_state_for_printer_switch();
+            update_compatible(PresetSelectCompatibleType::Always, PresetSelectCompatibleType::Always, true);
+            initialize_project_filament_mapping();
+        } else {
+            update_compatible(PresetSelectCompatibleType::Never);
+        }
     }
     else if (filament_reselect || print_reselect) {
         //Preset& current_printer = this->printers.get_selected_preset();
@@ -1021,6 +1701,19 @@ PresetsConfigSubstitutions PresetBundle::load_user_presets(AppConfig &          
     return substitutions;
 }
 
+static std::string preset_entry_path(const fs::path &folder, const mz_zip_archive_file_stat &entry, int index)
+{
+    const std::string path(entry.m_filename);
+    const auto separator = path.find_last_of("/\\");
+    const std::string name = separator == std::string::npos ? path : path.substr(separator + 1);
+    if (entry.m_is_directory || name == BUNDLE_STRUCTURE_JSON_NAME || !boost::iends_with(name, ".json"))
+        return {};
+
+    // ZIP names may use a legacy encoding. Preset names come from JSON, so only
+    // use the archive index when creating the temporary filesystem path.
+    return (folder / ("preset_" + std::to_string(index) + ".json")).make_preferred().string();
+}
+
 PresetsConfigSubstitutions PresetBundle::import_presets(std::vector<std::string> &              files,
                                                         std::function<int(std::string const &)> override_confirm,
                                                         ForwardCompatibilitySubstitutionRule    rule)
@@ -1079,17 +1772,11 @@ PresetsConfigSubstitutions PresetBundle::import_presets(std::vector<std::string>
                 mz_zip_archive_file_stat file_stat;
                 status = mz_zip_reader_file_stat(&zip_archive, i, &file_stat);
                 if (status) {
-                    std::string file_name = file_stat.m_filename;
-                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Form zip file: " << file << ". Read file name: " << file_stat.m_filename;
-                    size_t index = file_name.find_last_of('/');
-                    if (std::string::npos != index) {
-                        file_name = file_name.substr(index + 1);
-                    }
-                    if (BUNDLE_STRUCTURE_JSON_NAME == file_name) continue;
-                    // create target file path
-                    std::string target_file_path = boost::filesystem::path(temp_folder / file_name).make_preferred().string();
+                    std::string target_file_path = preset_entry_path(temp_folder, file_stat, i);
+                    if (target_file_path.empty())
+                        continue;
 
-                    status = mz_zip_reader_extract_to_file(&zip_archive, i, encode_path(target_file_path.c_str()).c_str(), MZ_ZIP_FLAG_CASE_SENSITIVE);
+                    status = mz_zip_reader_extract_to_file(&zip_archive, i, target_file_path.c_str(), MZ_ZIP_FLAG_CASE_SENSITIVE);
                     // target file is opened
                     if (MZ_FALSE == status) {
                         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Failed to open target file: " << target_file_path;
@@ -1108,6 +1795,63 @@ PresetsConfigSubstitutions PresetBundle::import_presets(std::vector<std::string>
     return substitutions;
 }
 
+namespace {
+std::string legacy_k3_diameter_preset(const std::string &name, const std::string &diameter);
+
+struct K3FilamentImport {
+    std::string name;
+    std::string parent;
+    size_t column;
+};
+
+std::vector<K3FilamentImport> k3_filament_imports(const PresetCollection &collection,
+                                                  const std::string &name, const DynamicPrintConfig &config)
+{
+    const auto *parent = config.option<ConfigOptionString>("inherits");
+    if (!parent || !boost::algorithm::ends_with(parent->value, " @Creality K3") ||
+        has_nozzle_type_parameters(config) || collection.find_preset_baseline(parent->value))
+        return {};
+
+    // Standalone v7 exports omit the machine catalog. Keep its original column
+    // order even when a material has no system recipe for a particular diameter.
+    std::vector<K3FilamentImport> presets;
+    size_t column = 0;
+    for (const char *diameter : {"0.4", "0.2", "0.6", "0.8"}) {
+        const size_t index = column++;
+        const auto *base = collection.find_preset_baseline(legacy_k3_diameter_preset(parent->value, diameter));
+        if (!base || !base->is_system || !has_nozzle_type_parameters(base->config))
+            continue;
+        std::string target = legacy_k3_diameter_preset(name, diameter);
+        if (target == name)
+            target += std::string(" @Creality K3 ") + diameter + " nozzle";
+        presets.push_back({target, base->name, index});
+    }
+    return presets;
+}
+
+DynamicPrintConfig k3_filament_values(const DynamicPrintConfig &source, const K3FilamentImport &preset)
+{
+    DynamicPrintConfig values(source);
+    values.opt_string("inherits") = preset.parent;
+    values.option<ConfigOptionStrings>("filament_settings_id")->values = {preset.name};
+    values.erase("compatible_printers"); // Use the new parent's machine compatibility.
+    values.erase("filament_extruder_variant");
+    values.erase("filament_nozzle_variant");
+    for (const auto &key : filament_options_with_variant) {
+        auto *out = dynamic_cast<ConfigOptionVectorBase *>(values.option(key));
+        if (!out || out->size() <= 1)
+            continue;
+        // Some exports repeat the four pressure advance columns per head.
+        // The first group contains the user's edited values.
+        if (out->size() != 4 && !(key == "pressure_advance" && out->size() == 16))
+            throw ConfigurationError("Unexpected legacy K3 filament table: " + key);
+        out->resize(1);
+        out->set_at(source.option(key), 0, preset.column);
+    }
+    return values;
+}
+} // namespace
+
 bool PresetBundle::import_json_presets(PresetsConfigSubstitutions &            substitutions,
                                        std::string &                           file,
                                        std::function<int(std::string const &)> override_confirm,
@@ -1122,6 +1866,8 @@ bool PresetBundle::import_json_presets(PresetsConfigSubstitutions &            s
         std::map<std::string, std::string> key_values;
         std::string                        reason;
         ConfigSubstitutions                config_substitutions = config.load_from_json(file, rule, key_values, reason);
+        if (!reason.empty())
+            throw ConfigurationError(reason);
         std::string                        name                 = key_values[BBL_JSON_KEY_NAME];
         std::string                        version_str          = key_values[BBL_JSON_KEY_VERSION];
         boost::optional<Semver>            version              = Semver::parse(version_str);
@@ -1163,127 +1909,129 @@ bool PresetBundle::import_json_presets(PresetsConfigSubstitutions &            s
             BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Preset type is unknown, not loading: " << name;
             return false;
         }
-        if (overwrite == 0) overwrite = 1;
-        bool bHasFoundPreset = false;
-        if (auto p = collection->find_preset(name, false)) {
-            if (p->is_default || p->is_system) {
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Preset already present and is system preset, not loading: " << name;
+        if (collection->type() == Preset::TYPE_FILAMENT)
+            validate_filament_constraint_cardinality(config, 1);
+        auto save_one = [&](std::string name, DynamicPrintConfig config) -> bool {
+            if (overwrite == 0) overwrite = 1;
+            bool bHasFoundPreset = false;
+            if (auto p = collection->find_preset(name, false)) {
+                if (p->is_default || p->is_system) {
+                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Preset already present and is system preset, not loading: " << name;
+                    return false;
+                }
+                bHasFoundPreset = true;
+                if (overwrite != 2 && overwrite != 3) overwrite = override_confirm(name); //3: yes to all  2: no to all
+            }
+            if (overwrite == 0 || overwrite == 2) {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Preset already present, not loading: " << name;
                 return false;
             }
-            bHasFoundPreset = true;
-            if (overwrite != 2 && overwrite != 3) overwrite = override_confirm(name); //3: yes to all  2: no to all
-        }
-        if (overwrite == 0 || overwrite == 2) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Preset already present, not loading: " << name;
-            return false;
-        }
-        if (overwrite == -1) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " cancel load, not loading: " << name;
-            return false;
-        }
-        /*
-        if (bHasFoundPreset && overwrite == 4) {
-            std::string new_name;
-            Preset*     new_preset = nullptr;
-
-            for (int i = 1; i < 100; ++i) {
-                new_name   = name + "(" + std::to_string(i) + ")";
-                new_preset = collection->find_preset(new_name, false);
-                if (new_preset == nullptr)
-                    break;
+            if (overwrite == -1) {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " cancel load, not loading: " << name;
+                return false;
             }
-
-            if (!new_preset) {
-                // exist_preset = true;
-                collection->save_current_preset(new_name, false, false);
-                new_preset = collection->find_preset(new_name, false, true);
-                if (new_preset) {
-                    new_preset->sync_info = "create";
-
-                    BOOST_LOG_TRIVIAL(info) << "sync_preset: create preset = " << new_preset->name;
-                    new_preset->save_info();
-                    result.push_back(file);
+            DynamicPrintConfig new_config;
+            Preset *           inherit_preset  = nullptr;
+            ConfigOption *     inherits_config = config.option(BBL_JSON_KEY_INHERITS);
+            std::string        inherits_value;
+            if (inherits_config) {
+                ConfigOptionString *option_str = dynamic_cast<ConfigOptionString *>(inherits_config);
+                inherits_value                 = option_str->value;
+                inherit_preset                 = collection->find_preset(inherits_value, false, true);
+                if (inherit_preset == nullptr && inherits_value.find("  @") != std::string::npos) {
+                    boost::replace_all(inherits_value, "  @", " @");
+                    inherit_preset = collection->find_preset(inherits_value, false, true);
                 }
             }
+            if (inherit_preset) {
+                validate_nozzle_parameter_inheritance(inherit_preset->config, config);
+                new_config = inherit_preset->config;
+            } else {
+                // We support custom root preset now
+                /* auto inherits_config2 = dynamic_cast<ConfigOptionString*>(inherits_config);
+                if (inherits_config2 && !inherits_config2->value.empty()) {
+                    // we should skip this preset here
+                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", can not find inherit preset for user preset %1%, just skip") % name;
+                    return false;
+                }*/
+                // Find a default preset for the config. The PrintPresetCollection provides different default preset based on the "printer_technology" field.
+                const Preset &default_preset = collection->default_preset_for(config);
+                new_config                   = default_preset.config;
+                if (has_nozzle_type_parameters(config)) {
+                    const NozzleParameterTable table = collection->type() == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                        collection->type() == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+                    prepare_nozzle_type_parameter_defaults(new_config, table, &config);
+                }
+            }
+            new_config.apply(std::move(config));
+
+            if (bHasFoundPreset && overwrite == 4) {
+                std::string new_name = "";
+                Preset* new_preset = nullptr;
+                for (int i = 1; i < 100; ++i) {
+                    new_name   = name + "(" + std::to_string(i) + ")";
+                    new_preset = collection->find_preset(new_name, false);
+                    if (new_preset == nullptr)
+                        break;
+                }
+                if (!new_preset) {
+                    name = new_name;
+                    if (collection == &filaments)
+                        new_config.option<ConfigOptionStrings>("filament_settings_id", true)->values = {name};
+                }
+            }
+
+            bool detach = false;
+            if (inherit_preset == nullptr) {
+                if (config.has(BBL_JSON_KEY_INHERITS)) {
+                    const ConfigOption* opt = config.option(BBL_JSON_KEY_INHERITS);
+                    if (opt != nullptr) {
+                        std::string value = opt->serialize();
+                        if (value.empty())
+                            detach = true;
+                    }
+                }
+            }
+
+            Preset &preset     = collection->load_preset(collection->path_from_name(name, detach), name, std::move(new_config), false);
+            if (key_values.find(BBL_JSON_KEY_FILAMENT_ID) != key_values.end())
+                preset.filament_id = key_values[BBL_JSON_KEY_FILAMENT_ID];
+            preset.is_external = true;
+            preset.version     = *version;
+            inherit_preset     = collection->find_preset(inherits_value, false, true); // pointer maybe wrong after insert, redo find
+            if (inherit_preset) preset.base_id = inherit_preset->setting_id;
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " " << __LINE__ << preset.name << " have filament_id: " << preset.filament_id << " and base_id: " << preset.base_id;
+            Preset::normalize(preset.config);
+            // Report configuration fields, which are misplaced into a wrong group.
+            const Preset &default_preset = collection->default_preset_for(new_config);
+            std::string   incorrect_keys = Preset::remove_invalid_keys(preset.config, default_preset.config);
+            if (!incorrect_keys.empty()) {
+                ++m_errors;
+                BOOST_LOG_TRIVIAL(error) << "Error in a preset file: The preset \"" << preset.file
+                                         << "\" contains the following incorrect keys: " << incorrect_keys << ", which were removed";
+            }
+            if (!config_substitutions.empty())
+                substitutions.push_back({name, collection->type(), PresetConfigSubstitutions::Source::UserFile, file, std::move(config_substitutions)});
+
+            preset.save(inherit_preset ? &inherit_preset->config : nullptr);
             return true;
-        }*/
+        };
 
-        DynamicPrintConfig new_config;
-        Preset *           inherit_preset  = nullptr;
-        ConfigOption *     inherits_config = config.option(BBL_JSON_KEY_INHERITS);
-        std::string        inherits_value;
-        if (inherits_config) {
-            ConfigOptionString *option_str = dynamic_cast<ConfigOptionString *>(inherits_config);
-            inherits_value                 = option_str->value;
-            inherit_preset                 = collection->find_preset(inherits_value, false, true);
-            if (inherit_preset == nullptr && inherits_value.find("  @") != std::string::npos) {
-                boost::replace_all(inherits_value, "  @", " @");
-                inherit_preset = collection->find_preset(inherits_value, false, true);
-            }
-        }
-        if (inherit_preset) {
-            new_config = inherit_preset->config;
-        } else {
-            // We support custom root preset now
-            /* auto inherits_config2 = dynamic_cast<ConfigOptionString*>(inherits_config);
-            if (inherits_config2 && !inherits_config2->value.empty()) {
-                // we should skip this preset here
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", can not find inherit preset for user preset %1%, just skip") % name;
+        auto variants = collection == &filaments ? k3_filament_imports(*collection, name, config)
+                                                : std::vector<K3FilamentImport>{};
+        if (variants.empty()) {
+            if (!save_one(name, std::move(config)))
                 return false;
-            }*/
-            // Find a default preset for the config. The PrintPresetCollection provides different default preset based on the "printer_technology" field.
-            const Preset &default_preset = collection->default_preset_for(config);
-            new_config                   = default_preset.config;
-        }
-        new_config.apply(std::move(config));
-
-        if (bHasFoundPreset && overwrite == 4) {
-            std::string new_name = "";
-            Preset* new_preset = nullptr;
-            for (int i = 1; i < 100; ++i) {
-                new_name   = name + "(" + std::to_string(i) + ")";
-                new_preset = collection->find_preset(new_name, false);
-                if (new_preset == nullptr)
+        } else {
+            bool saved = false;
+            for (const auto &variant : variants) {
+                saved |= save_one(variant.name, k3_filament_values(config, variant));
+                if (overwrite == -1)
                     break;
             }
-            if (!new_preset) {
-                name = new_name;
-            }
+            if (!saved)
+                return false;
         }
-
-        bool detach = false;
-        if (inherit_preset == nullptr) {
-            if (config.has(BBL_JSON_KEY_INHERITS)) {
-                const ConfigOption* opt = config.option(BBL_JSON_KEY_INHERITS);
-                if (opt != nullptr) {
-                    std::string value = opt->serialize();
-                    if (value.empty())
-                        detach = true;
-                }
-            }
-        }
-
-        Preset &preset     = collection->load_preset(collection->path_from_name(name, detach), name, std::move(new_config), false);
-        if (key_values.find(BBL_JSON_KEY_FILAMENT_ID) != key_values.end())
-            preset.filament_id = key_values[BBL_JSON_KEY_FILAMENT_ID];
-        preset.is_external = true;
-        preset.version     = *version;
-        inherit_preset     = collection->find_preset(inherits_value, false, true); // pointer maybe wrong after insert, redo find
-        if (inherit_preset) preset.base_id = inherit_preset->setting_id;
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " " << __LINE__ << preset.name << " have filament_id: " << preset.filament_id << " and base_id: " << preset.base_id;
-        Preset::normalize(preset.config);
-        // Report configuration fields, which are misplaced into a wrong group.
-        const Preset &default_preset = collection->default_preset_for(new_config);
-        std::string   incorrect_keys = Preset::remove_invalid_keys(preset.config, default_preset.config);
-        if (!incorrect_keys.empty()) {
-            ++m_errors;
-            BOOST_LOG_TRIVIAL(error) << "Error in a preset file: The preset \"" << preset.file
-                                     << "\" contains the following incorrect keys: " << incorrect_keys << ", which were removed";
-        }
-        if (!config_substitutions.empty())
-            substitutions.push_back({name, collection->type(), PresetConfigSubstitutions::Source::UserFile, file, std::move(config_substitutions)});
-
-        preset.save(inherit_preset ? &inherit_preset->config : nullptr);
         result.push_back(file);
     } catch (const std::ifstream::failure &err) {
         ++m_errors;
@@ -1337,6 +2085,18 @@ int PresetBundle::getJsonFileInfo(const std::string& file, STGetJsonFileInfo& st
             return -1;
         }
 
+        if (collection == &filaments) {
+            const auto variants = k3_filament_imports(*collection, name, config);
+            for (const auto &variant : variants) {
+                if (collection->find_preset(variant.name, false)) {
+                    stGetJsonFileInfo.hasSamePreset = true;
+                    stGetJsonFileInfo.name = variant.name;
+                    return 1;
+                }
+            }
+            if (!variants.empty())
+                return 0;
+        }
         if (auto p = collection->find_preset(name, false)) {
             if (p->is_default || p->is_system) {
                 BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Preset already present and is system preset, not loading: " << name;
@@ -1466,19 +2226,11 @@ PresetsConfigSubstitutions PresetBundle::import_presets_multifile(std::vector<st
                     mz_zip_archive_file_stat file_stat;
                     status = mz_zip_reader_file_stat(&zip_archive, i, &file_stat);
                     if (status) {
-                        std::string file_name = file_stat.m_filename;
-                        BOOST_LOG_TRIVIAL(info)
-                            << __FUNCTION__ << " Form zip file: " << file << ". Read file name: " << file_stat.m_filename;
-                        size_t index = file_name.find_last_of('/');
-                        if (std::string::npos != index) {
-                            file_name = file_name.substr(index + 1);
-                        }
-                        if (BUNDLE_STRUCTURE_JSON_NAME == file_name)
+                        std::string target_file_path = preset_entry_path(temp_folder, file_stat, i);
+                        if (target_file_path.empty())
                             continue;
-                        // create target file path
-                        std::string target_file_path = boost::filesystem::path(temp_folder / file_name).make_preferred().string();
 
-                        status = mz_zip_reader_extract_to_file(&zip_archive, i, encode_path(target_file_path.c_str()).c_str(),
+                        status = mz_zip_reader_extract_to_file(&zip_archive, i, target_file_path.c_str(),
                                                                MZ_ZIP_FLAG_CASE_SENSITIVE);
                         // target file is opened
                         if (MZ_FALSE == status) {
@@ -1549,18 +2301,11 @@ PresetsConfigSubstitutions PresetBundle::import_presets_multifile(std::vector<st
                 mz_zip_archive_file_stat file_stat;
                 status = mz_zip_reader_file_stat(&zip_archive, i, &file_stat);
                 if (status) {
-                    std::string file_name = file_stat.m_filename;
-                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Form zip file: " << file << ". Read file name: " << file_stat.m_filename;
-                    size_t index = file_name.find_last_of('/');
-                    if (std::string::npos != index) {
-                        file_name = file_name.substr(index + 1);
-                    }
-                    if (BUNDLE_STRUCTURE_JSON_NAME == file_name)
+                    std::string target_file_path = preset_entry_path(temp_folder, file_stat, i);
+                    if (target_file_path.empty())
                         continue;
-                    // create target file path
-                    std::string target_file_path = boost::filesystem::path(temp_folder / file_name).make_preferred().string();
 
-                    status = mz_zip_reader_extract_to_file(&zip_archive, i, encode_path(target_file_path.c_str()).c_str(),
+                    status = mz_zip_reader_extract_to_file(&zip_archive, i, target_file_path.c_str(),
                                                            MZ_ZIP_FLAG_CASE_SENSITIVE);
                     // target file is opened
                     if (MZ_FALSE == status) {
@@ -1728,8 +2473,10 @@ int PresetBundle::validate_presets(const std::string &file_name, DynamicPrintCon
     size_t filament_count = filament_preset_name.size();
     while (filament_count > 0 && filament_preset_name[filament_count - 1].empty())
         --filament_count;
-    if (filament_count == 0)
-        filament_count = config.option<ConfigOptionFloats>("filament_diameter")->values.size();
+    if (filament_count == 0) {
+        if (const auto *diameters = config.option<ConfigOptionFloats>("filament_diameter"))
+            filament_count = diameters->size();
+    }
     inherits_values.resize(filament_count + 2, std::string());
     different_values.resize(filament_count + 2, std::string());
     filament_preset_name.resize(filament_count, std::string());
@@ -2276,7 +3023,18 @@ void PresetBundle::save_changes_for_preset(const std::string& new_name, Preset::
     // if we want to save just some from selected options
     if (!unselected_options.empty()) {
         // revert unselected options to the old values
-        presets.get_edited_preset().config.apply_only(presets.get_selected_preset().config, unselected_options);
+        DynamicPrintConfig &edited = presets.get_edited_preset().config;
+        const DynamicPrintConfig &reference = presets.get_selected_preset().config;
+        if ((type == Preset::TYPE_PRINTER || type == Preset::TYPE_PRINT || type == Preset::TYPE_FILAMENT) &&
+            (has_nozzle_type_parameters(edited) || has_nozzle_type_parameters(reference))) {
+            const NozzleParameterTable table = type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                type == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+            const DynamicPrintConfig &printer = printers.get_edited_preset().config;
+            copy_nozzle_parameter_options(edited, type == Preset::TYPE_PRINTER ? edited : printer,
+                reference, type == Preset::TYPE_PRINTER ? reference : printer, table, unselected_options, true);
+        } else {
+            edited.apply_only(reference, unselected_options);
+        }
     }
 
     // Save the preset into Slic3r::data_dir / presets / section_name / preset_name.ini
@@ -2372,15 +3130,1613 @@ void PresetBundle::load_installed_sla_materials(AppConfig &config)
 
 void PresetBundle::sync_project_filament_mapping_count(size_t filament_count)
 {
+    if ((!m_single_nozzle_filaments.empty() && m_single_nozzle_filaments.size() != filament_count) ||
+        (!m_multi_nozzle_filaments.empty() && m_multi_nozzle_filaments.size() != filament_count))
+        invalidate_nozzle_mode_selection_snapshots();
+
     ConfigOptionInts *filament_map = project_config.option<ConfigOptionInts>("filament_map", true);
     filament_map->values.resize(filament_count, 1);
 
     ConfigOptionInts *filament_volume_map = project_config.option<ConfigOptionInts>("filament_volume_map", true);
     filament_volume_map->values.resize(filament_count, 0);
+    // New slots are unselected; never copy another material's target diameter.
+    project_config.option<ConfigOptionStrings>("filament_diameter_map", true)->values.resize(filament_count);
+    if (auto *pending = project_config.option<ConfigOptionBools>("filament_replacement_pending"))
+        pending->values.resize(filament_count, false);
 
     project_config.option<ConfigOptionInts>("filament_map_2", true)->values =
         build_filament_map_2(filament_map->values);
 
+}
+
+namespace {
+std::string nozzle_source_string(const DynamicPrintConfig &config, const char *key)
+{
+    const auto *value = config.option<ConfigOptionString>(key);
+    return value == nullptr ? std::string() : value->value;
+}
+
+double nozzle_source_diameter(const std::string &text)
+{
+    std::istringstream stream(text);
+    stream.imbue(std::locale::classic());
+    double diameter = 0.0;
+    if (!(stream >> diameter) || !std::isfinite(diameter) || diameter <= 0.0 ||
+        stream.peek() != std::char_traits<char>::eof())
+        throw ConfigurationError("Invalid target nozzle diameter: " + text);
+    return diameter;
+}
+
+bool nozzle_source_same_diameter(const std::string &a, const std::string &b)
+{
+    return std::abs(nozzle_source_diameter(a) - nozzle_source_diameter(b)) < EPSILON;
+}
+
+std::string nozzle_source_diameter_text(double diameter)
+{
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << diameter;
+    return stream.str();
+}
+
+DynamicPrintConfig nozzle_source_material_recipe(const DynamicPrintConfig &recipe, const DynamicPrintConfig &source,
+                                                const std::string &recipe_name, const std::string &source_name)
+{
+    DynamicPrintConfig selected = recipe;
+    // A diameter-specific recipe must not silently remove a material restriction.
+    for (const std::string &key : filament_constraint_keys()) {
+        const ConfigOption *before = source.option(key);
+        const ConfigOption *after = selected.option(key);
+        const ConfigOptionDef *definition = print_config_def.get(key);
+        if (before == nullptr || definition == nullptr || definition->default_value.get() == nullptr ||
+            *before == *definition->default_value)
+            continue;
+        if (after != nullptr && *after != *definition->default_value && *after != *before)
+            throw ConfigurationError("Material recipes have conflicting restrictions: " + source_name + " / " + recipe_name);
+        selected.set_key_value(key, before->clone());
+    }
+    return selected;
+}
+
+}
+
+const DynamicPrintConfig &PresetBundle::nozzle_type_preset_config(const Preset &preset) const
+{
+    const PresetCollection *collection = preset.type == Preset::TYPE_PRINTER ? &printers :
+        preset.type == Preset::TYPE_PRINT ? &prints : preset.type == Preset::TYPE_FILAMENT ? &filaments : nullptr;
+    if (collection == nullptr) return preset.config;
+    if (preset.name == collection->get_selected_preset_name()) {
+        if (&preset == &collection->get_edited_preset())
+            return preset.config;
+        const Preset *baseline = collection->find_preset_baseline(preset.name);
+        return &preset == baseline ? collection->get_edited_preset().config : preset.config;
+    }
+    const auto &edits = preset.type == Preset::TYPE_PRINTER ? m_nozzle_printer_edits :
+        preset.type == Preset::TYPE_PRINT ? m_nozzle_process_edits : m_nozzle_filament_edits;
+    if (edits.empty())
+        return preset.config;
+    const auto found = edits.find(preset.name);
+    if (found == edits.end())
+        return preset.config;
+    // Explicit temporary presets (for example CLI overrides) own their supplied config.
+    const Preset *baseline = collection->find_preset_baseline(preset.name);
+    if (&preset != baseline && &preset != &collection->get_edited_preset())
+        return preset.config;
+    return found->second;
+}
+
+PresetCompatibilityResult PresetBundle::evaluate_nozzle_type_source_compatibility(const DynamicPrintConfig &config,
+                                                                                 const Preset &printer, bool source_is_default) const
+{
+    if (has_nozzle_type_parameters(printer.config) != has_nozzle_type_parameters(config))
+        return {PresetCompatibilityStatus::Incompatible, "Preset and printer nozzle parameter formats differ"};
+    const auto direct = evaluate_compatibility_with_printer(config, printer, source_is_default);
+    if (direct.status != PresetCompatibilityStatus::Incompatible) return direct;
+    std::vector<std::string> equivalent_names;
+    const auto *compatible = dynamic_cast<const ConfigOptionStrings *>(config.option("compatible_printers"));
+    if (compatible != nullptr && !compatible->empty() && has_nozzle_type_parameters(printer.config)) {
+        try {
+            // User/embedded copies retain the authored model/base-diameter scope.
+            // These aliases affect explicit lists only; expressions use the actual target.
+            const std::string model = printer_model_identity(printer);
+            const std::string diameter = nozzle_source_string(printer.config, "printer_variant");
+            for (const std::string &name : compatible->values) {
+                const Preset *source = printers.find_preset(name, false);
+                if (source == nullptr) continue;
+                const DynamicPrintConfig &source_config = nozzle_type_preset_config(*source);
+                if (has_nozzle_type_parameters(source_config) && printer_model_identity(*source) == model &&
+                    nozzle_source_same_diameter(nozzle_source_string(source_config, "printer_variant"), diameter)) {
+                    equivalent_names.push_back(name);
+                    break;
+                }
+            }
+        } catch (const ConfigurationError &error) {
+            return {PresetCompatibilityStatus::InvalidConfiguration, error.what()};
+        }
+    }
+    return equivalent_names.empty() ? direct :
+        evaluate_compatibility_with_printer(config, printer, source_is_default, equivalent_names);
+}
+
+PresetCompatibilityResult PresetBundle::evaluate_preset_compatibility(const Preset &preset, const Preset &printer,
+                                                                     const Preset *process) const
+{
+    const DynamicPrintConfig &printer_config = nozzle_type_preset_config(printer);
+    const FilamentRecipeView view(*this, preset, nozzle_type_preset_config(preset), printer_config);
+    const DynamicPrintConfig &config = view.get();
+    // Reject format mismatches immediately before making any temporary Preset copy.
+    if (has_nozzle_type_parameters(printer_config) != has_nozzle_type_parameters(config))
+        return {PresetCompatibilityStatus::Incompatible, "Preset and printer nozzle parameter formats differ"};
+    std::optional<Preset> printer_override;
+    const Preset *target = &printer;
+    if (&printer_config != &printer.config) {
+        printer_override.emplace(printer.type, printer.name, printer.is_default);
+        printer_override->is_system = printer.is_system;
+        printer_override->vendor = printer.vendor;
+        printer_override->config = printer_config;
+        target = &*printer_override;
+    }
+    PresetCompatibilityResult result = evaluate_nozzle_type_source_compatibility(config, *target, preset.is_default);
+    if (result.is_compatible() && process != nullptr && preset.type == Preset::TYPE_FILAMENT) {
+        const DynamicPrintConfig &process_config = nozzle_type_preset_config(*process);
+        if (&process_config == &process->config) {
+            result = evaluate_compatibility_with_print(config, *process, preset.is_default);
+        } else {
+            Preset process_target(process->type, process->name, process->is_default);
+            process_target.is_system = process->is_system;
+            process_target.config = process_config;
+            result = evaluate_compatibility_with_print(config, process_target, preset.is_default);
+        }
+    }
+    if (result.status == PresetCompatibilityStatus::InvalidConfiguration)
+        result.diagnostic = "Invalid compatibility for " + preset.name + ": " + result.diagnostic;
+    return result;
+}
+
+bool PresetBundle::nozzle_type_source_matches_printer(const DynamicPrintConfig &config, const std::string &name) const
+{
+    const Preset *source = printers.find_preset(name, false);
+    if (source == nullptr)
+        throw ConfigurationError("Printer preset not found: " + name);
+    if (!has_nozzle_type_parameters(config))
+        return false;
+    const DynamicPrintConfig &printer_config = nozzle_type_preset_config(*source);
+    if (!has_nozzle_type_parameters(printer_config)) return false;
+    std::optional<Preset> target_override;
+    if (&printer_config != &source->config) {
+        target_override.emplace(source->type, source->name, source->is_default);
+        target_override->is_system = source->is_system;
+        target_override->vendor = source->vendor;
+        target_override->config = printer_config;
+        source = &*target_override;
+    }
+    const auto result = evaluate_nozzle_type_source_compatibility(config, *source, false);
+    if (result.status == PresetCompatibilityStatus::InvalidConfiguration)
+        throw ConfigurationError(result.diagnostic);
+    return result.is_compatible();
+}
+
+const Preset *PresetBundle::try_find_nozzle_type_printer(const std::string &diameter, bool multi) const
+{
+    nozzle_source_diameter(diameter);
+    const Preset &active = printers.get_edited_preset();
+    const std::string model = nozzle_source_string(active.config, "printer_model");
+    const std::string identity = printer_model_identity(active);
+    auto matches = [&](const Preset &preset) {
+        const auto &config = nozzle_type_preset_config(preset);
+        if (!has_nozzle_type_parameters(config) || printer_model_identity(preset) != identity)
+            return false;
+        const std::string variant = nozzle_source_string(config, "printer_variant");
+        return !variant.empty() && nozzle_source_same_diameter(variant, diameter) &&
+               nozzle_preset_capabilities(config).allows_mode(multi);
+    };
+    if (matches(active))
+        return &active;
+    // A saved user copy must not make the authored diameter button ambiguous.
+    // Explicitly named and currently selected user presets are handled before this search.
+    for (bool system : {true, false}) {
+        const Preset *found = nullptr;
+        for (const Preset &preset : printers.get_presets()) {
+            if (preset.is_default || preset.is_system != system || !matches(preset))
+                continue;
+            if (found != nullptr)
+                throw ConfigurationError("Ambiguous printer preset for " + model + " / " + diameter);
+            found = &preset;
+        }
+        if (found != nullptr) return found;
+    }
+    return nullptr;
+}
+
+const Preset &PresetBundle::find_nozzle_type_printer(const std::string &diameter, bool multi) const
+{
+    if (const Preset *preset = try_find_nozzle_type_printer(diameter, multi))
+        return *preset;
+    const std::string model = nozzle_source_string(printers.get_edited_preset().config, "printer_model");
+    throw ConfigurationError("Missing printer preset for " + model + " / " + diameter);
+}
+
+void PresetBundle::project_nozzle_retraction_lengths(DynamicPrintConfig &runtime) const
+{
+    // Type rows may be shared by several diameters. Resolve the source by model
+    // and diameter, then match the projected drive/flow name, never the row number.
+    auto *lengths = runtime.option<ConfigOptionFloats>("retraction_length");
+    const auto &diameters = runtime.option<ConfigOptionFloats>("nozzle_diameter")->values;
+    const auto &types = runtime.option<ConfigOptionStrings>("printer_nozzle_types")->values;
+    if (!lengths || lengths->size() != diameters.size() || types.size() != diameters.size())
+        throw ConfigurationError("Incomplete physical nozzle retraction rows");
+
+    const double base = primary_nozzle_diameter(runtime);
+    std::map<double, const Preset *> sources;
+    for (size_t i = 0; i < diameters.size(); ++i) {
+        if (std::abs(diameters[i] - base) < EPSILON)
+            continue; // Already projected from the active preset, including edits.
+        auto [it, inserted] = sources.emplace(diameters[i], nullptr);
+        if (inserted)
+            it->second = try_find_nozzle_type_printer(nozzle_source_diameter_text(diameters[i]), false);
+        if (!it->second)
+            continue; // A standalone project may only supply the base preset.
+        const auto &source = nozzle_type_preset_config(*it->second);
+        const auto *rows = source.option<ConfigOptionStrings>("printer_nozzle_types");
+        if (!rows)
+            continue;
+        const auto row = std::find(rows->values.begin(), rows->values.end(), types[i]);
+        if (row == rows->values.end())
+            continue;
+        const int index = nozzle_type_parameter_value_index(source, NozzleParameterTable::Printer,
+                                                           "retraction_length", size_t(row - rows->values.begin()));
+        if (index >= 0)
+            lengths->set_at(source.option("retraction_length"), i, size_t(index));
+    }
+}
+
+bool PresetBundle::nozzle_type_recipe_matches(const Preset &recipe, const std::string &diameter) const
+{
+    if (!has_nozzle_type_parameters(FilamentRecipeView(*this, recipe).get()))
+        return false;
+    const Preset &active_printer = printers.get_edited_preset();
+    // Single-diameter execution must use the current machine, including its edits.
+    // Another same-diameter profile cannot satisfy a condition on its behalf.
+    if (!multi_nozzle_diameter_mode_enabled(project_config) &&
+        nozzle_source_same_diameter(nozzle_source_string(active_printer.config, "printer_variant"), diameter)) {
+        const auto result = evaluate_preset_compatibility(recipe, active_printer, &prints.get_edited_preset());
+        if (result.status == PresetCompatibilityStatus::InvalidConfiguration)
+            throw ConfigurationError(result.diagnostic);
+        return result.is_compatible();
+    }
+
+    // Other-diameter queries and multi-diameter recipes still need the target catalog.
+    const std::string model = printer_model_identity(active_printer);
+    for (const Preset &printer : printers.get_presets()) {
+        const DynamicPrintConfig &printer_config = nozzle_type_preset_config(printer);
+        if (!has_nozzle_type_parameters(printer_config) ||
+            printer_model_identity(printer) != model)
+            continue;
+        const std::string variant = nozzle_source_string(printer_config, "printer_variant");
+        if (variant.empty() || !nozzle_source_same_diameter(variant, diameter)) continue;
+        const auto result = evaluate_preset_compatibility(recipe, printer, &prints.get_edited_preset());
+        if (result.status == PresetCompatibilityStatus::InvalidConfiguration)
+            throw ConfigurationError(result.diagnostic);
+        if (result.is_compatible()) return true;
+    }
+    return false;
+}
+
+const Preset *PresetBundle::find_nozzle_type_filament_recipe_if_available(const Preset &source, const std::string &diameter) const
+{
+    nozzle_source_diameter(diameter);
+    if (nozzle_type_recipe_matches(source, diameter))
+        return &source;
+    // A source without a shared material ID may still be a valid standalone recipe.
+    // When it does not match, there is simply no sibling recipe to search for.
+    if (source.filament_id.empty())
+        return nullptr;
+    // Match Bambu's first compatible sibling in preset order. A saved user
+    // copy must not displace a system sibling or block a diameter change.
+    for (bool same_category : { true, false }) {
+        for (const Preset &recipe : filaments.get_presets()) {
+            if (recipe.is_default || recipe.filament_id != source.filament_id ||
+                (recipe.is_system == source.is_system) != same_category ||
+                !nozzle_type_recipe_matches(recipe, diameter))
+                continue;
+            return &recipe;
+        }
+    }
+    return nullptr;
+}
+
+const Preset &PresetBundle::find_nozzle_type_filament_recipe(const Preset &source, const std::string &diameter) const
+{
+    const Preset *recipe = find_nozzle_type_filament_recipe_if_available(source, diameter);
+    if (recipe == nullptr)
+        throw ConfigurationError("Missing material recipe: " + source.name + " / " + diameter);
+    return *recipe;
+}
+
+const DynamicPrintConfig &PresetBundle::nozzle_type_filament_config(const Preset &preset) const
+{
+    if (preset.name == filaments.get_selected_preset_name())
+        return filaments.get_edited_preset().config;
+    const auto it = m_nozzle_filament_edits.find(preset.name);
+    return it == m_nozzle_filament_edits.end() ? preset.config : it->second;
+}
+
+void PresetBundle::cache_nozzle_type_preset_edits(Preset::Type type)
+{
+    PresetCollection *collection = type == Preset::TYPE_PRINTER ? &printers :
+        type == Preset::TYPE_PRINT ? &prints : type == Preset::TYPE_FILAMENT ? &filaments : nullptr;
+    if (collection == nullptr ||
+        !has_nozzle_type_parameters(collection->get_edited_preset().config))
+        return;
+    auto &edits = type == Preset::TYPE_PRINTER ? m_nozzle_printer_edits :
+        type == Preset::TYPE_PRINT ? m_nozzle_process_edits : m_nozzle_filament_edits;
+    edits[collection->get_selected_preset_name()] = collection->get_edited_preset().config;
+}
+
+void PresetBundle::restore_nozzle_type_preset_edits(Preset::Type type)
+{
+    PresetCollection *collection = type == Preset::TYPE_PRINTER ? &printers :
+        type == Preset::TYPE_PRINT ? &prints : type == Preset::TYPE_FILAMENT ? &filaments : nullptr;
+    if (collection == nullptr ||
+        !has_nozzle_type_parameters(collection->get_edited_preset().config))
+        return;
+    const auto &edits = type == Preset::TYPE_PRINTER ? m_nozzle_printer_edits :
+        type == Preset::TYPE_PRINT ? m_nozzle_process_edits : m_nozzle_filament_edits;
+    const auto saved = edits.find(collection->get_selected_preset_name());
+    if (saved != edits.end()) {
+        collection->get_edited_preset().config = saved->second;
+        collection->update_dirty();
+    }
+}
+
+void PresetBundle::forget_nozzle_type_preset_edits(Preset::Type type, const std::string &name)
+{
+    for (auto it = m_nozzle_printer_switch_states.begin(); it != m_nozzle_printer_switch_states.end();) {
+        if (it->second.sources.count({type, name}) != 0)
+            it = m_nozzle_printer_switch_states.erase(it);
+        else
+            ++it;
+    }
+    if (type == Preset::TYPE_PRINTER) {
+        m_nozzle_printer_edits.erase(name);
+        m_extruder_mode_drafts.erase(name);
+        if (m_multi_nozzle_printer == name) m_multi_nozzle_printer.clear();
+        if (m_single_nozzle_printer == name) m_single_nozzle_printer.clear();
+    } else if (type == Preset::TYPE_PRINT) {
+        m_nozzle_process_edits.erase(name);
+        if (m_single_nozzle_process == name) m_single_nozzle_process.clear();
+        if (m_multi_nozzle_process == name) m_multi_nozzle_process.clear();
+    } else if (type == Preset::TYPE_FILAMENT) {
+        m_nozzle_filament_edits.erase(name);
+        invalidate_nozzle_mode_selection_snapshots();
+    }
+}
+
+void PresetBundle::select_nozzle_type_preset(PresetCollection &collection, const std::string &name,
+                                            std::map<std::string, DynamicPrintConfig> &edits)
+{
+    edits[collection.get_selected_preset_name()] = collection.get_edited_preset().config;
+    if (name == collection.get_selected_preset_name())
+        return;
+    const auto &presets = collection.get_presets();
+    const auto selected = std::find_if(presets.begin(), presets.end(), [&](const Preset &preset) { return preset.name == name; });
+    if (selected == presets.end())
+        throw ConfigurationError("Cannot select nozzle preset: " + name);
+    collection.select_preset(size_t(std::distance(presets.begin(), selected)));
+    const auto saved = edits.find(name);
+    if (saved != edits.end())
+        collection.get_edited_preset().config = saved->second;
+    collection.update_dirty();
+}
+
+static std::string nozzle_installation_section(const Preset &printer)
+{
+    return "nozzle_installation/" + nozzle_source_string(printer.config, "printer_model");
+}
+
+// System variants of the same machine share an installation. User copies
+// and embedded presets only restore their own saved selection.
+static const Preset *nozzle_history_source(const PresetBundle &bundle, const Preset &printer, const std::string &name)
+{
+    if (name.empty() || name == printer.name)
+        return &printer;
+    const Preset *saved = bundle.printers.find_preset_baseline(name);
+    if (printer.is_system && saved && saved->is_system &&
+        bundle.printer_model_identity(*saved) == bundle.printer_model_identity(printer))
+        return saved;
+    return nullptr;
+}
+
+// Older installations already store a process under each diameter-specific printer preset.
+static std::string single_nozzle_process_section(const Preset &printer)
+{
+    return "single_nozzle_process/" + nozzle_source_string(printer.config, "printer_model");
+}
+
+const Preset *PresetBundle::preferred_nozzle_process(const Preset &printer, AppConfig *local_config) const
+{
+    if (local_config != nullptr) {
+        std::string remembered;
+        if (!local_config->get(single_nozzle_process_section(printer), printer.config.opt_string("printer_variant"), remembered))
+            remembered = local_config->get_printer_setting(printer.name, PRESET_PRINT_NAME);
+        const Preset *process = prints.find_preset(prints.canonical_preset_name(remembered), false);
+        if (process != nullptr && !process->is_default && !process->is_project_embedded && !process->is_external &&
+            evaluate_preset_compatibility(*process, printer).is_compatible() &&
+            is_print_preset_compatible_with_nozzle_variants(*process, true))
+            return process;
+    }
+    const auto name = nozzle_source_string(printer.config, "default_print_profile");
+    const Preset *process = prints.find_preset(name, false);
+    if (process != nullptr && has_nozzle_type_parameters(process->config) &&
+        nozzle_type_source_matches_printer(nozzle_type_preset_config(*process), printer.name))
+        return process;
+    return nullptr;
+}
+
+static void copy_installed_nozzle_settings(const DynamicPrintConfig &source, DynamicPrintConfig &destination)
+{
+    for (const std::string &key : source.keys()) {
+        // Each diameter preset declares its own supported variants.
+        if (key != "extruder_variant_list" &&
+            nozzle_type_parameter_storage(NozzleParameterTable::Printer, key) == NozzleTypeParameterStorage::Physical)
+            destination.set_key_value(key, source.option(key)->clone());
+    }
+}
+
+bool PresetBundle::synchronize_nozzle_type_preset_sources_impl(bool strict_recipes)
+{
+    if (!has_nozzle_type_parameters(printers.get_edited_preset().config))
+        return false;
+    const DynamicPrintConfig old_project = project_config;
+    const std::string old_printer = printers.get_selected_preset_name();
+    const std::string old_process = prints.get_selected_preset_name();
+    const std::vector<std::string> old_filaments = filament_presets;
+    const auto editor = std::find(old_filaments.begin(), old_filaments.end(), filaments.get_selected_preset_name());
+    const size_t editor_slot = size_t(std::distance(old_filaments.begin(), editor));
+    const bool multi = multi_nozzle_diameter_mode_enabled(project_config);
+    const DynamicPrintConfig physical = printers.get_edited_preset().config;
+    const std::string diameter = multi ? nozzle_preset_capabilities(physical).base_variant :
+                                         nozzle_source_string(physical, "printer_variant");
+    if (multi && diameter.empty())
+        throw ConfigurationError("Missing multi_diameter_base_variant for " + old_printer);
+    const std::string selected_printer = find_nozzle_type_printer(diameter, multi).name;
+    select_nozzle_type_preset(printers, selected_printer, m_nozzle_printer_edits);
+    copy_installed_nozzle_settings(physical, printers.get_edited_preset().config);
+    // A named-printer restore may return to a previously edited shared base.
+    if (m_extruder_mode_drafts.count(selected_printer))
+        activate_extruder_mode(multi);
+    const Preset &printer = printers.get_edited_preset();
+    if (!has_nozzle_type_parameters(prints.get_edited_preset().config) ||
+        !nozzle_type_source_matches_printer(prints.get_edited_preset().config, printer.name)) {
+        const Preset *chosen = nullptr;
+        const std::string alias = prints.get_edited_preset().alias;
+        if (!alias.empty()) {
+            for (const Preset &process : prints.get_presets()) {
+                if (process.alias != alias)
+                    continue;
+                const auto edited = m_nozzle_process_edits.find(process.name);
+                const DynamicPrintConfig &config = edited == m_nozzle_process_edits.end() ? process.config : edited->second;
+                if (!has_nozzle_type_parameters(config) ||
+                    !nozzle_type_source_matches_printer(config, printer.name))
+                    continue;
+                if (chosen != nullptr)
+                    throw ConfigurationError("Ambiguous process preset for " + printer.name);
+                chosen = &process;
+            }
+        }
+        if (chosen == nullptr) {
+            // Some diameters do not offer the current layer-height recipe.
+            // Select their authored default while keeping the old edits in the mode snapshot.
+            chosen = preferred_nozzle_process(printer);
+        }
+        if (chosen == nullptr)
+            throw ConfigurationError("No unique process preset for " + printer.name);
+        select_nozzle_type_preset(prints, chosen->name, m_nozzle_process_edits);
+    }
+    validate_nozzle_type_parameter_table(printer.config, NozzleParameterTable::Printer);
+    validate_nozzle_type_parameter_table(prints.get_edited_preset().config, NozzleParameterTable::Process, &printer.config);
+    auto *targets = project_config.option<ConfigOptionStrings>("filament_diameter_map", true);
+    targets->values.resize(filament_presets.size());
+    m_nozzle_filament_edits[filaments.get_selected_preset_name()] = filaments.get_edited_preset().config;
+    const auto *pending = project_config.option<ConfigOptionBools>("filament_replacement_pending");
+    for (size_t slot = 0; slot < filament_presets.size(); ++slot) {
+        // A preset refresh may prepare the local recipe, but cannot accept
+        // a different diameter on behalf of an imported material.
+        if (!multi && !(pending && slot < pending->size() && pending->values[slot]))
+            targets->values[slot] = diameter;
+        const auto &recipe_diameter = multi ? targets->values[slot] : diameter;
+        if (recipe_diameter.empty()) {
+            if (strict_recipes)
+                throw ConfigurationError("Choose a target diameter for filament " + std::to_string(slot + 1));
+            continue;
+        }
+        const Preset *source = filaments.find_preset(filament_presets[slot], false);
+        if (source == nullptr)
+            throw ConfigurationError("Filament preset not found: " + filament_presets[slot]);
+        const Preset *recipe = find_nozzle_type_filament_recipe_if_available(*source, recipe_diameter);
+        if (recipe == nullptr) {
+            if (strict_recipes)
+                throw ConfigurationError("Missing material recipe: " + source->name + " / " + recipe_diameter);
+            continue; // An unsupported spare may remain unresolved; configuration errors still propagate.
+        }
+        const FilamentRecipeView recipe_view(*this, *recipe);
+        validate_nozzle_type_parameter_table(recipe_view.get(), NozzleParameterTable::Filament, &printer.config);
+        if (recipe->name != source->name) {
+            DynamicPrintConfig selected = nozzle_source_material_recipe(nozzle_type_filament_config(*recipe),
+                nozzle_type_filament_config(*source), recipe->name, source->name);
+            const std::string recipe_name = recipe->name;
+            const bool active = source->name == filaments.get_selected_preset_name();
+            m_nozzle_filament_edits[recipe_name] = std::move(selected);
+            filament_presets[slot] = recipe_name;
+            if (active) {
+                select_nozzle_type_preset(filaments, recipe_name, m_nozzle_filament_edits);
+            } else if (recipe_name == filaments.get_selected_preset_name()) {
+                // Multiple slots may converge on the active recipe; readers prefer its edited copy.
+                filaments.get_edited_preset().config = m_nozzle_filament_edits.at(recipe_name);
+                filaments.update_dirty();
+            }
+        }
+    }
+    if (editor_slot < filament_presets.size())
+        select_nozzle_type_preset(filaments, filament_presets[editor_slot], m_nozzle_filament_edits);
+    validate_nozzle_type_parameter_state(project_config, filament_presets.size());
+    return old_printer != printers.get_selected_preset_name() || old_process != prints.get_selected_preset_name() ||
+        old_filaments != filament_presets || !old_project.diff(project_config).empty();
+}
+
+// Lightweight RAII rollback guard for nozzle-mode and nozzle-variant transitions.
+// Preserves strong exception safety without deep-copying the entire PresetBundle
+// (all system/user presets across every collection and vendor map).
+class PresetBundle::NozzleTransactionGuard
+{
+public:
+    explicit NozzleTransactionGuard(PresetBundle &bundle)
+        : m_bundle(bundle)
+        , m_printers(bundle.printers)
+        , m_prints(bundle.prints)
+        , m_filaments(bundle.filaments)
+        , m_is_belt_preset(bundle.m_is_belt_preset)
+        , m_project_config(bundle.project_config)
+        , m_filament_presets(bundle.filament_presets)
+        , m_nozzle_printer_edits(bundle.m_nozzle_printer_edits)
+        , m_extruder_mode_drafts(bundle.m_extruder_mode_drafts)
+        , m_nozzle_process_edits(bundle.m_nozzle_process_edits)
+        , m_nozzle_filament_edits(bundle.m_nozzle_filament_edits)
+        , m_single_nozzle_printer(bundle.m_single_nozzle_printer)
+        , m_single_nozzle_process(bundle.m_single_nozzle_process)
+        , m_single_nozzle_targets(bundle.m_single_nozzle_targets)
+        , m_single_nozzle_filaments(bundle.m_single_nozzle_filaments)
+        , m_single_nozzle_mapping(bundle.m_single_nozzle_mapping)
+        , m_single_nozzle_flows(bundle.m_single_nozzle_flows)
+        , m_multi_nozzle_printer(bundle.m_multi_nozzle_printer)
+        , m_multi_nozzle_process(bundle.m_multi_nozzle_process)
+        , m_multi_nozzle_targets(bundle.m_multi_nozzle_targets)
+        , m_multi_nozzle_filaments(bundle.m_multi_nozzle_filaments)
+        , m_multi_nozzle_mapping(bundle.m_multi_nozzle_mapping)
+        , m_multi_nozzle_flows(bundle.m_multi_nozzle_flows)
+        , m_preserve_project_filament_mapping(bundle.m_preserve_project_filament_mapping)
+        , m_project_filament_mapping_pending(bundle.m_project_filament_mapping_pending)
+        , m_pending_filament_mapping_mode(bundle.m_pending_filament_mapping_mode)
+    {}
+
+    ~NozzleTransactionGuard()
+    {
+        if (!m_committed)
+            rollback();
+    }
+
+    NozzleTransactionGuard(const NozzleTransactionGuard &) = delete;
+    NozzleTransactionGuard &operator=(const NozzleTransactionGuard &) = delete;
+
+    void commit() { m_committed = true; }
+
+    const DynamicPrintConfig &saved_project_config() const { return m_project_config; }
+    const std::vector<std::string> &saved_filament_presets() const { return m_filament_presets; }
+
+private:
+    struct CollectionState
+    {
+        size_t idx_selected = 0;
+        Preset edited_preset;
+        Preset saved_preset;
+        bool selected_dirty = false;
+        std::vector<bool> default_visible;
+
+        explicit CollectionState(const PresetCollection &col)
+            : idx_selected(col.m_idx_selected)
+            , edited_preset(col.m_edited_preset)
+            , saved_preset(col.m_saved_preset)
+            , selected_dirty(col.m_idx_selected < col.m_presets.size() && col.m_presets[col.m_idx_selected].is_dirty)
+        {
+            const size_t n_def = std::min(col.m_num_default_presets, col.m_presets.size());
+            default_visible.resize(n_def);
+            for (size_t i = 0; i < n_def; ++i)
+                default_visible[i] = col.m_presets[i].is_visible;
+        }
+
+        void restore(PresetCollection &col)
+        {
+            if (col.m_idx_selected < col.m_presets.size())
+                col.m_presets[col.m_idx_selected].is_dirty = false;
+            col.m_idx_selected = idx_selected;
+            col.m_edited_preset = std::move(edited_preset);
+            col.m_saved_preset = std::move(saved_preset);
+            if (idx_selected < col.m_presets.size())
+                col.m_presets[idx_selected].is_dirty = selected_dirty;
+            const size_t n_def = std::min(default_visible.size(), col.m_presets.size());
+            for (size_t i = 0; i < n_def; ++i)
+                col.m_presets[i].is_visible = default_visible[i];
+        }
+    };
+
+    void rollback()
+    {
+        m_printers.restore(m_bundle.printers);
+        m_prints.restore(m_bundle.prints);
+        m_filaments.restore(m_bundle.filaments);
+        m_bundle.m_is_belt_preset = m_is_belt_preset;
+        m_bundle.project_config = std::move(m_project_config);
+        m_bundle.filament_presets = std::move(m_filament_presets);
+        m_bundle.m_nozzle_printer_edits = std::move(m_nozzle_printer_edits);
+        m_bundle.m_extruder_mode_drafts = std::move(m_extruder_mode_drafts);
+        m_bundle.m_nozzle_process_edits = std::move(m_nozzle_process_edits);
+        m_bundle.m_nozzle_filament_edits = std::move(m_nozzle_filament_edits);
+        m_bundle.m_single_nozzle_printer = std::move(m_single_nozzle_printer);
+        m_bundle.m_single_nozzle_process = std::move(m_single_nozzle_process);
+        m_bundle.m_single_nozzle_targets = std::move(m_single_nozzle_targets);
+        m_bundle.m_single_nozzle_filaments = std::move(m_single_nozzle_filaments);
+        m_bundle.m_single_nozzle_mapping = std::move(m_single_nozzle_mapping);
+        m_bundle.m_single_nozzle_flows = std::move(m_single_nozzle_flows);
+        m_bundle.m_multi_nozzle_printer = std::move(m_multi_nozzle_printer);
+        m_bundle.m_multi_nozzle_process = std::move(m_multi_nozzle_process);
+        m_bundle.m_multi_nozzle_targets = std::move(m_multi_nozzle_targets);
+        m_bundle.m_multi_nozzle_filaments = std::move(m_multi_nozzle_filaments);
+        m_bundle.m_multi_nozzle_mapping = std::move(m_multi_nozzle_mapping);
+        m_bundle.m_multi_nozzle_flows = std::move(m_multi_nozzle_flows);
+        m_bundle.m_preserve_project_filament_mapping = m_preserve_project_filament_mapping;
+        m_bundle.m_project_filament_mapping_pending = m_project_filament_mapping_pending;
+        m_bundle.m_pending_filament_mapping_mode = m_pending_filament_mapping_mode;
+    }
+
+    PresetBundle &m_bundle;
+    bool m_committed = false;
+    CollectionState m_printers;
+    CollectionState m_prints;
+    CollectionState m_filaments;
+    bool m_is_belt_preset;
+    DynamicPrintConfig m_project_config;
+    std::vector<std::string> m_filament_presets;
+    std::map<std::string, DynamicPrintConfig> m_nozzle_printer_edits;
+    std::map<std::string, ExtruderModeDraft> m_extruder_mode_drafts;
+    std::map<std::string, DynamicPrintConfig> m_nozzle_process_edits;
+    std::map<std::string, DynamicPrintConfig> m_nozzle_filament_edits;
+    std::string m_single_nozzle_printer;
+    std::string m_single_nozzle_process;
+    std::vector<std::string> m_single_nozzle_targets;
+    std::vector<std::string> m_single_nozzle_filaments;
+    std::vector<int> m_single_nozzle_mapping;
+    std::vector<int> m_single_nozzle_flows;
+    std::string m_multi_nozzle_printer;
+    std::string m_multi_nozzle_process;
+    std::vector<std::string> m_multi_nozzle_targets;
+    std::vector<std::string> m_multi_nozzle_filaments;
+    std::vector<int> m_multi_nozzle_mapping;
+    std::vector<int> m_multi_nozzle_flows;
+    bool m_preserve_project_filament_mapping;
+    bool m_project_filament_mapping_pending;
+    FilamentMapMode m_pending_filament_mapping_mode;
+};
+
+bool PresetBundle::synchronize_nozzle_type_preset_sources()
+{
+    if (!has_nozzle_type_parameters(printers.get_edited_preset().config))
+        return false;
+    NozzleTransactionGuard guard(*this);
+    const bool changed = synchronize_nozzle_type_preset_sources_impl(false);
+    // Even when no source selection changed, keep updated edit caches in place
+    // without invalidating any existing GUI preset references.
+    guard.commit();
+    return changed;
+}
+
+// In multi-diameter mode the editor's recipe may differ from the process base.
+// Repeated slots are usable only if they agree on the recipe diameter.
+static double edited_recipe_diameter(const PresetBundle &bundle)
+{
+    const auto &printer = bundle.printers.get_edited_preset().config;
+    if (!has_nozzle_type_parameters(printer))
+        return 0.;
+    if (!multi_nozzle_diameter_mode_enabled(bundle.project_config))
+        return primary_nozzle_diameter(printer);
+    const auto *targets = bundle.project_config.option<ConfigOptionStrings>("filament_diameter_map");
+    const auto name = bundle.filaments.get_selected_preset_name();
+    double diameter = 0.;
+    for (size_t slot = 0; slot < bundle.filament_presets.size(); ++slot) {
+        if (bundle.filament_presets[slot] != name)
+            continue;
+        if (!targets || slot >= targets->size() || targets->values[slot].empty())
+            return 0.;
+        const double current = nozzle_source_diameter(targets->values[slot]);
+        if (diameter > 0. && std::abs(diameter - current) >= EPSILON)
+            return 0.;
+        diameter = current;
+    }
+    return diameter;
+}
+
+PrinterSwitchEdits PresetBundle::capture_printer_switch_edits(Preset::Type type, std::vector<std::string> options) const
+{
+    if (type != Preset::TYPE_PRINT && type != Preset::TYPE_FILAMENT)
+        throw ConfigurationError("Invalid dependent preset for printer switch");
+    const auto &collection = type == Preset::TYPE_PRINT ? prints : filaments;
+    std::optional<Preset> reference;
+    return {collection.get_edited_preset().config, collection.current_dirty_reference(reference).config,
+            printers.get_edited_preset().config, std::move(options),
+            type == Preset::TYPE_FILAMENT ? edited_recipe_diameter(*this) : 0.};
+}
+
+std::vector<std::string> PresetBundle::apply_printer_switch_edits(const std::map<Preset::Type, PrinterSwitchEdits> &edits)
+{
+    if (edits.empty())
+        return {};
+    // Roll back both presets, their remembered edits and the restored grouping together.
+    NozzleTransactionGuard guard(*this);
+    const auto &printer = printers.get_edited_preset().config;
+    std::vector<std::string> skipped;
+    for (const auto &[type, transfer] : edits) {
+        if (type != Preset::TYPE_PRINT && type != Preset::TYPE_FILAMENT)
+            throw ConfigurationError("Invalid dependent preset for printer switch");
+        const bool process = type == Preset::TYPE_PRINT;
+        auto &target = (process ? prints : filaments).get_edited_preset().config;
+        const auto partial = transfer_printer_switch_options(target, printer,
+            process ? NozzleParameterTable::Process : NozzleParameterTable::Filament,
+            transfer, process ? 0. : edited_recipe_diameter(*this));
+        skipped.insert(skipped.end(), partial.begin(), partial.end());
+        cache_nozzle_type_preset_edits(type);
+    }
+    revalidate_nozzle_printer_switch_mapping();
+    guard.commit();
+    return skipped;
+}
+
+void PresetBundle::invalidate_nozzle_mode_selection_snapshots()
+{
+    m_single_nozzle_targets.clear();
+    m_single_nozzle_filaments.clear();
+    m_single_nozzle_mapping.clear();
+    m_single_nozzle_flows.clear();
+    m_multi_nozzle_targets.clear();
+    m_multi_nozzle_filaments.clear();
+    m_multi_nozzle_mapping.clear();
+    m_multi_nozzle_flows.clear();
+}
+
+PresetBundle::PrinterSelection PresetBundle::printer_selection(bool capture_installation) const
+{
+    const Preset &printer = printers.get_edited_preset();
+    PrinterSelection selection {printer.name, printer_model_identity(printer), printer.printer_technology(),
+                                has_nozzle_type_parameters(printer.config), {}};
+    // Ordinary preset switches also need the nozzle identity without an installation snapshot.
+    selection.diameter = nozzle_source_string(printer.config, "printer_variant");
+    if (selection.diameter.empty() && !selection.type_parameters && printers.get_selected_idx() < printers.get_presets().size()) {
+        const auto *diameters = printers.get_selected_preset().config.option<ConfigOptionFloats>("nozzle_diameter");
+        if (diameters && diameters->size() == 1)
+            selection.diameter = nozzle_source_diameter_text(diameters->values.front());
+    }
+    if (capture_installation && selection.type_parameters) {
+        selection.multi_diameter = multi_nozzle_diameter_mode_enabled(project_config);
+        selection.project_installation = m_project_nozzle_printer == printer.name;
+        selection.embedded = printers.get_selected_preset().is_project_embedded;
+        const int nozzle_count = get_printer_extruder_count();
+        for (int nozzle = 0; nozzle < nozzle_count; ++nozzle)
+            selection.installed_nozzles.push_back(get_selected_nozzle_variant(nozzle));
+    }
+    return selection;
+}
+
+bool PresetBundle::PrinterSelection::requires_nozzle_reset(const PrinterSelection &target) const
+{
+    return model != target.model || technology != target.technology || type_parameters != target.type_parameters ||
+           (type_parameters && preset_name != target.preset_name);
+}
+
+void PresetBundle::reset_project_nozzle_state_for_printer_switch()
+{
+    // These selections belong to the previous machine, even in single-diameter mode.
+    // Keep the per-preset edit caches: they are restored only by preset identity.
+    const auto &target = printers.get_edited_preset().config;
+    project_config.option<ConfigOptionBool>("multi_nozzle_diameter_mode", true)->value =
+        nozzle_preset_capabilities(target).restore_multi(false);
+    project_config.option<ConfigOptionStrings>("filament_diameter_map", true)->values.assign(filament_presets.size(), std::string());
+    project_config.erase("filament_replacement_pending");
+    invalidate_nozzle_mode_selection_snapshots();
+    m_single_nozzle_printer.clear();
+    m_single_nozzle_process.clear();
+    m_multi_nozzle_printer.clear();
+    m_multi_nozzle_process.clear();
+    m_project_filament_mapping_pending = false;
+    m_preserve_project_filament_mapping = false;
+    m_pending_filament_mapping_mode = fmmAutoForSaving;
+
+    if (printers.get_edited_preset().printer_technology() == ptFFF) {
+        // Invalidate positions from the old machine. Rebuild against the target's
+        // process and materials before refreshing the UI; ordinary printers use
+        // their existing mapping rules, not a hard-coded first-nozzle assignment.
+        project_config.option<ConfigOptionInts>("filament_map", true)->values.assign(filament_presets.size(), 0);
+        project_config.option<ConfigOptionInts>("filament_map_2", true)->values.clear();
+        project_config.option<ConfigOptionInts>("filament_volume_map", true)->values.assign(filament_presets.size(), int(nvtStandard));
+        project_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value = fmmAutoForSaving;
+        sync_project_filament_mapping_mode();
+    }
+}
+
+void PresetBundle::cache_nozzle_printer_switch_state()
+{
+    const Preset &printer = printers.get_edited_preset();
+    if (!has_nozzle_type_parameters(printer.config) || printer.printer_technology() != ptFFF)
+        return;
+    const auto key = std::make_pair(printer_model_identity(printer), printer.name);
+    try {
+        // The caller has already applied the user's save/discard decision.
+        cache_nozzle_type_preset_edits(Preset::TYPE_PRINTER);
+        cache_nozzle_type_preset_edits(Preset::TYPE_PRINT);
+        cache_nozzle_type_preset_edits(Preset::TYPE_FILAMENT);
+        NozzlePrinterSwitchState saved;
+        for (const char *name : {"multi_nozzle_diameter_mode", "filament_diameter_map", "filament_volume_map",
+                                 "filament_map", "filament_map_mode", "filament_replacement_pending"})
+            if (const ConfigOption *value = project_config.option(name))
+                saved.selections.set_key_value(name, value->clone());
+        validate_nozzle_type_parameter_state(saved.selections, filament_presets.size());
+        const auto preset_identity = [](const Preset &preset) -> nlohmann::json {
+            return {{"name", preset.name}, {"filament_id", preset.filament_id},
+                    {"is_system", preset.is_system}, {"inherits", preset.inherits()}};
+        };
+        auto materials = nlohmann::json::array();
+        auto marks = nlohmann::json::array();
+        for (size_t slot = 0; slot < filament_presets.size(); ++slot) {
+            const std::string &name = filament_presets[slot];
+            const Preset *material = filaments.find_preset(name, false);
+            if (material == nullptr)
+                throw ConfigurationError("Missing project material source: " + name);
+            materials.push_back(preset_identity(*material));
+
+            // Colours distinguish ordered slots when preset selection is not remembered.
+            auto mark = nlohmann::json::array();
+            for (const char *name : {"filament_colour", "filament_multi_colour", "filament_colour_type"}) {
+                const auto *values = project_config.option<ConfigOptionStrings>(name);
+                mark.push_back(values != nullptr && slot < values->size() ? values->values[slot] : std::string());
+            }
+            marks.push_back(std::move(mark));
+        }
+        const auto *nozzles = printer.config.option<ConfigOptionFloats>("nozzle_diameter");
+        if (nozzles == nullptr || nozzles->empty())
+            throw ConfigurationError("Missing physical nozzles while caching printer selections");
+        const auto editor = std::find(filament_presets.begin(), filament_presets.end(), filaments.get_selected_preset_name());
+        const size_t editor_slot = editor == filament_presets.end() ? 0 : size_t(std::distance(filament_presets.begin(), editor));
+        const nlohmann::json metadata = {
+            {"active", {{"printer", preset_identity(printer)}, {"process", preset_identity(prints.get_edited_preset())},
+                        {"filaments", std::move(materials)}, {"editor_slot", editor_slot},
+                        {"grouping_pending", m_project_filament_mapping_pending}, {"grouping_mode", int(m_pending_filament_mapping_mode)}}},
+            {"single", {{"printer", m_single_nozzle_printer}, {"process", m_single_nozzle_process},
+                        {"filaments", m_single_nozzle_filaments}, {"targets", m_single_nozzle_targets},
+                        {"mapping", m_single_nozzle_mapping}, {"flows", m_single_nozzle_flows}}},
+            {"multi", {{"printer", m_multi_nozzle_printer}, {"process", m_multi_nozzle_process}, {"filaments", m_multi_nozzle_filaments},
+                       {"targets", m_multi_nozzle_targets}, {"mapping", m_multi_nozzle_mapping}, {"flows", m_multi_nozzle_flows}}},
+            {"slot_marks", std::move(marks)}, {"nozzle_count", nozzles->size()}
+        };
+        const auto remember = [&](Preset::Type type, const std::string &name) {
+            if (!name.empty()) saved.sources.emplace(type, name);
+        };
+        remember(Preset::TYPE_PRINTER, printer.name);
+        remember(Preset::TYPE_PRINT, prints.get_selected_preset_name());
+        for (const std::string &name : filament_presets) remember(Preset::TYPE_FILAMENT, name);
+        remember(Preset::TYPE_PRINTER, m_single_nozzle_printer);
+        remember(Preset::TYPE_PRINT, m_single_nozzle_process);
+        remember(Preset::TYPE_PRINTER, m_multi_nozzle_printer);
+        remember(Preset::TYPE_PRINT, m_multi_nozzle_process);
+        for (const std::string &name : m_single_nozzle_filaments) remember(Preset::TYPE_FILAMENT, name);
+        for (const std::string &name : m_multi_nozzle_filaments) remember(Preset::TYPE_FILAMENT, name);
+        saved.metadata = metadata.dump();
+        saved.preserve_mapping = m_preserve_project_filament_mapping;
+        m_nozzle_printer_switch_states[key] = std::move(saved);
+        BOOST_LOG_TRIVIAL(info) << "[PrinterSwitch] cached model=" << nozzle_source_string(printer.config, "printer_model")
+            << ", preset=" << printer.name << ", multi=" << multi_nozzle_diameter_mode_enabled(project_config)
+            << ", nozzles=" << printer.config.opt_serialize("nozzle_diameter")
+            << ", targets=" << project_config.opt_serialize("filament_diameter_map")
+            << ", mapping=" << project_config.opt_serialize("filament_map");
+    } catch (const std::exception &error) {
+        m_nozzle_printer_switch_states.erase(key);
+        BOOST_LOG_TRIVIAL(warning) << "[PrinterSwitch] cannot cache preset=" << printer.name << ": " << error.what();
+    }
+}
+
+bool PresetBundle::restore_nozzle_printer_switch_state(bool restore_preset_selections)
+{
+    const Preset &printer = printers.get_edited_preset();
+    if (!has_nozzle_type_parameters(printer.config) || printer.printer_technology() != ptFFF)
+        return false;
+    const auto key = std::make_pair(printer_model_identity(printer), printer.name);
+    const auto found = m_nozzle_printer_switch_states.find(key);
+    if (found == m_nozzle_printer_switch_states.end())
+        return false;
+    const NozzlePrinterSwitchState saved = found->second;
+    try {
+        const auto metadata = nlohmann::json::parse(saved.metadata);
+        const auto &active = metadata.at("active");
+        const auto &materials = active.at("filaments");
+        const size_t saved_count = materials.size();
+        const size_t count = filament_presets.size();
+        if (!materials.is_array() || saved_count == 0 || count == 0)
+            throw ConfigurationError("Missing material slots in printer return selections");
+        if (restore_preset_selections && saved_count != count) {
+            BOOST_LOG_TRIVIAL(warning) << "[PrinterSwitch] skip preset=" << key.second
+                << ": remembered material slot count changed, saved=" << saved_count << ", current=" << count;
+            return false;
+        }
+        const auto identity_matches = [](const nlohmann::json &identity, const Preset *preset) {
+            return preset != nullptr && has_nozzle_type_parameters(preset->config) &&
+                identity.at("name").get<std::string>() == preset->name &&
+                identity.at("filament_id").get<std::string>() == preset->filament_id &&
+                identity.at("is_system").get<bool>() == preset->is_system &&
+                identity.at("inherits").get<std::string>() == preset->inherits();
+        };
+        if (!identity_matches(active.at("printer"), &printer))
+            throw ConfigurationError("Printer source identity changed");
+        const auto *nozzles = printer.config.option<ConfigOptionFloats>("nozzle_diameter");
+        if (nozzles == nullptr || nozzles->size() != metadata.at("nozzle_count").get<size_t>())
+            throw ConfigurationError("Physical nozzle count changed");
+        validate_nozzle_type_parameter_state(saved.selections, saved_count);
+        const auto *saved_targets = saved.selections.option<ConfigOptionStrings>("filament_diameter_map");
+        const auto *saved_flows = saved.selections.option<ConfigOptionInts>("filament_volume_map");
+        const auto *saved_mapping = saved.selections.option<ConfigOptionInts>("filament_map");
+        const auto *saved_mode = saved.selections.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode");
+        if (saved_targets == nullptr || (saved_targets->size() != 0 && saved_targets->size() != saved_count) ||
+            saved_flows == nullptr || saved_flows->size() != saved_count || saved_mapping == nullptr || saved_mapping->size() != saved_count ||
+            saved_mode == nullptr || saved_mode->value < fmmAutoForSaving || saved_mode->value > fmmManual)
+            throw ConfigurationError("Incomplete printer return selections");
+        for (int flow : saved_flows->values)
+            if (flow < int(nvtStandard) || flow > int(nvtMaxNozzleVolumeType))
+                throw ConfigurationError("Invalid flow in printer return selections");
+
+        PresetBundle prepared(*this);
+        const auto choose = [&](PresetCollection &collection, Preset::Type type, const std::string &name,
+                                std::map<std::string, DynamicPrintConfig> &edits) {
+            if (collection.get_selected_preset_name() == name)
+                prepared.restore_nozzle_type_preset_edits(type);
+            else
+                prepared.select_nozzle_type_preset(collection, name, edits);
+        };
+        const bool saved_multi = multi_nozzle_diameter_mode_enabled(saved.selections);
+        const std::string base = nozzle_source_string(prepared.printers.get_edited_preset().config, "printer_variant");
+        std::vector<bool> matching_slots(count, restore_preset_selections);
+        size_t editor_slot = 0;
+        if (restore_preset_selections) {
+            const std::string process = active.at("process").at("name").get<std::string>();
+            if (!identity_matches(active.at("process"), prepared.prints.find_preset(process, false)))
+                throw ConfigurationError("Process source identity changed");
+            choose(prepared.prints, Preset::TYPE_PRINT, process, prepared.m_nozzle_process_edits);
+            for (size_t slot = 0; slot < count; ++slot) {
+                const std::string name = materials[slot].at("name").get<std::string>();
+                if (!identity_matches(materials[slot], prepared.filaments.find_preset(name, false)))
+                    throw ConfigurationError("Material source identity changed: " + name);
+                prepared.filament_presets[slot] = name;
+            }
+            editor_slot = active.at("editor_slot").get<size_t>();
+            if (editor_slot >= count)
+                throw ConfigurationError("Invalid material editor in printer return selections");
+            choose(prepared.filaments, Preset::TYPE_FILAMENT, prepared.filament_presets[editor_slot], prepared.m_nozzle_filament_edits);
+        } else {
+            const auto editor = std::find(filament_presets.begin(), filament_presets.end(), filaments.get_selected_preset_name());
+            if (editor != filament_presets.end()) editor_slot = size_t(std::distance(filament_presets.begin(), editor));
+            const auto &marks = metadata.at("slot_marks");
+            if (!marks.is_array() || marks.size() != saved_count)
+                throw ConfigurationError("Missing ordered material slot identities");
+            // A material count change invalidates ordered slot history, not the
+            // printer's mode. Keep every current material and rebuild its grouping.
+            if (saved_count == count) {
+                std::vector<std::string> old_tokens, current_tokens;
+                for (size_t slot = 0; slot < count; ++slot) {
+                    const auto &identity = materials[slot];
+                    old_tokens.push_back(nlohmann::json::array({identity.at("name"), identity.at("filament_id"),
+                        identity.at("is_system"), identity.at("inherits"), marks[slot]}).dump());
+                    const Preset *current = prepared.filaments.find_preset(prepared.filament_presets[slot], false);
+                    auto mark = nlohmann::json::array();
+                    for (const char *name : {"filament_colour", "filament_multi_colour", "filament_colour_type"}) {
+                        const auto *values = prepared.project_config.option<ConfigOptionStrings>(name);
+                        mark.push_back(values != nullptr && slot < values->size() ? values->values[slot] : std::string());
+                    }
+                    current_tokens.push_back(current == nullptr ? std::string() : nlohmann::json::array(
+                        {current->name, current->filament_id, current->is_system, current->inherits(), mark}).dump());
+                    if (!current || marks[slot] != mark) continue;
+                    // A single-diameter printer temporarily selects the base recipe.
+                    // Resolve only system siblings. Keep the original tokens above
+                    // so duplicate slots cannot inherit one another's assignments.
+                    const Preset *source = current;
+                    if (saved_multi && current->is_system && identity.at("is_system").get<bool>() &&
+                        !current->filament_id.empty() && identity.at("filament_id") == current->filament_id &&
+                        identity.at("name") != current->name && !saved_targets->empty() && !saved_targets->values[slot].empty() &&
+                        !base.empty() && prepared.nozzle_type_recipe_matches(*current, base))
+                        source = prepared.find_nozzle_type_filament_recipe_if_available(*current, saved_targets->values[slot]);
+                    matching_slots[slot] = identity_matches(identity, source);
+                }
+                for (size_t slot = 0; slot < count; ++slot)
+                    matching_slots[slot] = matching_slots[slot] &&
+                        std::count(old_tokens.begin(), old_tokens.end(), old_tokens[slot]) == 1 &&
+                        std::count(current_tokens.begin(), current_tokens.end(), current_tokens[slot]) == 1;
+            }
+        }
+        const bool all_slots_match = std::all_of(matching_slots.begin(), matching_slots.end(), [](bool value) { return value; });
+        const bool multi = nozzle_preset_capabilities(prepared.printers.get_edited_preset().config).restore_multi(saved_multi);
+        prepared.project_config.option<ConfigOptionBool>("multi_nozzle_diameter_mode", true)->value = multi;
+        auto *targets = prepared.project_config.option<ConfigOptionStrings>("filament_diameter_map", true);
+        auto *flows = prepared.project_config.option<ConfigOptionInts>("filament_volume_map", true);
+        auto *mapping = prepared.project_config.option<ConfigOptionInts>("filament_map", true);
+        targets->values.resize(count);
+        flows->values.resize(count, int(nvtStandard));
+        mapping->values.resize(count, 0);
+        for (size_t slot = 0; slot < count; ++slot) {
+            if (matching_slots[slot]) {
+                targets->values[slot] = saved_targets->empty() ? base : saved_targets->values[slot];
+                flows->values[slot] = saved_flows->values[slot];
+                mapping->values[slot] = saved_mapping->values[slot];
+            } else if (targets->values[slot].empty()) {
+                // The current source was selected for the target machine's single diameter.
+                // Never borrow another material's remembered target or physical assignment.
+                targets->values[slot] = base;
+            }
+        }
+        prepared.project_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value = saved_mode->value;
+        prepared.invalidate_nozzle_mode_selection_snapshots();
+        prepared.m_single_nozzle_printer.clear();
+        prepared.m_single_nozzle_process.clear();
+        prepared.m_multi_nozzle_printer.clear();
+        prepared.m_multi_nozzle_process.clear();
+        if (all_slots_match && multi == saved_multi) {
+            for (const auto &source : saved.sources) {
+                const PresetCollection &collection = source.first == Preset::TYPE_PRINTER ? prepared.printers :
+                    source.first == Preset::TYPE_PRINT ? prepared.prints : prepared.filaments;
+                const Preset *preset = collection.find_preset(source.second, false);
+                if (preset == nullptr || !has_nozzle_type_parameters(preset->config))
+                    throw ConfigurationError("Missing printer return source: " + source.second);
+            }
+            const auto restore_mode = [&](const nlohmann::json &state, std::vector<std::string> &names,
+                                          std::vector<std::string> &diameters, std::vector<int> &positions, std::vector<int> &volumes) {
+                names = state.at("filaments").get<std::vector<std::string>>();
+                diameters = state.at("targets").get<std::vector<std::string>>();
+                positions = state.at("mapping").get<std::vector<int>>();
+                volumes = state.at("flows").get<std::vector<int>>();
+                if ((!names.empty() && names.size() != count) || (!diameters.empty() && diameters.size() != count) ||
+                    (!positions.empty() && positions.size() != count) || (!volumes.empty() && volumes.size() != count))
+                    throw ConfigurationError("Invalid mode return material slots");
+            };
+            const auto &single = metadata.at("single");
+            const auto &multiple = metadata.at("multi");
+            prepared.m_single_nozzle_printer = single.at("printer").get<std::string>();
+            prepared.m_single_nozzle_process = single.at("process").get<std::string>();
+            prepared.m_multi_nozzle_printer = multiple.value("printer", std::string());
+            prepared.m_multi_nozzle_process = multiple.at("process").get<std::string>();
+            restore_mode(single, prepared.m_single_nozzle_filaments, prepared.m_single_nozzle_targets,
+                         prepared.m_single_nozzle_mapping, prepared.m_single_nozzle_flows);
+            restore_mode(multiple, prepared.m_multi_nozzle_filaments, prepared.m_multi_nozzle_targets,
+                         prepared.m_multi_nozzle_mapping, prepared.m_multi_nozzle_flows);
+        }
+        prepared.project_config.erase("filament_replacement_pending");
+        if (const auto *flags = saved.selections.option<ConfigOptionBools>("filament_replacement_pending");
+            flags && flags->size() == count) {
+            auto &pending = prepared.project_config.option<ConfigOptionBools>("filament_replacement_pending", true)->values;
+            pending = flags->values;
+            for (size_t slot = 0; slot < count; ++slot)
+                if (!matching_slots[slot])
+                    pending[slot] = false;
+        }
+        prepared.m_project_filament_mapping_pending = all_slots_match && active.at("grouping_pending").get<bool>();
+        const int pending_mode = active.at("grouping_mode").get<int>();
+        if (pending_mode < int(fmmAutoForSaving) || pending_mode > int(fmmManual))
+            throw ConfigurationError("Invalid pending printer grouping mode");
+        prepared.m_pending_filament_mapping_mode = prepared.m_project_filament_mapping_pending
+            ? FilamentMapMode(pending_mode) : saved_mode->value;
+        prepared.m_preserve_project_filament_mapping = all_slots_match && saved.preserve_mapping;
+        prepared.synchronize_nozzle_type_preset_sources_impl(false);
+        if (prepared.printers.get_selected_preset_name() != key.second)
+            throw ConfigurationError("Remembered mode no longer matches the selected printer source");
+        // Source synchronization may choose a diameter sibling; keep the editor on its slot.
+        choose(prepared.filaments, Preset::TYPE_FILAMENT, prepared.filament_presets[editor_slot], prepared.m_nozzle_filament_edits);
+        prepared.revalidate_nozzle_printer_switch_mapping();
+        validate_nozzle_type_parameter_state(prepared.project_config, count);
+        if (uses_shared_flush_matrix(prepared))
+            collapse_flush_matrix(prepared.project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values,
+                                  count, prepared.get_printer_extruder_count());
+        *this = prepared;
+        BOOST_LOG_TRIVIAL(info) << "[PrinterSwitch] restored model="
+            << nozzle_source_string(printers.get_edited_preset().config, "printer_model") << ", preset=" << key.second
+            << ", multi=" << multi_nozzle_diameter_mode_enabled(project_config)
+            << ", selected_sources=" << restore_preset_selections << ", matched_slots="
+            << std::count(matching_slots.begin(), matching_slots.end(), true) << "/" << count
+            << ", nozzles=" << printers.get_edited_preset().config.opt_serialize("nozzle_diameter")
+            << ", targets=" << project_config.opt_serialize("filament_diameter_map")
+            << ", mapping=" << project_config.opt_serialize("filament_map");
+        return true;
+    } catch (const std::exception &error) {
+        m_nozzle_printer_switch_states.erase(key);
+        BOOST_LOG_TRIVIAL(warning) << "[PrinterSwitch] discarded invalid return state, preset=" << key.second << ": " << error.what();
+        return false;
+    }
+}
+
+// Keep a usable saved assignment. When it needs replacing, rank material risk
+// before the process recommendation, as in resolve_effective_filament_map().
+template<class IsUsable>
+static int preferred_filament_nozzle(const FilamentCompatibilityMatrix &matrix, size_t filament,
+                                     IsUsable usable, const std::vector<bool> &recommended)
+{
+    int chosen = -1;
+    int best = std::numeric_limits<int>::max();
+    for (size_t nozzle = 0; nozzle < matrix.nozzles.size(); ++nozzle) {
+        const auto *candidate = matrix.result(filament, nozzle);
+        if (candidate == nullptr || !usable(nozzle))
+            continue;
+        const int score = 2 * filament_compatibility_priority(candidate->status) +
+            (nozzle < recommended.size() && recommended[nozzle] ? 0 : 1);
+        if (score < best) {
+            best = score;
+            chosen = int(nozzle);
+        }
+    }
+    return chosen;
+}
+
+void PresetBundle::revalidate_nozzle_printer_switch_mapping()
+{
+    if (!has_nozzle_type_parameters(printers.get_edited_preset().config))
+        return;
+    const auto compatibility = filament_compatibility_matrix();
+    if (compatibility.empty())
+        return;
+    const auto process_allowed = get_print_preset_nozzle_compatibility(prints.get_edited_preset(), true);
+    const auto process_recommended = get_print_preset_nozzle_compatibility(prints.get_edited_preset());
+    auto *mapping = project_config.option<ConfigOptionInts>("filament_map", true);
+    auto *flows = project_config.option<ConfigOptionInts>("filament_volume_map", true);
+    mapping->values.resize(filament_presets.size(), 0);
+    flows->values.resize(filament_presets.size(), int(nvtStandard));
+    const bool independent = has_independent_nozzle_mapping(printers.get_edited_preset().config);
+    const auto *replacements = project_config.option<ConfigOptionBools>("filament_replacement_pending");
+    if (independent)
+        mapping->values = compatibility.remap_compatible_nozzles(mapping->values, process_allowed, process_recommended);
+    bool unresolved = false;
+    for (size_t slot = 0; slot < filament_presets.size(); ++slot) {
+        const auto usable = [&](size_t nozzle) {
+            const auto *result = compatibility.result(slot, nozzle);
+            return result != nullptr && result->can_use() && nozzle < process_allowed.size() && process_allowed[nozzle];
+        };
+        const int current = mapping->values[slot];
+        if (replacements && slot < replacements->size() && replacements->values[slot]) {
+            mapping->values[slot] = 0;
+        } else if (current <= 0 || !usable(size_t(current - 1))) {
+            // An independent remap already tried every safe position. Do not
+            // turn a warning-only suggestion into an accepted assignment.
+            mapping->values[slot] = independent ? 0 :
+                preferred_filament_nozzle(compatibility, slot, usable, process_recommended) + 1;
+        }
+        unresolved |= mapping->values[slot] <= 0;
+        if (!multi_nozzle_diameter_mode_enabled(project_config) && mapping->values[slot] > 0)
+            flows->values[slot] = int(get_selected_nozzle_variant(size_t(mapping->values[slot] - 1)).nozzle_volume_type);
+    }
+    project_config.option<ConfigOptionInts>("filament_map_2", true)->values = build_filament_map_2(mapping->values);
+    if (unresolved) {
+        if (!m_project_filament_mapping_pending)
+            m_pending_filament_mapping_mode = project_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value;
+        m_project_filament_mapping_pending = true;
+        m_preserve_project_filament_mapping = false;
+    }
+    // Do not replace a restored manual grouping with AutoForSaving or clear a
+    // previously pending confirmation just because its current candidates are valid.
+}
+
+void PresetBundle::synchronize_nozzle_type_filament_mapping()
+{
+    const auto compatibility = filament_compatibility_matrix();
+    if (compatibility.empty())
+        return;
+    auto *mapping = project_config.option<ConfigOptionInts>("filament_map", true);
+    auto *flows = project_config.option<ConfigOptionInts>("filament_volume_map", true);
+    mapping->values.resize(filament_presets.size(), 0);
+    flows->values.resize(filament_presets.size(), int(nvtStandard));
+    const bool independent = has_independent_nozzle_mapping(printers.get_edited_preset().config);
+    const auto *replacements = project_config.option<ConfigOptionBools>("filament_replacement_pending");
+    for (size_t slot = 0; slot < filament_presets.size(); ++slot) {
+        if (replacements && slot < replacements->size() && replacements->values[slot]) {
+            mapping->values[slot] = 0;
+            continue;
+        }
+        const int current = mapping->values[slot];
+        const auto *existing = current > 0 ? compatibility.result(slot, size_t(current - 1)) : nullptr;
+        if (existing == nullptr || !existing->can_use()) {
+            const int chosen = preferred_filament_nozzle(compatibility, slot, [&](size_t nozzle) {
+                const auto *candidate = compatibility.result(slot, nozzle);
+                return candidate && (independent ? candidate->status == FilamentCompatibilityStatus::Allowed : candidate->can_use());
+            }, {});
+            // A spare without candidates stays unresolved or at its previous legal slot.
+            // The compatibility matrix retains the error; never claim nozzle 1 is usable.
+            if (chosen >= 0) mapping->values[slot] = chosen + 1;
+            else if (current < 0 || size_t(current) > compatibility.nozzles.size()) mapping->values[slot] = 0;
+        }
+        if (!multi_nozzle_diameter_mode_enabled(project_config) && mapping->values[slot] > 0)
+            flows->values[slot] = int(get_selected_nozzle_variant(size_t(mapping->values[slot] - 1)).nozzle_volume_type);
+    }
+    project_config.option<ConfigOptionInts>("filament_map_2", true)->values = build_filament_map_2(mapping->values);
+    sync_project_filament_mapping_mode();
+}
+
+// Only the type-dependent extruder settings have separate edits. Never replace the
+// physical rack, the motion table or the printer identity when changing modes.
+void PresetBundle::activate_extruder_mode(bool multi)
+{
+    Preset &printer = printers.get_edited_preset();
+    auto &config = printer.config;
+    if (!nozzle_preset_capabilities(config).shares_base_between_modes())
+        return;
+
+    auto found = m_extruder_mode_drafts.find(printer.name);
+    if (found == m_extruder_mode_drafts.end()) {
+        // The first transition starts the destination mode from the saved preset.
+        found = m_extruder_mode_drafts.emplace(printer.name,
+            ExtruderModeDraft{!multi, printers.get_selected_preset().config}).first;
+    }
+    auto &draft = found->second;
+    if (draft.active_multi == multi)
+        return;
+
+    std::vector<std::string> keys;
+    for (const std::string &key : printer_options_with_variant_1) {
+        if (nozzle_type_parameter_storage(NozzleParameterTable::Printer, key) == NozzleTypeParameterStorage::Type &&
+            key != "hotend_cooling_rate" && key != "hotend_heating_rate" && key != "nozzle_flush_dataset" &&
+            config.has(key) && draft.inactive.has(key))
+            keys.push_back(key);
+    }
+    if (config.has("no_prime_tower_retract_restart_extra") && draft.inactive.has("no_prime_tower_retract_restart_extra"))
+        keys.emplace_back("no_prime_tower_retract_restart_extra");
+
+    DynamicPrintConfig outgoing;
+    outgoing.apply_only(config, keys);
+    outgoing.set_key_value("printer_nozzle_types", config.option("printer_nozzle_types")->clone());
+    copy_nozzle_parameter_options(config, config, draft.inactive, draft.inactive, NozzleParameterTable::Printer, keys);
+    draft.inactive = std::move(outgoing);
+    draft.active_multi = multi;
+    cache_nozzle_type_preset_edits(Preset::TYPE_PRINTER);
+    printers.update_dirty();
+}
+
+bool PresetBundle::set_nozzle_diameter_mode(bool multi, const std::string &single_diameter, const std::string &printer_name,
+                                           const std::vector<NozzleVariantInfo> *physical_nozzles, AppConfig *local_config,
+                                           DynamicPrintConfig *validated_full_config)
+{
+    if (!has_nozzle_type_parameters(printers.get_edited_preset().config))
+        throw ConfigurationError("Nozzle diameter modes require type-based presets");
+    const auto capabilities = nozzle_preset_capabilities(printers.get_edited_preset().config);
+    if (multi && !capabilities.supports_multi_diameter())
+        throw ConfigurationError("Missing multi_diameter_base_variant for " + printers.get_selected_preset_name());
+    const std::string identity = printer_model_identity(printers.get_edited_preset());
+    NozzleTransactionGuard guard(*this);
+    // The requested hardware may only be usable with the destination printer and process.
+    const bool hardware_changed = physical_nozzles != nullptr && stage_physical_nozzle_variants(*physical_nozzles);
+    const bool old_multi = multi_nozzle_diameter_mode_enabled(project_config);
+    const bool was_shared = uses_shared_flush_matrix(*this);
+    const std::string old_printer = printers.get_selected_preset_name();
+    const std::string old_process = prints.get_selected_preset_name();
+    const auto editor = std::find(filament_presets.begin(), filament_presets.end(), filaments.get_selected_preset_name());
+    const size_t editor_slot = size_t(std::distance(filament_presets.begin(), editor));
+    cache_nozzle_type_preset_edits(Preset::TYPE_FILAMENT);
+    const Preset *remembered = printers.find_preset(m_single_nozzle_printer, false);
+    if (remembered != nullptr && printer_model_identity(*remembered) != identity) {
+        invalidate_nozzle_mode_selection_snapshots();
+        m_single_nozzle_printer.clear();
+        m_single_nozzle_process.clear();
+        m_multi_nozzle_printer.clear();
+        m_multi_nozzle_process.clear();
+    }
+    if (multi && !old_multi) {
+        m_single_nozzle_printer = printers.get_selected_preset_name();
+        m_single_nozzle_process = prints.get_selected_preset_name();
+        m_single_nozzle_filaments = filament_presets;
+        if (const auto *targets = project_config.option<ConfigOptionStrings>("filament_diameter_map"))
+            m_single_nozzle_targets = targets->values;
+        m_single_nozzle_targets.resize(filament_presets.size());
+        if (const auto *mapping = project_config.option<ConfigOptionInts>("filament_map"))
+            m_single_nozzle_mapping = mapping->values;
+        m_single_nozzle_mapping.resize(filament_presets.size(), 0);
+        if (const auto *flows = project_config.option<ConfigOptionInts>("filament_volume_map"))
+            m_single_nozzle_flows = flows->values;
+        m_single_nozzle_flows.resize(filament_presets.size(), int(nvtStandard));
+        auto *targets = project_config.option<ConfigOptionStrings>("filament_diameter_map", true);
+        targets->values.resize(filament_presets.size());
+        for (std::string &target : targets->values)
+            if (target.empty()) target = nozzle_source_string(printers.get_edited_preset().config, "printer_variant");
+        // On the first entry, preserve the single-mode nozzle's actual flow.
+        // Later visits keep the explicit multi-diameter choices stored in the project.
+        if (m_multi_nozzle_filaments.empty()) {
+            auto *flows = project_config.option<ConfigOptionInts>("filament_volume_map", true);
+            flows->values.resize(filament_presets.size(), int(nvtStandard));
+            const auto *mapping = guard.saved_project_config().option<ConfigOptionInts>("filament_map");
+            const auto *installed = printers.get_edited_preset().config.option<ConfigOptionFloats>("nozzle_diameter");
+            for (size_t slot = 0; mapping != nullptr && installed != nullptr && slot < flows->size() && slot < mapping->size(); ++slot) {
+                const int physical = mapping->values[slot];
+                if (physical > 0 && size_t(physical) <= installed->size())
+                    flows->values[slot] = int(get_selected_nozzle_variant(size_t(physical - 1)).nozzle_volume_type);
+            }
+        }
+    }
+    if (!multi && old_multi) {
+        // Park the multi-diameter values before loading a different single diameter.
+        // This also handles projects opened directly in multi-diameter mode.
+        activate_extruder_mode(false);
+        m_multi_nozzle_printer = printers.get_selected_preset_name();
+        m_multi_nozzle_process = prints.get_selected_preset_name();
+        m_multi_nozzle_filaments = filament_presets;
+        if (const auto *targets = project_config.option<ConfigOptionStrings>("filament_diameter_map"))
+            m_multi_nozzle_targets = targets->values;
+        m_multi_nozzle_targets.resize(filament_presets.size());
+        if (const auto *mapping = project_config.option<ConfigOptionInts>("filament_map"))
+            m_multi_nozzle_mapping = mapping->values;
+        m_multi_nozzle_mapping.resize(filament_presets.size(), 0);
+        if (const auto *flows = project_config.option<ConfigOptionInts>("filament_volume_map"))
+            m_multi_nozzle_flows = flows->values;
+        m_multi_nozzle_flows.resize(filament_presets.size(), int(nvtStandard));
+    }
+    project_config.set_key_value("multi_nozzle_diameter_mode", new ConfigOptionBool(multi));
+    const auto &saved_filaments = multi ? m_multi_nozzle_filaments : m_single_nozzle_filaments;
+    const auto &saved_targets = multi ? m_multi_nozzle_targets : m_single_nozzle_targets;
+    const auto &saved_mapping = multi ? m_multi_nozzle_mapping : m_single_nozzle_mapping;
+    const auto &saved_flows = multi ? m_multi_nozzle_flows : m_single_nozzle_flows;
+    auto *mode_mapping = project_config.option<ConfigOptionInts>("filament_map", true);
+    auto *mode_flows = project_config.option<ConfigOptionInts>("filament_volume_map", true);
+    mode_mapping->values.resize(filament_presets.size(), 0);
+    mode_flows->values.resize(filament_presets.size(), int(nvtStandard));
+    auto *mode_targets = project_config.option<ConfigOptionStrings>("filament_diameter_map", true);
+    mode_targets->values.resize(filament_presets.size());
+    if (old_multi != multi && saved_filaments.size() == filament_presets.size()) {
+        for (size_t slot = 0; slot < filament_presets.size(); ++slot) {
+            const Preset *current = filaments.find_preset(filament_presets[slot], false);
+            const Preset *saved = filaments.find_preset(saved_filaments[slot], false);
+            if (current != nullptr && saved != nullptr &&
+                (current->name == saved->name || (!current->filament_id.empty() && current->filament_id == saved->filament_id))) {
+                filament_presets[slot] = saved->name;
+                if (multi && slot < saved_targets.size()) mode_targets->values[slot] = saved_targets[slot];
+                if (slot < saved_mapping.size()) mode_mapping->values[slot] = saved_mapping[slot];
+                if (slot < saved_flows.size()) mode_flows->values[slot] = saved_flows[slot];
+            }
+        }
+    }
+    if (multi && !old_multi && !m_multi_nozzle_printer.empty()) {
+        const Preset *saved = printers.find_preset(m_multi_nozzle_printer, false);
+        const auto &current = printers.get_edited_preset().config;
+        if (saved && printer_model_identity(*saved) == identity &&
+            nozzle_preset_capabilities(saved->config).restore_multi(false) &&
+            nozzle_source_same_diameter(nozzle_source_string(saved->config, "printer_variant"), capabilities.base_variant)) {
+            const DynamicPrintConfig physical = current;
+            select_nozzle_type_preset(printers, saved->name, m_nozzle_printer_edits);
+            copy_installed_nozzle_settings(physical, printers.get_edited_preset().config);
+        }
+    }
+    if (multi && !old_multi && !m_multi_nozzle_process.empty()) {
+        const Preset *saved = prints.find_preset(m_multi_nozzle_process, false);
+        const std::string base_printer = find_nozzle_type_printer(capabilities.base_variant, true).name;
+        if (saved != nullptr && nozzle_type_source_matches_printer(nozzle_type_preset_config(*saved), base_printer))
+            select_nozzle_type_preset(prints, saved->name, m_nozzle_process_edits);
+    }
+    if (!multi) {
+        std::string target = single_diameter;
+        const Preset *saved = old_multi ? printers.find_preset(m_single_nozzle_printer, false) : nullptr;
+        if (saved && (printer_model_identity(*saved) != identity || !nozzle_preset_capabilities(saved->config).allows_mode(false)))
+            saved = nullptr;
+        if (target.empty())
+            target = saved != nullptr ? nozzle_source_string(saved->config, "printer_variant") :
+                nozzle_source_string(printers.get_edited_preset().config, "printer_variant");
+        const DynamicPrintConfig physical = printers.get_edited_preset().config;
+        const Preset *requested = printer_name.empty() ? nullptr : printers.find_preset(printer_name, false);
+        if (!printer_name.empty() && (requested == nullptr ||
+            !has_nozzle_type_parameters(requested->config) ||
+            printer_model_identity(*requested) != identity ||
+            !nozzle_source_same_diameter(nozzle_source_string(requested->config, "printer_variant"), target) ||
+            !nozzle_preset_capabilities(requested->config).allows_mode(false)))
+            throw ConfigurationError("Invalid printer preset for the selected single diameter");
+        const std::string chosen = requested != nullptr ? requested->name :
+            saved != nullptr && nozzle_source_same_diameter(nozzle_source_string(saved->config, "printer_variant"), target)
+                ? saved->name : find_nozzle_type_printer(target, false).name;
+        const std::string old_diameter = nozzle_source_string(physical, "printer_variant");
+        select_nozzle_type_preset(printers, chosen, m_nozzle_printer_edits);
+        copy_installed_nozzle_settings(physical, printers.get_edited_preset().config);
+        if (!single_diameter.empty() && (old_multi || !nozzle_source_same_diameter(target, old_diameter))) {
+            if (const Preset *process = preferred_nozzle_process(printers.get_edited_preset(), local_config))
+                select_nozzle_type_preset(prints, process->name, m_nozzle_process_edits);
+        } else if (old_multi && single_diameter.empty()) {
+            const Preset *process = prints.find_preset(m_single_nozzle_process, false);
+            if (process != nullptr && nozzle_type_source_matches_printer(nozzle_type_preset_config(*process), chosen))
+                select_nozzle_type_preset(prints, process->name, m_nozzle_process_edits);
+        }
+    }
+    // A spare material may have no recipe for the new diameter. Keep it and its
+    // compatibility error instead of blocking the mode switch or changing its identity.
+    const bool changed = synchronize_nozzle_type_preset_sources_impl(false);
+    if (multi && !old_multi)
+        activate_extruder_mode(true);
+    if (editor_slot < filament_presets.size())
+        select_nozzle_type_preset(filaments, filament_presets[editor_slot], m_nozzle_filament_edits);
+    synchronize_nozzle_type_filament_mapping();
+    // Keep one table across shared modes. Only expand it when returning to per-nozzle tables.
+    if (old_multi != multi) {
+        if (uses_shared_flush_matrix(*this))
+            collapse_flush_matrix(project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values,
+                                  filament_presets.size(), get_printer_extruder_count());
+        else if (was_shared)
+            migrate_flush_volume_matrix_for_nozzle_count_change(1, get_printer_extruder_count());
+    }
+    if (!hardware_changed && !changed && old_multi == multi &&
+        printers.get_selected_preset_name() == old_printer &&
+        prints.get_selected_preset_name() == old_process &&
+        project_config.diff(guard.saved_project_config()).empty())
+        return false;
+
+    complete_installed_nozzle_type_rows();
+    if (validated_full_config != nullptr) {
+        *validated_full_config = full_config();
+        // A new rack or preset can change the flushing limits even if the nozzle IDs stay the same.
+        if (hardware_changed || old_multi != multi || printers.get_selected_preset_name() != old_printer)
+            refresh_remapped_flush_volumes(*this, *validated_full_config, {});
+    }
+    // A mode change may select a sibling preset while retaining the project's hardware.
+    if (m_project_nozzle_printer == old_printer)
+        m_project_nozzle_printer = printers.get_selected_preset_name();
+    guard.commit();
+    return true;
+}
+
+FilamentCompatibilityMatrix PresetBundle::filament_compatibility_matrix() const
+{
+    return filament_compatibility_matrix(nullptr);
+}
+
+FilamentCompatibilityMatrix PresetBundle::filament_compatibility_matrix(const DynamicPrintConfig* filament_config) const
+{
+    const auto &printer_config = printers.get_edited_preset().config;
+    if (!supports_filament_nozzle_constraints(printer_config))
+        return {};
+
+    std::vector<PhysicalNozzleSpec> nozzles;
+    const size_t nozzle_count = physical_nozzle_count(printer_config);
+    const bool typed = has_nozzle_type_parameters(printer_config);
+    nozzles.reserve(nozzle_count);
+    const auto *variant_ids = printer_config.option<ConfigOptionStrings>("nozzle_variant_ids");
+    const auto *variant_diameters = printer_config.option<ConfigOptionFloats>("nozzle_variant_diameters");
+    const auto *variant_extruders = printer_config.option<ConfigOptionInts>("nozzle_variant_extruder_ids");
+    const auto *variant_indices = printer_config.option<ConfigOptionInts>("nozzle_variant_indices");
+    const auto *variant_flows = dynamic_cast<const ConfigOptionEnumsGeneric *>(printer_config.option("nozzle_variant_volume_types"));
+    const auto *default_flows = dynamic_cast<const ConfigOptionEnumsGeneric *>(printer_config.option("default_nozzle_volume_type"));
+    const bool has_metadata = variant_ids != nullptr && variant_diameters != nullptr && variant_extruders != nullptr &&
+        !variant_ids->empty() && variant_ids->size() == variant_diameters->size() && variant_ids->size() == variant_extruders->size();
+    for (size_t nozzle = 0; nozzle < nozzle_count; ++nozzle) {
+        const NozzleVariantInfo selected = get_selected_nozzle_variant(nozzle);
+        if (typed) {
+            nozzles.push_back({PhysicalNozzleIndex(nozzle), selected.nozzle_diameter, int(selected.nozzle_volume_type)});
+            continue;
+        }
+        int raw_flow = int(nvtStandard);
+        if (printer_config.has("default_nozzle_volume_type")) {
+            raw_flow = default_flows != nullptr && (default_flows->size() == 1 || default_flows->size() == nozzle_count)
+                ? default_flows->values[default_flows->size() == 1 ? 0 : nozzle] : -1;
+        }
+        // The legacy selector clamps invalid flow codes to Standard for display.
+        // Preserve the selected source's raw code for the compatibility evaluator.
+        // A singleton is the registered legacy metadata default; it falls back
+        // to the physical default just as get_nozzle_variants() does.
+        if (has_metadata && printer_config.has("nozzle_variant_volume_types")) {
+            int fallback_index = 0;
+            for (size_t row = 0; row < variant_ids->size(); ++row) {
+                if (variant_extruders->values[row] != int(nozzle + 1))
+                    continue;
+                const int variant_index = variant_indices != nullptr && variant_indices->size() == variant_ids->size()
+                    ? variant_indices->values[row] : fallback_index;
+                ++fallback_index;
+                if (variant_ids->values[row] != selected.variant_id || variant_index != selected.variant_index)
+                    continue;
+                if (variant_flows != nullptr && variant_flows->size() == variant_ids->size())
+                    raw_flow = variant_flows->values[row];
+                else if (variant_flows == nullptr || variant_flows->size() != 1 ||
+                         variant_flows->values.front() < int(nvtStandard) || variant_flows->values.front() > int(nvtMaxNozzleVolumeType))
+                    raw_flow = -1;
+                break;
+            }
+        }
+        nozzles.push_back({PhysicalNozzleIndex(nozzle), selected.nozzle_diameter, raw_flow});
+    }
+
+    if (filament_config != nullptr) {
+        DynamicPrintConfig rule;
+        rule.apply_only(*filament_config, filament_constraint_keys(), true);
+        return build_filament_compatibility_matrix({rule}, nozzles);
+    }
+
+    std::vector<DynamicPrintConfig> rules;
+    std::vector<size_t> missing_presets;
+    rules.reserve(filament_presets.size());
+    for (const std::string &name : filament_presets) {
+        // Match full_config(): find_preset returns the edited copy if selected.
+        // Constraint fields belong to the real material, never a variant row.
+        const Preset *preset = filaments.find_preset(name, false);
+        if (preset != nullptr && filament_presets.size() == 1 && !typed)
+            preset = &filaments.get_edited_preset();
+        DynamicPrintConfig config;
+        if (preset != nullptr)
+            config.apply_only(typed ? nozzle_type_filament_config(*preset) : preset->config, filament_constraint_keys(), true);
+        else
+            missing_presets.push_back(rules.size());
+        rules.emplace_back(std::move(config));
+    }
+    FilamentCompatibilityMatrix matrix = build_filament_compatibility_matrix(rules, nozzles);
+    if (typed) {
+        const auto *targets = project_config.option<ConfigOptionStrings>("filament_diameter_map");
+        const bool multi = multi_nozzle_diameter_mode_enabled(project_config);
+        const auto *drives = dynamic_cast<const ConfigOptionVector<int> *>(printer_config.option("extruder_type"));
+        for (size_t slot = 0; slot < filament_presets.size(); ++slot) {
+            try {
+                const Preset *source = filaments.find_preset(filament_presets[slot], false);
+                if (source == nullptr)
+                    throw ConfigurationError("Filament preset not found: " + filament_presets[slot]);
+                const std::string target = !multi
+                    ? nozzle_source_string(printer_config, "printer_variant")
+                    : targets != nullptr && slot < targets->size() ? targets->values[slot] : std::string();
+                const Preset &recipe = find_nozzle_type_filament_recipe(*source, target);
+                const FilamentRecipeView recipe_view(*this, recipe);
+                const DynamicPrintConfig &recipe_config = recipe_view.get();
+                // The source row was evaluated above. Only a diameter sibling can change its restrictions.
+                if (recipe.name != source->name) {
+                    DynamicPrintConfig rule;
+                    rule.apply_only(recipe_config, filament_constraint_keys(), true);
+                    rule = nozzle_source_material_recipe(rule, rules[slot], recipe.name, source->name);
+                    auto candidates = build_filament_compatibility_matrix({rule}, nozzles);
+                    matrix.results[slot] = std::move(candidates.results.front());
+                    matrix.filament_errors[slot] = std::move(candidates.filament_errors.front());
+                }
+                if (matrix.results[slot].size() != nozzles.size())
+                    continue;
+                const auto selection = multi ? get_selected_filament_nozzle_variant(slot) : NozzleVariantInfo{};
+                const double selected_diameter = multi ? selection.nozzle_diameter : nozzle_source_diameter(target);
+                for (size_t nozzle = 0; nozzle < nozzles.size(); ++nozzle) {
+                    auto &result = matrix.results[slot][nozzle];
+                    result.filament_id = RealFilamentId(slot);
+                    if (result.status == FilamentCompatibilityStatus::InvalidConfiguration)
+                        continue;
+                    if (std::abs(nozzles[nozzle].diameter - selected_diameter) >= EPSILON ||
+                        (multi && nozzles[nozzle].volume_type != int(selection.nozzle_volume_type))) {
+                        result.status = FilamentCompatibilityStatus::Forbidden;
+                        if (multi) {
+                            // The selected recipe cannot tell us whether another diameter's recipe is supported.
+                            result.diagnostics = {{FilamentCompatibilityReason::SelectedNozzleMismatch, {}, {}, {},
+                                FilamentNozzleVariant{selected_diameter, selection.nozzle_volume_type}}};
+                        } else
+                            result.diagnostics.push_back({FilamentCompatibilityReason::NozzleVariantNotAllowed, {}, {}, target});
+                    } else if (drives == nullptr || (drives->size() != 1 && drives->size() != nozzles.size()) ||
+                        find_nozzle_type_parameter_row(recipe_config, NozzleParameterTable::Filament,
+                            ExtruderType(drives->values[drives->size() == 1 ? 0 : nozzle]),
+                            NozzleVolumeType(nozzles[nozzle].volume_type)) < 0) {
+                        result.status = FilamentCompatibilityStatus::InvalidConfiguration;
+                        if (multi)
+                            result.diagnostics = {{FilamentCompatibilityReason::MissingNozzleParameters}};
+                        else
+                            result.diagnostics.push_back({FilamentCompatibilityReason::NozzleVariantNotAllowed, {}, {}, "Missing material nozzle type"});
+                    }
+                }
+            } catch (const ConfigurationError &error) {
+                matrix.results[slot].clear();
+                matrix.filament_errors[slot] = error.what();
+            }
+        }
+    }
+    for (size_t filament : missing_presets) {
+        matrix.results[filament].clear();
+        matrix.filament_errors[filament] = _u8L("Filament preset not found:") + " " + filament_presets[filament];
+    }
+    return matrix;
 }
 
 std::string PresetBundle::initialize_project_filament_mapping()
@@ -2401,16 +4757,16 @@ std::string PresetBundle::initialize_project_filament_mapping()
     FilamentMapAutoInput input;
     input.filament_count = filament_presets.size();
 
-    const auto *nozzle_diameters =
-        printers.get_edited_preset().config.option<ConfigOptionFloats>("nozzle_diameter");
-    input.nozzle_count = nozzle_diameters != nullptr ? nozzle_diameters->size() : 0;
+    input.nozzle_count = physical_nozzle_count(printer_preset.config);
     input.nozzle_compatibility = get_print_preset_nozzle_compatibility(prints.get_edited_preset(), true);
     input.nozzle_recommendation = get_print_preset_nozzle_compatibility(prints.get_edited_preset());
-
+    input.filament_nozzle_compatibility = filament_compatibility_matrix().statuses();
+    input.preserve_unavailable_filaments = true;
+    const auto *existing_map = project_config.option<ConfigOptionInts>("filament_map");
 
     std::string error;
-    const std::vector<int> automatic_map =
-        resolve_effective_filament_map(fmmAutoForSaving, {}, input, &error);
+    const std::vector<int> automatic_map = resolve_effective_filament_map(
+        fmmAutoForSaving, existing_map == nullptr ? std::vector<int>() : existing_map->values, input, &error);
     if (!error.empty()) {
         sync_project_filament_mapping_mode();
         return error;
@@ -2419,8 +4775,11 @@ std::string PresetBundle::initialize_project_filament_mapping()
     project_config.option<ConfigOptionInts>("filament_map", true)->values = automatic_map;
     project_config.option<ConfigOptionInts>("filament_map_2", true)->values =
         build_filament_map_2(automatic_map);
-    project_config.option<ConfigOptionInts>("filament_volume_map", true)->values =
-        std::vector<int>(automatic_map.size(), 0);
+    auto *target_flows = project_config.option<ConfigOptionInts>("filament_volume_map", true);
+    if (has_nozzle_type_parameters(printer_preset.config))
+        target_flows->values.resize(automatic_map.size(), int(nvtStandard));
+    else
+        target_flows->values.assign(automatic_map.size(), 0);
     sync_project_filament_mapping_mode();
     return {};
 }
@@ -2454,9 +4813,11 @@ void PresetBundle::sync_project_filament_mapping_mode()
         return;
     }
 
-    const bool mixed_nozzles = has_mixed_selected_nozzle_variants();
-    const FilamentMapMode mode = mixed_nozzles ? fmmManual : fmmAutoForSaving;
-    project_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value = mode;
+    if (!has_nozzle_type_parameters(printer_preset.config) || !m_preserve_project_filament_mapping) {
+        const bool mixed_nozzles = has_mixed_selected_nozzle_variants();
+        const FilamentMapMode mode = mixed_nozzles ? fmmManual : fmmAutoForSaving;
+        project_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value = mode;
+    }
 
     const auto *filament_map = project_config.option<ConfigOptionInts>("filament_map", false);
     if (filament_map == nullptr)
@@ -2558,15 +4919,17 @@ void PresetBundle::update_selections(AppConfig &config)
     update_selections(config, true);
 }
 
+void PresetBundle::restore_printer_process(AppConfig &config)
+{
+    const auto name = config.get_printer_setting(printers.get_selected_preset_name(), PRESET_PRINT_NAME);
+    prints.select_preset_by_name_strict(prints.canonical_preset_name(name));
+}
+
 void PresetBundle::update_selections(AppConfig &config, bool restore_flush_volumes)
 {
-    std::string initial_printer_profile_name    = printers.get_selected_preset_name();
-    // Orca: load from orca_presets
-    std::string initial_print_profile_name        = config.get_printer_setting(initial_printer_profile_name, PRESET_PRINT_NAME);
-    std::string initial_filament_profile_name     = config.get_printer_setting(initial_printer_profile_name, PRESET_FILAMENT_NAME);
-
-    // Selects the profiles, which were selected at the last application close.
-    prints.select_preset_by_name_strict(initial_print_profile_name);
+    std::string initial_printer_profile_name = printers.get_selected_preset_name();
+    std::string initial_filament_profile_name = config.get_printer_setting(initial_printer_profile_name, PRESET_FILAMENT_NAME);
+    restore_printer_process(config);
     filaments.select_preset_by_name_strict(initial_filament_profile_name);
 
     // Load the names of the other filament profiles selected for a multi-material printer.
@@ -2641,9 +5004,40 @@ void PresetBundle::update_selections(AppConfig &config, bool restore_flush_volum
 
 }
 
+// Resolve all slots against the current profiles before changing any of them.
+std::vector<NozzleVariantInfo> PresetBundle::resolve_nozzle_installation(const std::string &saved) const
+{
+    const auto ids = nlohmann::json::parse(saved, nullptr, false);
+    if (!ids.is_array() || ids.size() != size_t(get_printer_extruder_count()))
+        return {};
+
+    std::vector<NozzleVariantInfo> resolved;
+    for (const auto &id : ids) {
+        if (!id.is_string())
+            return {};
+        const auto variants = get_nozzle_variants(resolved.size());
+        const auto it = std::find_if(variants.begin(), variants.end(), [&id](const NozzleVariantInfo &item) {
+            return item.variant_id == id.get_ref<const std::string &>();
+        });
+        if (it == variants.end())
+            return {};
+        resolved.push_back(*it);
+    }
+    return resolved;
+}
+
 // Load selections (current print, current filaments, current printer) from config.ini
 // This is done on application start up or after updates are applied.
-void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& preferred_selection/* = PresetPreferences()*/)
+void PresetBundle::load_selections(AppConfig &config, const PresetPreferences &preferred_selection)
+{
+    const bool reloading_printer = !printers.get_edited_preset().is_default;
+    const PrinterSelection previous_printer = printer_selection(reloading_printer);
+    const auto previous_bundle = previous_printer.installed_nozzles.empty() ? nullptr : std::make_unique<PresetBundle>(*this);
+    load_selections(config, preferred_selection, reloading_printer ? &previous_printer : nullptr, previous_bundle.get());
+}
+
+bool PresetBundle::load_selections(AppConfig &config, const PresetPreferences &preferred_selection,
+                                   const PrinterSelection *previous_printer, const PresetBundle *previous_bundle)
 {
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": enter, preferred printer_model_id %1%")%preferred_selection.printer_model_id;
 	// Update visibility of presets based on application vendor / model / variant configuration.
@@ -2667,38 +5061,44 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     const Preset *initial_printer = printers.find_preset(initial_printer_profile_name);
     // If executed due to a Config Wizard update, preferred_printer contains the first newly installed printer, otherwise nullptr.
     const Preset *preferred_printer = printers.find_system_preset_by_model_and_variant(preferred_selection.printer_model_id, preferred_selection.printer_variant);
+    const bool installing_material_only = initial_printer && (!preferred_printer || initial_printer == preferred_printer);
     printers.select_preset_by_name(preferred_printer ? preferred_printer->name : initial_printer_profile_name, true);
+    const PrinterSelection target_printer = printer_selection();
+    const bool reload_nozzle_presets = previous_printer && (previous_printer->type_parameters || target_printer.type_parameters);
+    const bool reset_nozzle_state = reload_nozzle_presets && previous_printer->requires_nozzle_reset(target_printer);
+    if (reset_nozzle_state)
+        reset_project_nozzle_state_for_printer_switch();
+
+    // Model volumes reference these slots by index, even on a shared physical nozzle.
+    const bool keep_project_slots = reload_nozzle_presets && previous_printer->technology == ptFFF &&
+                                    target_printer.technology == ptFFF && !filament_presets.empty();
+
     // Restore the last nozzle choices only for a fresh project. A project with its own
     // variant selection keeps that selection when presets are reloaded.
     const int nozzle_count = get_printer_extruder_count();
     const auto* current_variant_ids = project_config.option<ConfigOptionStrings>("variant_id");
-    if (nozzle_count > 1 && current_variant_ids != nullptr &&
-        current_variant_ids->values.size() == 1 && current_variant_ids->values.front().empty()) {
-        const std::string saved = config.get_printer_setting(
-            printers.get_selected_preset_name(), "selected_nozzle_variant_ids");
-        const nlohmann::json saved_ids = nlohmann::json::parse(saved, nullptr, false);
-        if (saved_ids.is_array() && saved_ids.size() == size_t(nozzle_count)) {
+    const bool restore_installation = target_printer.type_parameters && !previous_printer;
+    const auto history_section = nozzle_installation_section(printers.get_selected_preset());
+    const bool use_history = restore_installation && nozzle_history_source(*this, printers.get_selected_preset(),
+        config.get(history_section, "printer_preset")) != nullptr;
+    std::vector<NozzleVariantInfo> saved_nozzles;
+    if (nozzle_count > 1 && (restore_installation || (!target_printer.type_parameters && current_variant_ids &&
+        current_variant_ids->values.size() == 1 && current_variant_ids->values.front().empty()))) {
+        std::string saved;
+        if (!use_history || !config.get(history_section, "slots", saved))
+            saved = config.get_printer_setting(printers.get_selected_preset_name(), "selected_nozzle_variant_ids");
+        auto resolved = resolve_nozzle_installation(saved);
+        if (restore_installation)
+            saved_nozzles = std::move(resolved);
+        else if (!resolved.empty()) {
             std::vector<int> indices;
             std::vector<std::string> ids;
-            indices.reserve(size_t(nozzle_count));
-            ids.reserve(size_t(nozzle_count));
-            for (int nozzle = 0; nozzle < nozzle_count; ++nozzle) {
-                if (!saved_ids[size_t(nozzle)].is_string())
-                    break;
-                const std::string id = saved_ids[size_t(nozzle)].get<std::string>();
-                const std::vector<NozzleVariantInfo> variants = get_nozzle_variants(size_t(nozzle));
-                const auto it = std::find_if(variants.begin(), variants.end(), [&id](const NozzleVariantInfo& item) {
-                    return item.variant_id == id;
-                });
-                if (it == variants.end())
-                    break;
-                indices.emplace_back(it->variant_index);
-                ids.emplace_back(it->variant_id);
+            for (const auto &nozzle : resolved) {
+                indices.push_back(nozzle.variant_index);
+                ids.push_back(nozzle.variant_id);
             }
-            if (ids.size() == size_t(nozzle_count)) {
-                project_config.option<ConfigOptionInts>("variant_index", true)->values = std::move(indices);
-                project_config.option<ConfigOptionStrings>("variant_id", true)->values = std::move(ids);
-            }
+            project_config.option<ConfigOptionInts>("variant_index", true)->values = std::move(indices);
+            project_config.option<ConfigOptionStrings>("variant_id", true)->values = std::move(ids);
         }
     }
     CNumericLocalesSetter locales_setter;
@@ -2706,7 +5106,8 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     // Orca: load from orca_presets
     // const auto os_presets = config.get_machine_settings(initial_printer_profile_name);
     std::string initial_print_profile_name        = config.get_printer_setting(initial_printer_profile_name, PRESET_PRINT_NAME);
-    std::string initial_filament_profile_name     = config.get_printer_setting(initial_printer_profile_name, PRESET_FILAMENT_NAME);
+    std::string initial_filament_profile_name     = keep_project_slots ? filament_presets.front() :
+        config.get_printer_setting(initial_printer_profile_name, PRESET_FILAMENT_NAME);
 
     //BBS: set default print/filament profiles to BBL's default setting
     if (preferred_printer)
@@ -2721,50 +5122,17 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     }
 
     // Selects the profile, leaves it to -1 if the initial profile name is empty or if it was not found.
-    prints.select_preset_by_name_strict(initial_print_profile_name);
+    prints.select_preset_by_name_strict(prints.canonical_preset_name(initial_print_profile_name));
     filaments.select_preset_by_name_strict(initial_filament_profile_name);
 	// sla_prints.select_preset_by_name_strict(initial_sla_print_profile_name);
     // sla_materials.select_preset_by_name_strict(initial_sla_material_profile_name);
 
-    // Load the names of the other filament profiles selected for a multi-material printer.
-    // Load it even if the current printer technology is SLA.
-    // The possibly excessive filament names will be later removed with this->update_multi_material_filament_presets()
-    // once the FFF technology gets selected.
-    this->filament_presets = { filaments.get_selected_preset_name() };
-    this->lastFilamentPresets    = {config.get_printer_setting(initial_printer_profile_name, "filament")};
-    for (unsigned int i = 1; i < 1000; ++ i) {
-        char name[64];
-        sprintf(name, "filament_%02u", i);
-        auto f_name = config.get_printer_setting(initial_printer_profile_name, name);
-        if (f_name.empty())
-            break;
-        this->filament_presets.emplace_back(remove_ini_suffix(f_name));
-        this->lastFilamentPresets.emplace_back(remove_ini_suffix(f_name));
-    }
-    std::vector<std::string> filament_colors;
-    auto f_colors = config.get_printer_setting(initial_printer_profile_name, "filament_colors");
-    if (!f_colors.empty()) {
-        boost::algorithm::split(filament_colors, f_colors, boost::algorithm::is_any_of(","));
-    }
-    filament_colors.resize(filament_presets.size(), "#56DF3D");
-    project_config.option<ConfigOptionStrings>("filament_colour")->values = filament_colors;
+    if (keep_project_slots)
+        lastFilamentPresets = filament_presets;
+    else
+        load_filament_slots_from_config(config, initial_printer_profile_name);
     sync_project_filament_mapping_count(filament_presets.size());
 
-    std::vector<std::string> filament_multi_colors;
-    auto saved_multi_colors = config.get_printer_setting(initial_printer_profile_name, "filament_multi_colors");
-    if (!saved_multi_colors.empty())
-        boost::algorithm::split(filament_multi_colors, saved_multi_colors, boost::algorithm::is_any_of(","));
-    filament_multi_colors.resize(filament_presets.size());
-    for (size_t i = 0; i < filament_multi_colors.size(); ++i)
-        if (filament_multi_colors[i].empty()) filament_multi_colors[i] = filament_colors[i];
-    project_config.option<ConfigOptionStrings>("filament_multi_colour")->values = filament_multi_colors;
-
-    std::vector<std::string> filament_color_types;
-    auto saved_color_types = config.get_printer_setting(initial_printer_profile_name, "filament_color_types");
-    if (!saved_color_types.empty())
-        boost::algorithm::split(filament_color_types, saved_color_types, boost::algorithm::is_any_of(","));
-    filament_color_types.resize(filament_presets.size(), "1");
-    project_config.option<ConfigOptionStrings>("filament_colour_type")->values = filament_color_types;
     std::vector<std::string> matrix;
     if (config.has_printer_setting(initial_printer_profile_name, "flush_volumes_matrix")) {
         boost::algorithm::split(matrix, config.get_printer_setting(initial_printer_profile_name, "flush_volumes_matrix"), boost::algorithm::is_any_of("|"));
@@ -2783,14 +5151,39 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     }
     load_flush_multiplier(config);
 
-    // Update visibility of presets based on their compatibility with the active printer.
-    // Always try to select a compatible print and filament preset to the current printer preset,
-    // as the application may have been closed with an active "external" preset, which does not
-    // exist.
-    this->update_compatible(PresetSelectCompatibleType::Always);
+    // Use the restored hardware to select a compatible process before checking its type rows.
+    if (previous_bundle && !reset_nozzle_state) {
+        try {
+            stage_physical_nozzle_variants(previous_printer->installed_nozzles);
+            update_compatible(PresetSelectCompatibleType::Always);
+            complete_installed_nozzle_type_rows();
+        } catch (const ConfigurationError &error) {
+            BOOST_LOG_TRIVIAL(warning) << "Keeping previous presets and nozzle installation after failed reload for "
+                                       << target_printer.preset_name << ": " << error.what();
+            *this = *previous_bundle;
+            return false;
+        }
+    } else {
+        update_compatible(PresetSelectCompatibleType::Always);
+        if (restore_installation) {
+            const auto &machine = printers.get_selected_preset().config;
+            const bool multi = nozzle_preset_capabilities(machine).restore_multi(
+                use_history && config.get(history_section, "multi_diameter") == "true");
+            if (!saved_nozzles.empty() || multi) {
+                // Use the same atomic transition as the sidebar. Invalid or obsolete
+                // hardware must leave the freshly loaded printer and process usable.
+                try {
+                    set_nozzle_diameter_mode(multi, nozzle_source_string(printers.get_selected_preset().config, "printer_variant"),
+                                             printers.get_selected_preset_name(), saved_nozzles.empty() ? nullptr : &saved_nozzles, &config);
+                } catch (const ConfigurationError &error) {
+                    BOOST_LOG_TRIVIAL(warning) << "Cannot restore nozzle installation for " << target_printer.preset_name << ": " << error.what();
+                }
+            }
+        }
+    }
     this->update_multi_material_filament_presets();
 
-    if (initial_printer != nullptr && (preferred_printer == nullptr || initial_printer == preferred_printer)) {
+    if (installing_material_only) {
         // Don't run the following code, as we want to activate default filament / SLA material profiles when installing and selecting a new printer.
         // Only run this code if just a filament / SLA material was installed by Config Wizard for an active Printer.
         auto printer_technology = printers.get_selected_preset().printer_technology();
@@ -2818,6 +5211,11 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
         }
     }
 
+    if (reset_nozzle_state && target_printer.technology == ptFFF) {
+        synchronize_nozzle_type_preset_sources();
+        initialize_project_filament_mapping();
+    }
+
     // Parse the initial physical printer name.
     std::string initial_physical_printer_name = remove_ini_suffix(config.get("presets", "physical_printer"));
 
@@ -2826,6 +5224,78 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
         physical_printers.select_printer(initial_physical_printer_name);
 
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": finished, preferred printer_model_id %1%")%preferred_selection.printer_model_id;
+    return true;
+}
+
+void PresetBundle::load_filament_slots_from_config(AppConfig &config, const std::string &printer_name)
+{
+    this->filament_presets = { filaments.get_selected_preset_name() };
+    this->lastFilamentPresets    = {config.get_printer_setting(printer_name, "filament")};
+    for (unsigned int i = 1; i < 1000; ++ i) {
+        char name[64];
+        sprintf(name, "filament_%02u", i);
+        auto f_name = config.get_printer_setting(printer_name, name);
+        if (f_name.empty())
+            break;
+        this->filament_presets.emplace_back(remove_ini_suffix(f_name));
+        this->lastFilamentPresets.emplace_back(remove_ini_suffix(f_name));
+    }
+    std::vector<std::string> filament_colors;
+    auto f_colors = config.get_printer_setting(printer_name, "filament_colors");
+    if (!f_colors.empty()) {
+        boost::algorithm::split(filament_colors, f_colors, boost::algorithm::is_any_of(","));
+    }
+    filament_colors.resize(filament_presets.size(), "#56DF3D");
+    project_config.option<ConfigOptionStrings>("filament_colour")->values = filament_colors;
+
+    std::vector<std::string> filament_multi_colors;
+    auto saved_multi_colors = config.get_printer_setting(printer_name, "filament_multi_colors");
+    if (!saved_multi_colors.empty())
+        boost::algorithm::split(filament_multi_colors, saved_multi_colors, boost::algorithm::is_any_of(","));
+    filament_multi_colors.resize(filament_presets.size());
+    for (size_t i = 0; i < filament_multi_colors.size(); ++i)
+        if (filament_multi_colors[i].empty()) filament_multi_colors[i] = filament_colors[i];
+    project_config.option<ConfigOptionStrings>("filament_multi_colour")->values = filament_multi_colors;
+
+    std::vector<std::string> filament_color_types;
+    auto saved_color_types = config.get_printer_setting(printer_name, "filament_color_types");
+    if (!saved_color_types.empty())
+        boost::algorithm::split(filament_color_types, saved_color_types, boost::algorithm::is_any_of(","));
+    filament_color_types.resize(filament_presets.size(), "1");
+    project_config.option<ConfigOptionStrings>("filament_colour_type")->values = filament_color_types;
+}
+
+void PresetBundle::remember_nozzle_selection(AppConfig &config, bool save_installation)
+{
+    const Preset &printer = printers.get_selected_preset();
+    const std::string model = nozzle_source_string(printer.config, "printer_model");
+    if (model.empty() || !has_nozzle_type_parameters(printer.config))
+        return;
+    // A diameter selected from the grouped machine can be hidden in the wizard.
+    // Startup selects presets by name only when their variant is enabled.
+    if (printer.is_system && printer.vendor)
+        config.set_variant(printer.vendor->id, model, printer.config.opt_string("printer_variant"), true);
+    const auto section = nozzle_installation_section(printer);
+    config.set(section, "multi_diameter", multi_nozzle_diameter_mode_enabled(project_config));
+    config.set(section, "printer_preset", printer.is_project_embedded ? printer.inherits() : printer.name);
+    if (save_installation) {
+        nlohmann::json slots = nlohmann::json::array();
+        for (int i = 0; i < get_printer_extruder_count(); ++i)
+            slots.push_back(get_selected_nozzle_variant(size_t(i)).variant_id);
+        config.set(section, "slots", slots.dump());
+        m_project_nozzle_printer.clear();
+    }
+}
+
+void PresetBundle::remember_single_nozzle_process(AppConfig &config) const
+{
+    const Preset &printer = printers.get_edited_preset();
+    if (!has_nozzle_type_parameters(printer.config) || multi_nozzle_diameter_mode_enabled(project_config))
+        return;
+    const Preset &process = prints.get_selected_preset();
+    const auto diameter = nozzle_source_string(printer.config, "printer_variant");
+    if (!diameter.empty() && !process.is_default && !process.is_project_embedded && !process.is_external)
+        config.set(single_nozzle_process_section(printer), diameter, process.name);
 }
 
 // Export selections (current print, current filaments, current printer) into config.ini
@@ -2841,6 +5311,17 @@ void PresetBundle::export_selections(AppConfig &config)
     config.set("presets", PRESET_FILAMENT_NAME, filamentName);
     std::string processName = prints.get_selected_preset_name();
     config.set("presets", PRESET_PRINT_NAME, processName);
+
+    const Preset &printer = printers.get_edited_preset();
+    if (has_nozzle_type_parameters(printer.config)) {
+        const auto section = single_nozzle_process_section(printer);
+        const auto diameter = nozzle_source_string(printer.config, "printer_variant");
+        // Migrate once, before an automatic selection or a multi-diameter project
+        // overwrites the legacy per-printer record.
+        std::string previous;
+        if (!diameter.empty() && !config.get(section, diameter, previous))
+            config.set(section, diameter, config.get_printer_setting(printer_name, PRESET_PRINT_NAME));
+    }
 
     const std::string selected_nozzle_variant_ids =
         config.get_printer_setting(printer_name, "selected_nozzle_variant_ids");
@@ -2914,142 +5395,752 @@ void PresetBundle::export_selections(AppConfig &config)
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": printer %1%, print %2%, filaments[0] %3% ")%printers.get_selected_preset_name() % prints.get_selected_preset_name() %filament_presets[0];
 }
 
-// BBS
-void PresetBundle::set_num_filaments(unsigned int n, std::string new_color)
+// Restore references from the original namespace, never from a manager whose
+// physical components have already been shifted. Shared by preflight and commit.
+static void restore_inner_wall_filament_references(
+    MixedFilamentManager &mixed_filaments,
+    const std::vector<MixedFilament> &old_mixed,
+    const std::vector<unsigned int> &filament_id_remap,
+    size_t num_filaments, bool merging)
 {
-    int old_filament_count = this->filament_presets.size();
+    MixedFilamentManager previous_references;
+    previous_references.mixed_filaments() = old_mixed;
+    previous_references.remap_inner_wall_filaments(filament_id_remap);
+    std::unordered_map<uint64_t, const MixedFilament *> previous_rows;
+    for (const MixedFilament &previous : previous_references.mixed_filaments())
+        if (previous.stable_id != 0)
+            previous_rows.emplace(previous.stable_id, &previous);
 
-    if (n > old_filament_count && old_filament_count != 0)
-        filament_presets.resize(n, filament_presets.back());
-    else {
-        filament_presets.resize(n);
+    for (MixedFilament &row : mixed_filaments.mixed_filaments()) {
+        const auto previous = previous_rows.find(row.stable_id);
+        if (previous == previous_rows.end())
+            continue; // A newly loaded row has no old-layout reference.
+        const bool removed_inner_selection = row.has_missing_inner_wall();
+        row.inner_wall_filaments = previous->second->inner_wall_filaments;
+        if (row.has_missing_inner_wall()) {
+            row.enabled = false;
+        } else if (merging &&
+                   removed_inner_selection && previous->second->enabled &&
+                   !row.deleted && !row.has_missing_component()) {
+            // Explicit merge follows its replacement. Plain deletion keeps
+            // the missing marker; missing outer components stay disabled.
+            row.enabled = true;
+            if (!row.is_available(num_filaments))
+                row.enabled = false;
+        }
+    }
+}
+
+PresetBundle::PresetBundle(FilamentCountTransaction, const PresetBundle &source)
+    : project_config(source.project_config)
+{
+    // The matrix and mixed-colour helpers read only the active printer and
+    // process configs. Slot arrays and both managers are staged by the caller.
+    printers.get_edited_preset().config = source.printers.get_edited_preset().config;
+    prints.get_edited_preset().config = source.prints.get_edited_preset().config;
+}
+
+// Apply a physical-filament count change on a detached bundle and publish it only
+// after the final N + M + T layout and complete old->new runtime-ID remap have
+// both been validated. Count-only changes use positional identity; an explicit
+// indexed delete preserves that index (and optional replacement) across every
+// physical array. Virtual families are never mistaken for physical IDs.
+bool PresetBundle::apply_filament_count_transaction(
+    const std::vector<std::string>              &new_filament_presets,
+    const std::vector<std::string>              &new_filament_colors,
+    const std::vector<std::vector<std::string>> &new_ams_multi_colors,
+    size_t deleted_filament_index,
+    int    replacement_filament_index)
+{
+    const size_t old_num_filaments = this->filament_presets.size();
+    const size_t new_num_filaments = new_filament_presets.size();
+    const bool single_physical_deletion =
+        deleted_filament_index != size_t(-1);
+    if (new_filament_colors.size() != new_num_filaments ||
+        new_ams_multi_colors.size() != new_num_filaments) {
+        BOOST_LOG_TRIVIAL(error)
+            << "Refusing filament batch transaction with misaligned preset/color arrays";
+        return false;
+    }
+    if (single_physical_deletion &&
+        (old_num_filaments != new_num_filaments + 1 ||
+         deleted_filament_index >= old_num_filaments)) {
+        BOOST_LOG_TRIVIAL(error)
+            << "Refusing malformed single-filament deletion transaction";
+        return false;
+    }
+    if (!single_physical_deletion && replacement_filament_index != -1) {
+        BOOST_LOG_TRIVIAL(error)
+            << "Refusing replacement target outside a single-filament deletion";
+        return false;
+    }
+    if (texture_mapping.read_only_protected()) {
+        BOOST_LOG_TRIVIAL(warning)
+            << "Protected Texture Mapping data blocks a physical filament count change";
+        return false;
     }
 
-    ConfigOptionStrings* filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    filament_color->resize(n);
-    sync_project_filament_mapping_count(n);
-    ConfigOptionStrings* filament_multi_color = project_config.option<ConfigOptionStrings>("filament_multi_colour");
-    filament_multi_color->values.resize(n);
-    ConfigOptionStrings* filament_color_type = project_config.option<ConfigOptionStrings>("filament_colour_type");
-    filament_color_type->values.resize(n, "1");
-    ams_multi_color_filment.resize(n);
+    try {
+        std::vector<std::string> old_filament_colors;
+        if (const ConfigOptionStrings *colors =
+                project_config.option<ConfigOptionStrings>("filament_colour"))
+            old_filament_colors = colors->values;
+        if (old_filament_colors.empty() && old_num_filaments != 0)
+            old_filament_colors.assign(old_num_filaments, "#26A69A");
+        else if (!old_filament_colors.empty())
+            old_filament_colors.resize(old_num_filaments, old_filament_colors.front());
 
-    //BBS set new filament color to new_color
-    if (old_filament_count < n) {
-        if (!new_color.empty()) {
-            for (int i = old_filament_count; i < n; i++) {
-                filament_color->values[i] = new_color;
-                filament_multi_color->values[i] = new_color;
-                filament_color_type->values[i] = "1";
+        // Canonicalize stable FullSpectrum identities on a copy. If a bundle has
+        // not hydrated its manager yet, the committed project definitions remain
+        // the authoritative fallback.
+        MixedFilamentManager old_mixed_manager = mixed_filaments;
+        if (const ConfigOptionString *definitions =
+                project_config.option<ConfigOptionString>("mixed_filament_definitions");
+            definitions != nullptr && !definitions->value.empty()) {
+            old_mixed_manager.clear_custom_entries();
+            old_mixed_manager.load_custom_entries(definitions->value, old_filament_colors);
+        }
+        const std::string normalized_old_mixed_definitions =
+            old_mixed_manager.serialize_custom_entries();
+        const std::vector<MixedFilament> old_mixed =
+            old_mixed_manager.mixed_filaments();
+        const size_t old_mixed_virtual_count = old_mixed_manager.virtual_count();
+
+        // Prefer committed Texture definitions when present, while retaining an
+        // already-hydrated manager for legacy callers that have not serialized it.
+        TextureMappingManager old_texture_mapping = texture_mapping;
+        const ConfigOptionString *texture_definitions =
+            project_config.option<ConfigOptionString>("texture_mapping_definitions");
+        if (texture_definitions != nullptr && !texture_definitions->value.empty()) {
+            const TextureMappingLoadResult load_result = old_texture_mapping.load_definitions(
+                texture_definitions->value,
+                texture_mapping_id_context(old_num_filaments, old_mixed_manager));
+            if (load_result.read_only()) {
+                BOOST_LOG_TRIVIAL(warning)
+                    << "Protected serialized Texture Mapping data blocks a physical filament count change";
+                return false;
             }
+        } else if (!old_texture_mapping.rebuild_layout(
+                       texture_mapping_id_context(old_num_filaments, old_mixed_manager)) &&
+                   old_texture_mapping.layout().state !=
+                       TextureMappingLayoutState::ChannelLimitExceeded) {
+            BOOST_LOG_TRIVIAL(warning)
+                << "Invalid old Texture Mapping layout blocks a physical filament count change";
+            return false;
+        }
+
+        const TextureMappingLayout old_layout = checked_texture_mapping_layout(
+            texture_mapping_id_context(old_num_filaments, old_mixed_manager),
+            old_texture_mapping.zone_count());
+        if (!old_layout.total_runtime_channels ||
+            *old_layout.total_runtime_channels >
+                size_t(std::numeric_limits<unsigned int>::max())) {
+            BOOST_LOG_TRIVIAL(warning)
+                << "Old runtime filament namespace is too large to remap safely";
+            return false;
+        }
+
+        // Preflight the complete destination namespace before touching either
+        // detached manager. Physical deletion preserves virtual slots, so the
+        // old M/T counts are the exact destination counts.
+        const TextureMappingLayout requested_layout = checked_texture_mapping_layout(
+            texture_mapping_id_context(new_num_filaments, old_mixed_manager),
+            old_texture_mapping.zone_count());
+        if (!requested_layout.executable() ||
+            !requested_layout.total_runtime_channels) {
+            BOOST_LOG_TRIVIAL(warning)
+                << "Runtime filament channel limit blocks physical filament change: physical="
+                << new_num_filaments << ", mixed=" << old_mixed_virtual_count
+                << ", texture=" << old_texture_mapping.zone_count();
+            return false;
+        }
+
+        MixedFilamentManager staged_mixed = old_mixed_manager;
+        TextureMappingManager staged_texture = old_texture_mapping;
+        if (single_physical_deletion) {
+            staged_mixed.remove_physical_filament(
+                unsigned(deleted_filament_index + 1),
+                unsigned(old_num_filaments));
+            if (!staged_texture.remap_deleted_physical_filament(
+                    unsigned(deleted_filament_index + 1),
+                    replacement_filament_index,
+                    texture_mapping_id_context(new_num_filaments, staged_mixed))) {
+                BOOST_LOG_TRIVIAL(warning)
+                    << "Texture component remap failed during physical filament deletion";
+                return false;
+            }
+        } else {
+            // A count-only shrink has positional identity and removes the tail.
+            // Intermediate layouts may still exceed the channel limit when an
+            // over-limit legacy project is being repaired by a larger shrink.
+            for (size_t current_count = old_num_filaments;
+                 current_count > new_num_filaments; --current_count) {
+                staged_mixed.remove_physical_filament(
+                    unsigned(current_count), unsigned(current_count));
+                const bool texture_remapped =
+                    staged_texture.remap_deleted_physical_filament(
+                        unsigned(current_count), -1,
+                        texture_mapping_id_context(current_count - 1, staged_mixed));
+                if (!texture_remapped &&
+                    staged_texture.layout().state !=
+                        TextureMappingLayoutState::ChannelLimitExceeded) {
+                    BOOST_LOG_TRIVIAL(warning)
+                        << "Texture component remap failed during physical filament batch shrink";
+                    return false;
+                }
+            }
+        }
+
+        // Preflight inner references in the same destination namespace that
+        // update_multi_material_filament_presets() will publish. Physical removal
+        // already changed A/B and gradient IDs, so recover inner IDs from old_mixed.
+        PresetBundle candidate(FilamentCountTransaction{}, *this);
+        candidate.mixed_filaments = staged_mixed;
+        candidate.build_filament_id_remap(
+            old_mixed, old_num_filaments, new_num_filaments,
+            single_physical_deletion,
+            single_physical_deletion ? unsigned(deleted_filament_index + 1) : 0u,
+            single_physical_deletion ? replacement_filament_index : -1);
+        restore_inner_wall_filament_references(
+            staged_mixed, old_mixed, candidate.m_last_filament_id_remap,
+            new_num_filaments, single_physical_deletion && replacement_filament_index >= 0);
+
+        const TextureMappingIdContext staged_context =
+            texture_mapping_id_context(new_num_filaments, staged_mixed);
+        if (!staged_texture.rebuild_layout(staged_context)) {
+            BOOST_LOG_TRIVIAL(warning)
+                << "Final Texture Mapping layout is not executable before filament commit";
+            return false;
+        }
+        const TextureMappingLayout staged_layout = checked_texture_mapping_layout(
+            staged_context, staged_texture.zone_count());
+        if (!staged_layout.executable() || !staged_layout.total_runtime_channels) {
+            BOOST_LOG_TRIVIAL(warning)
+                << "Final runtime filament layout failed pre-commit validation";
+            return false;
+        }
+
+        const std::string staged_mixed_definitions =
+            staged_mixed.serialize_custom_entries();
+        const std::string staged_texture_definitions =
+            staged_texture.serialize_definitions();
+
+        candidate.filament_presets = new_filament_presets;
+        candidate.ams_multi_color_filment = new_ams_multi_colors;
+        // Its original manager is the remap source. For count-only changes,
+        // staged definitions below supply the already adjusted outer components.
+        candidate.mixed_filaments = old_mixed_manager;
+        candidate.texture_mapping = single_physical_deletion ?
+            old_texture_mapping : staged_texture;
+
+        candidate.project_config
+            .option<ConfigOptionStrings>("filament_colour", true)->values =
+                new_filament_colors;
+        // Preserve the appearance of every surviving physical slot in the
+        // same detached transaction as its preset, color and nozzle mapping.
+        for (const char *key : {"filament_multi_colour", "filament_colour_type"}) {
+            const bool color_type = std::string(key) == "filament_colour_type";
+            std::vector<std::string> &values = candidate.project_config
+                .option<ConfigOptionStrings>(key, true)->values;
+            if (single_physical_deletion && deleted_filament_index < values.size())
+                values.erase(values.begin() + deleted_filament_index);
+            values.resize(new_num_filaments, color_type ? "1" : "");
+            for (size_t index = old_num_filaments; index < new_num_filaments; ++index)
+                values[index] = color_type ? "1" : new_filament_colors[index];
+        }
+        auto &diameter_map = candidate.project_config.option<ConfigOptionStrings>("filament_diameter_map", true)->values;
+        if (single_physical_deletion && deleted_filament_index < diameter_map.size())
+            diameter_map.erase(diameter_map.begin() + deleted_filament_index);
+        diameter_map.resize(new_num_filaments);
+        auto prepare_indexed_option = [single_physical_deletion,
+                                       deleted_filament_index,
+                                       new_num_filaments](ConfigOptionInts *option,
+                                                          int fill) {
+            if (single_physical_deletion &&
+                deleted_filament_index < option->values.size()) {
+                option->values.erase(
+                    option->values.begin() + deleted_filament_index);
+            }
+            option->values.resize(new_num_filaments, fill);
+        };
+        ConfigOptionInts *candidate_filament_map =
+            candidate.project_config.option<ConfigOptionInts>("filament_map", true);
+        prepare_indexed_option(candidate_filament_map, 1);
+        if (auto *pending = candidate.project_config.option<ConfigOptionBools>("filament_replacement_pending")) {
+            if (single_physical_deletion && deleted_filament_index < pending->size())
+                pending->values.erase(pending->values.begin() + deleted_filament_index);
+            pending->values.resize(new_num_filaments, false);
+        }
+        prepare_indexed_option(
+            candidate.project_config.option<ConfigOptionInts>(
+                "filament_volume_map", true),
+            0);
+        candidate.project_config
+            .option<ConfigOptionInts>("filament_map_2", true)->values =
+                build_filament_map_2(candidate_filament_map->values);
+
+        // flush_volumes_vector carries two values per physical slot. Normalize
+        // its old shape on the detached copy, then remove the same indexed pair
+        // as the preset list. update_multi_* handles the square matrix itself.
+        if (single_physical_deletion) {
+            std::vector<double> &flush_vector = candidate.project_config
+                .option<ConfigOptionFloats>("flush_volumes_vector", true)->values;
+            while (flush_vector.size() < 2 * old_num_filaments) {
+                flush_vector.push_back(flush_vector.size() > 1 ?
+                    flush_vector[0] : 140.);
+                flush_vector.push_back(flush_vector.size() > 1 ?
+                    flush_vector[1] : 140.);
+            }
+            flush_vector.resize(2 * old_num_filaments);
+            const size_t erase_offset = 2 * deleted_filament_index;
+            flush_vector.erase(flush_vector.begin() + erase_offset,
+                               flush_vector.begin() + erase_offset + 2);
+        }
+
+        auto store_definitions = [](DynamicPrintConfig &config,
+                                    const char         *key,
+                                    const std::string  &value) {
+            config.option<ConfigOptionString>(key, true)->value = value;
+        };
+        const std::string &candidate_mixed_definitions =
+            single_physical_deletion ? normalized_old_mixed_definitions :
+                                       staged_mixed_definitions;
+        const std::string old_texture_definitions =
+            old_texture_mapping.serialize_definitions();
+        const std::string &candidate_texture_definitions =
+            single_physical_deletion ? old_texture_definitions :
+                                       staged_texture_definitions;
+        store_definitions(candidate.project_config, "mixed_filament_definitions",
+                          candidate_mixed_definitions);
+        store_definitions(candidate.prints.get_edited_preset().config,
+                          "mixed_filament_definitions",
+                          candidate_mixed_definitions);
+        store_definitions(candidate.project_config, "texture_mapping_definitions",
+                          candidate_texture_definitions);
+        store_definitions(candidate.prints.get_edited_preset().config,
+                          "texture_mapping_definitions",
+                          candidate_texture_definitions);
+
+        if (single_physical_deletion) {
+            candidate.update_multi_material_filament_presets(
+                deleted_filament_index, old_num_filaments,
+                replacement_filament_index);
+        } else {
+            candidate.update_multi_material_filament_presets(
+                size_t(-1), old_num_filaments);
+        }
+        candidate.mixed_filaments.refresh_display_colors(new_filament_colors);
+
+        const TextureMappingIdContext new_texture_context =
+            texture_mapping_id_context(new_num_filaments, candidate.mixed_filaments);
+        if (!candidate.texture_mapping.rebuild_layout(new_texture_context)) {
+            BOOST_LOG_TRIVIAL(warning)
+                << "Final Texture Mapping layout is not executable after batch change";
+            return false;
+        }
+        const TextureMappingLayout final_layout = checked_texture_mapping_layout(
+            new_texture_context, candidate.texture_mapping.zone_count());
+        if (!final_layout.executable() || !final_layout.total_runtime_channels) {
+            BOOST_LOG_TRIVIAL(warning)
+                << "Final runtime filament layout failed validation after batch change";
+            return false;
+        }
+
+        const std::string final_mixed_definitions =
+            candidate.mixed_filaments.serialize_custom_entries();
+        const std::string final_texture_definitions =
+            candidate.texture_mapping.serialize_definitions();
+        if (final_mixed_definitions != staged_mixed_definitions ||
+            final_texture_definitions != staged_texture_definitions) {
+            BOOST_LOG_TRIVIAL(error)
+                << "Detached filament update diverged from the preflighted manager state";
+            return false;
+        }
+        store_definitions(candidate.project_config, "mixed_filament_definitions",
+                          final_mixed_definitions);
+        store_definitions(candidate.prints.get_edited_preset().config,
+                          "mixed_filament_definitions", final_mixed_definitions);
+        store_definitions(candidate.project_config, "texture_mapping_definitions",
+                          final_texture_definitions);
+        store_definitions(candidate.prints.get_edited_preset().config,
+                          "texture_mapping_definitions", final_texture_definitions);
+
+        // Rebuild from the true pre-transaction namespace, not the already
+        // tail-adjusted candidate snapshot used internally by update_multi_*.
+        candidate.build_filament_id_remap(
+            old_mixed, old_num_filaments, new_num_filaments,
+            single_physical_deletion,
+            single_physical_deletion ?
+                unsigned(deleted_filament_index + 1) : 0u,
+            single_physical_deletion ? replacement_filament_index : -1);
+        const size_t expected_prefix_size =
+            old_num_filaments + old_mixed_virtual_count;
+        if (candidate.m_last_filament_id_remap.size() != expected_prefix_size) {
+            BOOST_LOG_TRIVIAL(error)
+                << "Incomplete FullSpectrum runtime-ID remap blocks batch commit";
+            return false;
+        }
+        for (const TextureMappingZone &old_zone : old_texture_mapping.zones()) {
+            const std::optional<unsigned int> mapped =
+                candidate.texture_mapping.runtime_id_for_stable_id(
+                    old_zone.stable_id);
+            candidate.m_last_filament_id_remap.push_back(
+                mapped.value_or(0));
+        }
+        if (candidate.m_last_filament_id_remap.size() !=
+            *old_layout.total_runtime_channels) {
+            BOOST_LOG_TRIVIAL(error)
+                << "Incomplete Texture runtime-ID suffix remap blocks batch commit";
+            return false;
+        }
+        for (unsigned int mapped : candidate.m_last_filament_id_remap) {
+            if (size_t(mapped) > *final_layout.total_runtime_channels) {
+                BOOST_LOG_TRIVIAL(error)
+                    << "Out-of-range runtime-ID remap blocks batch commit";
+                return false;
+            }
+        }
+        bool identity_remap = true;
+        for (size_t index = 0;
+             index < candidate.m_last_filament_id_remap.size(); ++index) {
+            if (candidate.m_last_filament_id_remap[index] != index + 1) {
+                identity_remap = false;
+                break;
+            }
+        }
+        // An identity mapping over the old domain still carries information
+        // when the runtime namespace grew: downstream consumers must append
+        // the new slots to stored print sequences and normalize every config
+        // copy. It is redundant only when both domains have the same width.
+        if (identity_remap &&
+            *old_layout.total_runtime_channels ==
+                *final_layout.total_runtime_channels)
+            candidate.m_last_filament_id_remap.clear();
+
+        // Preserve DynamicPrintConfig option addresses: the CFS caller keeps a
+        // filament_colour pointer across this call. Only swap the values changed
+        // by the detached update, then publish both managers and the remap.
+        filament_presets = std::move(candidate.filament_presets);
+        ams_multi_color_filment =
+            std::move(candidate.ams_multi_color_filment);
+        project_config.option<ConfigOptionStrings>("filament_colour", true)->values =
+            std::move(candidate.project_config
+                          .option<ConfigOptionStrings>("filament_colour")->values);
+        for (const char *key : {"filament_multi_colour", "filament_colour_type", "filament_diameter_map"}) {
+            project_config.option<ConfigOptionStrings>(key, true)->values =
+                std::move(candidate.project_config
+                              .option<ConfigOptionStrings>(key)->values);
+        }
+        project_config.apply_only(candidate.project_config, {"filament_replacement_pending"}, true);
+        project_config.option<ConfigOptionInts>("filament_map", true)->values =
+            std::move(candidate.project_config
+                          .option<ConfigOptionInts>("filament_map")->values);
+        project_config.option<ConfigOptionInts>("filament_volume_map", true)->values =
+            std::move(candidate.project_config
+                          .option<ConfigOptionInts>("filament_volume_map")->values);
+        project_config.option<ConfigOptionInts>("filament_map_2", true)->values =
+            std::move(candidate.project_config
+                          .option<ConfigOptionInts>("filament_map_2")->values);
+        project_config.option<ConfigOptionFloats>("flush_volumes_vector", true)->values =
+            std::move(candidate.project_config
+                          .option<ConfigOptionFloats>("flush_volumes_vector")->values);
+        project_config.option<ConfigOptionFloats>("flush_volumes_matrix", true)->values =
+            std::move(candidate.project_config
+                          .option<ConfigOptionFloats>("flush_volumes_matrix")->values);
+        project_config.option<ConfigOptionString>(
+            "mixed_filament_definitions", true)->value =
+                std::move(candidate.project_config.option<ConfigOptionString>(
+                    "mixed_filament_definitions")->value);
+        project_config.option<ConfigOptionString>(
+            "texture_mapping_definitions", true)->value =
+                std::move(candidate.project_config.option<ConfigOptionString>(
+                    "texture_mapping_definitions")->value);
+        prints.get_edited_preset().config.option<ConfigOptionString>(
+            "mixed_filament_definitions", true)->value =
+                std::move(candidate.prints.get_edited_preset().config
+                    .option<ConfigOptionString>(
+                        "mixed_filament_definitions")->value);
+        prints.get_edited_preset().config.option<ConfigOptionString>(
+            "texture_mapping_definitions", true)->value =
+                std::move(candidate.prints.get_edited_preset().config
+                    .option<ConfigOptionString>(
+                        "texture_mapping_definitions")->value);
+        mixed_filaments = std::move(candidate.mixed_filaments);
+        texture_mapping = std::move(candidate.texture_mapping);
+        m_last_filament_id_remap =
+            std::move(candidate.m_last_filament_id_remap);
+        // Publish append permission with the final N+M+T map. The detached
+        // candidate's earlier N+M proof cannot certify a shifted Texture suffix.
+        m_last_filament_palette_append = surface_paint_physical_palette_append(
+            old_num_filaments, new_num_filaments,
+            *old_layout.total_runtime_channels - old_num_filaments,
+            *final_layout.total_runtime_channels - new_num_filaments,
+            single_physical_deletion, m_last_filament_id_remap);
+        if (new_num_filaments != old_num_filaments)
+            invalidate_nozzle_mode_selection_snapshots();
+        return true;
+    } catch (const std::exception &exception) {
+        BOOST_LOG_TRIVIAL(error)
+            << "Filament batch transaction failed before commit: "
+            << exception.what();
+        return false;
+    }
+}
+
+void PresetBundle::initialize_added_filament_nozzles(size_t first_new_slot)
+{
+    if (first_new_slot >= filament_presets.size() ||
+        !has_nozzle_type_parameters(printers.get_edited_preset().config) ||
+        !multi_nozzle_diameter_mode_enabled(project_config))
+        return;
+
+    std::string preferred_variant;
+    if (first_new_slot > 0) {
+        try {
+            preferred_variant = get_selected_filament_nozzle_variant(first_new_slot - 1).variant_id;
+        } catch (const ConfigurationError &error) {
+            BOOST_LOG_TRIVIAL(warning) << "Cannot reuse previous filament nozzle: " << error.what();
         }
     }
 
-    update_multi_material_filament_presets(size_t(-1), old_filament_count);
+    for (size_t slot = first_new_slot; slot < filament_presets.size(); ++slot) {
+        try {
+            if (get_selected_filament_nozzle_variant(slot).nozzle_diameter > 0.0)
+                continue;
+            const auto available = get_filament_nozzle_variants(slot);
+            if (available.empty())
+                continue;
+            const auto preferred = std::find_if(available.begin(), available.end(), [&](const NozzleVariantInfo &variant) {
+                return variant.variant_id == preferred_variant;
+            });
+            set_filament_nozzle_variant(slot, preferred != available.end() ? *preferred : available.front());
+        } catch (const ConfigurationError &error) {
+            BOOST_LOG_TRIVIAL(warning) << "Cannot initialize nozzle for added filament " << slot + 1 << ": " << error.what();
+        }
+    }
 }
 
-void PresetBundle::update_num_filaments(unsigned int to_del_flament_id, int replace_filament_id)
+// BBS
+bool PresetBundle::set_num_filaments(unsigned int n, std::string new_color)
 {
-    unsigned old_filament_count = this->filament_presets.size();
-    assert(to_del_flament_id < old_filament_count);
-    filament_presets.erase(filament_presets.begin() + to_del_flament_id);
-    const size_t new_filament_count = filament_presets.size();
+    const size_t old_filament_count = filament_presets.size();
 
-    ConfigOptionStrings* filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    //ams_multi_color_filment.resize(old_filament_count);
-    if (filament_color->values.size() > to_del_flament_id) {
-        filament_color->values.erase(filament_color->values.begin() + to_del_flament_id);
+    std::vector<std::string> new_filament_presets = filament_presets;
+    if (size_t(n) > old_filament_count && old_filament_count != 0)
+        new_filament_presets.resize(n, new_filament_presets.back());
+    else
+        new_filament_presets.resize(n);
 
+    std::vector<std::string> new_filament_colors;
+    if (const ConfigOptionStrings *filament_color =
+            project_config.option<ConfigOptionStrings>("filament_colour"))
+        new_filament_colors = filament_color->values;
+    if (size_t(n) > new_filament_colors.size()) {
+        const std::string fill = new_filament_colors.empty() ?
+            std::string("#26A69A") : new_filament_colors.front();
+        new_filament_colors.resize(n, fill);
     } else {
-        filament_color->values.resize(to_del_flament_id);
+        new_filament_colors.resize(n);
+    }
+    if (!new_color.empty() && old_filament_count < size_t(n)) {
+        std::fill(new_filament_colors.begin() + old_filament_count,
+                  new_filament_colors.end(), new_color);
     }
 
-    ConfigOptionStrings* filament_multi_color = project_config.option<ConfigOptionStrings>("filament_multi_colour");
-    if (filament_multi_color->values.size() > to_del_flament_id)
-        filament_multi_color->values.erase(filament_multi_color->values.begin() + to_del_flament_id);
-    filament_multi_color->values.resize(new_filament_count);
-    ConfigOptionStrings* filament_color_type = project_config.option<ConfigOptionStrings>("filament_colour_type");
-    if (filament_color_type->values.size() > to_del_flament_id)
-        filament_color_type->values.erase(filament_color_type->values.begin() + to_del_flament_id);
-    filament_color_type->values.resize(new_filament_count, "1");
+    std::vector<std::vector<std::string>> new_ams_multi_colors =
+        ams_multi_color_filment;
+    new_ams_multi_colors.resize(n);
 
-    ConfigOptionInts* filament_map = project_config.option<ConfigOptionInts>("filament_map");
-    if (filament_map->values.size() > to_del_flament_id)
-        filament_map->values.erase(filament_map->values.begin() + to_del_flament_id);
+    return apply_filament_count_transaction(new_filament_presets,
+                                            new_filament_colors,
+                                            new_ams_multi_colors);
+}
 
-    ConfigOptionInts* filament_volume_map = project_config.option<ConfigOptionInts>("filament_volume_map");
-    if (filament_volume_map->values.size() > to_del_flament_id)
-        filament_volume_map->values.erase(filament_volume_map->values.begin() + to_del_flament_id);
-
-    sync_project_filament_mapping_count(new_filament_count);
-
-    if (ams_multi_color_filment.size() > to_del_flament_id) {
-        ams_multi_color_filment.erase(ams_multi_color_filment.begin() + to_del_flament_id);
-    } else {
-        ams_multi_color_filment.resize(to_del_flament_id);
+bool PresetBundle::update_num_filaments(unsigned int to_del_flament_id,
+                                        int replace_filament_id)
+{
+    const size_t old_filament_count = filament_presets.size();
+    if (to_del_flament_id >= old_filament_count) {
+        BOOST_LOG_TRIVIAL(error)
+            << "Refusing out-of-range physical filament deletion";
+        return false;
+    }
+    if (texture_mapping.read_only_protected()) {
+        BOOST_LOG_TRIVIAL(warning)
+            << "Protected Texture Mapping data blocks physical filament deletion";
+        return false;
     }
 
-    update_multi_material_filament_presets(to_del_flament_id, old_filament_count, replace_filament_id);
+    std::vector<std::string> new_filament_presets = filament_presets;
+    new_filament_presets.erase(
+        new_filament_presets.begin() + to_del_flament_id);
+    const size_t new_filament_count = new_filament_presets.size();
+
+    std::vector<std::string> new_filament_colors;
+    if (const ConfigOptionStrings *filament_color =
+            project_config.option<ConfigOptionStrings>("filament_colour")) {
+        new_filament_colors = filament_color->values;
+    }
+    if (to_del_flament_id < new_filament_colors.size()) {
+        new_filament_colors.erase(
+            new_filament_colors.begin() + to_del_flament_id);
+    }
+    const std::string color_fill = new_filament_colors.empty() ?
+        std::string("#26A69A") : new_filament_colors.front();
+    new_filament_colors.resize(new_filament_count, color_fill);
+
+    std::vector<std::vector<std::string>> new_ams_multi_colors =
+        ams_multi_color_filment;
+    if (to_del_flament_id < new_ams_multi_colors.size()) {
+        new_ams_multi_colors.erase(
+            new_ams_multi_colors.begin() + to_del_flament_id);
+    }
+    new_ams_multi_colors.resize(new_filament_count);
+
+    return apply_filament_count_transaction(
+        new_filament_presets, new_filament_colors, new_ams_multi_colors,
+        to_del_flament_id, replace_filament_id);
 }
 unsigned int PresetBundle::sync_ams_list(unsigned int &unknowns)
 {
-    std::vector<std::string> filament_presets;
-    std::vector<std::string> filament_colors;
-    ams_multi_color_filment.clear();
+    if (!has_nozzle_type_parameters(printers.get_edited_preset().config))
+        return sync_ams_list_impl(unknowns);
+    PresetBundle prepared(*this);
+    unsigned int prepared_unknowns = unknowns;
+    const unsigned int count = prepared.sync_ams_list_impl(prepared_unknowns);
+    if (count != 0) {
+        prepared.synchronize_nozzle_type_preset_sources_impl(false);
+        *this = prepared;
+        m_last_filament_id_remap = std::move(prepared.m_last_filament_id_remap);
+        m_last_filament_palette_append = prepared.m_last_filament_palette_append;
+        unknowns = prepared_unknowns;
+    }
+    return count;
+}
+
+unsigned int PresetBundle::sync_ams_list_impl(unsigned int &unknowns)
+{
+    const bool typed = has_nozzle_type_parameters(printers.get_edited_preset().config);
+    if (texture_mapping.read_only_protected()) {
+        BOOST_LOG_TRIVIAL(warning)
+            << "Refusing CFS filament sync while Texture Mapping definitions are read-only protected.";
+        return 0;
+    }
+
+    std::vector<std::string> candidate_filament_presets;
+    std::vector<std::string> candidate_filament_colors;
+    std::vector<std::vector<std::string>> candidate_multi_colors;
+    unsigned int candidate_unknowns = 0;
     for (auto &entry : filament_ams_list) {
-        auto & ams = entry.second;
+        auto &ams = entry.second;
         auto filament_id = ams.opt_string("filament_id", 0u);
         auto filament_color = ams.opt_string("filament_colour", 0u);
-        auto filament_changed = !ams.has("filament_changed") || ams.opt_bool("filament_changed");
-        auto filament_multi_color = ams.opt<ConfigOptionStrings>("filament_multi_colors")->values;
-        if (filament_id.empty()) continue;
-        if (!filament_changed && this->filament_presets.size() > filament_presets.size()) {
-            filament_presets.push_back(this->filament_presets[filament_presets.size()]);
-            filament_colors.push_back(filament_color);
-            ams_multi_color_filment.push_back(filament_multi_color);
+        auto filament_changed =
+            !ams.has("filament_changed") || ams.opt_bool("filament_changed");
+        std::vector<std::string> filament_multi_color;
+        if (const ConfigOptionStrings *multi_color =
+                ams.opt<ConfigOptionStrings>("filament_multi_colors"))
+            filament_multi_color = multi_color->values;
+        if (filament_id.empty())
+            continue;
+        if (!filament_changed &&
+            this->filament_presets.size() > candidate_filament_presets.size()) {
+            candidate_filament_presets.push_back(
+                this->filament_presets[candidate_filament_presets.size()]);
+            candidate_filament_colors.push_back(filament_color);
+            candidate_multi_colors.push_back(std::move(filament_multi_color));
             continue;
         }
-        auto iter = std::find_if(filaments.begin(), filaments.end(), [this, &filament_id](auto &f) {
-            return f.is_compatible && filaments.get_preset_base(f) == &f && f.filament_id == filament_id; });
+        auto iter = std::find_if(filaments.begin(), filaments.end(), [this, &filament_id, typed](auto &f) {
+            return (typed ? has_nozzle_type_parameters(f.config) :
+                    f.is_compatible && filaments.get_preset_base(f) == &f) && f.filament_id == filament_id; });
+        if (iter == filaments.end() && typed)
+            throw ConfigurationError("AMS material recipe not found: " + filament_id);
         if (iter == filaments.end()) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": filament_id %1% not found or system or compatible") % filament_id;
-            auto filament_type = ams.opt_string("filament_type", 0u);
+            BOOST_LOG_TRIVIAL(warning)
+                << __FUNCTION__
+                << boost::format(": filament_id %1% not found or system or compatible") % filament_id;
+            auto filament_type = ams.has("filament_type") ?
+                ams.opt_string("filament_type", 0u) : std::string {};
             if (!filament_type.empty()) {
                 filament_type = "Generic " + filament_type;
-                iter = std::find_if(filaments.begin(), filaments.end(), [&filament_type](auto &f) {
-                    return f.is_compatible && f.is_system
-                        && boost::algorithm::starts_with(f.name, filament_type);
-                });
+                iter = std::find_if(
+                    filaments.begin(), filaments.end(),
+                    [&filament_type](auto &filament) {
+                        return filament.is_compatible && filament.is_system &&
+                               boost::algorithm::starts_with(
+                                   filament.name, filament_type);
+                    });
             }
             if (iter == filaments.end()) {
-                // Prefer old selection
-                if (filament_presets.size() < this->filament_presets.size()) {
-                    filament_presets.push_back(this->filament_presets[filament_presets.size()]);
-                    filament_colors.push_back(filament_color);
-                    ++unknowns;
+                // Prefer the old preset in the same physical slot. Physical
+                // identity for CFS sync is positional, never a virtual ID.
+                if (candidate_filament_presets.size() <
+                    this->filament_presets.size()) {
+                    candidate_filament_presets.push_back(
+                        this->filament_presets[
+                            candidate_filament_presets.size()]);
+                    candidate_filament_colors.push_back(filament_color);
+                    candidate_multi_colors.push_back(
+                        std::move(filament_multi_color));
+                    ++candidate_unknowns;
                     continue;
                 }
-                iter = std::find_if(filaments.begin(), filaments.end(), [&filament_type](auto &f) {
-                        return f.is_compatible && f.is_system;
-                });
+                iter = std::find_if(
+                    filaments.begin(), filaments.end(),
+                    [](auto &filament) {
+                        return filament.is_compatible && filament.is_system;
+                    });
                 if (iter == filaments.end())
                     continue;
             }
-            ++unknowns;
-            filament_id = iter->filament_id;
+            ++candidate_unknowns;
         }
-        filament_presets.push_back(iter->name);
-        filament_colors.push_back(filament_color);
-        ams_multi_color_filment.push_back(filament_multi_color);
+        candidate_filament_presets.push_back(iter->name);
+        candidate_filament_colors.push_back(filament_color);
+        candidate_multi_colors.push_back(std::move(filament_multi_color));
     }
-    if (filament_presets.empty())
+    if (candidate_filament_presets.empty())
         return 0;
-    this->filament_presets = filament_presets;
-    ConfigOptionStrings *filament_color = project_config.option<ConfigOptionStrings>("filament_colour");
-    filament_color->resize(filament_presets.size());
-    filament_color->values = filament_colors;
-    update_multi_material_filament_presets();
-    return filament_presets.size();
+    if (typed) {
+        invalidate_nozzle_mode_selection_snapshots();
+        const auto *old_targets = project_config.option<ConfigOptionStrings>("filament_diameter_map");
+        std::vector<std::string> targets(candidate_filament_presets.size());
+        std::vector<bool> consumed(this->filament_presets.size(), false);
+        for (size_t slot = 0; slot < candidate_filament_presets.size(); ++slot) {
+            const Preset *selected = filaments.find_preset(candidate_filament_presets[slot], false);
+            std::set<std::string> previous_targets;
+            for (size_t previous = 0; previous < this->filament_presets.size(); ++previous) {
+                const Preset *old = filaments.find_preset(this->filament_presets[previous], false);
+                if (selected != nullptr && old != nullptr &&
+                    (old->name == selected->name || (!old->filament_id.empty() && old->filament_id == selected->filament_id)))
+                    previous_targets.insert(old_targets != nullptr && previous < old_targets->size() ?
+                        old_targets->values[previous] : std::string());
+            }
+            // Material ID does not identify a spool. Without stable tray ownership,
+            // reordered duplicate materials with different targets must be chosen again.
+            if (previous_targets.size() > 1)
+                continue;
+            for (size_t previous = 0; previous < this->filament_presets.size(); ++previous) {
+                const Preset *old = filaments.find_preset(this->filament_presets[previous], false);
+                if (!consumed[previous] && selected != nullptr && old != nullptr &&
+                    (old->name == selected->name || (!old->filament_id.empty() && old->filament_id == selected->filament_id))) {
+                    consumed[previous] = true;
+                    if (old_targets != nullptr && previous < old_targets->size()) targets[slot] = old_targets->values[previous];
+                    break;
+                }
+            }
+        }
+        project_config.set_key_value("filament_diameter_map", new ConfigOptionStrings(std::move(targets)));
+    }
+
+    if (!apply_filament_count_transaction(candidate_filament_presets,
+                                          candidate_filament_colors,
+                                          candidate_multi_colors))
+        return 0;
+
+    unknowns += candidate_unknowns;
+    return unsigned(candidate_filament_presets.size());
 }
 
 void PresetBundle::set_calibrate_printer(std::string name)
@@ -3195,9 +6286,7 @@ bool PresetBundle::is_the_only_edited_filament(unsigned int filament_index)
 }
 int PresetBundle::get_printer_extruder_count() const
 {
-    const Preset& printer_preset = this->printers.get_edited_preset();
-    const auto *diameters = dynamic_cast<const ConfigOptionVector<double> *>(printer_preset.config.option("nozzle_diameter"));
-    return diameters == nullptr || diameters->empty() ? 1 : int(diameters->size());
+    return std::max(1, int(physical_nozzle_count(printers.get_edited_preset().config)));
 }
 
 bool PresetBundle::has_structured_nozzle_variants() const
@@ -3241,6 +6330,70 @@ std::vector<NozzleVariantInfo> PresetBundle::get_nozzle_variants(size_t physical
         return {};
 
     std::vector<NozzleVariantInfo> result;
+    if (has_nozzle_type_parameters(printer.config)) {
+        const auto *drives = dynamic_cast<const ConfigOptionVector<int> *>(printer.config.option("extruder_type"));
+        if (drives == nullptr || (drives->size() != 1 && drives->size() != base_diameters->size()))
+            throw ConfigurationError("Invalid physical nozzle drive types");
+        const ExtruderType drive = ExtruderType(drives->get_at(physical_extruder_id));
+        const std::string model = printer_model_identity(printer);
+        // Installation choices come from the model's shipped presets, never from
+        // the mutable installed diameters or from every enum supported by the application.
+        std::map<std::pair<double, int>, NozzleVariantInfo> supported;
+        for (const Preset &source : printers.get_presets()) {
+            if (!source.is_system || source.is_default ||
+                !has_nozzle_type_parameters(source.config) ||
+                printer_model_identity(source) != model)
+                continue;
+            const auto *source_diameters = source.config.option<ConfigOptionFloats>("nozzle_diameter");
+            const std::string base = nozzle_source_string(source.config, "printer_variant");
+            if (source_diameters == nullptr || source_diameters->size() != base_diameters->size() || base.empty())
+                continue;
+            const double diameter = nozzle_source_diameter(base);
+            const auto *capabilities = source.config.option<ConfigOptionStrings>("extruder_variant_list");
+            for (int flow = int(nvtStandard); flow <= int(nvtMaxNozzleVolumeType); ++flow) {
+                const auto volume_type = NozzleVolumeType(flow);
+                if (find_nozzle_type_parameter_row(source.config, NozzleParameterTable::Printer, drive, volume_type) < 0)
+                    continue;
+                if (capabilities != nullptr && !capabilities->empty()) {
+                    if (capabilities->size() != 1 && capabilities->size() != base_diameters->size())
+                        throw ConfigurationError("Invalid physical nozzle capability list");
+                    std::istringstream values(capabilities->get_at(physical_extruder_id));
+                    const std::string wanted = nozzle_parameter_variant_name(drive, volume_type);
+                    std::string value;
+                    bool permitted = false;
+                    while (std::getline(values, value, ',')) {
+                        const size_t begin = value.find_first_not_of(" \t");
+                        const size_t end = value.find_last_not_of(" \t");
+                        if (begin != std::string::npos && value.substr(begin, end - begin + 1) == wanted)
+                            permitted = true;
+                    }
+                    if (!permitted)
+                        continue;
+                }
+                NozzleVariantInfo item;
+                item.variant_id = nozzle_variant_id(diameter, volume_type);
+                item.nozzle_diameter = diameter;
+                item.nozzle_volume_type = volume_type;
+                const auto *minimum = source.config.option<ConfigOptionFloats>("min_layer_height");
+                const auto *maximum = source.config.option<ConfigOptionFloats>("max_layer_height");
+                item.min_layer_height = minimum != nullptr && !minimum->empty() ? minimum->get_at(physical_extruder_id) : 0.;
+                item.max_layer_height = maximum != nullptr && !maximum->empty() ? maximum->get_at(physical_extruder_id) : 0.;
+                supported.emplace(std::make_pair(diameter, flow), std::move(item));
+            }
+        }
+        const auto *installed_flows = dynamic_cast<const ConfigOptionVector<int> *>(printer.config.option("nozzle_volume_type"));
+        if (installed_flows == nullptr)
+            installed_flows = dynamic_cast<const ConfigOptionVector<int> *>(printer.config.option("default_nozzle_volume_type"));
+        for (auto &entry : supported) {
+            NozzleVariantInfo &item = entry.second;
+            item.variant_index = int(result.size());
+            item.is_default = std::abs(item.nozzle_diameter - base_diameters->values[physical_extruder_id]) < EPSILON &&
+                installed_flows != nullptr && !installed_flows->empty() &&
+                int(item.nozzle_volume_type) == installed_flows->get_at(physical_extruder_id);
+            result.emplace_back(std::move(item));
+        }
+        return result;
+    }
     const auto *ids = printer.config.option<ConfigOptionStrings>("nozzle_variant_ids");
     const auto *diameters = printer.config.option<ConfigOptionFloats>("nozzle_variant_diameters");
     const auto *volume_types = printer.config.option<ConfigOptionEnumsGeneric>("nozzle_variant_volume_types");
@@ -3248,27 +6401,29 @@ std::vector<NozzleVariantInfo> PresetBundle::get_nozzle_variants(size_t physical
     const auto *indices = printer.config.option<ConfigOptionInts>("nozzle_variant_indices");
     const auto *min_layer_heights = printer.config.option<ConfigOptionFloats>("min_layer_height");
     const auto *max_layer_heights = printer.config.option<ConfigOptionFloats>("max_layer_height");
-    const bool has_metadata = ids != nullptr && diameters != nullptr && extruder_ids != nullptr &&
-        !ids->empty() && ids->size() == diameters->size() && ids->size() == extruder_ids->size();
+    const bool has_metadata = (ids != nullptr && diameters != nullptr && extruder_ids != nullptr &&
+        !ids->empty() && ids->size() == diameters->size() && ids->size() == extruder_ids->size());
 
     if (has_metadata) {
+        const size_t metadata_rows = ids->size();
         int fallback_index = 0;
-        for (size_t i = 0; i < ids->size(); ++i) {
+        for (size_t i = 0; i < metadata_rows; ++i) {
             if (extruder_ids->values[i] != int(physical_extruder_id + 1))
                 continue;
             NozzleVariantInfo item;
             item.variant_index = indices != nullptr && indices->size() == ids->size() ? indices->values[i] : fallback_index;
-            item.variant_id = ids->values[i];
             item.nozzle_diameter = diameters->values[i];
             int volume_type = int(nvtStandard);
-            if (volume_types != nullptr && volume_types->size() == ids->size())
-                volume_type = volume_types->values[i];
+            if (volume_types != nullptr && volume_types->size() == metadata_rows)
+                volume_type = volume_types->values[volume_types->size() == 1 ? 0 : i];
             else if (const auto *defaults = printer.config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type");
                      defaults != nullptr && !defaults->empty())
                 volume_type = defaults->get_at(physical_extruder_id);
             if (volume_type < int(nvtStandard) || volume_type > int(nvtMaxNozzleVolumeType))
                 volume_type = int(nvtStandard);
             item.nozzle_volume_type = NozzleVolumeType(volume_type);
+            item.variant_id = ids != nullptr && ids->size() == metadata_rows ? ids->values[i] :
+                nozzle_variant_id(item.nozzle_diameter, item.nozzle_volume_type);
             NozzleVolumeType default_volume_type = nvtStandard;
             if (const auto *defaults = printer.config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type");
                 defaults != nullptr && !defaults->empty()) {
@@ -3279,14 +6434,17 @@ std::vector<NozzleVariantInfo> PresetBundle::get_nozzle_variants(size_t physical
             item.is_default =
                 std::abs(item.nozzle_diameter - base_diameters->get_at(physical_extruder_id)) < EPSILON &&
                 item.nozzle_volume_type == default_volume_type;
-            item.min_layer_height = min_layer_heights != nullptr && min_layer_heights->size() == ids->size()
-                ? min_layer_heights->values[i] : 0.2 * item.nozzle_diameter;
-            item.max_layer_height = max_layer_heights != nullptr && max_layer_heights->size() == ids->size()
-                ? max_layer_heights->values[i] : 0.75 * item.nozzle_diameter;
+            {
+                item.min_layer_height = min_layer_heights != nullptr && min_layer_heights->size() == ids->size()
+                    ? min_layer_heights->values[i] : 0.2 * item.nozzle_diameter;
+                item.max_layer_height = max_layer_heights != nullptr && max_layer_heights->size() == ids->size()
+                    ? max_layer_heights->values[i] : 0.75 * item.nozzle_diameter;
+            }
             result.emplace_back(std::move(item));
             ++fallback_index;
         }
     }
+
 
     // Compatibility path for existing parameter packages: diameter sibling
     // presets are exposed as variants while the selected preset remains fixed.
@@ -3343,64 +6501,232 @@ std::vector<NozzleVariantInfo> PresetBundle::get_nozzle_variants(size_t physical
     return result;
 }
 
-// Temporary, narrowly scoped diagnostics for Bug 18126 legacy project migration.
-static bool trace_k3_project(const DynamicPrintConfig &config)
+bool PresetBundle::set_physical_nozzle_variants(const std::vector<NozzleVariantInfo> &variants)
+{
+    NozzleTransactionGuard guard(*this);
+    if (!stage_physical_nozzle_variants(variants))
+        return false;
+    complete_installed_nozzle_type_rows();
+
+    // Moving a nozzle changes its physical ID, not the material's selected
+    // diameter or flow. Keep pending import choices intact until confirmation.
+    const auto &printer = printers.get_edited_preset().config;
+    if (!m_project_filament_mapping_pending && is_multi_diameter_execution_candidate(printer, project_config) &&
+        supports_filament_nozzle_constraints(printer)) {
+        auto &mapping = project_config.option<ConfigOptionInts>("filament_map", true)->values;
+        const auto previous = mapping;
+        mapping = filament_compatibility_matrix().remap_compatible_nozzles(previous,
+            get_print_preset_nozzle_compatibility(prints.get_edited_preset(), true),
+            get_print_preset_nozzle_compatibility(prints.get_edited_preset()));
+        if (mapping != previous) {
+            project_config.option<ConfigOptionInts>("filament_map_2", true)->values = build_filament_map_2(mapping);
+            auto runtime = full_config();
+            refresh_remapped_flush_volumes(*this, runtime, previous);
+        }
+    }
+    guard.commit();
+    return true;
+}
+
+bool PresetBundle::stage_physical_nozzle_variants(const std::vector<NozzleVariantInfo> &variants)
+{
+    const DynamicPrintConfig &physical = printers.get_edited_preset().config;
+    if (!has_nozzle_type_parameters(physical))
+        throw ConfigurationError("Physical nozzle settings require type-based presets");
+    const auto *diameters = physical.option<ConfigOptionFloats>("nozzle_diameter");
+    if (diameters == nullptr || variants.size() != diameters->size())
+        throw ConfigurationError("Physical nozzle settings must contain every nozzle position");
+    std::vector<double> chosen_diameters;
+    std::vector<int> chosen_flows;
+    std::vector<double> chosen_minimums;
+    std::vector<double> chosen_maximums;
+    const auto *minimums = physical.option<ConfigOptionFloats>("min_layer_height");
+    const auto *maximums = physical.option<ConfigOptionFloats>("max_layer_height");
+    bool changed = false;
+    bool flow_changed = false;
+    for (size_t physical_id = 0; physical_id < variants.size(); ++physical_id) {
+        const NozzleVariantInfo &target = variants[physical_id];
+        const NozzleVariantInfo installed = get_selected_nozzle_variant(physical_id);
+        const bool different = std::abs(target.nozzle_diameter - installed.nozzle_diameter) >= EPSILON ||
+            target.nozzle_volume_type != installed.nozzle_volume_type;
+        double minimum = minimums != nullptr && !minimums->empty() ? minimums->get_at(physical_id) : 0.;
+        double maximum = maximums != nullptr && !maximums->empty() ? maximums->get_at(physical_id) : 0.;
+        if (different) {
+            const auto available = get_nozzle_variants(physical_id);
+            const auto supported = std::find_if(available.begin(), available.end(), [&target](const NozzleVariantInfo &candidate) {
+                return std::abs(candidate.nozzle_diameter - target.nozzle_diameter) < EPSILON &&
+                    candidate.nozzle_volume_type == target.nozzle_volume_type;
+            });
+            if (supported == available.end())
+                throw ConfigurationError("The selected nozzle specification is not supported at position " +
+                                         std::to_string(physical_id + 1));
+            // A changed installation receives its authored hardware limits. Preserve
+            // every untouched position, including user-adjusted limits.
+            minimum = supported->min_layer_height;
+            maximum = supported->max_layer_height;
+        }
+        chosen_diameters.push_back(target.nozzle_diameter);
+        chosen_flows.push_back(int(target.nozzle_volume_type));
+        chosen_minimums.push_back(minimum);
+        chosen_maximums.push_back(maximum);
+        changed |= different;
+        flow_changed |= target.nozzle_volume_type != installed.nozzle_volume_type;
+    }
+    if (!changed)
+        return false;
+    DynamicPrintConfig &updated = printers.get_edited_preset().config;
+    updated.option<ConfigOptionFloats>("nozzle_diameter", true)->values = std::move(chosen_diameters);
+    updated.option<ConfigOptionFloats>("min_layer_height", true)->values = std::move(chosen_minimums);
+    updated.option<ConfigOptionFloats>("max_layer_height", true)->values = std::move(chosen_maximums);
+    // Keep an unchanged scalar/default flow representation to avoid a false dirty marker.
+    if (flow_changed)
+        updated.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true)->values = std::move(chosen_flows);
+    printers.update_dirty();
+    return true;
+}
+
+void PresetBundle::complete_installed_nozzle_type_rows()
+{
+    Preset &printer = printers.get_edited_preset();
+    Preset &process = prints.get_edited_preset();
+    try {
+        append_system_nozzle_rows(*this, printer, printer.config, NozzleParameterTable::Printer);
+        append_system_nozzle_rows(*this, process, process.config, NozzleParameterTable::Process);
+        // Machine and process parameters must cover every installed nozzle. Materials may still be unassigned.
+        validate_installed_nozzle_type_rows(printer.config, process.config);
+    } catch (const ConfigurationError &error) {
+        throw ConfigurationError(format(_u8L("Cannot apply the nozzle settings with printer preset %1% and process preset %2%. Choose compatible presets or update the system profiles.\n\n%3%"),
+                                        printer.name, process.name, error.what()));
+    }
+    printers.update_dirty();
+    prints.update_dirty();
+}
+
+static bool is_k3_or_f039_model(const DynamicPrintConfig &config)
 {
     const auto *model = config.option<ConfigOptionString>("printer_model");
     return model && (model->value == "Creality K3" || model->value == "Creality F039");
 }
 
-static std::string k3_trace_value(const DynamicPrintConfig &config, const char *key)
+static NozzleVariantInfo installed_type_nozzle(const DynamicPrintConfig &physical, size_t physical_extruder_id, bool multi)
 {
-    const auto *value = config.option(key);
-    return value ? value->serialize() : "<missing>";
+    const auto *diameters = physical.option<ConfigOptionFloats>("nozzle_diameter");
+    if (diameters == nullptr || physical_extruder_id >= diameters->size())
+        throw ConfigurationError("Unknown physical nozzle");
+    const auto *flows = dynamic_cast<const ConfigOptionVector<int> *>(physical.option("nozzle_volume_type"));
+    if (flows == nullptr)
+        flows = dynamic_cast<const ConfigOptionVector<int> *>(physical.option("default_nozzle_volume_type"));
+    if (flows == nullptr || (flows->size() != 1 && flows->size() != diameters->size()))
+        throw ConfigurationError("Invalid physical nozzle flow types");
+    NozzleVariantInfo selected;
+    selected.nozzle_diameter = diameters->values[physical_extruder_id];
+    selected.nozzle_volume_type = NozzleVolumeType(flows->values[flows->size() == 1 ? 0 : physical_extruder_id]);
+    const auto *drives = dynamic_cast<const ConfigOptionVector<int> *>(physical.option("extruder_type"));
+    if (drives == nullptr || (drives->size() != 1 && drives->size() != diameters->size()))
+        throw ConfigurationError("Invalid physical nozzle drive types");
+    const auto height_limit = [&physical, physical_extruder_id](const char *key) {
+        const auto *values = physical.option<ConfigOptionFloats>(key);
+        return values == nullptr || values->empty() ? 0. : values->get_at(physical_extruder_id);
+    };
+    selected.min_layer_height = height_limit("min_layer_height");
+    selected.max_layer_height = height_limit("max_layer_height");
+    if (multi) {
+        selected.min_layer_height = multi_nozzle_min_layer_height(selected.nozzle_diameter, selected.min_layer_height);
+        selected.max_layer_height = multi_nozzle_max_layer_height(selected.nozzle_diameter, selected.max_layer_height);
+    }
+    selected.is_default = true;
+    return selected;
+}
+
+bool PresetBundle::restore_nozzles_for_new_project(const PrinterSelection &previous, AppConfig &config)
+{
+    if (previous.installed_nozzles.empty())
+        return false;
+    const auto target = printer_selection();
+    if (!target.type_parameters || previous.model != target.model || previous.technology != target.technology ||
+        (!previous.embedded && previous.preset_name != target.preset_name))
+        return false;
+
+    try {
+        const Preset &printer = printers.get_selected_preset();
+        const auto &edited = printers.get_edited_preset().config;
+        const auto current_diameter = nozzle_source_string(edited, "printer_variant");
+        auto diameter = previous.diameter;
+        bool multi = nozzle_preset_capabilities(edited).restore_multi(previous.multi_diameter);
+        auto hardware = previous.installed_nozzles;
+        if (previous.project_installation) {
+            // An imported installation can still be in the edited preset after reset.
+            const auto section = nozzle_installation_section(printer);
+            const Preset *saved = nozzle_history_source(*this, printer, config.get(section, "printer_preset"));
+            std::string slots;
+            if (saved && !config.get(section, "slots", slots))
+                slots = config.get_printer_setting(printer.name, "selected_nozzle_variant_ids");
+            hardware = resolve_nozzle_installation(slots);
+
+            // A mode-only choice has no slots. An invalid record falls back as a whole.
+            const bool use_history = saved && (slots.empty() || !hardware.empty());
+            const Preset &source = use_history ? *saved : printer;
+            if (hardware.empty()) {
+                for (int i = 0; i < get_printer_extruder_count(); ++i)
+                    hardware.push_back(installed_type_nozzle(source.config, size_t(i), false));
+            }
+            diameter = nozzle_source_string(source.config, "printer_variant");
+            multi = nozzle_preset_capabilities(source.config).restore_multi(use_history && config.get(section, "multi_diameter") == "true");
+        }
+
+        if (multi != multi_nozzle_diameter_mode_enabled(project_config) || diameter != current_diameter)
+            return set_nozzle_diameter_mode(multi, diameter, {}, &hardware, &config);
+        // Most new projects keep their active printer. Leave the editors untouched in that case.
+        if (hardware.size() != size_t(get_printer_extruder_count()))
+            return false;
+        for (size_t i = 0; i < hardware.size(); ++i) {
+            const auto installed = installed_type_nozzle(edited, i, multi);
+            if (std::abs(installed.nozzle_diameter - hardware[i].nozzle_diameter) >= EPSILON ||
+                installed.nozzle_volume_type != hardware[i].nozzle_volume_type)
+                return set_physical_nozzle_variants(hardware);
+        }
+        return false;
+    } catch (const ConfigurationError &error) {
+        BOOST_LOG_TRIVIAL(warning) << "Cannot restore new project nozzles for " << target.preset_name << ": " << error.what();
+        return false;
+    }
 }
 
 NozzleVariantInfo PresetBundle::get_selected_nozzle_variant(size_t physical_extruder_id) const
 {
+    const DynamicPrintConfig &physical = printers.get_edited_preset().config;
+    if (has_nozzle_type_parameters(physical)) {
+        NozzleVariantInfo selected = installed_type_nozzle(physical, physical_extruder_id,
+            multi_nozzle_diameter_mode_enabled(project_config));
+        selected.variant_index = -1;
+        selected.variant_id = nozzle_variant_id(selected.nozzle_diameter, selected.nozzle_volume_type);
+        const auto available = get_nozzle_variants(physical_extruder_id);
+        const auto matching = std::find_if(available.begin(), available.end(), [&selected](const NozzleVariantInfo &item) {
+            return std::abs(item.nozzle_diameter - selected.nozzle_diameter) < EPSILON &&
+                item.nozzle_volume_type == selected.nozzle_volume_type;
+        });
+        if (matching != available.end())
+            selected.variant_index = matching->variant_index;
+        return selected;
+    }
+
     std::vector<NozzleVariantInfo> variants = this->get_nozzle_variants(physical_extruder_id);
-    auto trace_selection = [&](const NozzleVariantInfo &chosen, const char *reason) {
-        const auto &printer = this->printers.get_edited_preset();
-        if (trace_k3_project(printer.config)) {
-            std::ostringstream state;
-            state << "preset=" << printer.name << ", E=" << physical_extruder_id + 1
-                  << ", base_diameters=" << k3_trace_value(printer.config, "nozzle_diameter")
-                  << ", project_ids=" << k3_trace_value(this->project_config, "variant_id")
-                  << ", project_indices=" << k3_trace_value(this->project_config, "variant_index")
-                  << ", chosen_id=" << chosen.variant_id << ", chosen_index=" << chosen.variant_index
-                  << ", chosen_diameter=" << chosen.nozzle_diameter << ", reason=" << reason;
-            state << ", dirty_flag=" << printer.is_dirty << ", dirty_keys=";
-            for (const std::string &key : this->printers.current_dirty_options())
-                state << key << ";";
-            state << ", candidates=";
-            for (const auto &candidate : variants)
-                state << "[" << candidate.variant_id << ":" << candidate.variant_index
-                      << ":" << candidate.nozzle_diameter << "]";
-            // This getter is called during rendering; emit only when the observed state changes.
-            static thread_local std::map<std::pair<const PresetBundle *, size_t>, std::string> previous;
-            auto &last = previous[{this, physical_extruder_id}];
-            if (last != state.str()) {
-                last = state.str();
-                BOOST_LOG_TRIVIAL(warning) << "[BUG18126][selection] " << last;
-            }
-        }
-        return chosen;
-    };
     if (variants.empty())
-        return trace_selection(NozzleVariantInfo{}, "no_variants");
+        return NozzleVariantInfo{};
 
     const size_t extruder_count = size_t(std::max(1, this->get_printer_extruder_count()));
-    const auto *base_diameters = dynamic_cast<const ConfigOptionVector<double> *>(
-        this->printers.get_edited_preset().config.option("nozzle_diameter"));
+    const auto &printer_config = this->printers.get_edited_preset().config;
+    const auto *base_diameters = dynamic_cast<const ConfigOptionVector<double> *>(printer_config.option("nozzle_diameter"));
     auto active_preset_variant = variants.end();
     if (base_diameters != nullptr && physical_extruder_id < base_diameters->size()) {
         const double active_diameter = base_diameters->get_at(physical_extruder_id);
-        active_preset_variant = std::find_if(variants.begin(), variants.end(), [active_diameter](const NozzleVariantInfo &item) {
-            return std::abs(item.nozzle_diameter - active_diameter) < EPSILON;
-        });
+        active_preset_variant = std::find_if(variants.begin(), variants.end(),
+            [active_diameter](const NozzleVariantInfo &item) {
+                return std::abs(item.nozzle_diameter - active_diameter) < EPSILON;
+            });
     }
     if (extruder_count == 1 && !this->has_structured_nozzle_variants() && active_preset_variant != variants.end())
-        return trace_selection(*active_preset_variant, "legacy_single_nozzle");
+        return *active_preset_variant;
 
     const auto *selected_ids = this->project_config.option<ConfigOptionStrings>("variant_id");
     if (selected_ids != nullptr && selected_ids->values.size() == extruder_count &&
@@ -3410,7 +6736,7 @@ NozzleVariantInfo PresetBundle::get_selected_nozzle_variant(size_t physical_extr
             return item.variant_id == selected_id;
         });
         if (it != variants.end())
-            return trace_selection(*it, "project_variant_id");
+            return *it;
     }
 
     const auto *selected_indices = this->project_config.option<ConfigOptionInts>("variant_index");
@@ -3420,13 +6746,414 @@ NozzleVariantInfo PresetBundle::get_selected_nozzle_variant(size_t physical_extr
             return item.variant_index == selected_index;
         });
         if (it != variants.end())
-            return trace_selection(*it, "project_variant_index");
+            return *it;
     }
 
     if (active_preset_variant != variants.end())
-        return trace_selection(*active_preset_variant, "base_nozzle_diameter");
+        return *active_preset_variant;
     const auto default_it = std::find_if(variants.begin(), variants.end(), [](const NozzleVariantInfo &item) { return item.is_default; });
-    return trace_selection(default_it == variants.end() ? variants.front() : *default_it, "default_variant");
+    return default_it == variants.end() ? variants.front() : *default_it;
+}
+
+NozzleVariantInfo PresetBundle::get_selected_filament_nozzle_variant(size_t filament) const
+{
+    NozzleVariantInfo selected;
+    selected.nozzle_diameter = 0.0; // An unset target is not an implicit 0.4 selection.
+    const DynamicPrintConfig &printer = printers.get_edited_preset().config;
+    if (filament >= filament_presets.size() || !has_nozzle_type_parameters(printer))
+        return selected;
+    const bool multi = multi_nozzle_diameter_mode_enabled(project_config);
+    const auto *targets = project_config.option<ConfigOptionStrings>("filament_diameter_map");
+    const std::string diameter = !multi ? nozzle_source_string(printer, "printer_variant") :
+        targets != nullptr && filament < targets->size() ? targets->values[filament] : std::string();
+    if (!diameter.empty())
+        selected.nozzle_diameter = nozzle_source_diameter(diameter);
+    const auto *flows = project_config.option<ConfigOptionInts>("filament_volume_map");
+    const int flow = flows != nullptr && filament < flows->size() ? flows->values[filament] : int(nvtStandard);
+    if (flow < int(nvtStandard) || flow > int(nvtMaxNozzleVolumeType))
+        throw ConfigurationError("Invalid selected filament nozzle flow type");
+    selected.nozzle_volume_type = NozzleVolumeType(flow);
+    if (!multi) {
+        const auto *mapping = project_config.option<ConfigOptionInts>("filament_map");
+        const auto *installed = printer.option<ConfigOptionFloats>("nozzle_diameter");
+        if (mapping != nullptr && installed != nullptr && filament < mapping->size() &&
+            mapping->values[filament] > 0 && size_t(mapping->values[filament]) <= installed->size())
+            selected.nozzle_volume_type = get_selected_nozzle_variant(size_t(mapping->values[filament] - 1)).nozzle_volume_type;
+    }
+    if (selected.nozzle_diameter > 0.0)
+        selected.variant_id = nozzle_variant_id(selected.nozzle_diameter, selected.nozzle_volume_type);
+    return selected;
+}
+
+bool PresetBundle::is_filament_compatible_with_single_diameter(const Preset &preset) const
+{
+    const auto &printer = printers.get_edited_preset().config;
+    if (multi_nozzle_diameter_mode_enabled(project_config) || !has_nozzle_type_parameters(printer) ||
+        !supports_filament_nozzle_constraints(printer))
+        return true;
+
+    try {
+        const double diameter = nozzle_source_diameter(nozzle_source_string(printer, "printer_variant"));
+        const FilamentRecipeView view(*this, preset);
+        const auto &config = view.get();
+        const size_t count = physical_nozzle_count(printer);
+        const auto rule = parse_filament_rule(config, count);
+        const auto *drives = dynamic_cast<const ConfigOptionVector<int> *>(printer.option("extruder_type"));
+        if (!rule.valid() || !drives || (drives->size() != 1 && drives->size() != count))
+            return false;
+
+        // A standard and a TPU high-flow nozzle can share a diameter. The same
+        // physical position must satisfy both the material rule and the type row.
+        for (size_t i = 0; i < count; ++i) {
+            const auto nozzle = installed_type_nozzle(printer, i, false);
+            if (std::abs(nozzle.nozzle_diameter - diameter) >= EPSILON)
+                continue;
+            const PhysicalNozzleSpec spec{PhysicalNozzleIndex(i), nozzle.nozzle_diameter, int(nozzle.nozzle_volume_type)};
+            if (evaluate_filament_nozzle(RealFilamentId(0), rule, spec).can_use() &&
+                find_nozzle_type_parameter_row(config, NozzleParameterTable::Filament,
+                    ExtruderType(drives->get_at(i)), nozzle.nozzle_volume_type) >= 0)
+                return true;
+        }
+    } catch (const ConfigurationError &) {
+        // An invalid spare preset must not prevent opening the rest of the list.
+        return false;
+    }
+    return false;
+}
+
+std::vector<FilamentNozzleVariantChoice> PresetBundle::get_filament_nozzle_variant_choices(size_t filament) const
+{
+    const DynamicPrintConfig &printer = printers.get_edited_preset().config;
+    if (filament >= filament_presets.size())
+        throw ConfigurationError("Unknown filament slot");
+    if (!has_nozzle_type_parameters(printer)) return {};
+    const Preset *source = filaments.find_preset(filament_presets[filament], false);
+    if (source == nullptr)
+        throw ConfigurationError("Filament preset not found: " + filament_presets[filament]);
+    const FilamentRecipeView source_view(*this, *source);
+    const DynamicPrintConfig &source_config = source_view.get();
+    if (!has_nozzle_type_parameters(source_config))
+        throw ConfigurationError("Material recipe does not use type-based parameters: " + source->name);
+    validate_nozzle_type_parameter_table(source_config, NozzleParameterTable::Filament);
+    const auto *diameters = printer.option<ConfigOptionFloats>("nozzle_diameter");
+    const auto *drives = dynamic_cast<const ConfigOptionVector<int> *>(printer.option("extruder_type"));
+    if (diameters == nullptr || diameters->empty() || drives == nullptr ||
+        (drives->size() != 1 && drives->size() != diameters->size()))
+        throw ConfigurationError("Invalid physical nozzle diameter or drive declaration");
+    const bool multi = multi_nozzle_diameter_mode_enabled(project_config);
+    const double unified = multi ? 0.0 : nozzle_source_diameter(nozzle_source_string(printer, "printer_variant"));
+    struct CachedDiameterRecipe {
+        bool missing = false;
+        bool has_error = false;
+        std::string error;
+        DynamicPrintConfig selected;
+        std::optional<ParsedFilamentRule> rule;
+    };
+    std::map<std::string, CachedDiameterRecipe> recipe_cache;
+    auto resolve_diameter_recipe = [&](const std::string &diameter_text) -> const CachedDiameterRecipe & {
+        auto [it, inserted] = recipe_cache.emplace(diameter_text, CachedDiameterRecipe{});
+        if (!inserted)
+            return it->second;
+        try {
+            const Preset *recipe = find_nozzle_type_filament_recipe_if_available(*source, diameter_text);
+            if (recipe == nullptr) {
+                it->second.missing = true;
+            } else {
+                it->second.selected = nozzle_source_material_recipe(FilamentRecipeView(*this, *recipe).get(),
+                    source_config, recipe->name, source->name);
+                it->second.rule = parse_filament_rule(it->second.selected, diameters->size());
+                if (!it->second.rule->valid()) {
+                    it->second.has_error = true;
+                    it->second.error = it->second.rule->error()->reason == FilamentCompatibilityReason::InvalidPhysicalNozzleCount
+                        ? filament_compatibility_nozzle_count_error() : _u8L("Invalid filament compatibility configuration.");
+                }
+            }
+        } catch (const ConfigurationError &error) {
+            it->second.has_error = true;
+            it->second.error = error.what();
+        }
+        return it->second;
+    };
+    std::map<std::pair<double, int>, FilamentNozzleVariantChoice> choices;
+    for (size_t physical = 0; physical < diameters->size(); ++physical) {
+        const std::vector<NozzleVariantInfo> supported = get_nozzle_variants(physical);
+        if (supported.empty())
+            throw ConfigurationError("Missing nozzle capability declaration for position " + std::to_string(physical + 1));
+        std::optional<NozzleVariantInfo> installed;
+        std::string installation_error;
+        try {
+            installed = installed_type_nozzle(printer, physical, multi);
+        } catch (const ConfigurationError &error) {
+            // Still show the model's capabilities, but retain the installation error.
+            installation_error = error.what();
+        }
+        for (const NozzleVariantInfo &variant : supported) {
+            if (!multi && std::abs(variant.nozzle_diameter - unified) >= EPSILON)
+                continue;
+            FilamentNozzleVariantChoice choice{variant, FilamentNozzleAvailability::InvalidConfiguration};
+            try {
+                const CachedDiameterRecipe &cached = resolve_diameter_recipe(nozzle_source_diameter_text(variant.nozzle_diameter));
+                if (cached.has_error) {
+                    choice.availability = FilamentNozzleAvailability::InvalidConfiguration;
+                    choice.diagnostic = cached.error;
+                } else if (cached.missing) {
+                    // Check the recipe even without an installed nozzle: TPU 0.2 is unsupported,
+                    // not a specification that becomes usable just by changing the hardware.
+                    choice.availability = FilamentNozzleAvailability::FilamentNotSupported;
+                } else if (find_nozzle_type_parameter_row(cached.selected, NozzleParameterTable::Filament,
+                        ExtruderType(drives->get_at(physical)), variant.nozzle_volume_type) < 0) {
+                    choice.availability = FilamentNozzleAvailability::FilamentNotSupported;
+                } else {
+                    const auto result = evaluate_filament_nozzle(RealFilamentId(filament), *cached.rule,
+                        {PhysicalNozzleIndex(physical), variant.nozzle_diameter, int(variant.nozzle_volume_type)});
+                    if (result.can_use()) {
+                        if (installed.has_value()) {
+                            const bool matches = std::abs(variant.nozzle_diameter - installed->nozzle_diameter) < EPSILON &&
+                                variant.nozzle_volume_type == installed->nozzle_volume_type;
+                            choice.availability = matches ? FilamentNozzleAvailability::Available :
+                                FilamentNozzleAvailability::NozzleNotInstalled;
+                        } else {
+                            choice.diagnostic = installation_error;
+                        }
+                    } else if (result.status == FilamentCompatibilityStatus::Forbidden) {
+                        choice.availability = FilamentNozzleAvailability::FilamentNotSupported;
+                    } else {
+                        choice.diagnostic = "Invalid material nozzle restrictions";
+                    }
+                }
+            } catch (const ConfigurationError &error) {
+                // Configuration errors remain distinct from an unsupported specification.
+                choice.availability = FilamentNozzleAvailability::InvalidConfiguration;
+                choice.diagnostic = error.what();
+            }
+            const auto key = std::make_pair(variant.nozzle_diameter, int(variant.nozzle_volume_type));
+            auto insertion = choices.emplace(key, choice);
+            // Prefer a usable position, then one that could use this specification after
+            // a hardware change. Never combine installation and support from different drives.
+            if (!insertion.second && int(choice.availability) < int(insertion.first->second.availability))
+                insertion.first->second = std::move(choice);
+        }
+    }
+    const NozzleVariantInfo selected = get_selected_filament_nozzle_variant(filament);
+    std::vector<FilamentNozzleVariantChoice> result;
+    result.reserve(choices.size());
+    for (auto &entry : choices) {
+        FilamentNozzleVariantChoice &choice = entry.second;
+        choice.variant.variant_index = int(result.size());
+        choice.variant.is_default = choice.availability == FilamentNozzleAvailability::Available &&
+            std::abs(choice.variant.nozzle_diameter - selected.nozzle_diameter) < EPSILON &&
+            choice.variant.nozzle_volume_type == selected.nozzle_volume_type;
+        result.push_back(std::move(choice));
+    }
+    return result;
+}
+
+std::vector<NozzleVariantInfo> PresetBundle::get_filament_nozzle_variants(size_t filament) const
+{
+    std::vector<NozzleVariantInfo> result;
+    for (const FilamentNozzleVariantChoice &choice : get_filament_nozzle_variant_choices(filament)) {
+        if (choice.availability != FilamentNozzleAvailability::Available)
+            continue;
+        NozzleVariantInfo variant = choice.variant;
+        variant.variant_index = int(result.size());
+        result.push_back(std::move(variant));
+    }
+    return result;
+}
+
+const Preset& PresetBundle::resolve_device_filament_recipe(const std::string& preset_name, size_t physical_nozzle,
+                                                          const NozzleVariantInfo& reported) const
+{
+    const Preset* source = filaments.find_preset(preset_name, false);
+    if (source == nullptr)
+        throw ConfigurationError("Filament preset not found: " + preset_name);
+    const auto supported = get_nozzle_variants(physical_nozzle);
+    if (std::none_of(supported.begin(), supported.end(), [&reported](const NozzleVariantInfo& candidate) {
+            return std::abs(candidate.nozzle_diameter - reported.nozzle_diameter) < EPSILON &&
+                candidate.nozzle_volume_type == reported.nozzle_volume_type;
+        }))
+        throw ConfigurationError("The reported nozzle specification is not supported at this position");
+    const auto& printer = printers.get_edited_preset().config;
+    const Preset& recipe = find_nozzle_type_filament_recipe(*source, nozzle_source_diameter_text(reported.nozzle_diameter));
+    const auto selected = nozzle_source_material_recipe(FilamentRecipeView(*this, recipe).get(),
+        nozzle_type_filament_config(*source), recipe.name, source->name);
+    const auto* drives = dynamic_cast<const ConfigOptionVector<int>*>(printer.option("extruder_type"));
+    if (drives == nullptr || drives->empty() || (drives->size() != 1 && physical_nozzle >= drives->size()))
+        throw ConfigurationError("Invalid physical nozzle drive declaration");
+    if (find_nozzle_type_parameter_row(selected, NozzleParameterTable::Filament,
+            ExtruderType(drives->get_at(physical_nozzle)), reported.nozzle_volume_type) < 0)
+        throw ConfigurationError("This filament is not compatible with the selected nozzle");
+    const auto rule = parse_filament_rule(selected, physical_nozzle_count(printer));
+    const auto result = evaluate_filament_nozzle(RealFilamentId(0), rule,
+        {PhysicalNozzleIndex(physical_nozzle), reported.nozzle_diameter, int(reported.nozzle_volume_type)});
+    if (result.status == FilamentCompatibilityStatus::InvalidConfiguration)
+        throw ConfigurationError("Invalid material nozzle restrictions");
+    if (!result.can_use())
+        throw ConfigurationError("This filament is not compatible with the selected nozzle");
+    return recipe;
+}
+
+bool PresetBundle::select_device_filament(size_t filament, const std::string& preset_name, const std::string& color,
+                                         const NozzleVariantInfo* variant, int physical_nozzle, DynamicPrintConfig* runtime_config)
+{
+    if (filament >= filament_presets.size())
+        throw ConfigurationError("Unknown filament slot");
+    PresetBundle prepared(*this);
+    bool hardware_changed = false;
+    // Set the target before source synchronization, so a 0.4 CFS choice is never
+    // resolved using the slot's old 0.2 recipe.
+    if (variant != nullptr && has_nozzle_type_parameters(prepared.printers.get_edited_preset().config)) {
+        if (physical_nozzle >= 0 && multi_nozzle_diameter_mode_enabled(prepared.project_config)) {
+            const auto installed = prepared.get_selected_nozzle_variant(size_t(physical_nozzle));
+            if (std::abs(installed.nozzle_diameter - variant->nozzle_diameter) >= EPSILON ||
+                installed.nozzle_volume_type != variant->nozzle_volume_type) {
+                std::vector<NozzleVariantInfo> hardware;
+                for (int position = 0; position < prepared.get_printer_extruder_count(); ++position)
+                    hardware.push_back(position == physical_nozzle ? *variant : prepared.get_selected_nozzle_variant(size_t(position)));
+                hardware_changed = prepared.set_physical_nozzle_variants(hardware);
+            }
+        }
+        prepared.invalidate_nozzle_mode_selection_snapshots();
+        auto* targets = prepared.project_config.option<ConfigOptionStrings>("filament_diameter_map", true);
+        targets->values.resize(filament_presets.size());
+        targets->values[filament] = nozzle_source_diameter_text(variant->nozzle_diameter);
+        auto* flows = prepared.project_config.option<ConfigOptionInts>("filament_volume_map", true);
+        flows->values.resize(filament_presets.size(), int(nvtStandard));
+        flows->values[filament] = int(variant->nozzle_volume_type);
+    }
+    // One staging bundle owns the entire transaction; internal steps must not clone it again.
+    prepared.set_filament_preset_impl(filament, preset_name);
+    if (has_nozzle_type_parameters(prepared.printers.get_edited_preset().config)) {
+        prepared.synchronize_nozzle_type_preset_sources_impl(false);
+        prepared.synchronize_nozzle_type_filament_mapping();
+    }
+    if (variant != nullptr)
+        prepared.set_filament_nozzle_variant_impl(filament, *variant);
+    if (physical_nozzle >= 0 && has_nozzle_type_parameters(prepared.printers.get_edited_preset().config)) {
+        const auto matrix = prepared.filament_compatibility_matrix();
+        const auto* result = matrix.result(filament, size_t(physical_nozzle));
+        if (result == nullptr || !result->can_use() || (variant != nullptr &&
+            (std::abs(result->nozzle.diameter - variant->nozzle_diameter) >= EPSILON ||
+             result->nozzle.volume_type != int(variant->nozzle_volume_type))))
+            throw ConfigurationError("This filament is not compatible with the selected nozzle");
+        prepared.project_config.option<ConfigOptionInts>("filament_map", true)->values[filament] = physical_nozzle + 1;
+        prepared.project_config.option<ConfigOptionInts>("filament_map_2", true)->values =
+            build_filament_map_2(prepared.project_config.option<ConfigOptionInts>("filament_map")->values);
+        // An explicit CFS source must survive automatic regrouping, including
+        // machines with several nozzles sharing the same specification.
+        prepared.m_preserve_project_filament_mapping = true;
+        prepared.m_pending_filament_mapping_mode = fmmManual;
+        prepared.project_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value = fmmManual;
+    }
+    if (!color.empty()) {
+        auto* colors = prepared.project_config.option<ConfigOptionStrings>("filament_colour", true);
+        colors->values.resize(filament_presets.size(), "#FFFFFF");
+        colors->values[filament] = color;
+        for (const char* key : {"filament_multi_colour", "filament_colour_type"}) {
+            auto* values = prepared.project_config.option<ConfigOptionStrings>(key, true);
+            values->values.resize(filament_presets.size());
+            values->values[filament] = std::string(key) == "filament_colour_type" ? "1" : color;
+        }
+    }
+    const bool changed = hardware_changed || prepared.filament_presets != filament_presets ||
+        !prepared.project_config.diff(project_config).empty() ||
+        prepared.m_preserve_project_filament_mapping != m_preserve_project_filament_mapping ||
+        prepared.m_pending_filament_mapping_mode != m_pending_filament_mapping_mode;
+    if (changed) {
+        auto validated = prepared.full_config(); // Validate before committing any material, color or mapping.
+        if (const auto* previous = project_config.option<ConfigOptionInts>("filament_map"))
+            refresh_remapped_flush_volumes(prepared, validated, previous->values);
+        if (runtime_config != nullptr) *runtime_config = validated;
+        *this = prepared;
+    }
+    return changed;
+}
+
+bool PresetBundle::set_filament_nozzle_variant(size_t filament, const NozzleVariantInfo &variant,
+                                               bool validate_full_config,
+                                               DynamicPrintConfig *validated_full_config)
+{
+    NozzleTransactionGuard guard(*this);
+    set_filament_nozzle_variant_impl(filament, variant);
+    const bool changed = filament_presets != guard.saved_filament_presets() ||
+        !project_config.diff(guard.saved_project_config()).empty();
+    if (!changed)
+        return false;
+    if (validate_full_config || validated_full_config != nullptr) {
+        DynamicPrintConfig validated = full_config();
+        if (const auto* previous = guard.saved_project_config().option<ConfigOptionInts>("filament_map"))
+            refresh_remapped_flush_volumes(*this, validated, previous->values);
+        if (validated_full_config != nullptr)
+            *validated_full_config = std::move(validated);
+    }
+    guard.commit();
+    return true;
+}
+
+void PresetBundle::set_filament_nozzle_variant_impl(size_t filament, const NozzleVariantInfo &variant)
+{
+    if (filament >= filament_presets.size())
+        throw ConfigurationError("Unknown filament slot");
+    if (!has_nozzle_type_parameters(printers.get_edited_preset().config))
+        throw ConfigurationError("Filament nozzle specifications require type-based presets");
+    const auto choices = get_filament_nozzle_variant_choices(filament);
+    const auto selected = std::find_if(choices.begin(), choices.end(), [&](const FilamentNozzleVariantChoice &choice) {
+        return std::abs(choice.variant.nozzle_diameter - variant.nozzle_diameter) < EPSILON &&
+            choice.variant.nozzle_volume_type == variant.nozzle_volume_type;
+    });
+    if (selected != choices.end() && selected->availability == FilamentNozzleAvailability::InvalidConfiguration)
+        throw ConfigurationError(selected->diagnostic.empty() ? "Invalid filament nozzle configuration" : selected->diagnostic);
+    if (selected == choices.end() || selected->availability != FilamentNozzleAvailability::Available)
+        throw ConfigurationError("No usable installed nozzle for the selected filament specification");
+
+    const std::string diameter = nozzle_source_diameter_text(variant.nozzle_diameter);
+    const Preset *source = filaments.find_preset(filament_presets[filament], false);
+    if (source == nullptr)
+        throw ConfigurationError("Filament preset not found: " + filament_presets[filament]);
+    const Preset &recipe = find_nozzle_type_filament_recipe(*source, diameter);
+    DynamicPrintConfig recipe_config = nozzle_source_material_recipe(nozzle_type_filament_config(recipe),
+        nozzle_type_filament_config(*source), recipe.name, source->name);
+    const FilamentRecipeView view(*this, recipe, recipe_config, printers.get_edited_preset().config);
+    validate_nozzle_type_parameter_table(view.get(), NozzleParameterTable::Filament, &printers.get_edited_preset().config);
+    const std::string recipe_name = recipe.name;
+    const bool active = source->name == filaments.get_selected_preset_name();
+    m_nozzle_filament_edits[filaments.get_selected_preset_name()] = filaments.get_edited_preset().config;
+    m_nozzle_filament_edits[recipe_name] = std::move(recipe_config);
+    filament_presets[filament] = recipe_name;
+    if (active)
+        select_nozzle_type_preset(filaments, recipe_name, m_nozzle_filament_edits);
+    else if (recipe_name == filaments.get_selected_preset_name()) {
+        filaments.get_edited_preset().config = m_nozzle_filament_edits.at(recipe_name);
+        filaments.update_dirty();
+    }
+    auto *targets = project_config.option<ConfigOptionStrings>("filament_diameter_map", true);
+    targets->values.resize(filament_presets.size());
+    targets->values[filament] = diameter;
+    auto *flows = project_config.option<ConfigOptionInts>("filament_volume_map", true);
+    flows->values.resize(filament_presets.size(), int(nvtStandard));
+    flows->values[filament] = int(variant.nozzle_volume_type);
+
+    // Only this slot is resolved. An unrelated spare without a recipe must not
+    // block the user's choice or cause another material to be substituted.
+    const auto compatibility = filament_compatibility_matrix();
+    auto *mapping = project_config.option<ConfigOptionInts>("filament_map", true);
+    mapping->values.resize(filament_presets.size(), 1);
+    const auto usable = [&](size_t physical) {
+        const auto *result = compatibility.result(filament, physical);
+        return result != nullptr && result->can_use() &&
+            std::abs(result->nozzle.diameter - variant.nozzle_diameter) < EPSILON &&
+            result->nozzle.volume_type == int(variant.nozzle_volume_type);
+    };
+    const int current = mapping->values[filament];
+    if (current < 1 || !usable(size_t(current - 1))) {
+        const int chosen = preferred_filament_nozzle(compatibility, filament, usable, {});
+        if (chosen < 0)
+            throw ConfigurationError("No usable installed nozzle for the selected filament specification");
+        mapping->values[filament] = chosen + 1;
+    }
+    project_config.option<ConfigOptionInts>("filament_map_2", true)->values = build_filament_map_2(mapping->values);
+    sync_project_filament_mapping_mode();
+    validate_nozzle_type_parameter_state(project_config, filament_presets.size());
 }
 
 std::vector<int> PresetBundle::get_selected_nozzle_variant_indices() const
@@ -3444,11 +7171,21 @@ bool PresetBundle::has_mixed_selected_nozzle_variants() const
     if (extruder_count <= 1)
         return false;
 
-    const NozzleVariantInfo first = this->get_selected_nozzle_variant(0);
-    for (int physical_extruder = 1; physical_extruder < extruder_count; ++physical_extruder) {
+    const DynamicPrintConfig &printer = printers.get_edited_preset().config;
+    // Single-diameter grouping only considers nozzles of the current diameter.
+    std::optional<double> active_diameter;
+    if (has_nozzle_type_parameters(printer) && !multi_nozzle_diameter_mode_enabled(project_config))
+        active_diameter = nozzle_source_diameter(nozzle_source_string(printer, "printer_variant"));
+
+    std::optional<NozzleVariantInfo> first;
+    for (int physical_extruder = 0; physical_extruder < extruder_count; ++physical_extruder) {
         const NozzleVariantInfo current = this->get_selected_nozzle_variant(size_t(physical_extruder));
-        if (std::abs(current.nozzle_diameter - first.nozzle_diameter) >= EPSILON ||
-            current.nozzle_volume_type != first.nozzle_volume_type)
+        if (active_diameter && std::abs(current.nozzle_diameter - *active_diameter) >= EPSILON)
+            continue;
+        if (!first)
+            first = current;
+        else if (std::abs(current.nozzle_diameter - first->nozzle_diameter) >= EPSILON ||
+                 current.nozzle_volume_type != first->nozzle_volume_type)
             return true;
     }
     return false;
@@ -3461,48 +7198,84 @@ std::vector<bool> PresetBundle::get_print_preset_nozzle_compatibility(const Pres
     std::vector<bool> compatible(size_t(extruder_count), preset.type != Preset::TYPE_PRINT || !check_nozzle_variant);
     if (preset.type != Preset::TYPE_PRINT || !check_nozzle_variant)
         return compatible;
+    const DynamicPrintConfig &printer = printers.get_edited_preset().config;
+    const bool type_parameters = has_nozzle_type_parameters(printer);
+    if (type_parameters && !has_nozzle_type_parameters(preset.config))
+        return compatible;
 
     const auto *layer_height = preset.config.option<ConfigOptionFloat>("layer_height");
     const auto *initial_layer_height = preset.config.option<ConfigOptionFloat>("initial_layer_print_height");
     if (layer_height == nullptr || initial_layer_height == nullptr)
         return compatible;
 
+    const bool multi = multi_nozzle_diameter_mode_enabled(project_config);
+    const auto *drives = type_parameters
+        ? dynamic_cast<const ConfigOptionVector<int> *>(printer.option("extruder_type")) : nullptr;
+    std::optional<int> subdivision = multi ? std::nullopt : std::optional<int>{1};
     for (int extruder_id = 0; extruder_id < extruder_count; ++extruder_id) {
-        const NozzleVariantInfo variant = this->get_selected_nozzle_variant(size_t(extruder_id));
+        // Layer-height checks use installed hardware, with no need for its catalog index.
+        const size_t nozzle = size_t(extruder_id);
+        const NozzleVariantInfo variant = type_parameters ? installed_type_nozzle(printer, nozzle, multi)
+                                                           : get_selected_nozzle_variant(nozzle);
+        if (type_parameters) {
+            if (drives == nullptr || (drives->size() != 1 && drives->size() != size_t(extruder_count)) ||
+                find_nozzle_type_parameter_row(preset.config, NozzleParameterTable::Process,
+                    ExtruderType(drives->values[drives->size() == 1 ? 0 : size_t(extruder_id)]), variant.nozzle_volume_type) < 0 ||
+                (!multi &&
+                    std::abs(variant.nozzle_diameter - nozzle_source_diameter(nozzle_source_string(printer, "printer_variant"))) >= EPSILON)) {
+                compatible[size_t(extruder_id)] = false;
+                continue;
+            }
+        }
+        if (!subdivision) {
+            DynamicPrintConfig grid_context = printer;
+            grid_context.set_key_value("multi_nozzle_diameter_mode", new ConfigOptionBool(true));
+            subdivision = layer_grid_subdivision(grid_context);
+        }
+        // Source presets keep authored heights; candidate checks use the same
+        // fine grid as slicing, independent of the base preset's authored height.
+        const double effective_height = layer_height->value / *subdivision;
+        const double effective_first = initial_layer_height->value / *subdivision;
         compatible[size_t(extruder_id)] = hard_limits
-            ? nozzle_supports_layer_heights(variant.nozzle_diameter, layer_height->value, initial_layer_height->value)
+            ? nozzle_supports_layer_heights(variant.nozzle_diameter, effective_height, effective_first)
             : is_nozzle_compatible_with_layer_heights(
                 variant.nozzle_diameter, variant.min_layer_height, variant.max_layer_height,
-                layer_height->value, initial_layer_height->value);
+                effective_height, effective_first);
     }
     return compatible;
 }
 
 bool PresetBundle::is_print_preset_compatible_with_nozzle_variants(const Preset &preset, bool hard_limits) const
 {
+    // Filter the process list separately from per-nozzle compatibility: an invalid
+    // authored height must not invalidate the current filament mapping.
+    if (hard_limits && preset.type == Preset::TYPE_PRINT && multi_nozzle_diameter_mode_enabled(project_config)) {
+        const auto &printer = printers.get_edited_preset().config;
+        if (has_nozzle_type_parameters(printer)) {
+            const auto *height = preset.config.option<ConfigOptionFloat>("layer_height");
+            const auto *first = preset.config.option<ConfigOptionFloat>("initial_layer_print_height");
+            if (!height || !first || !nozzle_supports_layer_heights(primary_nozzle_diameter(printer) + EPSILON,
+                                                                     height->value, first->value))
+                return false;
+        }
+    }
     const std::vector<bool> compatible = this->get_print_preset_nozzle_compatibility(preset, hard_limits);
     return std::any_of(compatible.begin(), compatible.end(), [](bool value) { return value; });
 }
 
-DynamicPrintConfig PresetBundle::full_config() const
+DynamicPrintConfig PresetBundle::full_config(ConfigPurpose purpose) const
 {
     return (this->printers.get_edited_preset().printer_technology() == ptFFF) ?
-        this->full_fff_config() :
+        this->full_fff_config(purpose) :
         this->full_sla_config();
 }
 
-DynamicPrintConfig PresetBundle::full_config_secure() const
+DynamicPrintConfig PresetBundle::full_config_secure(ConfigPurpose purpose) const
 {
-    DynamicPrintConfig config = this->full_config();
+    DynamicPrintConfig config = this->full_config(purpose);
     config.erase("process_variant_source_indices");
     //FIXME legacy, the keys should not be there after conversion to a Physical Printer profile.
-    config.erase("print_host");
-    config.erase("print_host_webui");
-    config.erase("printhost_apikey");
-    config.erase("printhost_cafile");    
-    config.erase("printhost_user");    
-    config.erase("printhost_password");    
-    config.erase("printhost_port");    
+    clear_project_connection_options(config);
     return config;
 }
 
@@ -3511,20 +7284,54 @@ const std::set<std::string> ignore_settings_list ={
     "print_settings_id", "filament_settings_id", "printer_settings_id"
 };
 
-DynamicPrintConfig PresetBundle::full_fff_config() const
+DynamicPrintConfig PresetBundle::full_fff_config(ConfigPurpose purpose) const
 {
+    // Check each source table before defaults are merged or rows are projected.
+    const DynamicPrintConfig &printer_config = this->printers.get_edited_preset().config;
+    const DynamicPrintConfig &process_config = this->prints.get_edited_preset().config;
+    const bool type_parameters = has_nozzle_type_parameters(printer_config);
+    const auto capabilities = nozzle_preset_capabilities(printer_config);
+    if (type_parameters) {
+        if (!has_nozzle_type_parameters(process_config))
+            throw ConfigurationError("Printer and process parameter formats differ");
+        const bool multi = multi_nozzle_diameter_mode_enabled(this->project_config);
+        if (multi && !capabilities.supports_multi_diameter())
+            throw ConfigurationError("Missing multi_diameter_base_variant for " + this->printers.get_selected_preset_name());
+        if (!capabilities.allows_mode(multi))
+            throw ConfigurationError("Printer preset does not support the selected nozzle diameter mode");
+        if (!nozzle_type_source_matches_printer(process_config, this->printers.get_selected_preset_name()))
+            throw ConfigurationError("Synchronize nozzle mode and source presets before building the runtime configuration");
+        validate_nozzle_type_parameter_state(this->project_config, this->filament_presets.size());
+    } else {
+        require_nozzle_type_runtime_ready(printer_config);
+        require_nozzle_type_runtime_ready(process_config);
+        require_nozzle_type_runtime_ready(this->project_config);
+    }
+    validate_nozzle_parameter_table(printer_config, NozzleParameterTable::Printer);
+    validate_nozzle_parameter_table(process_config, NozzleParameterTable::Process, &printer_config);
+    // Shared tables stay complete in projects. Legacy diameter sibling profiles
+    // retain their existing compact storage outside structured nozzle catalogs.
+    const bool project_table = purpose == ConfigPurpose::Project &&
+        (type_parameters || this->has_structured_nozzle_variants());
     DynamicPrintConfig out;
     out.apply(FullPrintConfig::defaults());
+    if (type_parameters) {
+        prepare_nozzle_type_parameter_defaults(out, NozzleParameterTable::Printer, &printer_config);
+        prepare_nozzle_type_parameter_defaults(out, NozzleParameterTable::Process, &process_config);
+        prepare_nozzle_type_parameter_defaults(out, NozzleParameterTable::Filament);
+    }
     out.apply(this->prints.get_edited_preset().config);
     // Add the default filament preset to have the "filament_preset_id" defined.
-	out.apply(this->filaments.default_preset().config);
+    DynamicPrintConfig filament_defaults = this->filaments.default_preset().config;
+    if (type_parameters)
+        prepare_nozzle_type_parameter_defaults(filament_defaults, NozzleParameterTable::Filament);
+    out.apply(filament_defaults);
 	out.apply(this->printers.get_edited_preset().config);
-    // Pathological-segment support and simulator parameters are machine
-    // capabilities. Ignore stale project copies so they cannot override the
-    // selected printer profile. The one-shot Fix decision is runtime state and
-    // is intentionally not represented by any DynamicPrintConfig key.
+    // Only the selected printer may supply these machine capabilities.
     DynamicPrintConfig project_config = this->project_config;
     const char* const machine_capability_keys[] = {
+        "multi_diameter_base_variant",
+        "printer_nozzle_diameter_mode",
         "pathological_segment_protection_enable",
         "xy_step_dist",
         "e_step_dist",
@@ -3543,6 +7350,23 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
             << "[PathologicalProbe][ProjectConfig] ignored machine capability keys"
             << " source=project_config";
     out.apply(project_config);
+    if (const auto *pending = out.option<ConfigOptionBools>("filament_replacement_pending");
+        pending && (!project_table || std::none_of(pending->values.begin(), pending->values.end(), [](bool flag) { return flag; })))
+        out.erase("filament_replacement_pending");
+    // Make older packages self-contained when the project is saved again.
+    if (capabilities.supports_multi_diameter())
+        out.opt_string("multi_diameter_base_variant", true) = capabilities.base_variant;
+    // In-plate toolchanging is a target-printer capability, never a project override.
+    const auto* in_plate = this->printers.get_edited_preset().config.option<ConfigOptionBool>("prime_tower_toolchange_at_start");
+    out.set_key_value("prime_tower_toolchange_at_start", new ConfigOptionBool(in_plate != nullptr && in_plate->value));
+    if (type_parameters) {
+        // Sources use named types only. Remove legacy defaults before runtime
+        // projection creates the physical printer/process IDs that the engine needs.
+        for (const char *key : {"printer_extruder_variant", "print_extruder_variant", "filament_extruder_variant",
+                               "printer_extruder_id", "print_extruder_id", "printer_nozzle_variant",
+                               "print_nozzle_variant", "filament_nozzle_variant"})
+            out.erase(key);
+    }
 
     const int selected_extruder_count = std::max(1, this->get_printer_extruder_count());
     const std::vector<int> nozzle_variant_indices = this->get_selected_nozzle_variant_indices();
@@ -3560,11 +7384,14 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
 
     // BBS
     size_t  num_filaments = this->filament_presets.size();
+    if (type_parameters && num_filaments == 0)
+        throw ConfigurationError("No filament selected for the runtime configuration");
+    std::vector<int> filament_row_owners;
     std::vector<int> filament_maps(num_filaments, 1);
     std::vector<int> filament_volume_maps(num_filaments, int(nvtStandard));
     if (const auto *map = out.option<ConfigOptionInts>("filament_map")) {
         for (size_t i = 0; i < std::min(num_filaments, map->values.size()); ++i)
-            filament_maps[i] = std::max(1, map->values[i]);
+            filament_maps[i] = type_parameters && project_table ? map->values[i] : std::max(1, map->values[i]);
     }
     if (const auto *map = out.option<ConfigOptionInts>("filament_volume_map")) {
         for (size_t i = 0; i < std::min(num_filaments, map->values.size()); ++i)
@@ -3578,8 +7405,8 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
         for (size_t i = 0; i < nozzle_volume_types.size(); ++i)
             nozzle_volume_types[i] = NozzleVolumeType(defaults->get_at(i));
     }
-    const bool has_nozzle_variant_volume_types = structured_nozzle_variants &&
-                                                 this->printers.get_edited_preset().config.has("nozzle_variant_volume_types");
+    const bool has_nozzle_variant_volume_types = type_parameters || (structured_nozzle_variants &&
+                                                 this->printers.get_edited_preset().config.has("nozzle_variant_volume_types"));
     if (has_nozzle_variant_volume_types) {
         for (size_t i = 0; i < nozzle_volume_types.size(); ++i)
             nozzle_volume_types[i] = this->get_selected_nozzle_variant(i).nozzle_volume_type;
@@ -3598,7 +7425,11 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
     std::vector<int> process_variant_source_indices(nozzle_volume_types.size());
     for (size_t index = 0; index < process_variant_source_indices.size(); ++index)
         process_variant_source_indices[index] = int(index);
-    if (variant_schema) {
+    if (type_parameters && !project_table) {
+        project_nozzle_type_parameter_table(out, printer_config, printer_config, NozzleParameterTable::Printer);
+        process_variant_source_indices = project_nozzle_type_parameter_table(out, process_config, printer_config,
+                                                                             NozzleParameterTable::Process);
+    } else if (variant_schema && !project_table) {
         const unsigned int printer_motion_stride =
             unsigned(out.printer_motion_option_stride());
         out.set_key_value("machine_limits_per_nozzle",
@@ -3624,12 +7455,15 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
         // Carry the resolved source indices only in the materialized slicing config so
         // Print::apply can merge those sparse overrides without changing preset storage.
     }
-    out.set_key_value("process_variant_source_indices",
-                      new ConfigOptionInts(process_variant_source_indices));
+    if (!project_table)
+        out.set_key_value("process_variant_source_indices",
+                          new ConfigOptionInts(process_variant_source_indices));
+    else
+        out.erase("process_variant_source_indices");
     // A legacy profile without diameter-specific layer-height rows still has
     // to remain safe for a smaller nozzle. Run this after variant selection so
     // complete parameter packages retain their exact per-variant values.
-    if (materialize_nozzle_variants &&
+    if (!type_parameters && !project_table && materialize_nozzle_variants &&
         !this->printers.get_edited_preset().config.has("printer_nozzle_variant")) {
         auto *active_diameters = out.option<ConfigOptionFloats>("nozzle_diameter", true);
         auto *max_layer_heights = out.option<ConfigOptionFloats>("max_layer_height", true);
@@ -3667,29 +7501,108 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
     }
     different_settings.emplace_back(different_print_settings);
 
+    auto prepare_type_runtime_filament = [&](DynamicPrintConfig &config, const Preset &source,
+                                              const DynamicPrintConfig &source_config, size_t slot, int physical) {
+        if (!has_nozzle_type_parameters(source_config))
+            throw ConfigurationError("Material recipe does not use type-based parameters: " + source.name);
+        validate_nozzle_type_parameter_table(source_config, NozzleParameterTable::Filament, &printer_config);
+        const auto *targets = this->project_config.option<ConfigOptionStrings>("filament_diameter_map");
+        const std::string target = !multi_nozzle_diameter_mode_enabled(this->project_config)
+            ? nozzle_source_string(printer_config, "printer_variant")
+            : targets != nullptr && slot < targets->size() ? targets->values[slot] : std::string();
+        const auto *drives = dynamic_cast<const ConfigOptionVector<int> *>(printer_config.option("extruder_type"));
+        const bool valid_physical = physical >= 1 && size_t(physical) <= nozzle_volume_types.size();
+        const bool multi = multi_nozzle_diameter_mode_enabled(this->project_config);
+        const bool resolved = !target.empty() && nozzle_type_recipe_matches(source, target) && valid_physical &&
+            std::abs(get_selected_nozzle_variant(size_t(physical - 1)).nozzle_diameter - nozzle_source_diameter(target)) < EPSILON &&
+            (!multi || filament_volume_maps[slot] == int(nozzle_volume_types[size_t(physical - 1)])) &&
+            drives != nullptr && (drives->size() == 1 || drives->size() == nozzle_volume_types.size()) &&
+            find_nozzle_type_parameter_row(source_config, NozzleParameterTable::Filament,
+                ExtruderType(drives->values[drives->size() == 1 ? 0 : size_t(physical - 1)]),
+                nozzle_volume_types[size_t(physical - 1)]) >= 0;
+        if (resolved) {
+            project_nozzle_type_parameter_table(config, source_config, printer_config, NozzleParameterTable::Filament, physical);
+            return;
+        }
+        // An unused spare can retain display values. Empty runtime type means unresolved;
+        // the common validator rejects it as soon as this material is actually used.
+        config = source_config;
+        for (const std::string &key : filament_options_with_variant)
+            if (auto *values = dynamic_cast<ConfigOptionVectorBase *>(config.option(key)))
+                if (values->size() > 1) values->resize(1);
+        config.set_key_value("filament_nozzle_types", new ConfigOptionStrings({std::string()}));
+        config.erase("filament_nozzle_variant");
+        config.erase("filament_self_index");
+    };
+
+    const auto is_project_row = [type_parameters](const std::string &key) {
+        return type_parameters ? key == "filament_nozzle_types" ||
+            nozzle_type_parameter_storage(NozzleParameterTable::Filament, key) == NozzleTypeParameterStorage::Type :
+            filament_options_with_variant.count(key) != 0;
+    };
+    auto prepare_project_filament = [&filament_row_owners, &is_project_row, type_parameters](DynamicPrintConfig &config, size_t filament_id) {
+        if (type_parameters)
+            validate_nozzle_type_parameter_table(config, NozzleParameterTable::Filament);
+        else
+            validate_filament_variant_table(config);
+        const auto *variants = config.option<ConfigOptionStrings>(type_parameters ? "filament_nozzle_types" : "filament_extruder_variant");
+        const size_t rows = variants == nullptr || variants->empty() ? 1 : variants->size();
+        for (const std::string &key : config.keys()) {
+            if (!is_project_row(key))
+                continue;
+            ConfigOption *option = config.option(key);
+            if (option == nullptr)
+                continue; // The shared variant key set also lists options unavailable in this build.
+            auto *values = dynamic_cast<ConfigOptionVectorBase *>(option);
+            if (values == nullptr)
+                throw ConfigurationError("Invalid project filament parameter: " + key);
+            if (values->size() == 1 && rows > 1)
+                values->resize(rows, values);
+            else if (values->size() != rows)
+                throw ConfigurationError("Invalid project filament row count: " + key);
+        }
+        filament_row_owners.insert(filament_row_owners.end(), rows, int(filament_id));
+    };
+
     if (num_filaments <= 1) {
-        DynamicPrintConfig filament_config = this->filaments.get_edited_preset().config;
-        if (variant_schema && num_filaments == 1) {
+        const Preset *single_source = type_parameters && num_filaments == 1
+            ? this->filaments.find_preset(this->filament_presets.front(), false) : &this->filaments.get_edited_preset();
+        if (single_source == nullptr)
+            throw ConfigurationError("Filament preset not found");
+        const FilamentRecipeView view(*this, *single_source,
+                                      type_parameters ? nozzle_type_filament_config(*single_source) : single_source->config,
+                                      printer_config);
+        DynamicPrintConfig filament_config = view.get();
+        if (!type_parameters)
+            require_nozzle_type_runtime_ready(filament_config);
+        validate_nozzle_parameter_table(filament_config, NozzleParameterTable::Filament, &printer_config);
+        if (project_table)
+            prepare_project_filament(filament_config, 1);
+        if (!project_table && num_filaments == 1) {
             const int physical_extruder = filament_maps.empty() ? 1 : filament_maps.front();
-            filament_config.select_extruder_variant_values(out, nozzle_volume_types, filament_options_with_variant,
-                                                           "", "filament_extruder_variant", 1, physical_extruder,
-                                                           nozzle_variant_indices, "filament_nozzle_variant");
+            if (type_parameters)
+                prepare_type_runtime_filament(filament_config, *single_source, view.get(), 0, physical_extruder);
+            else if (variant_schema)
+                filament_config.select_extruder_variant_values(out, nozzle_volume_types, filament_options_with_variant,
+                                                               "", "filament_extruder_variant", 1, physical_extruder,
+                                                               nozzle_variant_indices, "filament_nozzle_variant");
         }
         out.apply(filament_config);
-        compatible_printers_condition.emplace_back(this->filaments.get_edited_preset().compatible_printers_condition());
-        compatible_prints_condition  .emplace_back(this->filaments.get_edited_preset().compatible_prints_condition());
+        compatible_printers_condition.emplace_back(Preset::compatible_printers_condition(filament_config));
+        compatible_prints_condition  .emplace_back(Preset::compatible_prints_condition(filament_config));
         //BBS: add logic for settings check between different system presets
         //std::string filament_inherits = this->filaments.get_edited_preset().inherits();
         std::string current_preset_name = this->filament_presets[0];
         const Preset* preset = this->filaments.find_preset(current_preset_name, true);
-        std::string filament_inherits = preset->inherits();
+        std::string filament_inherits = type_parameters ? Preset::inherits(filament_config) : preset->inherits();
         inherits                     .emplace_back(filament_inherits);
-        filament_ids.emplace_back(this->filaments.get_edited_preset().filament_id);
+        filament_ids.emplace_back(single_source->filament_id);
 
         std::string different_filament_settings;
-        const Preset* filament_parent_preset =  this->filaments.get_selected_preset_parent();
+        const Preset* filament_parent_preset = type_parameters
+            ? this->filaments.get_preset_parent(*single_source) : this->filaments.get_selected_preset_parent();
         if (filament_parent_preset) {
-            std::vector<std::string> dirty_options = this->filaments.dirty_options_without_option_list(&(this->filaments.get_edited_preset()), filament_parent_preset, ignore_settings_list, false);
+            std::vector<std::string> dirty_options = this->filaments.dirty_options_without_option_list(single_source, filament_parent_preset, ignore_settings_list, false);
             if (!dirty_options.empty()) {
                 different_filament_settings = Slic3r::escape_strings_cstyle(dirty_options);
             }
@@ -3706,11 +7619,39 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
         filament_variant_configs.reserve(num_filaments);
         filament_configs.reserve(num_filaments);
         filament_presets.reserve(num_filaments);
+        // In single-diameter mode, projection depends on the recipe and physical
+        // nozzle only. Reuse it across colors within this one config build.
+        // Multi-diameter targets and project row ownership are slot-specific.
+        const bool reuse_projection = type_parameters && !project_table && !multi_nozzle_diameter_mode_enabled(this->project_config);
+        std::map<std::pair<std::string, int>, size_t> projected_slots;
         for (const std::string& filament_preset_name : this->filament_presets) {
-            const Preset* preset = this->filaments.find_preset(filament_preset_name, true);
+            const Preset* preset = this->filaments.find_preset(filament_preset_name, !type_parameters);
+            if (preset == nullptr)
+                throw ConfigurationError("Filament preset not found: " + filament_preset_name);
             filament_presets.emplace_back(preset);
-            filament_variant_configs.emplace_back(preset->config);
-            if (variant_schema) {
+            if (reuse_projection) {
+                const size_t slot = filament_variant_configs.size();
+                const auto [it, inserted] = projected_slots.emplace(std::make_pair(filament_preset_name, filament_maps.at(slot)), slot);
+                if (!inserted) {
+                    // Keep independent copies for per-slot metadata below.
+                    filament_variant_configs.emplace_back(filament_variant_configs[it->second]);
+                    filament_configs.emplace_back(&filament_variant_configs.back());
+                    continue;
+                }
+            }
+            const FilamentRecipeView view(*this, *preset, type_parameters ? nozzle_type_filament_config(*preset) : preset->config,
+                                          printer_config);
+            const DynamicPrintConfig &source_config = view.get();
+            if (!type_parameters)
+                require_nozzle_type_runtime_ready(source_config);
+            validate_nozzle_parameter_table(source_config, NozzleParameterTable::Filament, &printer_config);
+            filament_variant_configs.emplace_back(source_config);
+            if (project_table)
+                prepare_project_filament(filament_variant_configs.back(), filament_variant_configs.size());
+            else if (type_parameters) {
+                const size_t filament_idx = filament_variant_configs.size() - 1;
+                prepare_type_runtime_filament(filament_variant_configs.back(), *preset, source_config, filament_idx, filament_maps.at(filament_idx));
+            } else if (variant_schema) {
                 const size_t filament_idx = filament_variant_configs.size() - 1;
                 filament_variant_configs.back().select_extruder_variant_values(
                     out, nozzle_volume_types, filament_options_with_variant, "", "filament_extruder_variant", 1,
@@ -3722,9 +7663,13 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
         while (filament_configs.size() < num_filaments) {
             const Preset* preset = &this->filaments.first_visible();
             filament_presets.emplace_back(preset);
+            require_nozzle_type_runtime_ready(preset->config);
+            validate_nozzle_parameter_table(preset->config, NozzleParameterTable::Filament, &printer_config);
             filament_variant_configs.emplace_back(preset->config);
             const size_t filament_idx = filament_variant_configs.size() - 1;
-            if (variant_schema)
+            if (project_table)
+                prepare_project_filament(filament_variant_configs.back(), filament_variant_configs.size());
+            else if (variant_schema)
                 filament_variant_configs.back().select_extruder_variant_values(
                     out, nozzle_volume_types, filament_options_with_variant, "", "filament_extruder_variant", 1,
                     filament_idx < filament_maps.size() ? filament_maps[filament_idx] : 1,
@@ -3785,10 +7730,41 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
 
         // loop through options and apply them to the resulting config.
         for (const t_config_option_key &key : this->filaments.default_preset().config.keys()) {
+            if (!type_parameters && key == "filament_nozzle_types")
+                continue; // Empty type identities must stay empty for ordinary presets.
 			if (key == "compatible_prints" || key == "compatible_printers")
 				continue;
             // Get a destination option.
             ConfigOption *opt_dst = out.option(key, false);
+            if (type_parameters && (opt_dst == nullptr || key == "filament_nozzle_variant" || key == "filament_self_index"))
+                continue;
+            if (project_table && is_project_row(key)) {
+                auto *destination = dynamic_cast<ConfigOptionVectorBase *>(opt_dst);
+                if (destination == nullptr)
+                    throw ConfigurationError("Invalid project filament parameter: " + key);
+                std::vector<const ConfigOptionVectorBase *> sources;
+                sources.reserve(filament_configs.size());
+                size_t total_rows = 0;
+                for (size_t slot = 0; slot < filament_configs.size(); ++slot) {
+                    const auto *source = dynamic_cast<const ConfigOptionVectorBase *>(filament_configs[slot]->option(key));
+                    const size_t expected_rows = size_t(std::count(filament_row_owners.begin(), filament_row_owners.end(), int(slot + 1)));
+                    if (source == nullptr || source->type() != destination->type() || source->empty() || source->size() != expected_rows)
+                        throw ConfigurationError("Invalid project filament rows for material " + std::to_string(slot + 1) + ": " + key);
+                    sources.push_back(source);
+                    total_rows += source->size();
+                }
+                if (sources.empty() || total_rows != filament_row_owners.size())
+                    throw ConfigurationError("Invalid project filament row ownership: " + key);
+                // Identity columns have empty registered defaults. Seed from a
+                // verified source, then overwrite every row with its actual value.
+                destination->resize(total_rows, sources.front());
+                size_t output_row = 0;
+                for (const ConfigOptionVectorBase *source : sources) {
+                    for (size_t row = 0; row < source->size(); ++row)
+                        destination->set_at(source, output_row++, row);
+                }
+                continue;
+            }
             if (opt_dst->is_scalar()) {
                 // Get an option, do not create if it does not exist.
                 const ConfigOption *opt_src = filament_configs.front()->option(key);
@@ -3807,6 +7783,15 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
             }
         }
     }
+
+    if (type_parameters && project_table)
+        out.apply_only(this->project_config, {"filament_colour", "filament_multi_colour", "filament_colour_type"});
+
+    // Row ownership belongs to project storage, never to the compact slicing config.
+    if (project_table)
+        out.set_key_value("filament_self_index", new ConfigOptionInts(std::move(filament_row_owners)));
+    else
+        out.erase("filament_self_index");
 
     //BBS: add logic for settings check between different system presets
     std::string printer_inherits = this->printers.get_edited_preset().inherits();
@@ -3833,7 +7818,7 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
     // A tower wall may use a physical filament only. Do not clamp a stale
     // or virtual ID to the last physical filament, which would select a different material.
     auto *tower_filament = out.option<ConfigOptionInt>("wipe_tower_filament");
-    if (tower_filament->value < 0 || size_t(tower_filament->value) > num_filaments)
+    if (!project_table && (tower_filament->value < 0 || size_t(tower_filament->value) > num_filaments))
         tower_filament->value = 0;
 
     static const char *keys[] = { "support_filament", "support_interface_filament" };
@@ -3841,7 +7826,8 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
         std::string key = std::string(keys[i]);
         auto *opt = dynamic_cast<ConfigOptionInt*>(out.option(key, false));
         assert(opt != nullptr);
-        opt->value = boost::algorithm::clamp<int>(opt->value, 0, int(num_filaments));
+        if (!project_table)
+            opt->value = boost::algorithm::clamp<int>(opt->value, 0, int(num_filaments));
     }
 
     out.option<ConfigOptionString >("print_settings_id",    true)->value  = this->prints.get_selected_preset_name();
@@ -3850,6 +7836,14 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
     out.option<ConfigOptionStrings>("filament_ids", true)->values = filament_ids;
     out.option<ConfigOptionInts>("filament_map", true)->values        = filament_maps;
     out.option<ConfigOptionInts>("filament_map_2", true)->values      = build_filament_map_2(filament_maps);
+    if (type_parameters && !multi_nozzle_diameter_mode_enabled(this->project_config) && !project_table) {
+        for (size_t filament = 0; filament < filament_maps.size(); ++filament) {
+            const int physical_nozzle = filament_maps[filament];
+            if (physical_nozzle < 1 || size_t(physical_nozzle) > nozzle_volume_types.size())
+                throw ConfigurationError("Invalid nozzle parameter schema: filament maps to an unknown physical nozzle");
+            filament_volume_maps[filament] = int(nozzle_volume_types[size_t(physical_nozzle - 1)]);
+        }
+    }
     out.option<ConfigOptionInts>("filament_volume_map", true)->values = filament_volume_maps;
 
     // Serialize the collected "compatible_printers_condition" and "inherits" fields.
@@ -3873,6 +7867,33 @@ DynamicPrintConfig PresetBundle::full_fff_config() const
     add_if_some_non_empty(std::move(print_compatible_printers),     "print_compatible_printers");
 
 	out.option<ConfigOptionEnumGeneric>("printer_technology", true)->value = ptFFF;
+    if (type_parameters && project_table) {
+        for (const char *key : {"printer_extruder_id", "print_extruder_id", "printer_nozzle_variant",
+                               "print_nozzle_variant", "filament_nozzle_variant", "process_variant_source_indices"})
+            out.erase(key);
+    }
+    if (project_table)
+        has_project_filament_table(out);
+    if (type_parameters && !project_table) {
+        validate_nozzle_type_runtime_config(out);
+        // Project files keep their source limits for switching back to single-diameter mode.
+        // Runtime consumers (including the editor and CLI) see the installed nozzle windows.
+        if (is_multi_diameter_execution_candidate(out)) {
+            project_nozzle_retraction_lengths(out);
+            const auto &diameters = out.option<ConfigOptionFloats>("nozzle_diameter")->values;
+            const auto project_limits = [&](const char *key, auto limit) {
+                auto *limits = out.option<ConfigOptionFloats>(key);
+                if (!limits || limits->empty()) return;
+                if (limits->size() == 1)
+                    limits->values.resize(diameters.size(), limits->values.front());
+                if (limits->size() != diameters.size()) return;
+                for (size_t i = 0; i < diameters.size(); ++i)
+                    limits->values[i] = limit(diameters[i], limits->values[i]);
+            };
+            project_limits("min_layer_height", multi_nozzle_min_layer_height);
+            project_limits("max_layer_height", multi_nozzle_max_layer_height);
+        }
+    }
     return out;
 }
 
@@ -3937,8 +7958,15 @@ ConfigSubstitutions PresetBundle::load_config_file(const std::string &path, Forw
 		DynamicPrintConfig config;
         //BBS: add config related logs
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" enter, gcodefile %1%, compatibility_rule %2%")%path %compatibility_rule;
-		config.apply(FullPrintConfig::defaults());
-        ConfigSubstitutions config_substitutions = config.load_from_gcode_file(path, compatibility_rule);
+        DynamicPrintConfig source;
+        ConfigSubstitutions config_substitutions = source.load_from_gcode_file(path, compatibility_rule);
+        const auto *colours = source.option<ConfigOptionStrings>("filament_colour");
+        const auto *ids = source.option<ConfigOptionStrings>("filament_settings_id");
+        const size_t filament_count = colours != nullptr ? colours->size() : ids != nullptr ? ids->size() : 1;
+        validate_filament_constraint_cardinality(source, filament_count);
+        config.apply(FullPrintConfig::defaults());
+        config.apply(source);
+        restore_filament_constraint_overrides(config, source);
         Preset::normalize(config);
 		load_config_file_config(path, true, std::move(config));
 		return config_substitutions;
@@ -4001,7 +8029,7 @@ ConfigSubstitutions PresetBundle::load_config_file(const std::string &path, Forw
 // Old projects store physical nozzle choices in nozzle_diameter instead of project selectors.
 static void migrate_legacy_k3_nozzle_selection(PresetBundle &bundle, const DynamicPrintConfig &input)
 {
-    if (!trace_k3_project(input) || bundle.printers.get_edited_preset().config.opt_string("printer_model") != "Creality K3")
+    if (!is_k3_or_f039_model(input) || bundle.printers.get_edited_preset().config.opt_string("printer_model") != "Creality K3")
         return;
 
     // Never inherit either selector from the project that happened to be open before import.
@@ -4052,9 +8080,872 @@ static void migrate_legacy_k3_nozzle_selection(PresetBundle &bundle, const Dynam
         bundle.printers.get_edited_preset().config.apply_only(selected.config, {"nozzle_diameter"});
         bundle.printers.update_dirty();
     }
-    BOOST_LOG_TRIVIAL(warning) << "[BUG18126][legacy_nozzle_migrated] variant_id="
-        << k3_trace_value(bundle.project_config, "variant_id") << ", variant_index="
-        << k3_trace_value(bundle.project_config, "variant_index");
+}
+
+namespace {
+
+std::vector<std::vector<size_t>> project_filament_rows(const DynamicPrintConfig &config, size_t filament_count,
+                                                       bool legacy_k3 = false)
+{
+    if (has_nozzle_type_parameters(config)) {
+        const auto *owners = config.option<ConfigOptionInts>("filament_self_index");
+        const auto *types = config.option<ConfigOptionStrings>("filament_nozzle_types");
+        if (owners == nullptr || owners->empty() || types == nullptr || types->size() != owners->size() || filament_count == 0)
+            throw ConfigurationError("Invalid type project filament row owners");
+        std::vector<std::vector<size_t>> rows(filament_count);
+        std::vector<std::set<std::string>> identities(filament_count);
+        for (size_t row = 0; row < owners->size(); ++row) {
+            const int owner = owners->values[row];
+            if (owner < 1 || size_t(owner) > filament_count || types->values[row].empty() ||
+                !identities[size_t(owner - 1)].insert(types->values[row]).second)
+                throw ConfigurationError("Invalid or duplicate type project filament row");
+            rows[size_t(owner - 1)].push_back(row);
+        }
+        if (std::any_of(rows.begin(), rows.end(), [](const auto &items) { return items.empty(); }))
+            throw ConfigurationError("Missing type project filament rows");
+        for (const std::string &key : config.keys()) {
+            if (nozzle_type_parameter_storage(NozzleParameterTable::Filament, key) != NozzleTypeParameterStorage::Type)
+                continue;
+            const auto *values = dynamic_cast<const ConfigOptionVectorBase *>(config.option(key));
+            if (values == nullptr || values->size() != owners->size())
+                throw ConfigurationError("Invalid type project filament parameter rows: " + key);
+        }
+        return rows;
+    }
+    // Other project formats already use this owner field for different tables.
+    // Only our structured nozzle catalog identifies a complete combined table;
+    // split material configs have no machine fields and retain their local owner rows.
+    const auto *catalog = config.option<ConfigOptionFloats>("nozzle_variant_diameters");
+    if (config.has("nozzle_diameter") && (catalog == nullptr || catalog->empty()))
+        return {};
+    const auto *owners = config.option<ConfigOptionInts>("filament_self_index");
+    if (owners == nullptr || owners->empty())
+        return {};
+    const auto *variants = config.option<ConfigOptionStrings>("filament_extruder_variant");
+    const auto *nozzles = config.option<ConfigOptionInts>("filament_nozzle_variant");
+    // Older compact configs may carry the former default owner {1}. It is not a full-table marker.
+    if (owners->size() == 1 && owners->values.front() == 1 &&
+        (variants == nullptr || variants->size() != 1 || nozzles == nullptr || nozzles->size() != 1 || filament_count != 1))
+        return {};
+    if (filament_count == 0 || variants == nullptr || nozzles == nullptr ||
+        variants->size() != owners->size() || nozzles->size() != owners->size())
+        throw ConfigurationError("Invalid project filament table selectors");
+    std::vector<std::vector<size_t>> rows(filament_count);
+    std::vector<std::set<std::pair<std::string, int>>> identities(filament_count);
+    for (size_t row = 0; row < owners->size(); ++row) {
+        const int owner = owners->values[row];
+        if (owner < 1 || size_t(owner) > filament_count || variants->values[row].empty() || nozzles->values[row] < 0)
+            throw ConfigurationError("Invalid project filament table row ownership");
+        if (!identities[size_t(owner - 1)].emplace(variants->values[row], nozzles->values[row]).second)
+            throw ConfigurationError("Duplicate project filament specification");
+        rows[size_t(owner - 1)].push_back(row);
+    }
+    if (std::any_of(rows.begin(), rows.end(), [](const auto &material_rows) { return material_rows.empty(); }))
+        throw ConfigurationError("Missing project filament parameter table");
+    for (const std::string &key : filament_options_with_variant) {
+        const auto *values = dynamic_cast<const ConfigOptionVectorBase *>(config.option(key));
+        // The legacy reader resolves individual settings after matching the preset and slot.
+        if (values != nullptr && values->size() != 1 && values->size() != owners->size() &&
+            !(legacy_k3 && can_recover_legacy_project_setting(key)))
+            throw ConfigurationError("Invalid project filament parameter row count: " + key);
+    }
+    return rows;
+}
+
+} // namespace
+
+bool PresetBundle::has_project_filament_table(const DynamicPrintConfig &config)
+{
+    const auto *diameters = config.option<ConfigOptionFloats>("filament_diameter");
+    return !project_filament_rows(config, diameters == nullptr ? 1 : diameters->size()).empty();
+}
+
+namespace {
+
+// Source rows are types, not runtime extruders: validate their values independently.
+void validate_nozzle_project_values(const DynamicPrintConfig &config)
+{
+    for (const std::string &key : config.keys()) {
+        const ConfigOption *option = config.option(key);
+        const ConfigOptionDef *definition = print_config_def.get(key);
+        if (definition == nullptr || option->type() != definition->type)
+            throw ConfigurationError("Invalid project parameter type: " + key);
+        const auto check = [&](double value) {
+            if (!std::isfinite(value) || value < definition->min || value > definition->max)
+                throw ConfigurationError("Project parameter out of range: " + key);
+        };
+        if (key == "wall_filament" || key == "sparse_infill_filament" || key == "solid_infill_filament")
+            continue;
+        switch (option->type()) {
+        case coFloat: case coPercent: case coFloatOrPercent:
+            if (!option->is_nil()) check(static_cast<const ConfigOptionFloat *>(option)->value);
+            break;
+        case coInt:
+            if (!option->is_nil()) check(static_cast<const ConfigOptionInt *>(option)->value);
+            break;
+        case coFloats: case coPercents: {
+            const auto *values = static_cast<const ConfigOptionVector<double> *>(option);
+            for (size_t i = 0; i < values->size(); ++i) if (!values->is_nil(i)) check(values->values[i]);
+            break;
+        }
+        case coInts: {
+            const auto *values = static_cast<const ConfigOptionVector<int> *>(option);
+            for (size_t i = 0; i < values->size(); ++i) if (!values->is_nil(i)) check(values->values[i]);
+            break;
+        }
+        case coFloatsOrPercents: {
+            const auto *values = static_cast<const ConfigOptionVector<FloatOrPercent> *>(option);
+            for (size_t i = 0; i < values->size(); ++i) if (!values->is_nil(i)) check(values->values[i].value);
+            break;
+        }
+        default: break;
+        }
+    }
+}
+
+} // namespace
+
+bool can_recover_legacy_project_setting(const std::string &key)
+{
+    // Limit recovery to registered preset settings with a valid fallback. Project
+    // metadata, hardware, row selectors and material assignments stay strict.
+    static const auto settings = [] {
+        std::set<std::string> keys;
+        auto collect = [&](NozzleParameterTable table, const std::vector<std::string> &options) {
+            for (const auto &name : options) {
+                const auto *def = print_config_def.get(name);
+                if (def && def->default_value && !is_legacy_project_metadata(name) && can_default_nozzle_project_setting(
+                        table, nozzle_type_parameter_storage(table, name), name, *def->default_value))
+                    keys.insert(name);
+            }
+        };
+        collect(NozzleParameterTable::Printer, Preset::printer_options());
+        collect(NozzleParameterTable::Process, Preset::print_options());
+        collect(NozzleParameterTable::Filament, Preset::filament_options());
+        for (const auto &name : s_project_options)
+            keys.erase(name);
+        for (const char *name : {"extruder", "wall_filament", "sparse_infill_filament", "solid_infill_filament",
+                                 "support_filament", "support_interface_filament", "wipe_tower_filament",
+                                 "printable_area", "printable_height", "bed_exclude_area"})
+            keys.erase(name);
+        return keys;
+    }();
+    return settings.count(key) != 0;
+}
+
+bool PresetBundle::is_legacy_k3_project(const DynamicPrintConfig &config)
+{
+    return is_k3_or_f039_model(config) && Preset::printer_technology(config) == ptFFF && !has_nozzle_type_parameters(config);
+}
+
+// The old catalog has a local variant index for each physical nozzle. A single
+// empty ID / zero index in a four-head project was an unused selector.
+void legacy_k3_hardware(const DynamicPrintConfig &config, std::vector<double> &diameters, std::vector<int> &flows)
+{
+    const auto *physical = config.option<ConfigOptionFloats>("nozzle_diameter");
+    if (physical == nullptr || physical->empty())
+        throw ConfigurationError("Missing legacy K3 physical nozzle diameters");
+    diameters = physical->values;
+    const size_t count = diameters.size();
+    const auto *installed = config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
+    if (installed == nullptr) installed = config.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type");
+    if (installed != nullptr && installed->size() != 1 && installed->size() != count)
+        throw ConfigurationError("Invalid legacy K3 physical nozzle flow count");
+    flows.assign(count, int(nvtStandard));
+    if (installed != nullptr)
+        for (size_t i = 0; i < count; ++i) flows[i] = installed->get_at(i);
+
+    const auto *selected = config.option<ConfigOptionStrings>("variant_id");
+    const auto *indices = config.option<ConfigOptionInts>("variant_index");
+    const auto *catalog = config.option<ConfigOptionStrings>("nozzle_variant_ids");
+    if (catalog == nullptr || catalog->empty()) return;
+    if (selected != nullptr && !selected->empty() && selected->size() != count &&
+        !(selected->size() == 1 && selected->values.front().empty()))
+        throw ConfigurationError("Invalid legacy K3 nozzle ID count");
+    if (indices != nullptr && !indices->empty() && indices->size() != count &&
+        !(indices->size() == 1 && indices->values.front() == 0))
+        throw ConfigurationError("Invalid legacy K3 nozzle index count");
+    const auto *owners = config.option<ConfigOptionInts>("nozzle_variant_extruder_ids");
+    const auto *sizes = config.option<ConfigOptionFloats>("nozzle_variant_diameters");
+    const auto *types = config.option<ConfigOptionEnumsGeneric>("nozzle_variant_volume_types");
+    const auto *local = config.option<ConfigOptionInts>("nozzle_variant_indices");
+    if (!owners || !sizes || owners->size() != catalog->size() || sizes->size() != catalog->size() ||
+        (types && types->size() != catalog->size()) || (local && local->size() != catalog->size()))
+        throw ConfigurationError("Invalid legacy K3 nozzle catalog");
+    for (size_t nozzle = 0; nozzle < count; ++nozzle) {
+        const bool by_id = selected && selected->size() == count && !selected->values[nozzle].empty();
+        if (!by_id && (!indices || indices->size() != count)) continue;
+        int ordinal = 0;
+        bool matched = false;
+        for (size_t row = 0; row < catalog->size(); ++row) {
+            if (owners->values[row] != int(nozzle + 1)) continue;
+            const int index = local ? local->values[row] : ordinal;
+            ++ordinal;
+            if (by_id ? catalog->values[row] != selected->values[nozzle] : index != indices->values[nozzle]) continue;
+            if (matched) throw ConfigurationError("Ambiguous legacy K3 nozzle selection");
+            diameters[nozzle] = sizes->values[row];
+            if (types) flows[nozzle] = types->values[row];
+            matched = true;
+        }
+        if (!matched) throw ConfigurationError("Unknown legacy K3 nozzle selection for head " + std::to_string(nozzle + 1));
+    }
+}
+
+namespace {
+
+std::string legacy_k3_diameter_preset(const std::string &name, const std::string &diameter)
+{
+    for (const std::string model : {"Creality K3", "Creality F039"}) {
+        const auto pos = name.rfind(model);
+        if (pos == std::string::npos || (pos != 0 && name[pos - 1] != '@')) continue;
+        const std::string suffix = name.substr(pos + model.size());
+        if (suffix.empty() || suffix == " 0.2 nozzle" || suffix == " 0.4 nozzle" ||
+            suffix == " 0.6 nozzle" || suffix == " 0.8 nozzle")
+            return name.substr(0, pos) + "Creality K3 " + diameter + " nozzle";
+    }
+    return name;
+}
+
+void restore_project_filament_mapping(PresetBundle &bundle, FilamentMapMode mode, bool pending)
+{
+    auto &project = bundle.project_config;
+    auto &mapping = project.option<ConfigOptionInts>("filament_map")->values;
+    std::vector<size_t> unassigned;
+    const auto &printer = bundle.printers.get_edited_preset().config;
+    const bool independent = has_independent_nozzle_mapping(printer);
+    const auto *targets = project.option<ConfigOptionStrings>("filament_diameter_map");
+    const auto *replacements = project.option<ConfigOptionBools>("filament_replacement_pending");
+    if (replacements && !replacements->empty() && replacements->size() != mapping.size())
+        throw ConfigurationError("Invalid project replacement count");
+    if (mode == fmmManual) {
+        for (size_t slot = 0; slot < mapping.size(); ++slot) {
+            if (mapping[slot] != 0)
+                continue;
+            if (!independent) {
+                unassigned.push_back(slot);
+            } else if (!multi_nozzle_diameter_mode_enabled(project) && targets && slot < targets->size() &&
+                       !targets->values[slot].empty() && !nozzle_source_same_diameter(
+                           targets->values[slot], nozzle_source_string(printer, "printer_variant"))) {
+                // Older typed projects retained the original diameter while
+                // waiting for the user to accept a different local diameter.
+                auto &flags = project.option<ConfigOptionBools>("filament_replacement_pending", true)->values;
+                flags.resize(mapping.size(), false);
+                flags[slot] = true;
+            }
+        }
+    }
+    bundle.m_pending_filament_mapping_mode = mode;
+    bundle.m_project_filament_mapping_pending = !independent && (pending || !unassigned.empty());
+    bundle.m_preserve_project_filament_mapping = !bundle.m_project_filament_mapping_pending;
+    bundle.revalidate_nozzle_printer_switch_mapping();
+
+    // Only unresolved positions need to be persisted as an editable zero.
+    if (independent && bundle.m_project_filament_mapping_pending) {
+        bundle.m_pending_filament_mapping_mode = fmmManual;
+        project.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value = fmmManual;
+    }
+    if (!unassigned.empty()) {
+        for (size_t slot : unassigned)
+            mapping[slot] = 0;
+        project.option<ConfigOptionInts>("filament_map_2", true)->values = build_filament_map_2(mapping);
+    }
+}
+
+} // namespace
+
+bool PresetBundle::restore_legacy_k3_project(const std::string &path, const DynamicPrintConfig &config, Semver version,
+                                            const std::vector<Preset*> &presets, Model *model)
+{
+    auto prepared = prepare_legacy_k3_project(path, config, version, presets, model, {});
+    if (!prepared) return false;
+    *this = *prepared;
+    return true;
+}
+
+std::unique_ptr<PresetBundle> PresetBundle::prepare_legacy_k3_project(const std::string &path,
+    const DynamicPrintConfig &config, Semver version, const std::vector<Preset*> &presets, Model *model,
+    const LegacyK3ConflictResolver &resolve, LegacyProjectRecovery *recovery) const
+{
+    if (!is_legacy_k3_project(config)) return nullptr;
+    const auto *names = config.option<ConfigOptionStrings>("filament_settings_id");
+    const auto *ids = config.option<ConfigOptionStrings>("filament_ids");
+    if (names == nullptr || names->empty() || (ids != nullptr && ids->size() != names->size()))
+        throw ConfigurationError("Invalid legacy K3 material identities");
+    const size_t count = names->size();
+    validate_filament_constraint_cardinality(config, count);
+    const auto rows = project_filament_rows(config, count, true);
+    std::vector<double> diameters;
+    std::vector<int> flows;
+    legacy_k3_hardware(config, diameters, flows);
+    const bool mixed_hardware = std::any_of(diameters.begin(), diameters.end(), [&](double d) {
+        return std::abs(d - diameters.front()) >= EPSILON;
+    });
+    const bool multi = multi_nozzle_diameter_mode_enabled(config) || mixed_hardware;
+    const std::string base = multi ? "0.4" : nozzle_source_diameter_text(diameters.front());
+    const auto *parents = config.option<ConfigOptionStrings>("inherits_group");
+    if (parents && !parents->empty() && parents->size() != count + 2)
+        throw ConfigurationError("Invalid legacy K3 preset inheritance group");
+    std::map<std::pair<Preset::Type, std::string>, const Preset *> archived;
+    for (const Preset *preset : presets)
+        if (preset == nullptr || !archived.emplace(std::make_pair(preset->type, preset->name), preset).second)
+            throw ConfigurationError("Missing or duplicate legacy K3 embedded preset");
+
+    auto result = std::make_unique<PresetBundle>(*this);
+    auto &prepared = *result;
+    prepared.reset_project_embedded_presets();
+    auto &project = prepared.project_config;
+    project.clear();
+    project.apply_only(FullPrintConfig::defaults(), s_project_options);
+    project.apply_only(config, s_project_options);
+    project.erase("filament_replacement_pending");
+    project.set_key_value("multi_nozzle_diameter_mode", new ConfigOptionBool(multi));
+    // Typed projects store the installed specification on the printer itself.
+    project.option<ConfigOptionStrings>("variant_id", true)->values = {""};
+    project.option<ConfigOptionInts>("variant_index", true)->values = {0};
+    const auto *old_map = config.option<ConfigOptionInts>("filament_map");
+    const bool has_map = old_map && !old_map->empty();
+    if (has_map && old_map->size() != count)
+        throw ConfigurationError("Invalid legacy K3 filament_map count");
+    auto &mapping = project.option<ConfigOptionInts>("filament_map", true)->values;
+    if (!has_map) mapping = build_legacy_filament_map(count, diameters.size());
+    for (int head : mapping)
+        if (head < 0 || size_t(head) > diameters.size()) throw ConfigurationError("Invalid legacy K3 filament_map position");
+    auto &targets = project.option<ConfigOptionStrings>("filament_diameter_map", true)->values;
+    const auto *saved_targets = config.option<ConfigOptionStrings>("filament_diameter_map");
+    if (saved_targets && !saved_targets->empty() && saved_targets->size() != count &&
+        !(saved_targets->size() == 1 && saved_targets->values.front().empty()))
+        throw ConfigurationError("Invalid legacy K3 filament_diameter_map count");
+    targets.resize(count);
+    auto &volumes = project.option<ConfigOptionInts>("filament_volume_map", true)->values;
+    const auto *saved_flows = config.option<ConfigOptionInts>("filament_volume_map");
+    if (saved_flows && !saved_flows->empty() && saved_flows->size() != count)
+        throw ConfigurationError("Invalid legacy K3 filament_volume_map count");
+    volumes.resize(count, int(nvtStandard));
+    for (size_t slot = 0; slot < count; ++slot) {
+        // The 0.4 multi-diameter base is a preset source, not a material
+        // selection. Missing IDs on mixed hardware require independent evidence.
+        if (!multi || targets[slot].empty()) {
+            if (mapping[slot] > 0)
+                targets[slot] = nozzle_source_diameter_text(diameters[mapping[slot] - 1]);
+            else if (!mixed_hardware)
+                targets[slot] = nozzle_source_diameter_text(diameters.front());
+        }
+        if ((!saved_flows || saved_flows->empty()) && mapping[slot] > 0)
+            volumes[slot] = flows[mapping[slot] - 1];
+    }
+
+    // A detached preset supplies its own values first. The project aggregate is
+    // the final snapshot and may contain edits made since that preset was saved.
+    DynamicPrintConfig hardware;
+    hardware.set_key_value("nozzle_diameter", new ConfigOptionFloats(diameters));
+    hardware.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true)->values = flows;
+    hardware.option<ConfigOptionEnumsGeneric>("default_nozzle_volume_type", true)->values = flows;
+    if (auto *drives = config.option("extruder_type")) hardware.set_key_value("extruder_type", drives->clone());
+    auto restore = [&](PresetCollection &collection, NozzleParameterTable table, const std::string &old_name,
+                       const std::string &diameter, size_t slot, std::map<std::string, DynamicPrintConfig> &edits) {
+        const auto it = archived.find({collection.type(), old_name});
+        const Preset *embedded = it == archived.end() ? nullptr : it->second;
+        const size_t group = table == NozzleParameterTable::Printer ? count + 1 : table == NozzleParameterTable::Process ? 0 : slot + 1;
+        std::string parent = embedded ? embedded->inherits() : std::string();
+        if (parent.empty() && parents && !parents->empty()) parent = parents->values[group];
+        const std::string revised = legacy_k3_diameter_preset(old_name, diameter);
+        const Preset *baseline = collection.find_preset_baseline(revised);
+        // An earlier slot may already have installed this custom preset with
+        // its own project overrides. Missing cells must inherit from the parent.
+        if (table == NozzleParameterTable::Filament && baseline && baseline->is_project_embedded)
+            baseline = nullptr;
+        const bool custom = (baseline == nullptr || !has_nozzle_type_parameters(baseline->config)) && revised == old_name;
+        if (baseline == nullptr || !has_nozzle_type_parameters(baseline->config))
+            baseline = collection.find_preset_baseline(legacy_k3_diameter_preset(parent, diameter));
+        const std::string machine = "Creality K3 " + diameter + " nozzle";
+        if ((!baseline || !has_nozzle_type_parameters(baseline->config)) && table == NozzleParameterTable::Printer)
+            baseline = collection.find_preset_baseline(machine);
+        // Detached F039 materials can have only a placeholder name. Defer these
+        // slots until all named recipes are available, preserving object indices.
+        if (table == NozzleParameterTable::Filament && (old_name.empty() || old_name == "(.3mf)") &&
+            parent.empty() && (!ids || ids->values[slot].empty()) &&
+            (!baseline || !has_nozzle_type_parameters(baseline->config)))
+            return std::string{};
+        if ((!baseline || !has_nozzle_type_parameters(baseline->config)) && table == NozzleParameterTable::Filament && ids) {
+            for (const Preset &recipe : collection.get_presets()) {
+                const auto *machines = recipe.config.option<ConfigOptionStrings>("compatible_printers");
+                if (!recipe.is_system || recipe.filament_id != ids->values[slot] || !has_nozzle_type_parameters(recipe.config) ||
+                    !machines || std::find(machines->values.begin(), machines->values.end(), machine) == machines->values.end()) continue;
+                if (baseline && has_nozzle_type_parameters(baseline->config))
+                    throw ConfigurationError("Ambiguous legacy K3 material recipe: " + old_name);
+                baseline = &recipe;
+            }
+        }
+        if (old_name.empty() || !baseline || !has_nozzle_type_parameters(baseline->config))
+            throw ConfigurationError("Missing K3 " + diameter + " nozzle preset for: " + old_name);
+        std::string name = custom ? old_name : baseline->name;
+        DynamicPrintConfig values = baseline->config;
+        if (table == NozzleParameterTable::Printer) {
+            const auto *physical = values.option<ConfigOptionFloats>("nozzle_diameter");
+            if (physical == nullptr || physical->size() != diameters.size()) throw ConfigurationError("Invalid legacy K3 physical nozzle count");
+            values.apply(hardware);
+            hardware = values;
+        }
+        const std::vector<size_t> material_rows = rows.empty() ? std::vector<size_t>{slot} : rows[slot];
+        if (embedded)
+            apply_legacy_k3_preset_values(values, embedded->config, table, config, hardware, slot, material_rows, multi,
+                                          LegacyK3PresetSource::EmbeddedPreset, recovery);
+        apply_legacy_k3_preset_values(values, config, table, config, hardware, slot, material_rows, multi,
+                                      LegacyK3PresetSource::ProjectAggregate, recovery);
+        if (table == NozzleParameterTable::Printer) {
+            // Some legacy machine profiles contain process settings (such as the
+            // temperature wait). The typed project keeps their edits on the process.
+            for (const auto &key : Preset::print_options())
+                if (!collection.default_preset().config.has(key)) values.erase(key);
+            if (!values.has("compatible_printers"))
+                values.set_key_value("compatible_printers", new ConfigOptionStrings());
+            // The editor reads these options even when no host is configured.
+            // Match the native loader by keeping local empty defaults in memory.
+            for (const char *key : project_connection_options)
+                if (const auto *value = collection.default_preset().config.option(key))
+                    values.set_key_value(key, value->clone());
+            hardware = values;
+        }
+        if (table == NozzleParameterTable::Filament) {
+            validate_filament_constraint_cardinality(values, 1);
+            auto previous = edits.find(name);
+            if (previous != edits.end()) {
+                auto diff = previous->second.diff(values);
+                for (const char *key : {"filament_settings_id", "inherits", "filament_colour", "filament_multi_colour",
+                                        "filament_colour_type", "default_filament_colour"})
+                    diff.erase(std::remove(diff.begin(), diff.end(), key), diff.end());
+                if (diff.empty()) return name;
+                name += " (slot " + std::to_string(slot + 1) + ")";
+            }
+        }
+        if (name != baseline->name) {
+            const Preset *existing = collection.find_preset_baseline(name);
+            if (existing != nullptr) throw ConfigurationError("Conflicting legacy K3 preset name: " + name);
+            const std::string alias = baseline->alias;
+            const std::string material_id = ids && table == NozzleParameterTable::Filament ? ids->values[slot] : baseline->filament_id;
+            values.set_key_value("inherits", new ConfigOptionString(baseline->name));
+            Preset &local = collection.load_preset(path, name, values, false, version);
+            local.is_project_embedded = true;
+            local.is_external = true;
+            local.is_system = false;
+            local.alias = alias;
+            local.filament_id = material_id;
+        }
+        const char *id = table == NozzleParameterTable::Printer ? "printer_settings_id" :
+                         table == NozzleParameterTable::Process ? "print_settings_id" : "filament_settings_id";
+        if (table == NozzleParameterTable::Filament) values.set_key_value(id, new ConfigOptionStrings({name}));
+        else values.set_key_value(id, new ConfigOptionString(name));
+        validate_nozzle_type_parameter_table(values, table, &hardware);
+        edits[name] = std::move(values);
+        collection.find_preset_baseline(name)->is_visible = true;
+        return name;
+    };
+    const auto select = [](PresetCollection &collection, const std::string &name, const auto &edits) {
+        if (!collection.select_preset_by_name_strict(name))
+            throw ConfigurationError("Cannot select migrated K3 preset: " + name);
+        collection.get_edited_preset().config = edits.at(name);
+        collection.update_dirty();
+    };
+    const auto printer_name = restore(prepared.printers, NozzleParameterTable::Printer, nozzle_source_string(config, "printer_settings_id"),
+                                      base, 0, prepared.m_nozzle_printer_edits);
+    select(prepared.printers, printer_name, prepared.m_nozzle_printer_edits);
+    prepared.m_project_nozzle_printer = printer_name;
+    const auto process_name = restore(prepared.prints, NozzleParameterTable::Process, nozzle_source_string(config, "print_settings_id"),
+                                      base, 0, prepared.m_nozzle_process_edits);
+    select(prepared.prints, process_name, prepared.m_nozzle_process_edits);
+    prepared.filament_presets.resize(count);
+    for (size_t slot = 0; slot < count; ++slot)
+        prepared.filament_presets[slot] = restore(prepared.filaments, NozzleParameterTable::Filament, names->values[slot],
+                                                  targets[slot].empty() ? base : targets[slot], slot, prepared.m_nozzle_filament_edits);
+    const auto *types = config.option<ConfigOptionStrings>("filament_type");
+    for (size_t slot = 0; slot < count; ++slot) {
+        auto &name = prepared.filament_presets[slot];
+        if (!name.empty()) continue;
+        if (types && types->size() == count && !types->values[slot].empty()) {
+            for (size_t other = 0; other < count; ++other) {
+                if (!prepared.filament_presets[other].empty() && types->values[other] == types->values[slot] &&
+                    targets[other] == targets[slot] && volumes[other] == volumes[slot]) {
+                    name = prepared.filament_presets[other];
+                    break;
+                }
+            }
+        }
+        if (name.empty()) throw ConfigurationError("No matching legacy K3 material for slot " + std::to_string(slot + 1));
+        if (recovery) recovery->skip("filament_settings_id", slot + 1);
+    }
+    select(prepared.filaments, prepared.filament_presets.front(), prepared.m_nozzle_filament_edits);
+
+    auto &colors = project.option<ConfigOptionStrings>("filament_colour", true)->values;
+    if (!config.has("filament_colour")) colors.resize(count, colors.empty() ? "#FFFFFF" : colors.front());
+    if (colors.size() != count) throw ConfigurationError("Invalid legacy K3 filament_colour count");
+    if (!config.has("filament_multi_colour"))
+        project.option<ConfigOptionStrings>("filament_multi_colour", true)->values = colors;
+    if (!config.has("filament_colour_type"))
+        project.option<ConfigOptionStrings>("filament_colour_type", true)->values.assign(count, "1");
+    const auto mode = project.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode")->value;
+    if (mode < fmmAutoForSaving || mode > fmmManual) throw ConfigurationError("Invalid legacy K3 grouping mode");
+    const bool pending = !has_map || (mode != fmmManual && std::find(mapping.begin(), mapping.end(), 0) != mapping.end());
+    restore_project_filament_mapping(prepared, mode, pending);
+    if (recovery) {
+        auto skipped = recovery->skipped.find("filament_map");
+        if (skipped != recovery->skipped.end() && !skipped->second.empty()) {
+            for (size_t slot = 0; slot < mapping.size(); ++slot)
+                if (mapping[slot] > 0)
+                    skipped->second.erase(slot + 1);
+            if (skipped->second.empty())
+                recovery->skipped.erase(skipped);
+        }
+    }
+    prepared.update_multi_material_filament_presets();
+    validate_nozzle_project_values(prepared.full_config(ConfigPurpose::Project));
+    prepared.physical_printers.unselect_printer();
+    if (model != nullptr)
+        migrate_legacy_k3_model_process(*model, config, hardware, prepared.prints.get_edited_preset().config, multi, resolve, recovery);
+    return result;
+}
+
+std::unique_ptr<PresetBundle> PresetBundle::prepare_foreign_nozzle_project(const DynamicPrintConfig &source,
+    const DynamicPrintConfig &target, std::vector<size_t> &unresolved_slots) const
+{
+    const std::string printer_name = nozzle_source_string(target, "printer_settings_id");
+    auto result = std::make_unique<PresetBundle>(*this);
+    PresetBundle &prepared = *result;
+    const bool keep_multi = printer_name == printers.get_selected_preset_name() && multi_nozzle_diameter_mode_enabled(project_config);
+    prepared.reset_project_embedded_presets();
+    prepared.select_nozzle_type_preset(prepared.printers, printer_name, prepared.m_nozzle_printer_edits);
+    const Preset &printer = prepared.printers.get_edited_preset();
+    if (!has_nozzle_type_parameters(printer.config))
+        throw ConfigurationError("Expected a type-based target printer: " + printer_name);
+    const auto *nozzles = printer.config.option<ConfigOptionFloats>("nozzle_diameter");
+    if (nozzles == nullptr || nozzles->empty())
+        throw ConfigurationError("The target printer has no installed nozzle");
+    const auto &installed = nozzles->values;
+    const std::string base = nozzle_source_string(printer.config, "printer_variant");
+    const bool mixed_hardware = std::any_of(installed.begin(), installed.end(), [&](double diameter) {
+        return std::abs(diameter - installed.front()) >= EPSILON;
+    });
+    const bool multi = nozzle_preset_capabilities(printer.config).restore_multi(keep_multi || mixed_hardware);
+    auto &project = prepared.project_config;
+    project.clear();
+    project.apply_only(FullPrintConfig::defaults(), s_project_options);
+    project.apply_only(source, {"mixed_filament_definitions", "mixed_filament_gradient_mode",
+                                "mixed_filament_height_lower_bound", "mixed_filament_height_upper_bound"});
+    project.option<ConfigOptionBool>("multi_nozzle_diameter_mode", true)->value = multi;
+
+    std::string process_name = nozzle_source_string(target, "print_settings_id");
+    if (process_name.empty()) process_name = nozzle_source_string(printer.config, "default_print_profile");
+    prepared.select_nozzle_type_preset(prepared.prints, process_name, prepared.m_nozzle_process_edits);
+    auto &process = prepared.prints.get_edited_preset().config;
+    // The GUI supplies only translated process overrides. Never copy source printer/material settings into a preset.
+    for (const auto &key : target.keys())
+        if (process.has(key) && key != "print_settings_id" && key != "printer_settings_id" && key != "filament_settings_id")
+            process.set_key_value(key, target.option(key)->clone());
+    prepared.prints.update_dirty();
+
+    const auto *colors = source.option<ConfigOptionStrings>("filament_colour");
+    const auto *names = source.option<ConfigOptionStrings>("filament_settings_id");
+    const size_t count = std::max<size_t>({1, colors ? colors->size() : 0, names ? names->size() : 0});
+    auto &palette = project.option<ConfigOptionStrings>("filament_colour", true)->values;
+    if (colors) palette = colors->values;
+    palette.resize(count, "#FFFFFF");
+    project.option<ConfigOptionStrings>("filament_multi_colour", true)->values = palette;
+    project.option<ConfigOptionStrings>("filament_colour_type", true)->values.assign(count, "1");
+    prepared.ams_multi_color_filment.assign(count, {});
+
+    const auto *kinds = source.option<ConfigOptionStrings>("filament_type");
+    const auto *widths = source.option<ConfigOptionFloats>("filament_diameter");
+    const auto *requested = source.option<ConfigOptionStrings>("filament_diameter_map");
+    const auto *defaults = printer.config.option<ConfigOptionStrings>("default_filament_profile");
+    const auto text_at = [](const ConfigOptionStrings *values, size_t slot) {
+        return values && slot < values->size() ? values->values[slot] : std::string();
+    };
+    const auto matches_printer = [&](const Preset *preset) {
+        return preset && !preset->is_default && has_nozzle_type_parameters(preset->config) &&
+               prepared.evaluate_preset_compatibility(*preset, printer, &prepared.prints.get_edited_preset()).is_compatible();
+    };
+    const Preset *fallback = prepared.filaments.find_preset(text_at(defaults, 0));
+    std::map<std::string, const Preset *> by_kind;
+    if (matches_printer(fallback)) by_kind[text_at(fallback->config.option<ConfigOptionStrings>("filament_type"), 0)] = fallback;
+    else fallback = nullptr;
+    // Prefer the machine default, followed by an authored material of the same family.
+    for (const Preset &preset : prepared.filaments.get_presets()) {
+        const std::string kind = text_at(preset.config.option<ConfigOptionStrings>("filament_type"), 0);
+        if (!kind.empty() && !by_kind.count(kind) && preset.is_system && matches_printer(&preset)) {
+            by_kind.emplace(kind, &preset);
+            if (!fallback) fallback = &preset;
+        }
+    }
+    if (!fallback) throw ConfigurationError("No local material for the target printer: " + printer_name);
+    prepared.filament_presets.resize(count);
+    auto &targets = project.option<ConfigOptionStrings>("filament_diameter_map", true)->values;
+    auto &flows = project.option<ConfigOptionInts>("filament_volume_map", true)->values;
+    auto &mapping = project.option<ConfigOptionInts>("filament_map", true)->values;
+    targets.resize(count);
+    flows.assign(count, int(nvtStandard));
+    mapping.assign(count, 0);
+    std::vector<bool> confirm(count, false);
+    for (size_t slot = 0; slot < count; ++slot) {
+        const std::string kind = text_at(kinds, slot);
+        const std::string source_name = text_at(names, slot);
+        const Preset *material = prepared.filaments.find_preset(source_name);
+        if (!matches_printer(material)) {
+            const auto match = by_kind.find(kind);
+            material = match != by_kind.end() ? match->second : fallback;
+            // A family match alone does not identify the hardness of a flexible material.
+            confirm[slot] = kind == "TPU" || match == by_kind.end();
+        }
+        prepared.filament_presets[slot] = material->name;
+        const auto *local_widths = material->config.option<ConfigOptionFloats>("filament_diameter");
+        if (widths && slot < widths->size() && local_widths && !local_widths->empty() &&
+            std::abs(widths->values[slot] - local_widths->values.front()) >= EPSILON)
+            confirm[slot] = true;
+        const std::string diameter = text_at(requested, slot);
+        targets[slot] = diameter.empty() || diameter == "unresolved" ? base : diameter;
+        if (diameter == "unresolved" || (!multi && !nozzle_source_same_diameter(targets[slot], base)))
+            confirm[slot] = true;
+        if (multi) {
+            const double target_diameter = nozzle_source_diameter(targets[slot]);
+            for (const auto &choice : prepared.get_filament_nozzle_variant_choices(slot)) {
+                if (choice.availability == FilamentNozzleAvailability::Available &&
+                    std::abs(choice.variant.nozzle_diameter - target_diameter) < EPSILON) {
+                    flows[slot] = int(choice.variant.nozzle_volume_type);
+                    break;
+                }
+            }
+        }
+    }
+    // Align each material with the target's own per-diameter recipe and parameter rows.
+    prepared.synchronize_nozzle_type_preset_sources_impl(false);
+    prepared.select_nozzle_type_preset(prepared.filaments, prepared.filament_presets.front(), prepared.m_nozzle_filament_edits);
+    prepared.initialize_project_filament_mapping();
+    prepared.revalidate_nozzle_printer_switch_mapping();
+    std::vector<size_t> pending;
+    for (size_t slot = 0; slot < count; ++slot) {
+        if (confirm[slot] || mapping[slot] == 0) {
+            mapping[slot] = 0;
+            const std::string diameter = text_at(requested, slot);
+            if (!diameter.empty() && diameter != "unresolved") targets[slot] = diameter;
+            pending.push_back(slot);
+        }
+    }
+    project.option<ConfigOptionInts>("filament_map_2", true)->values = build_filament_map_2(mapping);
+    if (std::any_of(confirm.begin(), confirm.end(), [](bool flag) { return flag; }))
+        project.option<ConfigOptionBools>("filament_replacement_pending", true)->values.assign(confirm.begin(), confirm.end());
+    prepared.m_project_filament_mapping_pending = !pending.empty();
+    prepared.m_preserve_project_filament_mapping = pending.empty();
+    prepared.m_pending_filament_mapping_mode = fmmManual;
+    prepared.sync_project_filament_mapping_mode();
+    prepared.update_multi_material_filament_presets();
+    validate_nozzle_project_values(prepared.full_config(ConfigPurpose::Project));
+    prepared.physical_printers.unselect_printer();
+    unresolved_slots = std::move(pending);
+    return result;
+}
+
+void PresetBundle::load_nozzle_type_project_config(const std::string &path, const DynamicPrintConfig &config, Semver version,
+                                                  const PresetBundle &system_rows)
+{
+    const auto *names = config.option<ConfigOptionStrings>("filament_settings_id");
+    const auto *ids = config.option<ConfigOptionStrings>("filament_ids");
+    const auto *colours = config.option<ConfigOptionStrings>("filament_colour");
+    if (names == nullptr || names->empty() || ids == nullptr || ids->size() != names->size() ||
+        colours == nullptr || colours->size() != names->size())
+        throw ConfigurationError("Invalid project material identities");
+    const size_t count = names->size();
+    const auto rows = project_filament_rows(config, count);
+    for (const char *key : {"printer_extruder_id", "print_extruder_id", "printer_nozzle_variant",
+                           "print_nozzle_variant", "filament_nozzle_variant", "process_variant_source_indices",
+                           "printer_extruder_variant", "print_extruder_variant", "filament_extruder_variant"})
+        if (config.has(key)) throw ConfigurationError(std::string("Unexpected runtime or legacy project field: ") + key);
+    for (const char *key : {"multi_nozzle_diameter_mode", "filament_diameter_map", "filament_map", "filament_volume_map"})
+        if (!config.has(key)) throw ConfigurationError(std::string("Missing nozzle project state: ") + key);
+    for (const char *key : {"filament_map", "filament_volume_map"}) {
+        const auto *values = config.option<ConfigOptionInts>(key);
+        if (values == nullptr || values->size() != count)
+            throw ConfigurationError(std::string("Invalid nozzle project state cardinality: ") + key);
+    }
+    validate_nozzle_type_parameter_state(config, count);
+    validate_filament_constraint_cardinality(config, count);
+    validate_nozzle_project_values(config);
+    const auto project_source = [&](Preset::Type type, const std::string &name) -> const Preset& {
+        const auto found = m_nozzle_project_sources.find(std::make_pair(type, name));
+        if (name.empty() || found == m_nozzle_project_sources.end())
+            throw ConfigurationError("Missing embedded project source: " + name);
+        return found->second;
+    };
+    const auto split_source = [&](PresetCollection &collection, NozzleParameterTable table, size_t slot,
+                                  const Preset &info) {
+        DynamicPrintConfig source;
+        DynamicPrintConfig defaults = collection.default_preset().config;
+        prepare_nozzle_type_parameter_defaults(defaults, table, &config);
+        for (const std::string &key : defaults.keys()) {
+            if (is_nozzle_project_source_metadata(key))
+                continue;
+            if (is_project_connection_option(key)) {
+                // Do not restore connection values, even from an older project
+                // that included them. Match the portable-project save policy.
+                source.set_key_value(key, defaults.option(key)->clone());
+                continue;
+            }
+            const ConfigOption *value = config.option(key);
+            const auto storage = nozzle_type_parameter_storage(table, key);
+            if (value == nullptr) {
+                const ConfigOptionDef *definition = print_config_def.get(key);
+                const ConfigOption &preset_default = *defaults.option(key);
+                const bool defaultable = can_default_nozzle_project_setting(table, storage, key, preset_default);
+                // The aggregate owns saved edits. An archived baseline alone cannot recover them.
+                if ((defaultable && !info.config.has(key)) || (definition != nullptr && definition->default_when_missing_from_project)) {
+                    source.set_key_value(key, preset_default.clone());
+                    continue;
+                }
+                if (defaultable || storage == NozzleTypeParameterStorage::Common || storage == NozzleTypeParameterStorage::Physical)
+                    throw ConfigurationError("Missing complete project parameter: " + key);
+                continue;
+            }
+            std::unique_ptr<ConfigOption> selected(value->clone());
+            if (table == NozzleParameterTable::Filament) {
+                if (const auto *vector = dynamic_cast<const ConfigOptionVectorBase *>(value)) {
+                    auto *destination = static_cast<ConfigOptionVectorBase *>(selected.get());
+                    if (key == "filament_nozzle_types" || storage == NozzleTypeParameterStorage::Type) {
+                        destination->resize(rows[slot].size());
+                        for (size_t i = 0; i < rows[slot].size(); ++i)
+                            destination->set_at(vector, i, rows[slot][i]);
+                    } else {
+                        // Older 3MF projects stored one outer-wall cooling flag for all materials.
+                        const bool shared_flag = key == "dont_slow_down_outer_wall" && vector->size() == 1;
+                        if (!shared_flag && vector->size() != count)
+                            throw ConfigurationError("Invalid project material common parameter: " + key);
+                        destination->resize(1);
+                        destination->set_at(vector, 0, shared_flag ? 0 : slot);
+                    }
+                }
+            }
+            source.set_key_value(key, selected.release());
+        }
+        for (const char *key : {"compatible_printers", "compatible_prints"}) {
+            if (std::string(key) == "compatible_prints" && table != NozzleParameterTable::Filament) continue;
+            const auto *values = info.config.option<ConfigOptionStrings>(key);
+            if (values == nullptr && table != NozzleParameterTable::Printer)
+                throw ConfigurationError(std::string("Missing embedded preset compatibility: ") + key);
+            source.set_key_value(key, values == nullptr ? new ConfigOptionStrings() : values->clone());
+        }
+        const size_t group_index = table == NozzleParameterTable::Printer ? count + 1 :
+                                   table == NozzleParameterTable::Process ? 0 : slot + 1;
+        const auto group = [&](const char *from, const char *to, size_t index, size_t size) {
+            const auto *values = config.option<ConfigOptionStrings>(from);
+            if (values != nullptr && !values->empty() && values->size() != size)
+                throw ConfigurationError(std::string("Invalid project preset metadata: ") + from);
+            source.set_key_value(to, new ConfigOptionString(values == nullptr || values->empty() ? "" : values->values[index]));
+        };
+        group("inherits_group", "inherits", group_index, count + 2);
+        if (table != NozzleParameterTable::Printer)
+            group("compatible_machine_expression_group", "compatible_printers_condition", group_index, count + 1);
+        if (table == NozzleParameterTable::Filament)
+            group("compatible_process_expression_group", "compatible_prints_condition", slot, count);
+        return source;
+    };
+    const auto install = [&](PresetCollection &collection, std::map<std::string, DynamicPrintConfig> &edits,
+                             const Preset &info, DynamicPrintConfig source) {
+        const std::string &name = info.name;
+        Preset *preset = collection.find_preset_baseline(name);
+        if (preset != nullptr && info.type == Preset::TYPE_FILAMENT &&
+            !can_reuse_nozzle_project_filament(*preset, info, filaments) &&
+            !(preset->is_project_embedded && same_nozzle_project_filament_baseline(*preset, info, filaments)))
+            throw ConfigurationError("Conflicting project material source: " + name);
+        if (preset != nullptr && !has_nozzle_type_parameters(preset->config))
+            throw ConfigurationError("Project preset conflicts with another parameter format: " + name);
+        const auto table = info.type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                           info.type == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+        append_system_nozzle_rows(system_rows, info, source, table);
+        if (preset == nullptr) {
+            DynamicPrintConfig baseline = info.config;
+            complete_nozzle_project_preset(baseline, collection, table);
+            preset = &collection.load_preset(path, name, std::move(baseline), false, version);
+            preset->is_external = true;
+            preset->is_project_embedded = true;
+            preset->is_system = false;
+            preset->vendor = nullptr;
+            preset->alias = info.alias;
+            preset->filament_id = info.filament_id;
+        }
+        // The archive stores the parent in inherits_group, outside the flattened
+        // preset. Discarding printer edits must retain its vendor identity.
+        if (table == NozzleParameterTable::Printer && preset->is_project_embedded)
+            preset->config.opt_string("inherits", true) = source.opt_string("inherits");
+        preset->is_visible = true;
+        edits[name] = std::move(source);
+    };
+    const auto *printer_id = config.option<ConfigOptionString>("printer_settings_id");
+    const auto *process_id = config.option<ConfigOptionString>("print_settings_id");
+    if (printer_id == nullptr || process_id == nullptr)
+        throw ConfigurationError("Missing project machine or process identity");
+    const std::string printer_name = printer_id->value;
+    const std::string process_name = process_id->value;
+    const Preset &printer_source = project_source(Preset::TYPE_PRINTER, printer_name);
+    const Preset &process_source = project_source(Preset::TYPE_PRINT, process_name);
+    DynamicPrintConfig printer = split_source(printers, NozzleParameterTable::Printer, 0, printer_source);
+    // The installed flow is project hardware state, separate from the printer preset's default flow.
+    if (const ConfigOption *flows = config.option("nozzle_volume_type"))
+        printer.set_key_value("nozzle_volume_type", flows->clone());
+    DynamicPrintConfig process = split_source(prints, NozzleParameterTable::Process, 0, process_source);
+    validate_nozzle_type_parameter_table(printer, NozzleParameterTable::Printer);
+    validate_nozzle_type_parameter_table(process, NozzleParameterTable::Process, &printer);
+    install(printers, m_nozzle_printer_edits, printer_source, std::move(printer));
+    install(prints, m_nozzle_process_edits, process_source, std::move(process));
+    // Import does not snapshot the previous project's selected presets.
+    const auto select = [](PresetCollection &collection, const std::string &name,
+                           const std::map<std::string, DynamicPrintConfig> &edits) {
+        collection.select_preset_by_name(name, true);
+        if (collection.get_selected_preset_name() != name)
+            throw ConfigurationError("Cannot restore project preset: " + name);
+        collection.get_edited_preset().config = edits.at(name);
+        collection.update_dirty();
+    };
+    select(printers, printer_name, m_nozzle_printer_edits);
+    m_project_nozzle_printer = printer_name;
+    select(prints, process_name, m_nozzle_process_edits);
+    validate_installed_nozzle_type_rows(printers.get_edited_preset().config, prints.get_edited_preset().config);
+    std::map<std::string, DynamicPrintConfig> loaded_materials;
+    for (size_t slot = 0; slot < count; ++slot) {
+        const Preset &info = project_source(Preset::TYPE_FILAMENT, names->values[slot]);
+        if (info.filament_id != ids->values[slot])
+            throw ConfigurationError("Project material identity does not match its table owner");
+        DynamicPrintConfig material = split_source(filaments, NozzleParameterTable::Filament, slot, info);
+        validate_nozzle_type_parameter_table(material, NozzleParameterTable::Filament, &printers.get_edited_preset().config);
+        validate_filament_constraint_cardinality(material, 1);
+        auto previous = loaded_materials.find(names->values[slot]);
+        if (previous != loaded_materials.end()) {
+            auto differences = previous->second.diff(material);
+            for (const char *key : {"filament_colour", "filament_multi_colour", "filament_colour_type", "default_filament_colour"})
+                differences.erase(std::remove(differences.begin(), differences.end(), key), differences.end());
+            if (previous->second.keys() != material.keys() || !differences.empty())
+                throw ConfigurationError("Conflicting project parameter values for material: " + names->values[slot]);
+        } else {
+            loaded_materials.emplace(names->values[slot], material);
+            install(filaments, m_nozzle_filament_edits, info, std::move(material));
+        }
+    }
+    filament_presets = names->values;
+    // Editor focus is session UI state. Start on a material actually used by this project.
+    select(filaments, filament_presets.front(), m_nozzle_filament_edits);
+    project_config.clear();
+    project_config.apply_only(FullPrintConfig::defaults(), s_project_options);
+    project_config.apply_only(config, s_project_options);
+    const auto *mapping_mode = project_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode");
+    if (mapping_mode == nullptr || mapping_mode->value < fmmAutoForSaving || mapping_mode->value > fmmManual)
+        throw ConfigurationError("Invalid project grouping mode");
+    restore_project_filament_mapping(*this, mapping_mode->value, false);
+    m_nozzle_printer_switch_states.clear();
+    m_extruder_mode_drafts.clear();
+    m_single_nozzle_printer.clear();
+    m_single_nozzle_process.clear();
+    m_multi_nozzle_printer.clear();
+    m_multi_nozzle_process.clear();
+    invalidate_nozzle_mode_selection_snapshots();
+    // The copied bundle still has compatibility flags from the previous printer.
+    update_compatible(PresetSelectCompatibleType::Never);
+    full_config(ConfigPurpose::Project);
+    physical_printers.unselect_printer();
 }
 
 // Load a config file from a boost property_tree. This is a private method called from load_config_file.
@@ -4062,31 +8953,13 @@ static void migrate_legacy_k3_nozzle_selection(PresetBundle &bundle, const Dynam
 void PresetBundle::load_config_file_config(const std::string &name_or_path, bool is_external, DynamicPrintConfig &&config, Semver file_version, 
     bool selected, bool is_custom_defined, bool isCreality3mf)
 {
-    const bool trace_import = is_external && trace_k3_project(config);
-    auto trace_stage = [&](const char *stage) {
-        if (!trace_import)
-            return;
-        const auto &selected_printer = printers.get_selected_preset();
-        const auto &edited_printer = printers.get_edited_preset();
-        BOOST_LOG_TRIVIAL(warning) << "[BUG18126][" << stage << "] file=" << name_or_path
-            << ", selected=" << selected_printer.name << ", edited=" << edited_printer.name
-            << ", dirty_flag=" << edited_printer.is_dirty << ", computed_dirty=" << printers.current_is_dirty();
-        for (const char *key : {"printer_model", "printer_settings_id", "inherits", "nozzle_diameter",
-                               "variant_id", "variant_index", "nozzle_variant_ids", "nozzle_variant_diameters"})
-            BOOST_LOG_TRIVIAL(warning) << "[BUG18126][" << stage << "] key=" << key
-                << ", input=" << k3_trace_value(config, key)
-                << ", selected=" << k3_trace_value(selected_printer.config, key)
-                << ", edited=" << k3_trace_value(edited_printer.config, key)
-                << ", project=" << k3_trace_value(this->project_config, key);
-        for (const std::string &key : printers.current_dirty_options())
-            BOOST_LOG_TRIVIAL(warning) << "[BUG18126][" << stage << "][dirty] key=" << key
-                << ", selected=" << k3_trace_value(selected_printer.config, key.c_str())
-                << ", edited=" << k3_trace_value(edited_printer.config, key.c_str());
-    };
-    trace_stage("import_begin");
-    if (trace_import)
-        BOOST_LOG_TRIVIAL(warning) << "[BUG18126][input] inherits_group=" << k3_trace_value(config, "inherits_group")
-            << ", different_settings_to_system=" << k3_trace_value(config, "different_settings_to_system");
+    if (is_external && has_nozzle_type_parameters(config)) {
+        PresetBundle prepared(*this);
+        prepared.load_nozzle_type_project_config(name_or_path, config, file_version, *this);
+        prepared.m_nozzle_printer_switch_states.clear();
+        *this = prepared;
+        return;
+    }
     if (is_external)
         migrate_preset_references(config);
     PrinterTechnology printer_technology = Preset::printer_technology(config);
@@ -4111,6 +8984,10 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
     // BBS: use filament_colour insteadof filament_settings_id, filament_settings_id sometimes is not generated
     size_t num_filaments = config.option<ConfigOptionStrings>("filament_colour")->size();
 #endif
+    if (printer_technology == ptFFF)
+        validate_filament_constraint_cardinality(config, num_filaments);
+    const auto complete_filament_rows = printer_technology == ptFFF ?
+        project_filament_rows(config, num_filaments) : std::vector<std::vector<size_t>>{};
 
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": , name_or_path %1%, is_external %2%, num_filaments %3%") % name_or_path % is_external % num_filaments;
@@ -4122,8 +8999,6 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
     std::vector<std::string> inherits_values                        = std::move(config.option<ConfigOptionStrings>("inherits_group", true)->values);
     std::vector<std::string> filament_ids                           = std::move(config.option<ConfigOptionStrings>("filament_ids", true)->values);
     std::vector<std::string> print_compatible_printers              = std::move(config.option<ConfigOptionStrings>("print_compatible_printers", true)->values);
-    //BBS: add different settings check logic
-    bool has_different_settings_to_system                           = config.option("different_settings_to_system")?true:false;
     std::vector<std::string> different_values                       = std::move(config.option<ConfigOptionStrings>("different_settings_to_system", true)->values);
     std::string &compatible_printers_condition  = Preset::compatible_printers_condition(config);
     std::string &compatible_prints_condition    = Preset::compatible_prints_condition(config);
@@ -4181,11 +9056,7 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
         std::string print_different_settings = different_values[0];
         Slic3r::unescape_strings_cstyle(print_different_settings, print_different_keys_vector);
         std::set<std::string> print_different_keys_set(print_different_keys_vector.begin(), print_different_keys_vector.end());
-        //if (!has_different_settings_to_system) {
-        //    print_different_keys_set.clear();
-        //}
-        //else
-            print_different_keys_set.insert(ignore_settings_list.begin(), ignore_settings_list.end());
+        print_different_keys_set.insert(ignore_settings_list.begin(), ignore_settings_list.end());
         if (!print_compatible_printers.empty()) {
             ConfigOptionStrings* compatible_printers = config.option<ConfigOptionStrings>("compatible_printers", true);
             compatible_printers->values = print_compatible_printers;
@@ -4200,15 +9071,10 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
         std::string printer_different_settings = different_values[num_filaments + 1];
         Slic3r::unescape_strings_cstyle(printer_different_settings, printer_different_keys_vector);
         std::set<std::string> printer_different_keys_set(printer_different_keys_vector.begin(), printer_different_keys_vector.end());
-        //if (!has_different_settings_to_system) {
-        //    printer_different_keys_set.clear();
-        //}
-        //else
-            printer_different_keys_set.insert(ignore_settings_list.begin(), ignore_settings_list.end());
+        printer_different_keys_set.insert(ignore_settings_list.begin(), ignore_settings_list.end());
         //BBS: add config related logs
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": load printer preset from printer_settings_id");
         load_preset(this->printers, num_filaments + 1, "printer_settings_id", printer_different_keys_set, std::string());
-        trace_stage("printer_loaded");
                     Preset& printer_preset = this->printers.get_edited_preset();
         if (!isCreality3mf) {
             ConfigOptionString* printer_settings_id = config.opt<ConfigOptionString>("printer_settings_id");
@@ -4245,11 +9111,7 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
             std::string filament_different_settings = different_values[1];
             Slic3r::unescape_strings_cstyle(filament_different_settings, filament_different_keys_vector);
             std::set<std::string> filament_different_keys_set(filament_different_keys_vector.begin(), filament_different_keys_vector.end());
-            //if (!has_different_settings_to_system) {
-            //    filament_different_keys_set.clear();
-            //}
-            //else
-                filament_different_keys_set.insert(ignore_settings_list.begin(), ignore_settings_list.end());
+            filament_different_keys_set.insert(ignore_settings_list.begin(), ignore_settings_list.end());
 
             std::string filament_id = filament_ids.size()>0?filament_ids[0]:"";
             //BBS: add config related logs
@@ -4272,9 +9134,28 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
             std::vector<DynamicPrintConfig> configs(num_filaments, this->filaments.default_preset().config);
             // loop through options and scatter them into configs.
             for (const t_config_option_key &key : this->filaments.default_preset().config.keys()) {
+                if (key == "filament_nozzle_types")
+                    continue; // Type-based projects use load_nozzle_type_project_config.
                 const ConfigOption *other_opt = config.option(key);
-                if (other_opt == nullptr)
+                if (other_opt == nullptr) {
+                    // Do not let split defaults hide a missing project field from inheritance.
+                    if (std::find(filament_constraint_keys().begin(), filament_constraint_keys().end(), key) != filament_constraint_keys().end())
+                        for (auto &cfg : configs)
+                            cfg.erase(key);
                     continue;
+                }
+                if (!complete_filament_rows.empty() && filament_options_with_variant.count(key) != 0) {
+                    const auto *source = dynamic_cast<const ConfigOptionVectorBase *>(other_opt);
+                    if (source == nullptr)
+                        throw ConfigurationError("Invalid project filament parameter: " + key);
+                    for (size_t i = 0; i < configs.size(); ++i) {
+                        auto *destination = static_cast<ConfigOptionVectorBase *>(configs[i].option(key));
+                        destination->resize(complete_filament_rows[i].size());
+                        for (size_t row = 0; row < complete_filament_rows[i].size(); ++row)
+                            destination->set_at(source, row, source->size() == 1 ? 0 : complete_filament_rows[i][row]);
+                    }
+                    continue;
+                }
                 if (other_opt->is_scalar()) {
                     for (size_t i = 0; i < configs.size(); ++ i)
                         configs[i].option(key, false)->set(other_opt);
@@ -4282,6 +9163,13 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
                 else if (key != "compatible_printers" && key != "compatible_prints") {
                     for (size_t i = 0; i < configs.size(); ++i)
                         static_cast<ConfigOptionVectorBase*>(configs[i].option(key, false))->set_at(other_opt, 0, i);
+                }
+            }
+            if (!complete_filament_rows.empty()) {
+                for (size_t i = 0; i < configs.size(); ++i) {
+                    configs[i].set_key_value("filament_self_index", new ConfigOptionInts(
+                        std::vector<int>(complete_filament_rows[i].size(), 1)));
+                    validate_filament_variant_table(configs[i]);
                 }
             }
             // Load the configs into this->filaments and make them active.
@@ -4375,18 +9263,31 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
         this->project_config.apply_only(config, s_project_options);
         if (is_external)
             migrate_legacy_k3_nozzle_selection(*this, config);
-        trace_stage("project_applied");
 
-        // When the loaded config has an empty (or missing) mixed_filament_definitions,
-        // also clear the edited print preset's config so that get_mixed_string inside
-        // update_multi_material_filament_presets does not fall back to a stale value.
+        // Missing project-owned definitions must clear any previous project's
+        // edited-preset fallback. Full project open replaces both families.
         {
-            const ConfigOptionString *def_opt = config.option<ConfigOptionString>("mixed_filament_definitions");
-            if (!def_opt || def_opt->value.empty()) {
+            const ConfigOptionString *mixed_opt = config.option<ConfigOptionString>("mixed_filament_definitions");
+            if (!mixed_opt || mixed_opt->value.empty()) {
+                if (ConfigOptionString *project_opt = this->project_config.option<ConfigOptionString>("mixed_filament_definitions"))
+                    project_opt->value.clear();
                 if (ConfigOptionString *print_opt = this->prints.get_edited_preset().config.option<ConfigOptionString>("mixed_filament_definitions"))
                     print_opt->value.clear();
             }
+            const ConfigOptionString *texture_opt = config.option<ConfigOptionString>("texture_mapping_definitions");
+            if (!texture_opt || texture_opt->value.empty()) {
+                if (ConfigOptionString *project_opt = this->project_config.option<ConfigOptionString>("texture_mapping_definitions"))
+                    project_opt->value.clear();
+                if (ConfigOptionString *print_opt = this->prints.get_edited_preset().config.option<ConfigOptionString>("texture_mapping_definitions"))
+                    print_opt->value.clear();
+            }
+            if (const ConfigOptionString *preview_opt = config.option<ConfigOptionString>("texture_mapping_global_settings");
+                preview_opt == nullptr || preview_opt->value.empty()) {
+                if (ConfigOptionString *project_opt = this->project_config.option<ConfigOptionString>("texture_mapping_global_settings"))
+                    project_opt->value.clear();
+            }
         }
+        load_texture_mapping_global_settings(*this);
 
         break;
     }
@@ -4419,7 +9320,8 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
             this->physical_printers.unselect_printer();
     }
     //BBS: add config related logs
-    trace_stage("import_end");
+    if (is_external)
+        m_nozzle_printer_switch_states.clear();
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": finished");
 }
 
@@ -5196,7 +10098,6 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
         return std::make_pair(PresetsConfigSubstitutions{}, 0);
 
     // 3) paste the process/filament/print configs
-    PresetCollection         *presets = nullptr;
     size_t                   presets_loaded = 0;
     const bool cache_enabled = flags.has(LoadConfigBundleAttribute::LoadSystem) && !validation_mode;
     PresetConfigCache parsed_config_cache(boost::filesystem::path(path) / vendor_name,
@@ -5206,8 +10107,10 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
         ConfigSubstitutionContext& substitution_context,
         PresetsConfigSubstitutions& substitutions,
         LoadConfigBundleAttributes& flags,
-        std::pair<std::string, std::string>& subfile_iter,
+        const std::pair<std::string, std::string>& subfile_iter,
+        std::string& missing_parent,
         std::map<std::string, DynamicPrintConfig>& config_maps,
+        std::map<std::string, DynamicPrintConfig>& template_sources,
         std::map<std::string, std::string>& filament_id_maps,
         PresetCollection* presets_collection,
         size_t& count) -> std::string {
@@ -5216,6 +10119,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
         // Load the print, filament or printer preset.
         std::string               preset_name;
         DynamicPrintConfig        config;
+        DynamicPrintConfig        typed_defaults;
         std::string 			  alias_name, inherits, description, instantiation, setting_id, filament_id;
         std::vector<std::string>  renamed_from;
         const DynamicPrintConfig* default_config = nullptr;
@@ -5241,6 +10145,21 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
                 BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": load config file "<<subfile<<" Failed!";
                 return reason;
             }
+            // Drop the legacy machine value before even a cached parent template can pass it on.
+            if (presets_collection->type() == Preset::TYPE_PRINTER)
+                config_src.erase("wait_for_temperature_after_toolchange");
+            if (presets_collection->type() == Preset::TYPE_FILAMENT) {
+                // As in legacy imports, Creality system filaments leave colour selection to the slot.
+                // Filter native files and cache hits before templates pass the colour to their children.
+                if (flags.has(LoadConfigBundleAttribute::LoadSystem) && vendor_name == "Creality")
+                    config_src.erase("default_filament_colour");
+                try {
+                    validate_filament_constraint_cardinality(config_src, 1);
+                } catch (const ConfigurationError &error) {
+                    ++m_errors;
+                    return error.what();
+                }
+            }
             preset_name = key_values[BBL_JSON_KEY_NAME];
             description     = key_values[BBL_JSON_KEY_DESCRIPTION];
             instantiation   = key_values[BBL_JSON_KEY_INSTANTIATION];
@@ -5256,7 +10175,25 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
                 inherits = it1->second;
                 auto it2 = config_maps.find(inherits);
                 if (it2 != config_maps.end()) {
-                    default_config = &(it2->second);
+                    // An untyped shared template acquires legacy selectors from the
+                    // default preset. Only explicitly supplied fields are inherited
+                    // when the child declares a type table for the first time.
+                    const auto source = template_sources.find(inherits);
+                    if (has_nozzle_type_parameters(config_src) && !has_nozzle_type_parameters(it2->second) &&
+                        source != template_sources.end()) {
+                        validate_nozzle_parameter_inheritance(source->second, config_src);
+                        // Start with clean defaults. Never strip or resize explicit inherited fields.
+                        typed_defaults = presets_collection->type() == Preset::TYPE_PRINTER ?
+                            presets_collection->default_preset_for(config_src).config : presets_collection->default_preset().config;
+                        const auto table = presets_collection->type() == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                            presets_collection->type() == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+                        prepare_nozzle_type_parameter_defaults(typed_defaults, table, &config_src);
+                        typed_defaults.apply(source->second);
+                        default_config = &typed_defaults;
+                    } else {
+                        validate_nozzle_parameter_inheritance(it2->second, config_src);
+                        default_config = &it2->second;
+                    }
                     if (filament_id.empty() && (presets_collection->type() == Preset::TYPE_FILAMENT)) {
                         auto filament_id_map_iter = filament_id_maps.find(inherits);
                         if (filament_id_map_iter != filament_id_maps.end()) {
@@ -5265,9 +10202,7 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
                     }
                 }
                 else {
-                    ++m_errors;
-                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__<< ": can not find inherits "<<inherits<<" for " << preset_name;
-                    //throw ConfigurationError(format("can not find inherits %1% for %2%", inherits, preset_name));
+                    missing_parent = inherits;
                     reason = "Can not find inherits: " + inherits;
                     return reason;
                 }
@@ -5279,8 +10214,24 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
                     default_config = &presets_collection->default_preset().config;
             }
             config = *default_config;
+            if (inherits.empty() && has_nozzle_type_parameters(config_src)) {
+                const NozzleParameterTable table = presets_collection->type() == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                    presets_collection->type() == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+                prepare_nozzle_type_parameter_defaults(config, table, &config_src);
+            }
             config.apply(config_src);
+            if (has_nozzle_type_parameters(config)) {
+                const NozzleParameterTable table = presets_collection->type() == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+                    presets_collection->type() == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+                validate_nozzle_parameter_table(config, table);
+            }
             if (instantiation == "false" && "Template" != vendor_name) {
+                if (!has_nozzle_type_parameters(config)) {
+                    auto &source = template_sources[preset_name];
+                    if (auto parent = template_sources.find(inherits); parent != template_sources.end())
+                        source = parent->second;
+                    source.apply(config_src);
+                }
                 config_maps.emplace(preset_name, std::move(config));
                 if ((presets_collection->type() == Preset::TYPE_FILAMENT) && (!filament_id.empty()))
                     filament_id_maps.emplace(preset_name, filament_id);
@@ -5293,6 +10244,11 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
                 renamed_from = vec->vserialize();
             }
             Preset::normalize(config);
+        }
+        catch (const ConfigurationError &err) {
+            ++m_errors;
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": invalid config " << subfile << ": " << err.what();
+            return err.what();
         }
         catch(nlohmann::detail::parse_error &err) {
             ++m_errors;
@@ -5413,55 +10369,54 @@ std::pair<PresetsConfigSubstitutions, size_t> PresetBundle::load_vendor_configs_
         return reason;
     };
 
-    std::map<std::string, DynamicPrintConfig> configs;
-    std::map<std::string, std::string> filament_id_maps;
-    //3.1) paste the process
-    presets = &this->prints;
-    configs.clear();
-    filament_id_maps.clear();
-    for (auto& subfile : process_subfiles)
-    {
-        std::string reason = parse_subfile(substitution_context, substitutions, flags, subfile, configs, filament_id_maps, presets, presets_loaded);
-        if (!reason.empty()) {
-            ++m_errors;
-            //parse error
-            std::string subfile_path = path + "/" + vendor_name + "/" + subfile.second;
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse process setting from %1%") % subfile_path;
-            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest cleaning the directory %2% firstly") % subfile_path % path).str());
-        }
-    }
+    // Older vendor indexes can list an instance before its template. Resolve that
+    // template on demand, keeping the index order for unrelated presets.
+    auto load_group = [&](const std::vector<std::pair<std::string, std::string>>& files, PresetCollection& collection) {
+        std::map<std::string, DynamicPrintConfig> configs, template_sources;
+        std::map<std::string, std::string> filament_ids;
+        std::map<std::string, size_t> by_name;
+        for (size_t i = 0; i < files.size(); ++i)
+            by_name.emplace(files[i].first, i);
 
-    //3.2) paste the filaments
-    presets = &this->filaments;
-    configs.clear();
-    filament_id_maps.clear();
-    for (auto& subfile : filament_subfiles)
-    {
-        std::string reason = parse_subfile(substitution_context, substitutions, flags, subfile, configs, filament_id_maps, presets, presets_loaded);
-        if (!reason.empty()) {
-            ++m_errors;
-            //parse error
-            std::string subfile_path = path + "/" + vendor_name + "/" + subfile.second;
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse filament setting from %1%") % subfile_path;
-            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest cleaning the directory %2% firstly") % subfile_path % path).str());
+        enum class State { Unseen, Loading, Loaded };
+        std::vector<State> state(files.size(), State::Unseen);
+        std::vector<size_t> pending;
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (state[i] == State::Loaded) continue;
+            pending.push_back(i);
+            while (!pending.empty()) {
+                const size_t current = pending.back();
+                state[current] = State::Loading;
+                std::string missing_parent;
+                const auto& file = files[current];
+                std::string reason = parse_subfile(substitution_context, substitutions, flags, file, missing_parent,
+                                                   configs, template_sources, filament_ids, &collection, presets_loaded);
+                if (reason.empty()) {
+                    state[current] = State::Loaded;
+                    pending.pop_back();
+                    continue;
+                }
+                if (!missing_parent.empty()) {
+                    const auto parent = by_name.find(missing_parent);
+                    if (parent != by_name.end()) {
+                        if (state[parent->second] == State::Unseen) {
+                            pending.push_back(parent->second);
+                            continue;
+                        }
+                        if (state[parent->second] == State::Loading)
+                            reason = "Inheritance cycle involving " + missing_parent;
+                    }
+                }
+                ++m_errors;
+                const std::string full_path = path + "/" + vendor_name + "/" + file.second;
+                BOOST_LOG_TRIVIAL(error) << "Failed loading " << full_path << ": " << reason;
+                throw ConfigurationError((boost::format("Failed loading configuration file %1%: %2%") % full_path % reason).str());
+            }
         }
-    }
-
-    //3.3) paste the printers
-    presets = &this->printers;
-    configs.clear();
-    filament_id_maps.clear();
-    for (auto& subfile : machine_subfiles)
-    {
-        std::string reason = parse_subfile(substitution_context, substitutions, flags, subfile, configs, filament_id_maps, presets, presets_loaded);
-        if (!reason.empty()) {
-            ++m_errors;
-            //parse error
-            std::string subfile_path = path + "/" + vendor_name + "/" + subfile.second;
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", got error when parse printer setting from %1%:%2% ") % subfile_path% reason;
-            throw ConfigurationError((boost::format("Failed loading configuration file %1%\nSuggest cleaning the directory %2% firstly") % subfile_path % path).str());
-        }
-    }
+    };
+    load_group(process_subfiles, prints);
+    load_group(filament_subfiles, filaments);
+    load_group(machine_subfiles, printers);
 
     parsed_config_cache.save_async();
     BOOST_LOG_TRIVIAL(warning) << "PresetConfigCache: vendor=" << vendor_name
@@ -5492,6 +10447,11 @@ void PresetBundle::migrate_flush_volume_matrix_for_nozzle_count_change(size_t ol
         matrix.clear();
         return;
     }
+
+    if (uses_shared_flush_matrix(*this) &&
+        (collapse_flush_matrix(matrix, filament_count, new_nozzle_count) ||
+         collapse_flush_matrix(matrix, filament_count, old_nozzle_count)))
+        return;
 
     const size_t expected_new_size = block_size * new_nozzle_count;
     if (matrix.size() == expected_new_size)
@@ -5534,8 +10494,32 @@ void PresetBundle::migrate_flush_volume_matrix_for_nozzle_count_change(size_t ol
     matrix = std::move(new_matrix);
 }
 
+// The generic polymer field (PLA) is insufficient for display-to-spectrum
+// lookup: distinct product families can share the same official RGB color.
+static std::vector<std::string> mixed_filament_materials(PresetBundle &bundle)
+{
+    std::vector<std::string> materials;
+    materials.reserve(bundle.filament_presets.size());
+    for (const std::string &name : bundle.filament_presets) {
+        Preset *preset = bundle.filaments.find_preset(name, false);
+        std::string display_type;
+        // Count transactions carry resolved slot names without copying the
+        // preset catalogue. Keep their product identity instead of using Default.
+        std::string material = preset ? preset->config.get_filament_type(display_type) : name;
+        if (preset && !material.empty() && !preset->name.empty())
+            material = preset->name;
+        material = material.substr(0, material.find('@'));
+        while (!material.empty() && std::isspace(static_cast<unsigned char>(material.back())))
+            material.pop_back();
+        materials.push_back(std::move(material));
+    }
+    return materials;
+}
+
 void PresetBundle::update_multi_material_filament_presets(size_t to_delete_filament_id, size_t old_num_filaments_override, int replace_filament_id)
 {
+    m_last_filament_id_remap.clear();
+    m_last_filament_palette_append = {};
     if (printers.get_edited_preset().printer_technology() != ptFFF)
         return;
 
@@ -5546,10 +10530,18 @@ void PresetBundle::update_multi_material_filament_presets(size_t to_delete_filam
     
     // Filament-count changes only resize each nozzle's F x F block. Nozzle-count
     // changes are handled explicitly by migrate_flush_volume_matrix_for_nozzle_count_change().
-    std::vector<double> old_matrix = this->project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values;
-    const size_t nozzle_nums = size_t(std::max(1, get_printer_extruder_count()));
+    auto& stored_matrix = project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values;
     const size_t old_number_of_filaments = old_num_filaments_override > 0 ? old_num_filaments_override : num_filaments;
     const size_t old_block_size = old_number_of_filaments * old_number_of_filaments;
+    size_t nozzle_nums = size_t(std::max(1, get_printer_extruder_count()));
+    // The initial 4x4 default also has the length of four 2x2 blocks.
+    // Only retain genuinely different legacy tables until an explicit edit.
+    if (uses_shared_flush_matrix(*this) &&
+        (stored_matrix.size() != old_block_size * nozzle_nums ||
+         stored_matrix == FullPrintConfig::defaults().flush_volumes_matrix.values ||
+         collapse_flush_matrix(stored_matrix, old_number_of_filaments, nozzle_nums)))
+        nozzle_nums = 1;
+    const auto& old_matrix = stored_matrix;
     const bool old_has_per_nozzle_matrices = old_number_of_filaments > 0 &&
                                               old_matrix.size() == old_block_size * nozzle_nums;
     const bool old_has_legacy_matrix = nozzle_nums > 1 && old_number_of_filaments > 0 &&
@@ -5586,7 +10578,7 @@ void PresetBundle::update_multi_material_filament_presets(size_t to_delete_filam
                     new_matrix[i * num_filaments + j + new_matrix_size * nozzle_id] =
                         (i == j ? 0. : filaments[2 * i] + filaments[2 * j + 1]);
             }
-        this->project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values = std::move(new_matrix);
+        stored_matrix = std::move(new_matrix);
     }
 
     // === 新增：混色耗材更新逻辑 ===
@@ -5612,6 +10604,24 @@ void PresetBundle::update_multi_material_filament_presets(size_t to_delete_filam
                                      (deleting_filament ? (num_filaments + 1) : 0);
     
     const std::vector<MixedFilament> old_mixed = this->mixed_filaments.mixed_filaments();
+    const auto count_allocated_mixed_slots = [](const std::vector<MixedFilament> &entries) {
+        return size_t(std::count_if(entries.begin(), entries.end(),
+            [](const MixedFilament &entry) { return entry.occupies_virtual_slot(); }));
+    };
+    const size_t old_mixed_virtual_count = count_allocated_mixed_slots(old_mixed);
+
+    // Snapshot Texture definitions in the old N+M namespace before either
+    // family moves. Loading from the committed project JSON also covers preset
+    // initialization, where the GUI manager has not been hydrated yet.
+    TextureMappingManager old_texture_mapping;
+    const ConfigOptionString *old_texture_definitions =
+        this->project_config.option<ConfigOptionString>("texture_mapping_definitions");
+    const size_t texture_old_physical_count =
+        old_num_filaments != 0 ? old_num_filaments : num_filaments;
+    old_texture_mapping.load_definitions(
+        old_texture_definitions != nullptr ? old_texture_definitions->value : std::string(),
+        texture_mapping_id_context(texture_old_physical_count, this->mixed_filaments));
+
     m_last_filament_id_remap.clear();
 
     // Keep mixed (virtual) combinations in sync with physical filament deletion
@@ -5683,22 +10693,98 @@ void PresetBundle::update_multi_material_filament_presets(size_t to_delete_filam
 
             this->mixed_filaments.clear_custom_entries();
             this->mixed_filaments.load_custom_entries(mixed_def_str, color_opt->values);
+            this->mixed_filaments.set_physical_filament_materials(mixed_filament_materials(*this));
             this->mixed_filaments.apply_gradient_settings(gradient_mode, lower_bound, upper_bound, advanced_dithering);
+            this->mixed_filaments.refresh_display_colors(color_opt->values);
 
             const std::string serialized = this->mixed_filaments.serialize_custom_entries();
             set_mixed_string("mixed_filament_definitions", serialized);
         }
     }
 
-    // Build old->new filament ID remap for painted facet data normalization
-    if (old_num_filaments != num_filaments || deleting_filament)
+    const size_t new_mixed_virtual_count = this->mixed_filaments.virtual_count();
+
+    // A zero old count means initialization/reload, not a known previous
+    // physical layout. Its serialized IDs already describe the current layout.
+    if (old_num_filaments > 0 &&
+        (old_num_filaments != num_filaments ||
+         old_mixed_virtual_count != new_mixed_virtual_count || deleting_filament)) {
         build_filament_id_remap(old_mixed, old_num_filaments, num_filaments, deleting_filament,
                                 deleting_filament ? unsigned(to_delete_filament_id + 1) : 0u, replace_filament_id);
-    else if (old_num_filaments == num_filaments)
-        ; // No change in filament count, no remap needed (e.g. color change only)
+
+        restore_inner_wall_filament_references(
+            mixed_filaments, old_mixed, m_last_filament_id_remap,
+            num_filaments, deleting_filament && replace_filament_id >= 0);
+        const ConfigOptionStrings *colors = project_config.option<ConfigOptionStrings>("filament_colour");
+        if (colors != nullptr)
+            mixed_filaments.refresh_display_colors(colors->values);
+        const std::string definitions = mixed_filaments.serialize_custom_entries();
+        project_config.set_key_value("mixed_filament_definitions", new ConfigOptionString(definitions));
+        prints.get_edited_preset().config.set_key_value("mixed_filament_definitions", new ConfigOptionString(definitions));
+    }
+
+    // Move Texture definitions into the new N+M namespace without ever storing
+    // their derived runtime IDs. A removed component follows a physical merge
+    // target or is removed from the recipe, preserving the stable Texture slot.
+    const TextureMappingIdContext new_texture_context =
+        texture_mapping_id_context(num_filaments, this->mixed_filaments);
+    this->texture_mapping = old_texture_mapping;
+    if (deleting_filament) {
+        if (!this->texture_mapping.remap_deleted_physical_filament(
+                unsigned(to_delete_filament_id + 1), replace_filament_id,
+                new_texture_context)) {
+            // Protected documents keep their exact original bytes. Rebuild only
+            // updates the diagnostic namespace and never publishes zone IDs.
+            this->texture_mapping.rebuild_layout(new_texture_context);
+        }
+    } else {
+        this->texture_mapping.load_definitions(
+            old_texture_definitions != nullptr ? old_texture_definitions->value : std::string(),
+            new_texture_context);
+    }
+
+    const std::string serialized_texture_definitions =
+        this->texture_mapping.serialize_definitions();
+    auto store_texture_definitions = [&](DynamicPrintConfig &config) {
+        if (ConfigOptionString *option =
+                config.option<ConfigOptionString>("texture_mapping_definitions")) {
+            option->value = serialized_texture_definitions;
+        } else {
+            config.set_key_value("texture_mapping_definitions",
+                                 new ConfigOptionString(serialized_texture_definitions));
+        }
+    };
+    store_texture_definitions(this->project_config);
+    store_texture_definitions(this->prints.get_edited_preset().config);
+
+    // Facet/object/layer assignments use the complete old runtime namespace,
+    // so extend the prefix remap with one entry per old Texture slot. Disabled
+    // and broken definitions participate exactly like ready definitions.
+    if (!m_last_filament_id_remap.empty()) {
+        const size_t new_texture_base = num_filaments + new_mixed_virtual_count;
+        const auto &new_texture_zones = this->texture_mapping.zones();
+        for (const TextureMappingZone &old_zone : old_texture_mapping.zones()) {
+            unsigned int mapped = 0;
+            const auto found = std::find_if(
+                new_texture_zones.begin(), new_texture_zones.end(),
+                [&old_zone](const TextureMappingZone &zone) {
+                    return zone.stable_id == old_zone.stable_id;
+                });
+            if (found != new_texture_zones.end()) {
+                const size_t zone_offset =
+                    size_t(std::distance(new_texture_zones.begin(), found)) + 1;
+                if (new_texture_base <=
+                    size_t(std::numeric_limits<unsigned int>::max()) - zone_offset) {
+                    mapped = unsigned(new_texture_base + zone_offset);
+                }
+            }
+            m_last_filament_id_remap.push_back(mapped);
+        }
+    }
 }
 
-void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_print_if_incompatible, PresetSelectCompatibleType select_other_filament_if_incompatible)
+void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_print_if_incompatible, PresetSelectCompatibleType select_other_filament_if_incompatible,
+                                     bool switching_fff_model)
 {
     const Preset					&printer_preset					    = this->printers.get_edited_preset();
 	const PresetWithVendorProfile    printer_preset_with_vendor_profile = this->printers.get_preset_with_vendor_profile(printer_preset);
@@ -5824,26 +10910,64 @@ void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_pri
             Preset *preset = this->filaments.find_preset(this->filament_presets[idx], false);
             filament_preset_was_compatible[idx] = preset != nullptr && preset->is_compatible;
         }
-        // First select a first compatible profile for the preset editor.
-        this->filaments.update_compatible(printer_preset_with_vendor_profile, &print_preset_with_vendor_profile, select_other_filament_if_incompatible,
-            PreferedFilamentsProfileMatch(this->filaments.get_selected_idx() == size_t(-1) ? nullptr : &this->filaments.get_edited_preset(), prefered_filament_profiles));
+        // Type-based materials belong to their own target diameter, not the base
+        // machine's diameter. A process/UI refresh must not replace those recipes.
+        const bool typed_printer = has_nozzle_type_parameters(printer_preset.config);
+        const auto keep_target_recipe = [&](const Preset *preset) {
+            return !switching_fff_model && typed_printer && preset != nullptr &&
+                has_nozzle_type_parameters(preset->config);
+        };
+        const auto select_editor = keep_target_recipe(&filaments.get_edited_preset())
+            ? PresetSelectCompatibleType::Never : select_other_filament_if_incompatible;
+        std::vector<std::string> extra_compatible_printers;
+        if (typed_printer && multi_nozzle_diameter_mode_enabled(project_config) &&
+            nozzle_preset_capabilities(printer_preset.config).allows_mode(true)) {
+            const std::string model = printer_model_identity(printer_preset);
+            const auto *installed = printer_preset.config.option<ConfigOptionFloats>("nozzle_diameter");
+            if (installed != nullptr) {
+                for (const Preset &candidate : printers.get_presets()) {
+                    const DynamicPrintConfig &candidate_config = nozzle_type_preset_config(candidate);
+                    if (candidate.is_default || !has_nozzle_type_parameters(candidate_config) ||
+                        printer_model_identity(candidate) != model)
+                        continue;
+                    const std::string variant = nozzle_source_string(candidate_config, "printer_variant");
+                    if (variant.empty())
+                        continue;
+                    const double diameter = nozzle_source_diameter(variant);
+                    if (std::any_of(installed->values.begin(), installed->values.end(), [diameter](double actual) {
+                            return std::abs(actual - diameter) < EPSILON;
+                        }))
+                        extra_compatible_printers.push_back(candidate.name);
+                }
+            }
+        }
+        this->filaments.update_compatible(printer_preset_with_vendor_profile, &print_preset_with_vendor_profile, select_editor,
+            PreferedFilamentsProfileMatch(this->filaments.get_selected_idx() == size_t(-1) ? nullptr : &this->filaments.get_edited_preset(), prefered_filament_profiles),
+            extra_compatible_printers);
         if (select_other_filament_if_incompatible != PresetSelectCompatibleType::Never) {
             // Verify validity of the current filament presets.
             const std::string prefered_filament_profile = prefered_filament_profiles.empty() ? std::string() : prefered_filament_profiles.front();
-            if (this->filament_presets.size() == 1) {
+            if (!switching_fff_model && this->filament_presets.size() == 1) {
                 // The compatible profile should have been already selected for the preset editor. Just use it.
-            	if (select_other_filament_if_incompatible == PresetSelectCompatibleType::Always || filament_preset_was_compatible.front())
-                	this->filament_presets.front() = this->filaments.get_edited_preset().name;
+                if (!keep_target_recipe(this->filaments.find_preset(this->filament_presets.front(), false)) &&
+                    (select_other_filament_if_incompatible == PresetSelectCompatibleType::Always || filament_preset_was_compatible.front()))
+                    this->filament_presets.front() = this->filaments.get_edited_preset().name;
             } else {
                 for (size_t idx = 0; idx < this->filament_presets.size(); ++ idx) {
                     std::string &filament_name = this->filament_presets[idx];
                     Preset      *preset = this->filaments.find_preset(filament_name, false);
-                    if (preset == nullptr || (! preset->is_compatible && (select_other_filament_if_incompatible == PresetSelectCompatibleType::Always || filament_preset_was_compatible[idx])))
+                    if (!keep_target_recipe(preset) && (preset == nullptr || (switching_fff_model && !preset->is_visible) ||
+                        (!preset->is_compatible &&
+                        (select_other_filament_if_incompatible == PresetSelectCompatibleType::Always || filament_preset_was_compatible[idx]))))
                         // Pick a compatible profile. If there are prefered_filament_profiles, use them.
                         filament_name = this->filaments.first_compatible(
                             PreferedFilamentProfileMatch(preset,
                                 (idx < prefered_filament_profiles.size()) ? prefered_filament_profiles[idx] : prefered_filament_profile)).name;
                 }
+                // A single project slot can differ from the source editor selection.
+                if (switching_fff_model && filament_presets.size() == 1 &&
+                    filaments.get_selected_preset_name() != filament_presets.front())
+                    filaments.select_preset_by_name_strict(filament_presets.front());
             }
         }
 		break;
@@ -6078,7 +11202,138 @@ void PresetBundle::set_filament_preset(size_t idx, const std::string &name)
         BOOST_LOG_TRIVIAL(warning) << boost::format("Warning: set_filament_preset out of range %1% - %2%") % idx % filament_presets.size();
         return;
     }
-    filament_presets[idx] = Preset::remove_suffix_modified(name);
+    const std::string selected = Preset::remove_suffix_modified(name);
+    if (has_nozzle_type_parameters(printers.get_edited_preset().config)) {
+        NozzleTransactionGuard guard(*this);
+        set_filament_preset_impl(idx, selected);
+        const bool sources_changed = synchronize_nozzle_type_preset_sources_impl(false);
+        synchronize_nozzle_type_filament_mapping();
+        if (sources_changed || filament_presets[idx] != guard.saved_filament_presets()[idx] ||
+            !project_config.diff(guard.saved_project_config()).empty())
+            guard.commit();
+    } else {
+        set_filament_preset_impl(idx, selected);
+    }
+}
+
+void PresetBundle::set_filament_preset_impl(size_t idx, const std::string &name)
+{
+    const std::string selected = Preset::remove_suffix_modified(name);
+    if (has_nozzle_type_parameters(printers.get_edited_preset().config)) {
+        const Preset *next = filaments.find_preset(selected, false);
+        if (next == nullptr)
+            throw ConfigurationError("Filament preset not found: " + selected);
+        const Preset *previous = filaments.find_preset(filament_presets[idx], false);
+        if (previous == nullptr || (previous->name != next->name &&
+            (previous->filament_id.empty() || previous->filament_id != next->filament_id ||
+             !previous->is_system || !next->is_system)))
+            invalidate_nozzle_mode_selection_snapshots();
+    }
+    if (filament_presets[idx] != selected) {
+        if (auto *pending = project_config.option<ConfigOptionBools>("filament_replacement_pending");
+            pending && idx < pending->size())
+            pending->values[idx] = false;
+    }
+    filament_presets[idx] = selected;
+    mixed_filaments.set_physical_filament_materials(mixed_filament_materials(*this));
+    if (const auto *colors = project_config.option<ConfigOptionStrings>("filament_colour"))
+        mixed_filaments.refresh_display_colors(colors->values);
+}
+
+bool PresetBundle::apply_filament_selections(const std::vector<std::string> &names,
+                                            const std::vector<std::string> &colors)
+{
+    if (names.empty() || names.size() != colors.size())
+        throw ConfigurationError("Filament selections require one color per material");
+    if (names.size() > std::numeric_limits<unsigned int>::max())
+        throw ConfigurationError("Too many filament selections");
+
+    std::vector<std::string> selected_names;
+    selected_names.reserve(names.size());
+    for (const std::string &name : names) {
+        const std::string selected = Preset::remove_suffix_modified(name);
+        if (filaments.find_preset(selected, false) == nullptr)
+            throw ConfigurationError("Filament preset not found: " + selected);
+        selected_names.push_back(selected);
+    }
+    const auto *current_colors = project_config.option<ConfigOptionStrings>("filament_colour");
+    if (current_colors == nullptr)
+        throw ConfigurationError("Missing project filament colors");
+    const std::vector<std::string> old_colors = current_colors->values;
+    const bool selections_changed = selected_names != filament_presets;
+    const bool colors_changed = old_colors != colors;
+    if (!selections_changed && !colors_changed)
+        return false;
+
+    // Resolve the entire device snapshot before replacing any live configuration.
+    PresetBundle prepared(*this);
+    const size_t old_count = filament_presets.size();
+    const bool count_changed = old_count != selected_names.size();
+    const auto old_editor = std::find(filament_presets.begin(), filament_presets.end(), filaments.get_selected_preset_name());
+    const size_t editor_slot = old_editor == filament_presets.end() ? 0 : size_t(std::distance(filament_presets.begin(), old_editor));
+    if (count_changed) {
+        auto multi_colors = prepared.ams_multi_color_filment;
+        multi_colors.resize(selected_names.size());
+        if (!prepared.apply_filament_count_transaction(selected_names, colors, multi_colors))
+            throw ConfigurationError("Cannot update the material palette for the selected filaments");
+    }
+    if (selections_changed)
+        for (size_t slot = 0; slot < selected_names.size(); ++slot)
+            prepared.set_filament_preset_impl(slot, selected_names[slot]);
+
+    prepared.project_config.option<ConfigOptionStrings>("filament_colour")->values = colors;
+    auto *multi_colors = prepared.project_config.option<ConfigOptionStrings>("filament_multi_colour");
+    auto *color_types = prepared.project_config.option<ConfigOptionStrings>("filament_colour_type");
+    multi_colors->values.resize(colors.size());
+    color_types->values.resize(colors.size(), "1");
+    for (size_t slot = 0; slot < colors.size(); ++slot) {
+        if (slot >= old_count || slot >= old_colors.size() || old_colors[slot] != colors[slot]) {
+            multi_colors->values[slot] = colors[slot];
+            color_types->values[slot] = "1";
+            if (slot < prepared.ams_multi_color_filment.size())
+                prepared.ams_multi_color_filment[slot].clear();
+        }
+    }
+
+    bool sources_changed = false;
+    const bool typed = has_nozzle_type_parameters(prepared.printers.get_edited_preset().config);
+    if (selections_changed && typed) {
+        sources_changed = prepared.synchronize_nozzle_type_preset_sources_impl(false);
+        prepared.synchronize_nozzle_type_filament_mapping();
+    }
+    // Typed editors keep their edits in the source cache when their slot disappears.
+    // Ordinary multi-material editors retain their current unsaved changes.
+    if (selections_changed && typed && std::find(prepared.filament_presets.begin(), prepared.filament_presets.end(),
+                                                 prepared.filaments.get_selected_preset_name()) == prepared.filament_presets.end()) {
+        const std::string &editor_name = prepared.filament_presets[std::min(editor_slot, prepared.filament_presets.size() - 1)];
+        prepared.select_nozzle_type_preset(prepared.filaments, editor_name, prepared.m_nozzle_filament_edits);
+    }
+    if (!typed && prepared.filament_presets.size() == 1 &&
+        prepared.filaments.get_selected_preset_name() != prepared.filament_presets.front()) {
+        // The ordinary single-material runtime reads the edited preset directly.
+        // A device update cannot silently discard its outstanding parameter edits.
+        if (prepared.filaments.current_is_dirty())
+            throw ConfigurationError("Save or discard the current filament changes before syncing a different single material");
+        const auto &presets = prepared.filaments.get_presets();
+        const auto selected = std::find_if(presets.begin(), presets.end(), [&](const Preset &preset) {
+            return preset.name == prepared.filament_presets.front();
+        });
+        if (selected == presets.end())
+            throw ConfigurationError("Cannot select filament editor: " + prepared.filament_presets.front());
+        prepared.filaments.select_preset(size_t(std::distance(presets.begin(), selected)));
+    }
+    if (!count_changed && colors_changed) {
+        prepared.mixed_filaments.refresh_display_colors(colors);
+    }
+
+    const bool changed = sources_changed || filament_presets != prepared.filament_presets ||
+        !project_config.diff(prepared.project_config).empty() || ams_multi_color_filment != prepared.ams_multi_color_filment;
+    if (changed) {
+        *this = prepared;
+        m_last_filament_id_remap = std::move(prepared.m_last_filament_id_remap);
+        m_last_filament_palette_append = prepared.m_last_filament_palette_append;
+    }
+    return changed;
 }
 
 void PresetBundle::set_default_suppressed(bool default_suppressed)
@@ -6105,6 +11360,7 @@ void PresetBundle::build_filament_id_remap(const std::vector<MixedFilament> &old
                                            int replace_filament_id)
 {
     m_last_filament_id_remap.clear();
+    m_last_filament_palette_append = {};
     
     auto canonical_pair = [](unsigned int a, unsigned int b) {
         return std::make_pair(std::min(a, b), std::max(a, b));
@@ -6122,7 +11378,8 @@ void PresetBundle::build_filament_id_remap(const std::vector<MixedFilament> &old
         unsigned int old_virtual_id = next_virtual_id++;
         if (mf.stable_id != 0)
             old_stable_id_to_virtual_id.emplace(mf.stable_id, old_virtual_id);
-        if (mf.component_a != 0 && mf.component_b != 0 && mf.component_a != mf.component_b &&
+        if (mf.component_a != 0 && mf.component_b != 0 &&
+            (mf.component_a != mf.component_b || mf.is_single_component()) &&
             !mf.has_missing_component())
             old_pair_to_ids[canonical_pair(mf.component_a, mf.component_b)].push_back(old_virtual_id);
     }
@@ -6137,7 +11394,8 @@ void PresetBundle::build_filament_id_remap(const std::vector<MixedFilament> &old
             continue;
         if (mf.stable_id != 0)
             new_stable_id_to_virtual_id.emplace(mf.stable_id, next_virtual_id);
-        if (mf.component_a != 0 && mf.component_b != 0 && mf.component_a != mf.component_b &&
+        if (mf.component_a != 0 && mf.component_b != 0 &&
+            (mf.component_a != mf.component_b || mf.is_single_component()) &&
             !mf.has_missing_component())
             new_pair_to_ids[canonical_pair(mf.component_a, mf.component_b)].push_back(next_virtual_id);
         ++next_virtual_id;
@@ -6184,9 +11442,14 @@ void PresetBundle::build_filament_id_remap(const std::vector<MixedFilament> &old
         unsigned int mapped = old_id;
 
         if (old_id <= unsigned(old_num_filaments)) {
-            // Physical filament ID: adjust for deleted slot
+            // Physical filament IDs use positional identity for batch changes.
+            // A truncated tail must map to NONE; retaining old_id here would
+            // alias the new FullSpectrum or Texture suffix.
             if (deleting_filament && old_id > deleted_filament_id)
                 mapped = old_id - 1;
+            else if (!deleting_filament &&
+                     old_id > unsigned(new_num_filaments))
+                mapped = 0;
             else
                 mapped = old_id;
         } else {
@@ -6232,6 +11495,11 @@ void PresetBundle::build_filament_id_remap(const std::vector<MixedFilament> &old
         m_last_filament_id_remap.push_back(mapped);
     }
 
+    m_last_filament_palette_append = surface_paint_physical_palette_append(
+        old_num_filaments, new_num_filaments, old_virtual_count,
+        next_virtual_id - (new_num_filaments + 1u), deleting_filament,
+        m_last_filament_id_remap);
+
     // Log detailed remap content for debugging
     std::string remap_str = "Remap[";
     for (size_t i = 0; i < m_last_filament_id_remap.size() && i < 10; ++i) {
@@ -6255,8 +11523,12 @@ void PresetBundle::build_filament_id_remap(const std::vector<MixedFilament> &old
                             << " remap_size=" << m_last_filament_id_remap.size();
 }
 
-std::vector<unsigned int> PresetBundle::consume_last_filament_id_remap()
+std::vector<unsigned int> PresetBundle::consume_last_filament_id_remap(
+    SurfacePaintPhysicalPaletteAppend* palette_append)
 {
+    if (palette_append)
+        *palette_append = m_last_filament_palette_append;
+    m_last_filament_palette_append = {};
     std::vector<unsigned int> result = std::move(m_last_filament_id_remap);
     m_last_filament_id_remap.clear();
     return result;

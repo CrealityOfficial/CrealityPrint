@@ -73,6 +73,12 @@ namespace Slic3r {
 		}
 
 		void merge(SupportGeneratorLayer&& rhs) {
+            // Geometric union cannot recover the original source partition later.
+            // Intermediate -> Base is a normal classification step; merging any
+            // other different types must conservatively poison body eligibility.
+            const auto is_body = [](SupporLayerType type) { return type == sltBase || type == sltIntermediate; };
+            flush_source_mixed = flush_source_mixed || rhs.flush_source_mixed ||
+                (layer_type != rhs.layer_type && !(is_body(layer_type) && is_body(rhs.layer_type)));
 			// The union_() does not support move semantic yet, but maybe one day it will.
 			this->polygons = union_(this->polygons, std::move(rhs.polygons));
 			auto merge = [](std::unique_ptr<Polygons>& dst, std::unique_ptr<Polygons>& src) {
@@ -81,6 +87,7 @@ namespace Slic3r {
 				else if (src && !src->empty())
 					*dst = union_(*dst, std::move(*src));
 				};
+			merge(this->bottom_interface_polygons, rhs.bottom_interface_polygons);
 			merge(this->contact_polygons, rhs.contact_polygons);
 			merge(this->overhang_polygons, rhs.overhang_polygons);
 			merge(this->enforcer_polygons, rhs.enforcer_polygons);
@@ -95,6 +102,10 @@ namespace Slic3r {
 		coordf_t extreme_z() const { return (this->layer_type == SupporLayerType::sltTopContact) ? this->bottom_z : this->print_z; }
 
 		SupporLayerType layer_type{ SupporLayerType::sltUnknown };
+        // Provenance of a geometric union, independent of the surviving type.
+        // This flag is carried into the toolpath source sidecar before contact
+        // polygons can be merged into the ordinary support body.
+        bool flush_source_mixed{false};
 		// Z used for printing, in unscaled coordinates.
 		coordf_t print_z{ 0 };
 		// Bottom Z of this layer. For soluble layers, bottom_z + height = print_z,
@@ -115,6 +126,8 @@ namespace Slic3r {
 
 		// Polygons to be filled by the support pattern.
 		Polygons polygons;
+        // Floor regions retained through top/bottom unions when their line spacings differ.
+        std::unique_ptr<Polygons> bottom_interface_polygons;
 		// Currently for the contact layers only.
 		std::unique_ptr<Polygons> contact_polygons;
 		std::unique_ptr<Polygons> overhang_polygons;

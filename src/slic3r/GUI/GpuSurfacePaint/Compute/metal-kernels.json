@@ -1,0 +1,11 @@
+{
+  "glslang": "16.6.0",
+  "spirv_cross": "300681bbcb8365a8d1eacdacdbdd0249bbf1d6b1",
+  "files": {
+    "resources/shaders/140/surface_paint/gpu_surface_paint_fill_components.cs": "11ac5249af388d62f2a9c20f42ac0c2452ca2382e21417c6814e0708aa14c42d",
+    "resources/shaders/140/surface_paint/gpu_surface_paint_persistent_hierarchy_publish.cs": "9e7dde828a9fe22461c9626a518482ca474a2192ae32e9a6d11d24cf0e296846",
+    "resources/shaders/140/surface_paint/gpu_surface_paint_persistent_hierarchy_work.cs": "b15980e2a74c68be3717478c303a486d442fad9f1edd3a6e47fba9bf548e66f7",
+    "src/slic3r/GUI/GpuSurfacePaint/Compute/MetalKernels.hpp": "123726c48f1a25fd4ccece2d473cbc1193d4d5ed0978b555a892fcea52597bf1",
+    "tools/gpu_surface_paint/generate_metal.py": "11159b6451b76acb44e1af241c545f895f4324a7a9641f7b769f2148a588be2e"
+  }
+}

@@ -303,6 +303,9 @@ std::pair<double, double> adaptive_fill_line_spacing(const PrintObject &print_ob
         const double             nozzle_diameter        = print_config.nozzle_diameter.get_at(nozzle_index);
         const double             default_infill_extrusion_width = Flow::auto_extrusion_width(FlowRole::frInfill, float(nozzle_diameter));
         double                   sparse_infill_line_width = nozzle_variant_abs_value(config.sparse_infill_line_width, nozzle_index, nozzle_diameter);
+        if (multi_nozzle_diameter_mode_enabled(print_config))
+            sparse_infill_line_width = resolve_model_flow_width(print_object, print_object.printing_region(region_id), frInfill, false)
+                .flow(float(print_object.slicing_parameters().layer_height)).width();
         region_fill_data.push_back(RegionFillData({
             has_adaptive_infill ? Tristate::Maybe : Tristate::No,
             has_support_infill ? Tristate::Maybe : Tristate::No,

@@ -1,6 +1,7 @@
 #include <catch2/catch.hpp>
 
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/FlushVolCalc.hpp"
 #include "libslic3r/AppConfig.hpp"
 
 using namespace Slic3r;
@@ -217,6 +218,88 @@ TEST_CASE("Saved project coefficient wins over the current printer default", "[P
     bundle.restore_flush_multiplier_after_project_load(app, model, 0.8, saved);
     REQUIRE(bundle.project_config.opt_float("flush_multiplier") == Approx(saved));
     REQUIRE_FALSE(app.has_printer_setting(bundle.printers.get_selected_preset_name(), "flush_multiplier"));
+}
+
+TEST_CASE("Legacy flush volumes need an assignment only for conflicting columns", "[FlushVolumes][19187]")
+{
+    const std::vector<double> old{0., 11., 12., 0., 0., 21., 22., 0.};
+    auto matrix = old;
+    CHECK_FALSE(collapse_flush_matrix(matrix, 2, 2, {1, 0}));
+    CHECK_FALSE(collapse_flush_matrix(matrix, 2, 2, {3, 2}));
+    CHECK(matrix == old);
+    REQUIRE(collapse_flush_matrix(matrix, 2, 2, {1, 2}));
+    CHECK(matrix == std::vector<double>{0., 21., 12., 0.});
+
+    matrix = {0., 11., 12., 0., 0., 21., 12., 0.};
+    REQUIRE(collapse_flush_matrix(matrix, 2, 2, {0, 2}));
+    CHECK(matrix == std::vector<double>{0., 21., 12., 0.});
+}
+
+TEST_CASE("Single-diameter flushing requires both independent mapping and multi-diameter capability", "[FlushVolumes][19187]")
+{
+    DynamicPrintConfig printer;
+    printer.set_key_value("printer_model", new ConfigOptionString("Dual nozzle"));
+    printer.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.4, 0.4});
+    printer.set_key_value("printer_nozzle_types", new ConfigOptionStrings{"Direct Drive Standard"});
+    printer.set_key_value("single_extruder_multi_material", new ConfigOptionBool(false));
+    printer.set_key_value("support_filament_nozzle_mapping", new ConfigOptionBool(true));
+    CHECK_FALSE(uses_shared_flush_matrix(printer));
+    printer.set_key_value("multi_diameter_base_variant", new ConfigOptionString("0.4"));
+    CHECK(uses_shared_flush_matrix(printer));
+    printer.set_key_value("support_filament_nozzle_mapping", new ConfigOptionBool(false));
+    CHECK_FALSE(uses_shared_flush_matrix(printer));
+}
+
+TEST_CASE("K3 shared flushing follows the destination nozzle and protects manual values", "[FlushVolumes][19187]")
+{
+    const bool multi = GENERATE(false, true);
+    CAPTURE(multi);
+    PresetBundle bundle;
+    DynamicPrintConfig config;
+    config.set_key_value("printer_model", new ConfigOptionString("Creality K3"));
+    config.set_key_value("printer_variant", new ConfigOptionString(multi ? "0.4" : "0.2"));
+    config.set_key_value("printer_nozzle_types", new ConfigOptionStrings{"Direct Drive Standard"});
+    config.set_key_value("single_extruder_multi_material", new ConfigOptionBool(false));
+    config.set_key_value("support_filament_nozzle_mapping", new ConfigOptionBool(true));
+    config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.2, multi ? 0.4 : 0.2});
+    bundle.printers.get_edited_preset().config.apply(config);
+    bundle.project_config.option<ConfigOptionBool>("multi_nozzle_diameter_mode", true)->value = multi;
+    config.set_key_value("multi_nozzle_diameter_mode", new ConfigOptionBool(multi));
+    REQUIRE(uses_shared_flush_matrix(bundle));
+    REQUIRE(uses_shared_flush_matrix(config));
+    CHECK(is_multi_diameter_execution_candidate(config) == multi);
+    bundle.filament_presets.resize(3);
+    auto& mapping = bundle.project_config.option<ConfigOptionInts>("filament_map", true)->values;
+    auto& matrix = bundle.project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values;
+    mapping = {1, 2, 1};
+    matrix = {0., 1., 2., 3., 0., 5., 6., 7., 0.};
+    config.set_key_value("nozzle_volume", new ConfigOptionFloatsNullable{100., 200.});
+    config.set_key_value("filament_diameter", new ConfigOptionFloats{1.75, 1.75, 1.75});
+    config.set_key_value("filament_type", new ConfigOptionStrings{"PLA", "PETG", "PLA"});
+    config.set_key_value("filament_colour", new ConfigOptionStrings{"#FFFFFF", "#FFFFFF", "#FFFFFF", "#000000"});
+
+    SECTION("A colour change updates only its physical row and column") {
+        update_shared_flush_volumes(bundle, config, 1);
+        CHECK(matrix == std::vector<double>{0., 600., 2., 300., 0., 300., 6., 600., 0.});
+    }
+    SECTION("Reassigning the middle material changes only its column on automatic tables") {
+        refresh_remapped_flush_volumes(bundle, config, {1, 1, 1});
+        REQUIRE(matrix == std::vector<double>{0., 600., 2., 3., 0., 5., 6., 600., 0.});
+        bundle.project_config.option<ConfigOptionBool>("flush_volumes_changed")->value = true;
+        mapping[1] = 1;
+        refresh_remapped_flush_volumes(bundle, config, {1, 2, 1});
+        CHECK(matrix[1] == 600.);
+    }
+    SECTION("Unassigned columns retain native values but discard foreign ones") {
+        mapping[0] = 0;
+        update_shared_flush_volumes(bundle, config);
+        REQUIRE(matrix[3] == 3.);
+        auto& imported = config.option<ConfigOptionFloats>("flush_volumes_matrix", true)->values;
+        imported = matrix;
+        recalc_flushing_volumes(config, bundle);
+        REQUIRE(imported.size() == 9);
+        CHECK(imported[3] == 280.);
+    }
 }
 
 TEST_CASE("Third-party imports discard flushing settings after selecting the printer", "[PresetFlushMultiplier]")

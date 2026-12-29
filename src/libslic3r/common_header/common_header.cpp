@@ -1,6 +1,10 @@
 #include "common_header.h"
 
 #include "../libslic3r/libslic3r_version.h"
+#ifdef CREALITY_RUNTIME_BUILD_METADATA
+#include "BuildMetadata.inc"
+#endif
+
 namespace Slic3r { 
 namespace CxBuildInfo {
 const std::string getVersion() { return std::string(CREALITYPRINT_VERSION); }

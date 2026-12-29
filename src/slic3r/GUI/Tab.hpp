@@ -15,6 +15,7 @@
 //	   Slic3r::GUI::Tab::Preset;
 //	       - Single preset item: name, file is default or external.
 
+#include <optional>
 #include <wx/gdicmn.h>
 #include <wx/panel.h>
 #include <wx/notebook.h>
@@ -38,6 +39,8 @@
 #include "PrimeTowerOptions.hpp"
 #include "OptionsGroup.hpp"
 #include "libslic3r/Preset.hpp"
+#include "libslic3r/FDM/WipeTowerPolicy.hpp"
+#include "libslic3r/ObjectID.hpp"
 //BBS: GUI refactor
 #include "Notebook.hpp"
 #include "ParamsPanel.hpp"
@@ -151,6 +154,12 @@ protected:
 	//BBS: GUI refactor
 	wxPanel*			m_top_panel;
 	wxStaticText* m_static_title;
+    bool m_preset_editor_search_open = false;
+    wxPanel* m_preset_filters = nullptr;
+    TabPresetComboBox* m_wcb_choiceVendor = nullptr;
+    TabPresetComboBox* m_wcb_choicePrintType = nullptr;
+    void create_preset_filters(const wxString& second_label);
+    void rescale_preset_filters();
 	wxBoxSizer* m_main_sizer;
 	wxBoxSizer* m_top_sizer;
 	wxBoxSizer* m_top_left_sizer;
@@ -197,7 +206,8 @@ protected:
 	// just be used for edit filament dialog
     bool m_just_edit{false};
 
-	ScalableButton*			m_undo_btn;
+	wxWindow*			m_undo_btn{nullptr};
+    void create_preset_undo_button();
 	ScalableButton*			m_undo_to_sys_btn;
 	//ScalableButton*			m_question_btn;
 	HoverBorderIcon*			m_btn_search;
@@ -253,6 +263,7 @@ protected:
 	std::map<wxString, std::string>	m_category_icon;	// Map from a category name to an icon file name
 	std::vector<PageShp>			m_pages;
 	Page*				m_active_page {nullptr};
+	wxSize				m_last_page_dpi;
 	bool				m_disable_tree_sel_changed_event {false};
 	bool				m_show_incompatible_presets;
 	int					m_last_select_item = -1;
@@ -293,6 +304,7 @@ protected:
     m_highlighter;
 
 	DynamicPrintConfig 	m_cache_config;
+    std::optional<bool> m_cached_type_parameter_layout;
     LinkedOptionBackup m_no_wipe_printer_backup;
     std::string m_no_wipe_printer_name;
     std::string m_no_wipe_process_name;
@@ -356,13 +368,17 @@ public:
     void		update_preset_choice();
 	bool		isCurrent_reset_system();
     // Select a new preset, possibly delete the current one.
-	bool		select_preset(std::string preset_name = "", bool delete_current = false, const std::string& last_selected_ph_printer_name = "", bool force_select = false);
-	bool		may_discard_current_dirty_preset(PresetCollection* presets = nullptr, const std::string& new_printer_name = "", bool no_transfer = false);
+	bool		select_preset(std::string preset_name = "", bool delete_current = false, const std::string& last_selected_ph_printer_name = "",
+                              bool force_select = false, bool* user_canceled = nullptr);
+	bool		may_discard_current_dirty_preset(PresetCollection* presets = nullptr, const std::string& new_printer_name = "",
+                                            bool no_transfer = false, std::vector<std::string>* switch_options = nullptr,
+                                            bool* user_canceled = nullptr);
 
 #if AUTO_CONVERT_3MF
     bool may_transfer_current_dirty_preset(PresetCollection*  presets          = nullptr,
                                            const std::string& new_printer_name = "",
-                                           bool               no_transfer      = false);
+                                           bool               no_transfer      = false,
+                                           std::vector<std::string>* switch_options = nullptr);
 #endif
 
     virtual void    clear_pages();
@@ -373,12 +389,14 @@ public:
 	void		OnKeyDown(wxKeyEvent& event);
 
 	void		compare_preset();
-	void		transfer_options(const std::string&name_from, const std::string&name_to, std::vector<std::string> options);
+	void		transfer_options(const std::string&name_from, const std::string&name_to, std::vector<std::string> options,
+                                 const DynamicPrintConfig* source_printer = nullptr, const DynamicPrintConfig* target_printer = nullptr);
 	//BBS: add project embedded preset relate logic
 	void        save_preset(std::string name = std::string(), bool detach = false, bool save_to_project = false, bool from_input = false, std::string input_name = "", bool isSave = false);
 	//void		save_preset(std::string name = std::string(), bool detach = false);
 
-	void		delete_preset();
+	// A filtered editor can supply the successor by name before deletion invalidates its rows.
+	bool		delete_preset(const std::string& next_preset = {});
 	void		toggle_show_hide_incompatible();
 	void		update_show_hide_incompatible_button();
 	void		update_ui_from_settings();
@@ -437,7 +455,8 @@ public:
     void            update_wiping_button_visibility();
 	void			activate_option(const std::string& opt_key, const wxString& category);
     void			apply_searcher();
-	void			cache_config_diff(const std::vector<std::string>& selected_options, const DynamicPrintConfig* config = nullptr);
+	void			cache_config_diff(const std::vector<std::string>& selected_options, const DynamicPrintConfig* config = nullptr,
+                                  const DynamicPrintConfig* source_printer = nullptr);
 	void			apply_config_from_cache();
     void            show_timelapse_warning_dialog();
 
@@ -462,6 +481,10 @@ public:
     bool            get_page_is_modified_values(wxString item);
 
 	TabCtrl* get_tabCtrl() { return m_tabctrl; };
+    void place_preset_editor_controls(wxPanel& title_bar, wxSizer& title_row, wxPanel& workspace_header);
+    void place_preset_filters(wxPanel& row);
+    void refresh_preset_filter_theme();
+    void show_preset_editor_controls(bool show);
     void update_process_extruder_switch(bool reload = false);
     void update_filament_nozzle_variant_switch(bool reload = false);
 
@@ -483,6 +506,8 @@ protected:
     bool            sync_process_nozzle_variant_rows(const std::string& opt_key, int source_index = -1);
     void            update_process_extruder_switch_visibility();
 
+    virtual bool apply_no_tower_model_change_to_objects(const std::string&, bool) { return false; }
+
     ConfigManipulation m_config_manipulation;
     ConfigManipulation get_config_manipulation();
     friend class EditGCodeDialog;
@@ -492,6 +517,7 @@ class TabPrint : public Tab
 {
 public:
     bool enable_prime_tower_for_no_tower_warning();
+    void set_wipe_tower_plate(ObjectID plate_id, WipeTowerPolicy::Plate plate);
 	//BBS: GUI refactor
 	TabPrint(ParamsPanel* parent, Preset::Type type = Preset::TYPE_PRINT) :
 		Tab(parent, _(L("Process")), type) {  }
@@ -508,18 +534,30 @@ public:
 	Page*           get_active_page() { return m_active_page; }
 	void        rebind_infill_changed_event();
 
+protected:
+    virtual bool double_wall_color_parameter_changed(const std::string& key, const DynamicPrintConfig& candidate,
+                                                     const std::vector<size_t>& source_indices) const;
+    virtual void restore_double_wall_color_parameter();
+
 private:
+    bool on_double_wall_color_parameter_change(const std::string& opt_id, const boost::any& value);
+    bool m_handling_double_wall_color_change = false;
+    bool on_double_wall_color_parameter_reset(const std::string& key, const DynamicPrintConfig& reference,
+                                              const std::vector<std::pair<int, int>>& indices);
+    std::vector<size_t> sync_double_wall_color_candidate(DynamicPrintConfig& candidate,
+                                                        const std::string& key, int requested_index);
+    bool confirm_double_wall_color_parameter(const std::string& key, const DynamicPrintConfig& candidate,
+                                              const std::vector<size_t>& source_indices);
     wxSizer* create_limit_mess_enable_widget(const std::string& title, wxWindow* parent);
     bool on_prime_tower_user_change(const std::string& opt_key, const boost::any& value);
     bool m_handling_prime_tower_change = false;
-    wxSizer* create_flush_into_skeleton_widget(wxWindow* parent);
-    bool     flush_into_skeleton_button_enabled() const;
-    void     update_flush_into_skeleton_button_state();
+    void refresh_wipe_tower_options();
+    ObjectID m_tower_plate_id;
+    WipeTowerPolicy::Plate m_tower_plate;
 
 private:
 	ogStaticText*	m_recommended_thin_wall_thickness_description_line = nullptr;
 	ogStaticText*	m_top_bottom_shell_thickness_explanation = nullptr;
-    Button*         m_flush_into_skeleton_btn = nullptr;
     std::map<std::string, DynamicPrintConfig> m_automatic_extrusion_widths_backups;
 };
 
@@ -544,6 +582,11 @@ public:
     boost::any value(std::string const& key);
 
 protected:
+    bool apply_no_tower_model_change_to_objects(const std::string& key, bool enabled) override;
+    bool double_wall_color_parameter_changed(const std::string& key, const DynamicPrintConfig& candidate,
+                                             const std::vector<size_t>& source_indices) const override;
+    void restore_double_wall_color_parameter() override;
+
 	void            set_model_config_entries(ModelConfigEntries object_configs);
 	virtual void    activate_selected_page(std::function<void()> throw_if_canceled);
 
@@ -565,6 +608,7 @@ protected:
 	std::vector<std::string> m_all_keys;
 	std::vector<std::string> m_null_keys;
 	bool m_back_to_sys = false;
+    bool m_double_wall_color_refresh_pending = false;
 };
 
 
@@ -661,7 +705,6 @@ public:
 	void		update() override;
 	void		clear_pages() override;
 	void		create_preset_tab() override;
-	void		msw_rescale() override;
 	void		sys_color_changed() override;
 	bool 		supports_printer_technology(const PrinterTechnology tech) const override { return tech == ptFFF; }
 	bool		changedSelectFilament(std::string presetName);
@@ -672,10 +715,6 @@ public:
     void				set_custom_gcode(const t_config_option_key& opt_key, const std::string& value) override;
 	void updateVentorList(const std::unordered_set<wxString>& ventorList, const wxString& curPreset = wxString());
 	void updatePrintList(const std::unordered_set<wxString>& printerList, const wxString& curPreset = wxString());
-	wxPanel* m_boxPanel = nullptr;
-private:
-	TabPresetComboBox* m_wcb_choiceVendor = nullptr;
-	TabPresetComboBox* m_wcb_choicePrintType = nullptr;
 };
 
 class TabPrinter : public Tab
@@ -739,11 +778,6 @@ public:
 	void create_preset_tab() override;
 	void updateVentorList(const std::unordered_set<wxString>& ventorList, const wxString& curPreset = wxString());
 	void updatePrintList(const std::unordered_set<wxString>& printerList, const wxString& curPreset = wxString());
-
-	wxPanel* m_boxPanel = nullptr;
-private:
-	TabPresetComboBox* m_wcb_choiceVendor = nullptr;
-	TabPresetComboBox* m_wcb_choicePrintType = nullptr;
 };
 
 class TabSLAMaterial : public Tab

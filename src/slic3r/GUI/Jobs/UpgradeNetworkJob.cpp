@@ -29,7 +29,8 @@ void UpgradeNetworkJob::update_status(Ctl &ctl, int st, const std::string &msg)
     BOOST_LOG_TRIVIAL(info) << "UpgradeNetworkJob: percent = " << st << "msg = " << msg;
     ctl.update_status(st, msg);
     wxCommandEvent event(EVT_UPGRADE_UPDATE_MESSAGE);
-    event.SetString(msg);
+    event.SetInt(st);
+    event.SetString(wxString::FromUTF8(msg));
     event.SetEventObject(m_event_handle);
     wxPostEvent(m_event_handle, event);
 }

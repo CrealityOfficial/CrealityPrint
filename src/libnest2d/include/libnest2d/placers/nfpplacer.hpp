@@ -2,6 +2,7 @@
 #define NOFITPOLY_HPP
 
 #include <cassert>
+#include <set>
 
 // For parallel for
 #include <functional>
@@ -92,6 +93,9 @@ struct NfpPConfig {
      * @brief If true, use all CPUs available. Run on a single core otherwise.
      */
     bool parallel = true;
+
+    /// Recover exact fits along rectangular bed edges when no area remains.
+    bool allow_bed_edge_contacts = false;
 
     /**
      * @brief before_packing Callback that is called just before a search for
@@ -575,7 +579,67 @@ private:
 
     using Shapes = TMultiShape<RawShape>;
 
-    Shapes calcnfp(const Item &trsh, const Box& bed ,Lvl<nfp::NfpLevel::CONVEX_ONLY>)
+    // A polygon difference cannot represent an exact fit along a bed edge.
+    // The ends of each free edge interval are corners of the inner rectangle
+    // or crossings with individual no-fit polygons (NFPs), including tangencies.
+    static std::vector<Vertex> bedEdgeContacts(const RawShape& inner, const Shapes& blocked)
+    {
+        if (sl::cbegin(inner) == sl::cend(inner))
+            return {};
+
+        const auto bounds = sl::boundingBox(inner);
+        const auto& lo = bounds.minCorner();
+        const auto& hi = bounds.maxCorner();
+        std::set<std::pair<Coord, Coord>> candidates;
+        for (auto it = sl::cbegin(inner); it != sl::cend(inner); ++it)
+            candidates.emplace(getX(*it), getY(*it));
+
+        // For a nonintegral crossing test both adjacent lattice points.
+        // Only the strict interior check below decides if a point is blocked.
+        auto cross = [](Coord a, Coord b, Coord u, Coord v, Coord edge, auto add) {
+            if (a == b || edge < std::min(a, b) || edge > std::max(a, b))
+                return;
+            const double t = (double(edge) - a) / (double(b) - a);
+            const double pos = u + t * (double(v) - u);
+            add(Coord(std::floor(pos)));
+            add(Coord(std::ceil(pos)));
+        };
+        for (const auto& nfp : blocked) {
+            auto prev = sl::cbegin(nfp);
+            if (prev == sl::cend(nfp))
+                continue;
+            for (auto it = std::next(prev); it != sl::cend(nfp); prev = it, ++it) {
+                for (auto x : {getX(lo), getX(hi)})
+                    cross(getX(*prev), getX(*it), getY(*prev), getY(*it), x, [&](Coord y) {
+                        if (getY(lo) <= y && y <= getY(hi))
+                            candidates.emplace(x, y);
+                    });
+                for (auto y : {getY(lo), getY(hi)})
+                    cross(getY(*prev), getY(*it), getX(*prev), getX(*it), y, [&](Coord x) {
+                        if (getX(lo) <= x && x <= getX(hi))
+                            candidates.emplace(x, y);
+                    });
+            }
+        }
+
+        std::vector<Vertex> contacts;
+        for (const auto& xy : candidates)
+            contacts.emplace_back(xy.first, xy.second);
+        for (const auto& nfp : blocked) {
+            const auto box = sl::boundingBox(nfp);
+            if (sl::isInside(box, bounds))
+                continue; // Cannot cover a bed edge with its interior.
+            contacts.erase(std::remove_if(contacts.begin(), contacts.end(), [&](const Vertex& v) {
+                return sl::isInside(v, box) && sl::isInside(v, nfp);
+            }), contacts.end());
+            if (contacts.empty())
+                break;
+        }
+        return contacts;
+    }
+
+    Shapes calcnfp(const Item &trsh, const Box& bed, Lvl<nfp::NfpLevel::CONVEX_ONLY>,
+                   std::vector<Vertex>* contacts = nullptr)
     {
         using namespace nfp;
 
@@ -609,7 +673,12 @@ private:
         });
 
         RawShape innerNfp = nfpInnerRectBed(bed, trsh.transformedShape()).first;
-        return nfp::subtract({innerNfp}, nfps);
+        auto available = nfp::subtract({innerNfp}, nfps);
+        if constexpr (std::is_same_v<TBin, Box>) {
+            if (available.empty() && contacts && config_.allow_bed_edge_contacts)
+                *contacts = bedEdgeContacts(innerNfp, nfps);
+        }
+        return available;
     }
 
     Shapes calcnfp(const RawShape &sliding, const Shapes &stationarys, const Box &bed, Lvl<nfp::NfpLevel::CONVEX_ONLY>)
@@ -779,8 +848,8 @@ private:
                 // it is disjunct from the current merged pile
                 placeOutsideOfBin(item);
 
-                nfps = calcnfp(item, binbb, Lvl<MaxNfpLevel::value>());
-
+                std::vector<Vertex> contacts;
+                nfps = calcnfp(item, binbb, Lvl<MaxNfpLevel::value>(), &contacts);
 
                 auto iv = item.referenceVertex();
 
@@ -811,10 +880,8 @@ private:
 
                 auto alignment = config_.alignment;
 
-                auto boundaryCheck = [alignment, &merged_pile, &getNfpPoint,
-                        &item, &bin, &iv, &startpos] (const Optimum& o)
+                auto boundaryCheck = [alignment, &merged_pile, &item, &bin, &iv, &startpos] (const Vertex& v)
                 {
-                    auto v = getNfpPoint(o);
                     auto d = (v - iv) + startpos;
                     item.translation(d);
 
@@ -837,6 +904,18 @@ private:
 
                 if(config_.before_packing)
                     config_.before_packing(merged_pile, items_, remlist);
+
+                // Isolated contacts cannot be passed to the contour optimizer.
+                // Score them with the same material, placement and bin checks.
+                for (const auto& v : contacts) {
+                    const double score = rawobjfunc(v, item);
+                    if (score < global_score && boundaryCheck(v) <= 0) {
+                        final_tr = item.translation();
+                        final_rot = initial_rot + rot;
+                        can_pack = true;
+                        global_score = score;
+                    }
+                }
 
                 using OptResult = opt::Result<double>;
                 using OptResults = std::vector<OptResult>;
@@ -888,7 +967,7 @@ private:
 
                     if(mr.score < best_score) {
                         Optimum o(std::get<0>(mr.optimum), ch, -1);
-                        double miss = boundaryCheck(o);
+                        double miss = boundaryCheck(getNfpPoint(o));
                         if(miss <= 0) {
                             best_score = mr.score;
                             optimum = o;
@@ -937,7 +1016,7 @@ private:
                         if(hmr.score < best_score) {
                             Optimum o(std::get<0>(hmr.optimum),
                                       ch, hidx);
-                            double miss = boundaryCheck(o);
+                            double miss = boundaryCheck(getNfpPoint(o));
                             if(miss <= 0.0) {
                                 best_score = hmr.score;
                                 optimum = o;

@@ -159,7 +159,7 @@ SavePresetDialog::Item::Item(Preset::Type type, const std::string &suffix, wxBox
     m_sizer_left->Add(0, 0, 0, wxLEFT, m_parent->FromDIP(25));
 
     m_radio_user     = new RadioBox(parent);
-    m_radio_user->SetBackgroundColour(SAVE_PRESET_DIALOG_DEF_COLOUR);
+    m_radio_user->SetBackgroundColour(DialogStyle::Surface());
 
     m_sizer_left->Add(m_radio_user, 0, wxALIGN_CENTER, 0);
 
@@ -178,7 +178,7 @@ SavePresetDialog::Item::Item(Preset::Type type, const std::string &suffix, wxBox
     m_sizer_right->Add(0, 0, 0, wxLEFT, m_parent->FromDIP(15));
 
     m_radio_project   = new RadioBox(parent);
-    m_radio_project->SetBackgroundColour(SAVE_PRESET_DIALOG_DEF_COLOUR);
+    m_radio_project->SetBackgroundColour(DialogStyle::Surface());
 
     m_sizer_right->Add(m_radio_project, 0, wxALIGN_CENTER, 0);
 
@@ -314,15 +314,11 @@ void SavePresetDialog::Item::update()
         {
             if (m_parent->m_confirm) {
                 m_parent->m_confirm->Enable();
-                m_parent->m_confirm->SetTextColor(wxColour("#FFFFFE"));
-                m_parent->m_confirm->SetBackgroundColorNormal(wxColour(0x6E6E73));
             }
         }
         else {
             if (m_parent->m_confirm) {
                 m_parent->m_confirm->Disable();
-                m_parent->m_confirm->SetTextColor(wxColour(0x999999));
-                m_parent->m_confirm->SetBackgroundColorNormal(wxColour(0x565658));
             }
         }
     }
@@ -376,7 +372,7 @@ void SavePresetDialog::Item::DoSetSize(int x, int y, int width, int height, int 
 //-----------------------------------------------
 
 SavePresetDialog::SavePresetDialog(wxWindow *parent, Preset::Type type, std::string suffix, bool isSave /*=false*/)
-    : DPIDialog(parent, wxID_ANY, _L("Save preset"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
+    : StyledDialog(parent, wxID_ANY, _L("Save preset"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
 {
     m_IsSave = isSave;
     m_suffix = suffix;
@@ -385,7 +381,7 @@ SavePresetDialog::SavePresetDialog(wxWindow *parent, Preset::Type type, std::str
 }
 
 SavePresetDialog::SavePresetDialog(wxWindow *parent, std::vector<Preset::Type> types, std::string suffix)
-    : DPIDialog(parent, wxID_ANY, _L("Save preset"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
+    : StyledDialog(parent, wxID_ANY, _L("Save preset"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
 {
     build(types, suffix);
     wxGetApp().UpdateDlgDarkUI(this);
@@ -399,7 +395,7 @@ SavePresetDialog::~SavePresetDialog()
 void SavePresetDialog::build(std::vector<Preset::Type> types, std::string suffix)
 {
     // def setting
-    SetBackgroundColour(SAVE_PRESET_DIALOG_DEF_COLOUR);
+    SetBackgroundColour(DialogStyle::Surface());
     SetFont(wxGetApp().normal_font());
 
     // icon
@@ -415,51 +411,29 @@ void SavePresetDialog::build(std::vector<Preset::Type> types, std::string suffix
     // Add first item
     for (Preset::Type type : types) AddItem(type, suffix);
 
-    wxBoxSizer *btns;
-    btns = new wxBoxSizer(wxHORIZONTAL);
-    btns->Add(0, 0, 1, wxEXPAND, 5);
+    auto* footer = new wxPanel(this);
+    DialogStyle::StyleFooter(*footer);
+    auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+    buttons->AddStretchSpacer();
 
-    m_confirm = new Button(this, _L("OK"));
-    StateColor btn_bg_grey(
-        std::pair<wxColour, int>(wxColour(206, 206, 206), StateColor::Pressed),
-        std::pair<wxColour, int>(wxColour(150, 150, 155), StateColor::Hovered),
-        std::pair<wxColour, int>(wxColour(0x6E6E73), StateColor::Normal)
-    );
-    m_confirm->SetBackgroundColor(btn_bg_grey);
-    m_confirm->SetBorderWidth(0);
-    m_confirm->SetBorderColor(wxColour(38, 46, 48));
-    m_confirm->SetTextColor(wxColour("#FFFFFE"));
-    m_confirm->SetMinSize(button_size());
-    m_confirm->SetCornerRadius(FromDIP(SAVE_PRESET_DIALOG_CORNER_RADIUS));
-    m_confirm->Bind(wxEVT_BUTTON, &SavePresetDialog::accept, this);
-    btns->Add(m_confirm, 0, wxEXPAND, 0);
-
-    auto block_middle = new wxWindow(this, -1);
-    block_middle->SetBackgroundColour(SAVE_PRESET_DIALOG_DEF_COLOUR);
-    btns->Add(block_middle, 0, wxRIGHT, FromDIP(10));
-
-    m_cancel = new Button(this, _L("Cancel"));
+    m_cancel = new Button(footer, _L("Cancel"));
+    DialogStyle::StyleAction(*m_cancel);
     m_cancel->SetMinSize(button_size());
-    m_cancel->SetBackgroundColor(btn_bg_grey);
-    m_cancel->SetTextColor(wxColour("#FFFFFE"));
-    m_cancel->SetCornerRadius(FromDIP(SAVE_PRESET_DIALOG_CORNER_RADIUS));
-    m_cancel->SetBorderWidth(0);
     m_cancel->Bind(wxEVT_BUTTON, &SavePresetDialog::on_select_cancel, this);
-    btns->Add(m_cancel, 0, wxEXPAND, 0);
+    buttons->Add(m_cancel, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
 
-    auto block_right = new wxWindow(this, -1);
-    block_right->SetBackgroundColour(SAVE_PRESET_DIALOG_DEF_COLOUR);
-    btns->Add(block_right, 0, wxRIGHT, FromDIP(40));
+    m_confirm = new Button(footer, _L("OK"));
+    DialogStyle::StyleAction(*m_confirm, true);
+    m_confirm->SetMinSize(button_size());
+    m_confirm->Bind(wxEVT_BUTTON, &SavePresetDialog::accept, this);
+    buttons->Add(m_confirm, 0, wxALIGN_CENTER_VERTICAL);
 
-    auto m_line = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1), wxTAB_TRAVERSAL);
-    m_line->SetBackgroundColour(wxColour(166, 169, 170));
+    DialogStyle::SetFooterActions(*footer, buttons, 12);
 
-    m_Sizer_main->Add( m_line, 0, wxEXPAND, 0 );
     m_Sizer_main->Add(m_presets_sizer, 0, wxEXPAND | wxALL, FromDIP(BORDER_W));
-    m_Sizer_main->Add(btns, 0, wxEXPAND | wxBOTTOM, FromDIP(BORDER_W + 7));
-
-    SetSizer(m_Sizer_main);
-    m_Sizer_main->SetSizeHints(this);
+    m_Sizer_main->Add(footer, 0, wxEXPAND);
+    SetDialogContentSizer(m_Sizer_main, true, HeaderSize::Compact);
+    GetSizer()->SetSizeHints(this);
 
     this->Centre(wxBOTH);
 }

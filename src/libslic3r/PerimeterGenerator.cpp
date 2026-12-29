@@ -21,6 +21,7 @@
 #include <cassert>
 #include <random>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include "OverhangDetector.hpp"
 #include "libslic3r/AABBTreeLines.hpp"
@@ -390,7 +391,7 @@ static ExtrusionEntityCollection traverse_loops_classic(const PerimeterGenerator
         // Apply fuzzy skin if it is enabled for at least some part of the polygon.
         const Polygon polygon = apply_fuzzy_skin(loop.polygon, perimeter_generator, loop.depth, loop.is_contour);
 
-        if (perimeter_generator.config->detect_overhang_wall && perimeter_generator.layer_id > perimeter_generator.object_config->raft_layers) {
+        if (perimeter_generator.config->detect_overhang_wall && perimeter_generator.is_above_first_object_layer()) {
             // get non 100% overhang paths by intersecting this loop with the grown lower slices
             // prepare grown lower layer slices for overhang detection
             BoundingBox bbox(polygon.points);
@@ -521,7 +522,10 @@ static ExtrusionEntityCollection traverse_loops_classic(const PerimeterGenerator
             paths.emplace_back(std::move(path));
         }
 
-        coll.append(ExtrusionLoop(std::move(paths), loop_role));
+        ExtrusionLoop extrusion_loop(std::move(paths), loop_role);
+        if (is_external)
+            extrusion_loop.external_perimeter_reference_width = float(extrusion_width);
+        coll.append(std::move(extrusion_loop));
     }
     
     // Append thin walls to the nearest-neighbor search (only for first iteration)
@@ -678,13 +682,19 @@ static void detect_brigde_wall_arachne(const PerimeterGenerator&  perimeter_gene
                                        const ClipperLib_Z::Paths& path_overhang,
                                        const ExtrusionRole        role,
                                        const Flow&                flow,
-                                       const uint32_t             perimeter_index)
+                                       const uint32_t             perimeter_index,
+                                       ExtrusionPaths            *short_fragments)
 {
     for (ClipperLib_Z::Path path : path_overhang) {
         // check if the line is straight line, which mean if the wall is bridge
         ThickPolyline thick_polyline = Arachne::to_thick_polyline(path);
 
         Line line(thick_polyline.front(), thick_polyline.back());
+        if (short_fragments && thick_polyline.size() == 2 && line.length() < SCALED_EPSILON) {
+            append(*short_fragments, closed_wall_fragment_to_path(thick_polyline, role, flow,
+                                                                  perimeter_index, overhang_sampling_number).paths);
+            continue;
+        }
         if (line.length() < thick_polyline.length()) {
             extrusion_path_append(paths, std::move(thick_polyline), role, flow, perimeter_index, overhang_sampling_number - 1);
             continue;
@@ -694,8 +704,75 @@ static void detect_brigde_wall_arachne(const PerimeterGenerator&  perimeter_gene
     }
 }
 
+// The ordinary width converter omits isolated sub-epsilon edges. Only restore
+// a clipped source edge when its exact endpoints complete this same wall loop.
+static void restore_closed_wall_fragments(ExtrusionPaths &paths, ExtrusionPaths &fragments)
+{
+    const size_t count = paths.size();
+    for (size_t i = count; i > 0 && !fragments.empty(); --i) {
+        const Point &end = paths[i - 1].last_point();
+        const Point &start = paths[i == count ? 0 : i].first_point();
+        if (start == end) continue;
+        const auto fragment = std::find_if(fragments.begin(), fragments.end(), [&](const ExtrusionPath &p) {
+            return (p.first_point() == end && p.last_point() == start) ||
+                   (p.last_point() == end && p.first_point() == start);
+        });
+        if (fragment == fragments.end()) continue;
+        if (fragment->first_point() != end) fragment->reverse();
+        paths.insert(paths.begin() + i, std::move(*fragment));
+        fragments.erase(fragment);
+    }
+}
+
+// A closed Arachne line may revisit a vertex. Greedy chaining can finish one
+// circuit there and leave another circuit at a different position in the list.
+static void reorder_disconnected_closed_wall(ExtrusionPaths &paths)
+{
+    const auto disconnected = [](const ExtrusionPath &a, const ExtrusionPath &b) {
+        return a.last_point() != b.first_point();
+    };
+    if (!disconnected(paths.back(), paths.front()) &&
+        std::adjacent_find(paths.begin(), paths.end(), disconnected) == paths.end())
+        return;
+
+    // Keep the first directed segment and prefer the existing order at each vertex.
+    std::unordered_map<Point, std::vector<size_t>, PointHash> outgoing;
+    for (size_t i = paths.size(); i > 1; --i)
+        outgoing[paths[i - 1].first_point()].push_back(i - 1);
+
+    // Build an Euler circuit by splicing walks at shared, exact endpoints.
+    std::vector<size_t> walk { 0 };
+    std::vector<size_t> order;
+    order.reserve(paths.size());
+    while (!walk.empty()) {
+        auto next = outgoing.find(paths[walk.back()].last_point());
+        if (next == outgoing.end() || next->second.empty()) {
+            order.push_back(walk.back());
+            walk.pop_back();
+        } else {
+            walk.push_back(next->second.back());
+            next->second.pop_back();
+        }
+    }
+
+    if (order.size() != paths.size())
+        return;
+    std::reverse(order.begin(), order.end());
+    if (disconnected(paths[order.back()], paths[order.front()]))
+        return;
+    for (size_t i = 1; i < order.size(); ++i)
+        if (disconnected(paths[order[i - 1]], paths[order[i]]))
+            return;
+
+    ExtrusionPaths reordered;
+    reordered.reserve(paths.size());
+    for (size_t index : order)
+        reordered.emplace_back(std::move(paths[index]));
+    paths.swap(reordered);
+}
+
 static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& perimeter_generator, std::vector<PerimeterGeneratorArachneExtrusion>& pg_extrusions,
-    bool &steep_overhang_contour, bool &steep_overhang_hole)
+    bool &steep_overhang_contour, bool &steep_overhang_hole, bool preserve_closed_wall_fragments)
 {
     // Detect steep overhangs
     const int object_layer_index = perimeter_generator.layer_id - perimeter_generator.object_config->raft_layers;
@@ -728,7 +805,11 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
             node.bbox         = get_extents(node.node_contour.pts);
             const size_t nozzle_index = get_physical_nozzle_index(*perimeter_generator.print_config,
                 perimeter_generator.config->wall_filament - 1);
-            node.bbox.offset(nozzle_variant_value(perimeter_generator.config->outer_wall_line_width, nozzle_index).value / 2);
+            if (has_nozzle_type_parameters(*perimeter_generator.print_config) &&
+                multi_nozzle_diameter_mode_enabled(*perimeter_generator.print_config))
+                node.bbox.offset(perimeter_generator.ext_perimeter_flow.scaled_width() / 2);
+            else
+                node.bbox.offset(nozzle_variant_value(perimeter_generator.config->outer_wall_line_width, nozzle_index).value / 2);
             perimeter_generator.loop_nodes->push_back(std::move(node));
         }
 
@@ -737,15 +818,16 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
 
         ExtrusionPaths paths;
         // detect overhanging/bridging perimeters
-        if (perimeter_generator.config->detect_overhang_wall && perimeter_generator.layer_id > perimeter_generator.object_config->raft_layers) {
-            ClipperLib_Z::Path extrusion_path;
-            extrusion_path.reserve(extrusion->size());
-            double nozzle_diameter = get_physical_nozzle_diameter(*perimeter_generator.print_config, perimeter_generator.config->wall_filament - 1);
+        if (perimeter_generator.config->detect_overhang_wall && perimeter_generator.is_above_first_object_layer()) {
+            ClipperLib_Z::Path subject_path;
+            subject_path.reserve(extrusion->size());
+            const int wall_filament = perimeter_generator.config->wall_filament.value;
+            double nozzle_diameter = get_physical_nozzle_diameter(*perimeter_generator.print_config, wall_filament - 1);
             Polygons    lower_layer_polys   = perimeter_generator.lower_slices_polygons();
             coord_t     max_extrusion_width = 0;
             BoundingBox extrusion_path_bbox;
             for (const Arachne::ExtrusionJunction &ej : extrusion->junctions) {
-                extrusion_path.emplace_back(ej.p.x(), ej.p.y(), ej.w);
+                subject_path.emplace_back(ej.p.x(), ej.p.y(), ej.w);
                 extrusion_path_bbox.merge(Point(ej.p.x(), ej.p.y()));
                 max_extrusion_width = std::max(max_extrusion_width, ej.w);
             }
@@ -760,10 +842,6 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
 
             lower_layer_polys = new_lower_polys;
 
-            ZPath subject_path;
-            for (auto& ej : extrusion->junctions)
-                subject_path.emplace_back(ej.p.x(), ej.p.y(), ej.w);
-
             ZPaths clip_paths;
             for (auto& poly : lower_layer_polys) {
                 clip_paths.emplace_back();
@@ -771,8 +849,11 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
                     clip_paths.back().emplace_back(p.x(), p.y(), 0);
             }
 
+            // Both halves of a native closed wall must use the same clip polygons.
+            // Even unrelated vertices can change Clipper's rounded near-tangent intersections.
+            const bool split_closed_wall = preserve_closed_wall_fragments && extrusion->is_closed;
             ClipperLib_Z::Paths lower_slices_paths;
-            {
+            if (!split_closed_wall) {
                 lower_slices_paths.reserve(perimeter_generator.lower_slices_polygons().size());
                 Points clipped;
                 extrusion_path_bbox.offset(SCALED_EPSILON);
@@ -791,7 +872,8 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
 
             ExtrusionPaths temp_paths;
             // get non-overhang paths by intersecting this loop with the grown lower slices
-            extrusion_paths_append(temp_paths, clip_extrusion(extrusion_path, lower_slices_paths, ClipperLib_Z::ctIntersection), role,
+            const ZPaths &supported_mask = split_closed_wall ? clip_paths : lower_slices_paths;
+            extrusion_paths_append(temp_paths, clip_extrusion(subject_path, supported_mask, ClipperLib_Z::ctIntersection), role,
                                    is_external ? perimeter_generator.ext_perimeter_flow : perimeter_generator.perimeter_flow, extrusion->inset_idx);
 
             // Always reverse extrusion if use fuzzy skin: https://github.com/OrcaSlicer/OrcaSlicer/pull/2413#issuecomment-1769735357
@@ -848,13 +930,15 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
                                    perimeter_generator.object_config->enforce_support_layers > 0) &&
                                   perimeter_generator.object_config->support_top_z_distance.value == 0;
 
+            ExtrusionPaths short_fragments;
+            ExtrusionPaths *retain = split_closed_wall ? &short_fragments : nullptr;
             if (zero_z_support)
                 detect_brigde_wall_arachne(perimeter_generator, paths, path_overhang, role,
                                            is_external ? perimeter_generator.ext_perimeter_flow : perimeter_generator.perimeter_flow,
-                                           extrusion->inset_idx);
+                                           extrusion->inset_idx, retain);
             else
                 detect_brigde_wall_arachne(perimeter_generator, paths, path_overhang, erOverhangPerimeter,
-                                           perimeter_generator.overhang_flow, extrusion->inset_idx);
+                                           perimeter_generator.overhang_flow, extrusion->inset_idx, retain);
 
             // Reapply the nearest point search for starting point.
             // We allow polyline reversal because Clipper may have randomly reversed polylines during clipping.
@@ -892,6 +976,9 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
                 }
 
                 chain_and_reorder_extrusion_paths(paths, &start_point);
+                restore_closed_wall_fragments(paths, short_fragments);
+                if (split_closed_wall)
+                    reorder_disconnected_closed_wall(paths);
 
                 if (perimeter_generator.config->enable_overhang_speed.get_at(get_physical_nozzle_index(*perimeter_generator.print_config, perimeter_generator.config->wall_filament - 1))
                     && perimeter_generator.config->fuzzy_skin == FuzzySkinType::None) {
@@ -909,6 +996,7 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
         if (!paths.empty()) {
             if (extrusion->is_closed) {
                 ExtrusionLoop extrusion_loop(std::move(paths), pg_extrusion.is_contour ? elrDefault : elrHole);
+                extrusion_loop.inset_idx = extrusion->inset_idx;
                 extrusion_loop.make_counter_clockwise();
                 // TODO: it seems in practice that ExtrusionLoops occasionally have significantly disconnected paths,
                 // triggering the asserts below. Is this a problem?
@@ -929,12 +1017,14 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
                     assert(std::prev(it)->polyline.last_point() == it->polyline.first_point());
                 }
                 ExtrusionMultiPath multi_path;
+                multi_path.inset_idx = extrusion->inset_idx;
                 multi_path.paths.emplace_back(std::move(paths.front()));
 
                 for (auto it_path = std::next(paths.begin()); it_path != paths.end(); ++it_path) {
                     if (multi_path.paths.back().last_point() != it_path->first_point()) {
                         extrusion_coll.append(ExtrusionMultiPath(std::move(multi_path)));
                         multi_path = ExtrusionMultiPath();
+                        multi_path.inset_idx = extrusion->inset_idx;
                     }
                     multi_path.paths.emplace_back(std::move(*it_path));
                 }
@@ -1016,6 +1106,14 @@ void PerimeterGenerator::split_top_surfaces(const ExPolygons &orig_polygons, ExP
         diff_ex(orig_polygons,
                 offset_ex(top_polygons, offset_top_surface + min_width_top_surface - double(ext_perimeter_spacing / 2.)),
                 ApplySafetyOffset::Yes);
+    if (this->single_wall_top_regions != nullptr) {
+        // Record actual removal and recognized exposed top areas before the
+        // temporary gap-fill band is added back. Include the outer centerline
+        // even when a small anchor margin contracts the removal footprint.
+        append(*this->single_wall_top_regions,
+               offset_ex(union_ex(diff_ex(orig_polygons, inner_polygons, ApplySafetyOffset::Yes),
+                                  top_polygons), double(SCALED_EPSILON)));
+    }
     // get the enlarged top surface, by using inner_polygons instead of upper_slices, and clip it for it to be exactly
     // the polygons to fill.
     top_polygons = diff_ex(fill_clip, inner_polygons, ApplySafetyOffset::Yes);
@@ -1026,6 +1124,11 @@ void PerimeterGenerator::split_top_surfaces(const ExPolygons &orig_polygons, ExP
         this->config->sparse_infill_filament - 1);
     const double infill_nozzle_diameter = this->print_config->nozzle_diameter.get_at(infill_nozzle_index);
     double infill_spacing_unscaled = nozzle_variant_abs_value(this->config->sparse_infill_line_width, infill_nozzle_index, infill_nozzle_diameter);
+    if (has_nozzle_type_parameters(*this->print_config) &&
+        multi_nozzle_diameter_mode_enabled(*this->print_config))
+        infill_spacing_unscaled = Flow::width_for_nozzle(
+            nozzle_variant_option(this->config->sparse_infill_line_width, infill_nozzle_index),
+            primary_nozzle_diameter(*this->print_config), infill_nozzle_diameter, true).get_abs_value(infill_nozzle_diameter);
     if (infill_spacing_unscaled == 0) infill_spacing_unscaled = Flow::auto_extrusion_width(frInfill, infill_nozzle_diameter);
     fill_clip = offset_ex(orig_polygons, double(ext_perimeter_spacing / 2.) - scale_(infill_spacing_unscaled / 2.));
     // ExPolygons oldLast = last;
@@ -1458,7 +1561,7 @@ std::tuple<std::vector<ExtrusionPaths>, Polygons> generate_extra_perimeters_over
 void PerimeterGenerator::apply_extra_perimeters(ExPolygons &infill_area)
 {
     if (!m_spiral_vase && this->lower_slices != nullptr && this->config->detect_overhang_wall && this->config->extra_perimeters_on_overhangs &&
-        this->config->wall_loops > 0 && this->layer_id > this->object_config->raft_layers) {
+        this->config->wall_loops > 0 && this->is_above_first_object_layer()) {
         // Generate extra perimeters on overhang areas, and cut them to these parts only, to save print time and material
         coord_t perimeter_spacing = this->perimeter_flow.scaled_spacing();
         coord_t ext_perimeter_width = this->ext_perimeter_flow.scaled_width();
@@ -1518,6 +1621,15 @@ static void reorient_perimeters(ExtrusionEntityCollection &entities, bool steep_
     }
 }
 
+coord_t PerimeterGenerator::additional_wall_overlap() const
+{
+    const double requested = config->wall_wall_overlap.value;
+    if (m_spiral_vase || !std::isfinite(requested) || requested <= 0.)
+        return 0;
+    const coord_t max_overlap = std::min(perimeter_flow.scaled_spacing(), ext_perimeter_flow.scaled_spacing()) / 2;
+    return std::min(scaled<coord_t>(std::min(requested, 0.2)), std::max<coord_t>(0, max_overlap));
+}
+
 void PerimeterGenerator::process_classic()
 {
     group_region_by_fuzzify(*this);
@@ -1532,12 +1644,12 @@ void PerimeterGenerator::process_classic()
     coord_t ext_perimeter_width     = this->ext_perimeter_flow.scaled_width();
 
     coord_t ext_perimeter_spacing   = this->ext_perimeter_flow.scaled_spacing();
-    coord_t ext_perimeter_spacing2;
+    coord_t nominal_ext_perimeter_spacing2;
     // Orca: ignore precise_outer_wall if wall_sequence is not InnerOuter
     if(config->precise_outer_wall && this->config->wall_sequence == WallSequence::InnerOuter)
-        ext_perimeter_spacing2 = scaled<coord_t>(0.5f * (this->ext_perimeter_flow.width() + this->perimeter_flow.width()));
+        nominal_ext_perimeter_spacing2 = scaled<coord_t>(0.5f * (this->ext_perimeter_flow.width() + this->perimeter_flow.width()));
     else
-        ext_perimeter_spacing2 = scaled<coord_t>(0.5f * (this->ext_perimeter_flow.spacing() + this->perimeter_flow.spacing()));
+        nominal_ext_perimeter_spacing2 = scaled<coord_t>(0.5f * (this->ext_perimeter_flow.spacing() + this->perimeter_flow.spacing()));
     
     // overhang perimeters
     m_mm3_per_mm_overhang      		= this->overhang_flow.mm3_per_mm();
@@ -1564,9 +1676,35 @@ void PerimeterGenerator::process_classic()
     // which is the spacing between external and internal, which is not correct
     // and would make the collapsing (thus the details resolution) dependent on 
     // internal flow which is unrelated.
-    coord_t min_spacing         = coord_t(perimeter_spacing      * (1 - INSET_OVERLAP_TOLERANCE));
+
     coord_t ext_min_spacing     = coord_t(ext_perimeter_spacing  * (1 - INSET_OVERLAP_TOLERANCE));
     bool    has_gap_fill        = this->config->gap_infill_speed.get_at(get_physical_nozzle_index(*this->print_config, this->config->wall_filament - 1)) > 0;
+
+    bool group_has_infill = has_gap_fill && this->config->sparse_infill_density.value > 0.;
+    struct RegionSlice {
+        const ExPolygon *shape;
+        bool has_infill;
+    };
+    std::vector<RegionSlice> region_slices;
+    AABBTreeIndirect::Tree<2, coord_t> region_slice_tree;
+    if (has_gap_fill && this->compatible_regions && this->compatible_regions->size() > 1) {
+        const auto &regions = *this->compatible_regions;
+        const auto has_infill = [](const LayerRegion *region) { return region->region().config().sparse_infill_density.value > 0.; };
+        const size_t infill_regions = std::count_if(regions.begin(), regions.end(), has_infill);
+        group_has_infill = infill_regions > 0;
+        if (group_has_infill && infill_regions < regions.size()) {
+            // Walls are shared across these regions. Only the extra gap search uses the density boundary.
+            std::vector<AABBTreeIndirect::BoundingBoxWrapper> boxes;
+            for (const LayerRegion *region : regions) {
+                const bool positive_density = has_infill(region);
+                for (const Surface &slice : region->slices.surfaces) {
+                    boxes.emplace_back(region_slices.size(), get_extents(slice.expolygon.contour));
+                    region_slices.push_back({ &slice.expolygon, positive_density });
+                }
+            }
+            region_slice_tree.build_modify_input(boxes);
+        }
+    }
 
     // BBS: this flow is for smaller external perimeter for small area
     coord_t ext_min_spacing_smaller = coord_t(ext_perimeter_spacing * (1 - SMALLER_EXT_INSET_OVERLAP_TOLERANCE));
@@ -1632,7 +1770,7 @@ void PerimeterGenerator::process_classic()
         }
 
         // Set the bottommost layer to be one wall
-        if (wall_count > 0 && this->layer_id == 0 && this->config->only_one_wall_first_layer)
+        if (wall_count > 0 && this->is_first_layer() && this->config->only_one_wall_first_layer)
             wall_count = 1;
 
         // Set the topmost layer to be one wall
@@ -1642,8 +1780,39 @@ void PerimeterGenerator::process_classic()
         // Legacy code below uses 0-based loop index.
         int loop_number = wall_count - 1;  // -1 means "no walls"
 
+        bool probe_after_last_wall = group_has_infill;
+        Polygons infill_region_slices;
+        if (loop_number >= 0 && !region_slice_tree.empty()) {
+            const BoundingBox box = get_extents(surface.expolygon.contour);
+            std::vector<const ExPolygon *> positive_slices;
+            bool has_zero_density = false;
+            AABBTreeIndirect::traverse(region_slice_tree, AABBTreeIndirect::intersecting(Eigen::AlignedBox<coord_t, 2>(box.min, box.max)),
+                [&](const auto &node) {
+                    const RegionSlice &slice = region_slices[node.idx];
+                    if (slice.has_infill)
+                        positive_slices.push_back(slice.shape);
+                    else
+                        has_zero_density = true;
+                    return true;
+                });
+            probe_after_last_wall = !positive_slices.empty();
+            if (has_zero_density)
+                for (const ExPolygon *slice : positive_slices)
+                    polygons_append(infill_region_slices, *slice);
+        }
+
+        // Pack successive walls more tightly while keeping the outer wall's
+        // location, the extrusion widths and the per-length flow unchanged.
+        const coord_t overlap = wall_count > 1 ? additional_wall_overlap() : 0;
+        const coord_t perimeter_spacing = this->perimeter_flow.scaled_spacing() - overlap;
+        const coord_t ext_perimeter_spacing2 = nominal_ext_perimeter_spacing2 - overlap;
+        const coord_t min_spacing = coord_t(perimeter_spacing * (1 - INSET_OVERLAP_TOLERANCE));
+
         ExPolygons last        = union_ex(surface.expolygon.simplify_p(surface_simplify_resolution));
         ExPolygons gaps;
+        ExPolygons regional_extra_gaps;
+        Polygons regional_gap_coverage;
+        bool exhausted_infill_region = false;
         ExPolygons top_fills;
         ExPolygons fill_clip;
         std::vector<NodeContour> outwall_paths;
@@ -1654,6 +1823,7 @@ void PerimeterGenerator::process_classic()
             ThickPolylines thin_walls;
             // we loop one time more than needed in order to find gaps after the last perimeter was applied
             for (int i = 0;; ++ i) {  // outer loop is 0
+                const bool clip_extra_gaps = i > loop_number && !infill_region_slices.empty();
                 // Calculate next onion shell of perimeters.
                 ExPolygons offsets;
                 ExPolygons offsets_with_smaller_width;
@@ -1737,26 +1907,34 @@ void PerimeterGenerator::process_classic()
                         -float(distance + min_spacing / 2. - 1.),
                         float(min_spacing / 2. - 1.));
                     // look for gaps
-                    if (has_gap_fill)
+                    if (has_gap_fill) {
                         // not using safety offset here would "detect" very narrow gaps
                         // (but still long enough to escape the area threshold) that gap fill
                         // won't be able to fill but we'd still remove from infill area
-                        append(gaps, diff_ex(
+                        ExPolygons new_gaps = diff_ex(
                             offset(last,    - float(0.5 * distance)),
-                            offset(offsets,   float(0.5 * distance + 10))));  // safety offset
+                            offset(offsets,   float(0.5 * distance + 10)));  // safety offset
+                        if (clip_extra_gaps)
+                            regional_extra_gaps = std::move(new_gaps);
+                        else
+                            append(gaps, std::move(new_gaps));
+                    }
                 }
                 if (offsets.empty() && offsets_with_smaller_width.empty()) {
                     // Store the number of loops actually generated.
                     loop_number = i - 1;
-                    // No region left to be filled in.
-                    last.clear();
+                    // Inset using the real wall contour before excluding the exhausted region.
+                    if (clip_extra_gaps)
+                        exhausted_infill_region = true;
+                    else
+                        last.clear();
                     break;
                 } else if (i > loop_number) {
                     // If i > loop_number, we were looking just for gaps.
                     break;
                 }
                 {
-                    const bool fuzzify_contours = this->config->fuzzy_skin != FuzzySkinType::None && ((i == 0 && this->layer_id > 0) || this->config->fuzzy_skin == FuzzySkinType::AllWalls);
+                    const bool fuzzify_contours = this->config->fuzzy_skin != FuzzySkinType::None && ((i == 0 && this->is_above_first_layer()) || this->config->fuzzy_skin == FuzzySkinType::AllWalls);
                     const bool fuzzify_holes = fuzzify_contours && (this->config->fuzzy_skin == FuzzySkinType::All || this->config->fuzzy_skin == FuzzySkinType::AllWalls);
                     for (const ExPolygon& expolygon : offsets) {
                         // Outer contour may overlap with an inner contour,
@@ -1891,11 +2069,8 @@ void PerimeterGenerator::process_classic()
 //                     //}
                 }
 
-                if (i == loop_number && (! has_gap_fill || this->config->sparse_infill_density.value == 0)) {
-                	// The last run of this loop is executed to collect gaps for gap fill.
-                	// As the gap fill is either disabled or not 
-                	break;
-                }
+                if (i == loop_number && !probe_after_last_wall)
+                    break;
             }
 
             // nest loops: holes first
@@ -1978,14 +2153,14 @@ void PerimeterGenerator::process_classic()
                                        this->config->wall_sequence == WallSequence::AdaptiveOuterInner;
             if (is_outer_wall_first ||
                 //BBS: always print outer wall first when there indeed has brim.
-                (this->layer_id == 0 &&
+                (this->is_first_layer() &&
                     this->object_config->brim_type == BrimType::btOuterOnly &&
                     this->object_config->brim_width.value > 0)) {
                 if (!adaptive_order || !has_overlaps)
                     entities.reverse();
             }
             // Orca: sandwich mode.
-            else if (this->config->wall_sequence == WallSequence::InnerOuterInner && this->layer_id > 0) {
+            else if (this->config->wall_sequence == WallSequence::InnerOuterInner && this->is_above_first_layer()) {
                 entities.reverse(); // reverse all entities - order them from external to internal
                 if(entities.entities.size()>2){ // 3 walls minimum needed to do inner outer inner ordering
                     int position = 0; // index to run the re-ordering for multiple external perimeters in a single island.
@@ -2084,7 +2259,7 @@ void PerimeterGenerator::process_classic()
             }
 
             // BBS: add node for loops
-            if (!outwall_paths.empty() && this->layer_id > 0) {
+            if (!outwall_paths.empty() && this->is_above_first_layer()) {
                 entities.loop_node_range.first = this->loop_nodes->size();
                 if (outwall_paths.size() == 1) {
                     LoopNode node;
@@ -2130,15 +2305,16 @@ void PerimeterGenerator::process_classic()
 
         } // for each loop of an island
 
-        // fill gaps
-        if (! gaps.empty()) {
+        auto fill_gaps = [&](const ExPolygons &candidates, bool regional) {
+            if (candidates.empty())
+                return;
             // collapse 
             double min = 0.2 * perimeter_width * (1 - INSET_OVERLAP_TOLERANCE);
             double max = 2. * perimeter_spacing;
             ExPolygons gaps_ex = diff_ex(
                 //FIXME offset2 would be enough and cheaper.
-                opening_ex(gaps, float(min / 2.)),
-                offset2_ex(gaps, - float(max / 2.), float(max / 2. + ClipperSafetyOffset)));
+                opening_ex(candidates, float(min / 2.)),
+                offset2_ex(candidates, - float(max / 2.), float(max / 2. + ClipperSafetyOffset)));
             ThickPolylines polylines;
             for (ExPolygon& ex : gaps_ex) {
                 //BBS: Use DP simplify to avoid duplicated points and accelerate medial-axis calculation as well.
@@ -2161,16 +2337,17 @@ void PerimeterGenerator::process_classic()
                 ++ irun;
             }
 #endif
-            // SoftFever: filter out tiny gap fills
-            polylines.erase(std::remove_if(polylines.begin(), polylines.end(),
-                [&](const ThickPolyline& p) {
-                    return p.length() < scale_(config->filter_out_gap_fill.value);
-                }), polylines.end());
+            const double min_length = scale_(config->filter_out_gap_fill.value);
+            if (!regional)
+                polylines.erase(std::remove_if(polylines.begin(), polylines.end(),
+                    [min_length](const ThickPolyline &p) { return p.length() < min_length; }), polylines.end());
 
-
-            if (! polylines.empty()) {
-				ExtrusionEntityCollection gap_fill;
-                variable_width(polylines, erGapFill, this->solid_infill_flow, std::nullopt, gap_fill.entities);
+            if (!polylines.empty()) {
+                ExtrusionEntityCollection gap_fill;
+                if (regional)
+                    variable_width_clipped(polylines, erGapFill, this->solid_infill_flow, infill_region_slices, min_length, gap_fill.entities);
+                else
+                    variable_width(polylines, erGapFill, this->solid_infill_flow, std::nullopt, gap_fill.entities);
                 /*  Make sure we don't infill narrow parts that are already gap-filled
                     (we only consider this surface's gaps to reduce the diff() complexity).
                     Growing actual extrusions ensures that gaps not filled by medial axis
@@ -2179,11 +2356,15 @@ void PerimeterGenerator::process_classic()
                     and use zigzag).  */
                 //FIXME Vojtech: This grows by a rounded extrusion width, not by line spacing,
                 // therefore it may cover the area, but no the volume.
-                last = diff_ex(last, gap_fill.polygons_covered_by_width(10.f));
+                if (regional)
+                    gap_fill.polygons_covered_by_width(regional_gap_coverage, 10.f);
+                else
+                    last = diff_ex(last, gap_fill.polygons_covered_by_width(10.f));
                 this->gap_fill->append(std::move(gap_fill.entities));
-
-			}
-        }
+            }
+        };
+        fill_gaps(gaps, false);
+        fill_gaps(regional_extra_gaps, true);
 
         // create one more offset to be used as boundary for fill
         // we offset by half the perimeter spacing (to get to the actual infill boundary)
@@ -2194,14 +2375,14 @@ void PerimeterGenerator::process_classic()
             (loop_number == 0) ?
                 // one loop
                 ext_perimeter_spacing / 2 :
-                // two or more loops?
-                perimeter_spacing / 2;
+                // Use the actual bead footprint at the wall/infill interface.
+                this->perimeter_flow.scaled_spacing() / 2;
         
         // only apply infill overlap if we actually have one perimeter
         coord_t infill_peri_overlap = 0;
         coord_t top_infill_peri_overlap = 0;
         if (inset > 0) {
-            if(this->layer_id == 0 || this->upper_slices == nullptr){
+            if(this->is_first_layer() || this->upper_slices == nullptr){
                 infill_peri_overlap = coord_t(scale_(this->config->top_bottom_infill_wall_overlap.get_abs_value(unscale<double>(inset + solid_infill_spacing / 2))));
             }else{
                 infill_peri_overlap = coord_t(scale_(this->config->infill_wall_overlap.get_abs_value(unscale<double>(inset + solid_infill_spacing / 2))));
@@ -2209,18 +2390,40 @@ void PerimeterGenerator::process_classic()
             }
             inset -= infill_peri_overlap;
         }
-        // simplify infill contours according to resolution
-        Polygons pp;
-        for (ExPolygon &ex : last)
-            ex.simplify_p(m_scaled_resolution, &pp);
-        ExPolygons not_filled_exp = union_ex(pp);
-        // collapse too narrow infill areas
-        coord_t min_perimeter_infill_spacing = coord_t(solid_infill_spacing * (1. - INSET_OVERLAP_TOLERANCE));
+        auto simplify_contours = [&](const ExPolygons &contours) {
+            Polygons polygons;
+            for (const ExPolygon &contour : contours)
+                contour.simplify_p(m_scaled_resolution, &polygons);
+            return union_ex(polygons);
+        };
+        const ExPolygons not_filled_exp = simplify_contours(last);
+        const bool split_residual = exhausted_infill_region || !regional_gap_coverage.empty();
+        ExPolygons positive_residual;
+        if (!regional_gap_coverage.empty() && !exhausted_infill_region)
+            positive_residual = simplify_contours(diff_ex(last, regional_gap_coverage));
+        // On the zero-density side reserve only what was actually deposited at the line ends.
+        if (split_residual)
+            append(regional_gap_coverage, infill_region_slices);
 
-        ExPolygons infill_exp = offset2_ex(
-            not_filled_exp,
-            float(-inset - min_perimeter_infill_spacing / 2.),
-            float(min_perimeter_infill_spacing / 2.));
+        const coord_t min_perimeter_infill_spacing = coord_t(solid_infill_spacing * (1. - INSET_OVERLAP_TOLERANCE));
+        auto make_fill_area = [&](bool no_overlap) {
+            auto inset_contours = [&](const ExPolygons &contours) {
+                if (no_overlap && min_perimeter_infill_spacing / 2 <= infill_peri_overlap)
+                    return offset_ex(contours, double(-inset - infill_peri_overlap));
+                return offset2_ex(contours, float(-inset - min_perimeter_infill_spacing / 2.),
+                    float(no_overlap ? min_perimeter_infill_spacing / 2 - infill_peri_overlap : min_perimeter_infill_spacing / 2.));
+            };
+            ExPolygons area = inset_contours(not_filled_exp);
+            if (split_residual) {
+                area = diff_ex(area, regional_gap_coverage);
+                // Positive-density fill is inset from the deposited paths as in a uniform region.
+                if (!positive_residual.empty())
+                    area = union_ex(area, intersection_ex(inset_contours(positive_residual), infill_region_slices));
+            }
+            return area;
+        };
+
+        ExPolygons infill_exp = make_fill_area(false);
         // append infill areas to fill_surfaces
         //if any top_fills, grow them by ext_perimeter_spacing/2 to have the real un-anchored fill
         ExPolygons top_infill_exp = intersection_ex(fill_clip, offset_ex(top_fills, double(ext_perimeter_spacing / 2)));
@@ -2233,16 +2436,7 @@ void PerimeterGenerator::process_classic()
 
         // BBS: get the no-overlap infill expolygons
         {
-            ExPolygons polyWithoutOverlap;
-            if (min_perimeter_infill_spacing / 2 > infill_peri_overlap)
-                polyWithoutOverlap = offset2_ex(
-                    not_filled_exp,
-                    float(-inset - min_perimeter_infill_spacing / 2.),
-                    float(min_perimeter_infill_spacing / 2 - infill_peri_overlap));
-            else
-                polyWithoutOverlap = offset_ex(
-                    not_filled_exp,
-                    double(-inset - infill_peri_overlap));
+            ExPolygons polyWithoutOverlap = make_fill_area(true);
             if (!top_fills.empty())
                 polyWithoutOverlap = union_ex(polyWithoutOverlap, top_infill_exp);
             this->fill_no_overlap->insert(this->fill_no_overlap->end(), polyWithoutOverlap.begin(), polyWithoutOverlap.end());
@@ -2651,6 +2845,11 @@ static void bring_contours_to_front(std::vector<PerimeterGeneratorArachneExtrusi
 // "A framework for adaptive width control of dense contour-parallel toolpaths in fused deposition modeling"
 void PerimeterGenerator::process_arachne()
 {
+    process_arachne(false);
+}
+
+void PerimeterGenerator::process_arachne(bool preserve_closed_wall_fragments)
+{
     group_region_by_fuzzify(*this);
 
     // other perimeters
@@ -2697,7 +2896,6 @@ void PerimeterGenerator::process_arachne()
     // we need to process each island separately because we might have different
     // extra perimeters for each one
     for (const Surface& surface : all_surfaces) {
-        coord_t bead_width_0 = ext_perimeter_spacing;
         // Base user-configured wall count.
         const int config_wall_loops = this->config->wall_loops.value;
         // detect how many perimeters must be generated for this island
@@ -2725,7 +2923,7 @@ void PerimeterGenerator::process_arachne()
         }
 
         // Set the bottommost layer to be one wall
-        const bool is_bottom_layer = (this->layer_id == 0) ? true : false;
+        const bool is_bottom_layer = (this->is_first_layer()) ? true : false;
         if (config_wall_loops > 0 && is_bottom_layer && this->config->only_one_wall_first_layer)
             loop_number = 0;
 
@@ -2734,43 +2932,52 @@ void PerimeterGenerator::process_arachne()
         if (config_wall_loops > 0 && is_topmost_layer && loop_number > 0 && config->only_one_wall_top)
             loop_number = 0;
         
+        const coord_t overlap = loop_number > 0 ? additional_wall_overlap() : 0;
+        const coord_t perimeter_spacing = this->perimeter_flow.scaled_spacing() - overlap;
+        const coord_t ext_perimeter_spacing = this->ext_perimeter_flow.scaled_spacing() - overlap;
+        const coord_t bead_width_0 = ext_perimeter_spacing;
         auto apply_precise_outer_wall = config->precise_outer_wall && this->config->wall_sequence == WallSequence::InnerOuter;
-        // Orca: properly adjust offset for the outer wall if precise_outer_wall is enabled.
+        // Arachne uses bead widths as centerline spacings. Shrink its outline
+        // by half the additional overlap to keep the external centerline fixed.
+        const coord_t outer_width_correction = ext_perimeter_width - this->ext_perimeter_flow.scaled_spacing();
         ExPolygons last = offset_ex(surface.expolygon.simplify_p(surface_simplify_resolution),
-                       apply_precise_outer_wall? -float(ext_perimeter_width - ext_perimeter_spacing )
-                                                 : -float(ext_perimeter_width / 2. - ext_perimeter_spacing / 2.));
+            -float((apply_precise_outer_wall ? double(outer_width_correction) : outer_width_correction / 2.) + overlap / 2.));
         
-        Arachne::WallToolPathsParams input_params = Arachne::make_paths_params(this->layer_id, *object_config, *print_config);
+        Arachne::WallToolPathsParams input_params = Arachne::make_paths_params(this->first_layer_parameter_id(), *object_config, *print_config);
+        if (this->nozzle_diameter_override) {
+            // A detached task belongs to one physical nozzle, not the plate minimum.
+            const double diameter = *this->nozzle_diameter_override;
+            input_params.min_feature_size = float(object_config->min_feature_size.value * 0.01 * diameter);
+            input_params.min_bead_width = float((this->is_first_layer() ?
+                object_config->initial_layer_min_bead_width.value : object_config->min_bead_width.value) * 0.01 * diameter);
+            input_params.wall_transition_filter_deviation = float(object_config->wall_transition_filter_deviation.value * 0.01 * diameter);
+            input_params.wall_transition_length = float(object_config->wall_transition_length.value * 0.01 * diameter);
+        }
         // Set params is_top_or_bottom_layer for adjusting short-wall removal sensitivity.
         input_params.is_top_or_bottom_layer = (is_bottom_layer || is_topmost_layer) ? true : false;
 
         coord_t wall_0_inset = 0;
         if (apply_precise_outer_wall)
-           wall_0_inset = -coord_t(ext_perimeter_width / 2 - ext_perimeter_spacing / 2);
+           wall_0_inset = -coord_t(ext_perimeter_width / 2 - this->ext_perimeter_flow.scaled_spacing() / 2);
 
-        //PS: One wall top surface for Arachne
         ExPolygons top_expolygons;
-        // Calculate how many inner loops remain when TopSurfaces is selected.
-        const int inner_loop_number = (config->only_one_wall_top && upper_slices != nullptr && config_wall_loops > 0) ? loop_number - 1 : -1;
-
-        // Set one perimeter when TopSurfaces is selected.
-        if (config->only_one_wall_top && config_wall_loops > 0)
-            loop_number = 0;
+        // Without a lower layer every exposed patch is also a bottom surface.
+        // Generate all walls together to avoid an inner loop around a one-layer
+        // recess. First and topmost layer overrides have already been applied.
+        const bool split_top_walls = config->only_one_wall_top && config_wall_loops > 0 &&
+                                     loop_number > 0 && upper_slices != nullptr && lower_slices != nullptr;
+        const int wall_count = loop_number + 1;
 
         Arachne::WallToolPathsParams input_params_tmp = input_params;
-        
-        Polygons   last_p = to_polygons(last);
-        //bead_width_0    = 350000;
-        Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
-                                               wall_0_inset, layer_height, input_params_tmp);
-        std::vector<Arachne::VariableWidthLines>   perimeters = wallToolPaths.getToolPaths();
-        ExPolygons  infill_contour = union_ex(wallToolPaths.getInnerContour());
+        Polygons last_p = to_polygons(last);
+        Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(split_top_walls ? 1 : wall_count),
+                                             wall_0_inset, layer_height, input_params_tmp);
+        Arachne::WallToolPaths::PreparedOutline wall_preparation;
+        std::vector<Arachne::VariableWidthLines> perimeters =
+            wallToolPaths.getToolPaths(split_top_walls ? &wall_preparation : nullptr);
+        ExPolygons infill_contour = union_ex(wallToolPaths.getInnerContour());
 
-        // Check if there are some remaining perimeters to generate (the number of perimeters
-        // is greater than one together with enabled the single perimeter on top surface feature).
-        if (inner_loop_number >= 0) {
-            assert(upper_slices != nullptr);
-
+        if (split_top_walls) {
             // Infill contour bounding box.
             BoundingBox infill_contour_bbox = get_extents(infill_contour);
             infill_contour_bbox.offset(SCALED_EPSILON);
@@ -2782,14 +2989,10 @@ void PerimeterGenerator::process_arachne()
             top_expolygons = diff_ex(infill_contour, upper_slices_clipped);
 
             if (!top_expolygons.empty()) {
-                if (lower_slices != nullptr) {
-                    const float      bridge_offset          = float(std::max<coord_t>(ext_perimeter_spacing, perimeter_width));
-                    const Polygons   lower_slices_clipped   = ClipperUtils::clip_clipper_polygons_with_subject_bbox(*lower_slices, infill_contour_bbox);
-                    const ExPolygons current_slices_bridges = offset_ex(diff_ex(top_expolygons, lower_slices_clipped), bridge_offset);
-
-                    // Remove bridges from top surface polygons.
-                    top_expolygons = diff_ex(top_expolygons, current_slices_bridges);
-                }
+                const float      bridge_offset          = float(std::max<coord_t>(ext_perimeter_spacing, perimeter_width));
+                const Polygons   lower_slices_clipped   = ClipperUtils::clip_clipper_polygons_with_subject_bbox(*lower_slices, infill_contour_bbox);
+                const ExPolygons current_slices_bridges = offset_ex(diff_ex(top_expolygons, lower_slices_clipped), bridge_offset);
+                top_expolygons = diff_ex(top_expolygons, current_slices_bridges);
 
                 // Filter out areas that are too thin and expand top surface polygons a bit to hide the wall line.
                 // ORCA: skip if the top surface area is smaller than "min_width_top_surface"
@@ -2807,7 +3010,7 @@ void PerimeterGenerator::process_arachne()
                 top_expolygons = intersection_ex(top_expolygons, infill_contour);
 
                 const Polygons not_top_polygons = to_polygons(not_top_expolygons);
-                Arachne::WallToolPaths inner_wall_tool_paths(not_top_polygons, perimeter_spacing, perimeter_spacing, coord_t(inner_loop_number + 1), 0, layer_height, input_params_tmp);
+                Arachne::WallToolPaths inner_wall_tool_paths(not_top_polygons, perimeter_spacing, perimeter_spacing, coord_t(wall_count - 1), 0, layer_height, input_params_tmp);
                 std::vector<Arachne::VariableWidthLines> inner_perimeters = inner_wall_tool_paths.getToolPaths();
 
                 // Recalculate indexes of inner perimeters before merging them.
@@ -2825,14 +3028,28 @@ void PerimeterGenerator::process_arachne()
             } else {
                 // There is no top surface ExPolygon, so we call Arachne again with parameters
                 // like when the single perimeter feature is disabled.
-                Arachne::WallToolPaths no_single_perimeter_tool_paths(last_p, bead_width_0, perimeter_spacing, coord_t(inner_loop_number + 2), wall_0_inset, layer_height, input_params_tmp);
-                perimeters     = no_single_perimeter_tool_paths.getToolPaths();
+                Arachne::WallToolPaths no_single_perimeter_tool_paths(last_p, bead_width_0, perimeter_spacing, coord_t(wall_count), wall_0_inset, layer_height, input_params_tmp);
+                perimeters     = no_single_perimeter_tool_paths.getToolPaths(&wall_preparation);
                 infill_contour = union_ex(no_single_perimeter_tool_paths.getInnerContour());
             }
         }
         //PS
 
         loop_number = int(perimeters.size()) - 1;
+
+        if (overlap > 0) {
+            // Restore the physical bead widths after generating the compact
+            // layout. Merely reducing Arachne's input widths would also reduce
+            // extrusion and would not create the requested additional overlap.
+            for (Arachne::VariableWidthLines &walls : perimeters)
+                for (Arachne::ExtrusionLine &wall : walls)
+                    for (Arachne::ExtrusionJunction &junction : wall.junctions)
+                        if (junction.w > 0)
+                            junction.w += overlap;
+            // The restored innermost bead reaches half an overlap farther
+            // into the fill region than the compact layout's inner contour.
+            infill_contour = offset_ex(infill_contour, -float(overlap / 2.));
+        }
 
         #ifdef ARACHNE_DEBUG
         {
@@ -2856,14 +3073,14 @@ void PerimeterGenerator::process_arachne()
         int end_perimeter = -1;
         int direction = -1;
         const bool has_outer_brim_on_first_layer =
-            this->layer_id == 0 &&
+            this->is_first_layer() &&
             this->object_config->brim_type == BrimType::btOuterOnly &&
             this->object_config->brim_width.value > 0;
 
         bool is_outer_wall_first =
             this->config->wall_sequence == WallSequence::OuterInner ||
             this->config->wall_sequence == WallSequence::AdaptiveOuterInner ||
-            (this->config->wall_sequence == WallSequence::InnerOuterInner && this->layer_id > 0) ||
+            (this->config->wall_sequence == WallSequence::InnerOuterInner && this->is_above_first_layer()) ||
             has_outer_brim_on_first_layer;
         if (is_outer_wall_first) {
             start_perimeter = 0;
@@ -2950,7 +3167,7 @@ void PerimeterGenerator::process_arachne()
             }
         }
 
-        if ((this->config->fuzzy_skin_first_layer || this->layer_id>0) && this->config->fuzzy_skin != FuzzySkinType::None) {
+        if ((this->config->fuzzy_skin_first_layer || this->is_above_first_layer()) && this->config->fuzzy_skin != FuzzySkinType::None) {
             std::vector<PerimeterGeneratorArachneExtrusion*> closed_loop_extrusions;
             for (PerimeterGeneratorArachneExtrusion& extrusion : ordered_extrusions)
                 if (extrusion.extrusion->inset_idx == 0) {
@@ -2992,7 +3209,7 @@ void PerimeterGenerator::process_arachne()
         }
 
        // printf("New Layer: Layer ID %d\n",layer_id); //debug - new layer
-        if (this->config->wall_sequence == WallSequence::InnerOuterInner && this->layer_id > 0) {
+        if (this->config->wall_sequence == WallSequence::InnerOuterInner && this->is_above_first_layer()) {
             if (ordered_extrusions.size() > 2) { // 3 walls minimum needed to do inner outer inner ordering
                 int position = 0; // index to run the re-ordering for multiple external perimeters in a single island.
                 int arr_i, arr_j = 0;    // indexes to run through the walls in the for loops
@@ -3084,7 +3301,7 @@ void PerimeterGenerator::process_arachne()
             steep_overhang_hole    = true;
         }
 
-        if (ExtrusionEntityCollection extrusion_coll = traverse_extrusions(*this, ordered_extrusions, steep_overhang_contour, steep_overhang_hole); !extrusion_coll.empty()) {
+        if (ExtrusionEntityCollection extrusion_coll = traverse_extrusions(*this, ordered_extrusions, steep_overhang_contour, steep_overhang_hole, preserve_closed_wall_fragments); !extrusion_coll.empty()) {
             // CP: Print the inner walls first when encountering overhanging sections. (When using AdaptiveOuterInner)
             bool adaptive_order = this->config->wall_sequence == WallSequence::AdaptiveOuterInner;
             bool has_overlaps   = has_contain_bridge(extrusion_coll);
@@ -3112,10 +3329,9 @@ void PerimeterGenerator::process_arachne()
         coord_t inset =
             (loop_number < 0) ? 0 :
             (loop_number == 0) ?
-            // one loop
-            ext_perimeter_spacing :
-            // two or more loops?
-            perimeter_spacing;
+            // The overlap changes wall placement, not the infill overlap ratio.
+            this->ext_perimeter_flow.scaled_spacing() :
+            this->perimeter_flow.scaled_spacing();
         coord_t top_inset = inset;
         
         top_inset = coord_t(scale_(this->config->top_bottom_infill_wall_overlap.get_abs_value(unscale<double>(inset))));

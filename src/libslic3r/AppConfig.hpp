@@ -3,6 +3,7 @@
 
 #include <set>
 #include <map>
+#include <optional>
 #include <string>
 #include "nlohmann/json.hpp"
 #include <boost/algorithm/string/trim_all.hpp>
@@ -224,6 +225,9 @@ public:
         return m_printer_settings[printer][name] = value;
     }
 
+
+    std::optional<bool> get_k3_offline_cfs_connection(const Preset &preset, const std::string &device_mac) const;
+    void set_k3_offline_cfs_connection(const Preset &preset, const std::string &device_mac, std::optional<bool> connected);
 
     const std::vector<std::string> &get_filament_presets() const { return m_filament_presets; }
     void set_filament_presets(const std::vector<std::string> &filament_presets){

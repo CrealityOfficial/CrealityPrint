@@ -8,6 +8,8 @@
 #include "TriangleMesh.hpp"
 #include "TriangleSelector.hpp"
 #include "AABBTreeIndirect.hpp"
+#include "PaintProfiling.hpp"
+#include "SurfacePaint/SurfacePaintDomainPreflight.hpp"
 
 #include <boost/log/trivial.hpp>
 #include <algorithm>
@@ -1292,6 +1294,7 @@ private:
 };
 
 struct RegionReprojectStats {
+    size_t node_budget { 0 };
     size_t nodes_created { 0 };
     bool   budget_exhausted { false };
     bool   canceled { false };
@@ -1312,7 +1315,9 @@ static RegionReprojectStats reproject_one_annotation_by_region(
     const char                     *progress_message,
     const std::vector<char>        *paintable_facets = nullptr,
     // Frame edge_limit is measured in; null measures the destination mesh's own coordinates.
-    const Transform3f              *edge_limit_trafo = nullptr)
+    const Transform3f              *edge_limit_trafo = nullptr,
+    TriangleSelector::RegionRefinementPolicy refinement = TriangleSelector::RegionRefinementPolicy::Adaptive,
+    bool reverse_mapped_winding = false)
 {
     RegionReprojectStats stats;
     const std::vector<PaintRegionSource::StateInfo> &states = source.states();
@@ -1329,6 +1334,7 @@ static RegionReprojectStats reproject_one_annotation_by_region(
         ? ReprojectMaxNodeBudget : source_leaves * 16;
     const size_t node_budget = std::max<size_t>(
         ReprojectMinNodeBudget, std::min<size_t>(ReprojectMaxNodeBudget, scaled_leaves));
+    stats.node_budget = node_budget;
 
     int              last_reported_percent = -1;
     std::vector<int> start_facets;
@@ -1350,19 +1356,26 @@ static RegionReprojectStats reproject_one_annotation_by_region(
 
         const EnforcerBlockerType state = info.state;
         const TriangleSelector::RegionCoverageEvaluator coverage =
-            [&source, &dst_in_source, state](const std::array<Vec3f, 3> &triangle) {
-                return source.coverage(state, dst_in_source.to_source(triangle));
+            [&source, &dst_in_source, state, reverse_mapped_winding](const std::array<Vec3f, 3> &triangle) {
+                auto mapped_triangle = dst_in_source.to_source(triangle);
+                // Cut transforms mirrored source meshes with fix_left_handed,
+                // which flips their native winding. Undo that known parity only
+                // in this temporary source-space coverage query; keep the real
+                // destination vertices, leaf addresses and same-facing gate.
+                if (reverse_mapped_winding)
+                    std::swap(mapped_triangle[1], mapped_triangle[2]);
+                return source.coverage(state, mapped_triangle);
             };
 
         const TriangleSelector::RegionPaintResult result = dst_sel.paint_region(
             start_facets, coverage, state, edge_limit, node_budget,
-            ReprojectMaxSubdivisionDepth, cancel, paintable_facets, edge_limit_trafo);
+            ReprojectMaxSubdivisionDepth, cancel, paintable_facets, edge_limit_trafo, refinement);
+        stats.nodes_created += result.nodes_created;
+        stats.budget_exhausted |= result.node_budget_exhausted;
         if (result.canceled) {
             stats.canceled = true;
             return stats;
         }
-        stats.nodes_created += result.nodes_created;
-        stats.budget_exhausted |= result.node_budget_exhausted;
 
         if (progress) {
             const int percent = int((state_idx + 1) * 100 / states.size());
@@ -1576,6 +1589,64 @@ static AnnotationData splice_congruent_paint(const FacetsAnnotation             
     return spliced;
 }
 
+// Both Cut and its optional mesh repair must keep the same grammar decision.
+// Each annotation proves its own bytes; markers are neither read nor required.
+using RegionRefinements = std::array<TriangleSelector::RegionRefinementPolicy, 4>;
+static constexpr std::array<SurfacePaintAnnotationTarget, 4> ReprojectLayerTargets {
+    SurfacePaintAnnotationTarget::FdmSupports, SurfacePaintAnnotationTarget::Seam,
+    SurfacePaintAnnotationTarget::MmuSegmentation, SurfacePaintAnnotationTarget::FuzzySkin };
+
+static bool resolve_reprojection_refinements(
+    const std::array<const FacetsAnnotation*, 4> &annotations,
+    const TriangleMesh &src_mesh, uint64_t volume_id, const char *operation,
+    PaintReprojectRefinement refinement, const PaintReprojectCancelCallback &cancel,
+    RegionRefinements &refinements)
+{
+    // Legacy callers do not acquire extra proof allocations or cancel polls.
+    if (refinement != PaintReprojectRefinement::PreserveCanonicalSource)
+        return true;
+    for (size_t layer_idx = 0; layer_idx < annotations.size(); ++layer_idx) {
+        const FacetsAnnotation &annotation = *annotations[layer_idx];
+        if (annotation.empty())
+            continue;
+        if (cancel && cancel())
+            return false;
+
+        PaintDomainPreflightReport proof;
+        PaintDomainPreflightFailure failure = PaintDomainPreflightFailure::InvalidInput;
+        if (src_mesh.its.indices.size() <= std::numeric_limits<uint32_t>::max()) {
+            // Geometric reprojection has no ModelVolume ID. The validator uses
+            // this nonzero context ID only for immutable grammar validation;
+            // it neither acquires authority nor publishes a candidate.
+            const SurfacePaintLegacyVolumeInput input {
+                volume_id != 0u ? volume_id : 1u, uint32_t(src_mesh.its.indices.size()),
+                SurfacePaintState::Unpainted, &annotation.get_data() };
+            failure = surface_paint_validate_exact_legacy_volume(input, proof, cancel);
+        }
+        const bool canceled = failure == PaintDomainPreflightFailure::Cancelled || (cancel && cancel());
+        const bool canonical = !canceled && failure == PaintDomainPreflightFailure::None &&
+            proof.exact_legacy_value_validated && !proof.topology_normalized &&
+            proof.max_depth <= kSurfacePaintMaxLevel;
+        if (canonical)
+            refinements[layer_idx] = TriangleSelector::RegionRefinementPolicy::FullRed;
+        PaintProfiling::log_info([&](auto &log) {
+            log << "phase=paint_reproject_" << operation << "_source_policy"
+                << " volume=" << volume_id << " layer=" << layer_idx
+                << " annotation=" << surface_paint_annotation_target_name(ReprojectLayerTargets[layer_idx])
+                << " requested=1 proof=" << paint_domain_preflight_failure_name(failure)
+                << " exact=" << proof.exact_legacy_value_validated
+                << " adaptive_source=" << proof.topology_normalized
+                << " source_nodes=" << proof.source_node_count
+                << " source_depth=" << proof.max_depth
+                << " chosen_policy=" << (canonical ? "full_red" : "adaptive")
+                << " canceled=" << canceled;
+        });
+        if (canceled)
+            return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // High-level entry points.
 // ---------------------------------------------------------------------------
@@ -1586,6 +1657,19 @@ bool reproject_paint(const ModelVolume &src_volume,
                      const Transform3d      &destination_to_source,
                      const PaintReprojectProgressCallback &progress,
                      const PaintReprojectCancelCallback   &cancel)
+{
+    return reproject_paint(
+        src_volume, dst_volume, dst_to_src_face, destination_to_source,
+        progress, cancel, PaintReprojectRefinement::LegacyAdaptive);
+}
+
+bool reproject_paint(const ModelVolume &src_volume,
+                     ModelVolume       &dst_volume,
+                     const std::vector<int> &dst_to_src_face,
+                     const Transform3d      &destination_to_source,
+                     const PaintReprojectProgressCallback &progress,
+                     const PaintReprojectCancelCallback   &cancel,
+                     PaintReprojectRefinement refinement)
 {
     // Before anything else: the prologue below (the vertex transform and the congruence
     // classification) walks the whole mesh once per volume, which a cut that is already
@@ -1613,6 +1697,12 @@ bool reproject_paint(const ModelVolume &src_volume,
         {src_volume.mmu_segmentation_facets, dst_volume.mmu_segmentation_facets, "mmu",        L("Restoring paint color")},
         {src_volume.fuzzy_skin_facets,       dst_volume.fuzzy_skin_facets,       "fuzzy skin", L("Restoring fuzzy skin")},
     }};
+    RegionRefinements refinements {};
+    if (!resolve_reprojection_refinements(
+            { &src_volume.supported_facets, &src_volume.seam_facets,
+              &src_volume.mmu_segmentation_facets, &src_volume.fuzzy_skin_facets },
+            src_mesh, src_volume.id().id, "cut", refinement, cancel, refinements))
+        return false;
     int active_layers = 0;
     for (const Layer &layer : layers)
         if (!layer.src.empty())
@@ -1622,6 +1712,11 @@ bool reproject_paint(const ModelVolume &src_volume,
 
     // Geometry-only, so it is computed once and shared by all four layers.
     const DestinationInSourceFrame dst_in_source(dst_mesh, destination_to_source);
+    // process_volume_cut() uses mesh.transform(source_to_cut, true). A Cut's
+    // rigid plane transform has positive determinant, so this inverse mapping
+    // is left-handed exactly when that producer flipped the source winding.
+    // Geometric repair has no such producer contract and keeps the default.
+    const bool reverse_mapped_winding = destination_to_source.linear().determinant() < 0.0;
     const double                   src_diagonal = src_mesh.bounding_box().size().norm();
     const CutFaceClassification    classification =
         classify_cut_faces(src_mesh, dst_mesh, dst_to_src_face, dst_in_source,
@@ -1656,6 +1751,7 @@ bool reproject_paint(const ModelVolume &src_volume,
             layer_progress = [&progress, base_percent, span_percent](int percent, const char *message) {
                 progress(base_percent + percent * span_percent / 100, message);
             };
+        const auto layer_refinement = refinements[size_t(&layer - layers.data())];
         ++ layer_index;
         if (progress)
             progress(base_percent, layer.display);
@@ -1698,8 +1794,21 @@ bool reproject_paint(const ModelVolume &src_volume,
                 stats = reproject_one_annotation_by_region(
                     source, dst_sel, seed_index, dst_in_source, edge_limit.value(),
                     band > 0.0 ? float(band) : 0.f, layer_progress, cancel, layer.display,
-                    &classification.fragment_faces, edge_limit.trafo());
+                    &classification.fragment_faces, edge_limit.trafo(), layer_refinement, reverse_mapped_winding);
         }
+        PaintProfiling::log_info([&](auto &log) {
+            log << "phase=paint_reproject_cut_region_result"
+                << " source_volume=" << src_volume.id().id
+                << " destination_volume=" << dst_volume.id().id
+                << " reverse_mapped_winding=" << reverse_mapped_winding
+                << " layer=" << size_t(&layer - layers.data())
+                << " annotation=" << surface_paint_annotation_target_name(ReprojectLayerTargets[size_t(&layer - layers.data())])
+                << " chosen_policy=" << (layer_refinement == TriangleSelector::RegionRefinementPolicy::FullRed ? "full_red" : "adaptive")
+                << " node_budget_per_state=" << stats.node_budget
+                << " nodes_created=" << stats.nodes_created
+                << " budget_exhausted=" << stats.budget_exhausted
+                << " canceled=" << stats.canceled;
+        });
         if (stats.canceled)
             return false;
         layer.dst.set(dst_sel);
@@ -1738,6 +1847,28 @@ bool reproject_paint_geometric(const TriangleMesh     &src_mesh,
                                const PaintReprojectCancelCallback   &cancel,
                                const Transform3d      *dst_world_matrix)
 {
+    return reproject_paint_geometric(
+        src_mesh, src_supported, src_seam, src_mmu, src_fuzzy, dst_mesh, dst_to_src,
+        dst_supported, dst_seam, dst_mmu, dst_fuzzy, progress, cancel, dst_world_matrix,
+        PaintReprojectRefinement::LegacyAdaptive);
+}
+
+bool reproject_paint_geometric(const TriangleMesh     &src_mesh,
+                               const FacetsAnnotation &src_supported,
+                               const FacetsAnnotation &src_seam,
+                               const FacetsAnnotation &src_mmu,
+                               const FacetsAnnotation &src_fuzzy,
+                               const TriangleMesh     &dst_mesh,
+                               const Transform3d      &dst_to_src,
+                               FacetsAnnotation       &dst_supported,
+                               FacetsAnnotation       &dst_seam,
+                               FacetsAnnotation       &dst_mmu,
+                               FacetsAnnotation       &dst_fuzzy,
+                               const PaintReprojectProgressCallback &progress,
+                               const PaintReprojectCancelCallback   &cancel,
+                               const Transform3d      *dst_world_matrix,
+                               PaintReprojectRefinement refinement)
+{
     // Bail out before the whole-mesh prologue below, and before resetting anything, so a
     // cancellation that arrived in the meantime leaves the destination exactly as it was.
     if (cancel && cancel())
@@ -1768,6 +1899,11 @@ bool reproject_paint_geometric(const TriangleMesh     &src_mesh,
         {src_mmu,       dst_mmu,       "mmu",        L("Restoring paint color")},
         {src_fuzzy,     dst_fuzzy,     "fuzzy skin", L("Restoring fuzzy skin")},
     }};
+    RegionRefinements refinements {};
+    if (!resolve_reprojection_refinements(
+            { &src_supported, &src_seam, &src_mmu, &src_fuzzy }, src_mesh, 0u,
+            "geometric", refinement, cancel, refinements))
+        return false;
     int active_layers = 0;
     for (const Layer &layer : layers)
         if (!layer.src.empty())
@@ -1823,6 +1959,7 @@ bool reproject_paint_geometric(const TriangleMesh     &src_mesh,
         // Re-paint each paint state as one brush stroke. This is the accurate path:
         // refinement follows measured overlap area, so a boundary is captured
         // regardless of how coarsely the repair re-triangulated the destination.
+        const auto layer_refinement = refinements[size_t(&layer - layers.data())];
         PaintRegionSource source(src_mesh, layer.src.get_data(), max_sample_distance);
         bool completed = true;
         if (!source.empty() && source.leaf_count() <= RegionPaintMaxSourceLeaves) {
@@ -1831,8 +1968,18 @@ bool reproject_paint_geometric(const TriangleMesh     &src_mesh,
             const RegionReprojectStats stats = reproject_one_annotation_by_region(
                 source, dst_sel, seed_index, dst_in_source, edge_limit.value(),
                 max_sample_distance > 0.0 ? float(max_sample_distance) : 0.f,
-                layer_progress, cancel, layer.display, nullptr, edge_limit.trafo());
+                layer_progress, cancel, layer.display, nullptr, edge_limit.trafo(), layer_refinement);
             completed = !stats.canceled;
+            PaintProfiling::log_info([&](auto &log) {
+                log << "phase=paint_reproject_geometric_region_result"
+                    << " layer=" << size_t(&layer - layers.data())
+                    << " annotation=" << surface_paint_annotation_target_name(ReprojectLayerTargets[size_t(&layer - layers.data())])
+                    << " chosen_policy=" << (layer_refinement == TriangleSelector::RegionRefinementPolicy::FullRed ? "full_red" : "adaptive")
+                    << " node_budget_per_state=" << stats.node_budget
+                    << " nodes_created=" << stats.nodes_created
+                    << " budget_exhausted=" << stats.budget_exhausted
+                    << " canceled=" << stats.canceled;
+            });
             if (completed) {
                 const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - started_at).count();

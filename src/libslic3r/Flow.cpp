@@ -1,6 +1,7 @@
 #include "Flow.hpp"
 #include "I18N.hpp"
 #include "Print.hpp"
+#include <algorithm>
 #include <cmath>
 #include <assert.h>
 
@@ -90,6 +91,10 @@ double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionFloat
     if (opt_nozzle_diameters == nullptr)
         throw_on_missing_variable(opt_key, "nozzle_diameter");
 
+    if (multi_nozzle_diameter_mode_enabled(config))
+        width = width_for_nozzle(width, primary_nozzle_diameter(config),
+            opt_nozzle_diameters->get_at(first_printing_extruder), true);
+
     if (width.percent) {
 		return width.get_abs_value(float(opt_nozzle_diameters->get_at(first_printing_extruder)));
 	}
@@ -106,6 +111,60 @@ double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionFloat
 double Flow::extrusion_width(const std::string& opt_key, const ConfigOptionResolver &config, const unsigned int first_printing_extruder)
 {
     return extrusion_width(opt_key, config.option<ConfigOptionFloatsOrPercentsNullable>(opt_key), config, first_printing_extruder);
+}
+
+ConfigOptionFloatOrPercent Flow::width_for_nozzle(const ConfigOptionFloatOrPercent& width,
+    double preset_nozzle_diameter, double actual_nozzle_diameter, bool multi_nozzle_diameter_mode)
+{
+    if (!multi_nozzle_diameter_mode || width.percent || width.value == 0.)
+        return width;
+    if (!std::isfinite(preset_nozzle_diameter) || !std::isfinite(actual_nozzle_diameter) ||
+        preset_nozzle_diameter <= EPSILON || actual_nozzle_diameter <= EPSILON)
+        throw ConfigurationError("Cannot resolve a line width without valid preset and actual nozzle diameters");
+    return ConfigOptionFloatOrPercent(width.value * actual_nozzle_diameter / preset_nozzle_diameter, false);
+}
+
+// Preview an authored process value without projecting it onto physical nozzle slots.
+// The caller supplies its effective (inherited) type row; nil/missing data must not
+// silently borrow another type's value.
+double Flow::resolve_extrusion_width_for_nozzle(
+    const std::string &opt_key, const ConfigOptionResolver &config,
+    double preset_nozzle_diameter, double actual_nozzle_diameter,
+    bool multi_nozzle_diameter_mode, size_t parameter_row)
+{
+    if (!std::isfinite(actual_nozzle_diameter) || actual_nozzle_diameter <= EPSILON)
+        throw ConfigurationError("Cannot resolve a line width without a valid actual nozzle diameter");
+
+    auto read_width = [&](const std::string &key) -> ConfigOptionFloatOrPercent {
+        const ConfigOption *option = config.option(key);
+        if (const auto *values = dynamic_cast<const ConfigOptionVector<FloatOrPercent> *>(option)) {
+            const size_t index = values->size() == 1 ? 0 : parameter_row;
+            if (index >= values->size() || values->is_nil(index))
+                throw ConfigurationError(key + ": missing effective line width for the selected parameter type");
+            const FloatOrPercent &value = values->values[index];
+            return ConfigOptionFloatOrPercent(value.value, value.percent);
+        }
+        if (const auto *value = dynamic_cast<const ConfigOptionFloatOrPercent *>(option))
+            return *value;
+        throw_on_missing_variable(opt_key, key.c_str());
+        return ConfigOptionFloatOrPercent();
+    };
+
+    ConfigOptionFloatOrPercent width = read_width(opt_key);
+    // Locked infill uses zero as an automatic width, not the global line-width fallback.
+    const bool skin = opt_key == "skin_infill_line_width";
+    const bool skeleton = opt_key == "skeleton_infill_line_width";
+    if (width.value == 0. && !skin && !skeleton && opt_key != "line_width")
+        width = read_width("line_width");
+    width = width_for_nozzle(width, preset_nozzle_diameter, actual_nozzle_diameter,
+                            multi_nozzle_diameter_mode);
+    if (!std::isfinite(width.value))
+        throw ConfigurationError(opt_key + ": invalid effective line width");
+    if (!width.percent && width.value == 0.) {
+        const FlowRole role = skin ? frSolidInfill : skeleton ? frInfill : opt_key_to_flow_role(opt_key);
+        return auto_extrusion_width(role, float(actual_nozzle_diameter));
+    }
+    return width.get_abs_value(actual_nozzle_diameter);
 }
 
 // This constructor builds a Flow object from an extrusion width config setting
@@ -235,15 +294,27 @@ FlowWidthError FlowWidthConfig::validate(double height) const
 size_t resolve_flow_nozzle_index(const Print &print, unsigned int filament_id)
 {
     const PrintConfig &config = print.config();
-    const size_t filament_count = std::max(config.filament_colour.size(), config.filament_diameter.size());
-    if (filament_id > filament_count) {
-        const ExpandedFilamentUsage usage = print.mixed_filament_manager().expand_filament_usage({filament_id}, filament_count);
-        if (!usage.valid() || usage.physical_filament_ids.empty())
-            throw SlicingError(L("Unable to resolve a mixed filament used by the current plate."));
-        filament_id = usage.physical_filament_ids.front();
-    }
     if (filament_id == 0 || config.nozzle_diameter.values.empty())
         throw SlicingError(L("Filament nozzle mapping is incomplete."));
+    const size_t filament_count = config.filament_diameter.size();
+    if (filament_id > filament_count) {
+        const std::vector<unsigned int> physical =
+            print.physical_extruders_for_runtime({filament_id - 1});
+        if (physical.empty())
+            throw SlicingError(L("Unable to resolve a mixed filament used by the current plate."));
+        // Match the runtime proxy: Texture uses its first ordered component;
+        // FullSpectrum ignores zero-weight members when choosing its nozzle.
+        const TextureMappingZone *zone = print.texture_mapping_manager().zone_from_runtime_id(filament_id);
+        if (zone != nullptr) {
+            filament_id = zone->component_ids.front();
+        } else {
+            const ExpandedFilamentUsage usage =
+                print.mixed_filament_manager().expand_filament_usage({filament_id}, filament_count);
+            if (!usage.valid() || usage.physical_filament_ids.empty())
+                throw SlicingError(L("Unable to resolve a mixed filament used by the current plate."));
+            filament_id = usage.physical_filament_ids.front();
+        }
+    }
     if (config.support_filament_nozzle_mapping.value &&
         (filament_id > config.filament_map.size() || config.filament_map.values[filament_id - 1] <= 0))
         throw SlicingError(L("Filament nozzle mapping is incomplete."));
@@ -256,31 +327,91 @@ size_t resolve_flow_nozzle_index(const Print &print, unsigned int filament_id)
     throw SlicingError(L("Filament nozzle mapping points to an unavailable nozzle."));
 }
 
-static size_t support_flow_nozzle_index(const PrintObject &object, bool is_interface)
+unsigned int resolve_support_filament(const PrintObject &object, bool is_interface,
+                                      const PrintObjectConfig *source_config)
 {
     const Print &print = *object.print();
     const PrintConfig &config = print.config();
-    const int filament = is_interface ? object.config().support_interface_filament.value : object.config().support_filament.value;
+    const PrintObjectConfig &object_config = source_config == nullptr ? object.config() : *source_config;
+    const int filament = is_interface ? object_config.support_interface_filament.value : object_config.support_filament.value;
+    if (!multi_nozzle_diameter_mode_enabled(print.full_print_config())) {
+        const std::vector<unsigned int> object_filaments = object.object_extruders();
+        const std::vector<unsigned int> physical =
+            print.physical_support_extruders_for_runtime(filament, object_filaments);
+        // Support Flow also supplies widths for necessity checks and skirt sizing
+        // when support is disabled. Match SlicingParameters: only configured
+        // support/raft generation requires compatible candidate nozzle diameters.
+        if (object.has_support_material())
+            (void)print.support_nozzle_diameter_for_runtime(filament, object_filaments);
+        if (filament > 0)
+            return filament;
+        // Automatic support chooses a stable participating object filament,
+        // preferring a non-soluble component for its nozzle-specific width.
+        if (filament == 0) {
+            for (const unsigned int id : physical)
+                if (!config.filament_soluble.get_at(id))
+                    return id + 1;
+        }
+        return physical.front() + 1;
+    }
     if (filament > 0)
-        return resolve_flow_nozzle_index(print, unsigned(filament));
+        return unsigned(filament);
 
-    // Automatic support has one geometry Flow before per-layer tool scheduling.
-    // Choose a stable participating model filament, preferring non-soluble ones,
-    // instead of accidentally reading an idle physical nozzle through -1.
+    // Multi-diameter support has one geometry Flow: choose its material before
+    // slicing and retain that same material for tool ordering and G-code output.
+    const bool multi_diameter = multi_nozzle_diameter_mode_enabled(print.full_print_config());
     std::vector<unsigned int> model_filaments;
-    for (const PrintObject *candidate : print.objects())
-        for (const PrintRegion &region : candidate->all_regions())
+    if (multi_diameter) {
+        for (const PrintRegion &region : object.all_regions())
             region.collect_object_printing_extruders(print, model_filaments);
+    } else {
+        for (const PrintObject *candidate : print.objects())
+            for (const PrintRegion &region : candidate->all_regions())
+                region.collect_object_printing_extruders(print, model_filaments);
+    }
     for (unsigned int &id : model_filaments)
         ++id;
     const size_t filament_count = std::max(config.filament_colour.size(), config.filament_diameter.size());
     const ExpandedFilamentUsage usage = print.mixed_filament_manager().expand_filament_usage(model_filaments, filament_count);
     if (!usage.valid() || usage.physical_filament_ids.empty())
         throw SlicingError(L("Unable to resolve a mixed filament used by the current plate."));
+
+    std::vector<unsigned int> excluded_filaments;
+    if (multi_diameter && !is_interface && object_config.support_interface_not_for_body.value &&
+        object_config.support_interface_filament.value > 0) {
+        const ExpandedFilamentUsage interface_usage = print.mixed_filament_manager().expand_filament_usage(
+            {unsigned(object_config.support_interface_filament.value)}, filament_count);
+        if (!interface_usage.valid())
+            throw SlicingError(L("Unable to resolve a mixed filament used by the current plate."));
+        excluded_filaments = interface_usage.physical_filament_ids;
+    }
+    const auto allowed = [&excluded_filaments](unsigned int id) {
+        return std::find(excluded_filaments.begin(), excluded_filaments.end(), id) == excluded_filaments.end();
+    };
     for (unsigned int id : usage.physical_filament_ids)
-        if (!config.filament_soluble.get_at(id - 1))
-            return resolve_flow_nozzle_index(print, id);
-    return resolve_flow_nozzle_index(print, usage.physical_filament_ids.front());
+        if (allowed(id) && !config.filament_soluble.get_at(id - 1))
+            return id;
+    for (unsigned int id : usage.physical_filament_ids)
+        if (allowed(id))
+            return id;
+    throw SlicingError(L("No model filament is available for the support base. Please select a support filament."));
+}
+
+static size_t support_flow_nozzle_index(const PrintObject &object, bool is_interface)
+{
+    return resolve_flow_nozzle_index(*object.print(), resolve_support_filament(object, is_interface));
+}
+
+static FlowWidthConfig resolved_flow_width(const Print& print, FlowRole role,
+    const ConfigOptionFloatOrPercent& width, size_t physical_nozzle, const char* source_key)
+{
+    const auto& full_config = print.full_print_config();
+    const double actual = print.config().nozzle_diameter.get_at(physical_nozzle);
+    const bool multi = multi_nozzle_diameter_mode_enabled(full_config);
+    // This is the sole scaling boundary for validation and generated geometry.
+    // A FlowWidthConfig already contains effective values; its flow() must not rescale it.
+    return {role, Flow::width_for_nozzle(width, multi ? primary_nozzle_diameter(full_config) : actual, actual, multi),
+            actual, source_key};
 }
 
 FlowWidthConfig resolve_model_flow_width(const PrintObject &object, const PrintRegion &region,
@@ -309,7 +440,7 @@ FlowWidthConfig resolve_model_flow_width(const PrintObject &object, const PrintR
         width = nozzle_variant_option(object.config().line_width, nozzle);
         key = "line_width";
     }
-    return {role, width, print_config.nozzle_diameter.get_at(nozzle), key};
+    return resolved_flow_width(*object.print(), role, width, nozzle, key);
 }
 
 FlowWidthConfig resolve_support_flow_width(const PrintObject &object, bool is_interface, bool first_layer)
@@ -330,7 +461,7 @@ FlowWidthConfig resolve_support_flow_width(const PrintObject &object, bool is_in
         width = nozzle_variant_option(object.config().line_width, nozzle);
         key = "line_width";
     }
-    return {is_interface ? frSupportMaterialInterface : frSupportMaterial, width, config.nozzle_diameter.get_at(nozzle), key};
+    return resolved_flow_width(*object.print(), is_interface ? frSupportMaterialInterface : frSupportMaterial, width, nozzle, key);
 }
 
 FlowWidthConfig resolve_infill_detail_flow_width(const PrintObject &object, const PrintRegion &region,
@@ -339,27 +470,30 @@ FlowWidthConfig resolve_infill_detail_flow_width(const PrintObject &object, cons
     const size_t nozzle = resolve_flow_nozzle_index(*object.print(), region.extruder(role));
     const auto &option = skin ? region.config().skin_infill_line_width : region.config().skeleton_infill_line_width;
     // Locked infill passes zero directly to Flow's automatic width calculation.
-    return {role, nozzle_variant_option(option, nozzle), object.print()->config().nozzle_diameter.get_at(nozzle),
-            skin ? "skin_infill_line_width" : "skeleton_infill_line_width"};
+    return resolved_flow_width(*object.print(), role, nozzle_variant_option(option, nozzle), nozzle,
+        skin ? "skin_infill_line_width" : "skeleton_infill_line_width");
 }
 
-FlowWidthConfig resolve_skirt_flow_width(const Print &print)
+FlowWidthConfig resolve_skirt_flow_width(const Print &print, const PrintObject *object)
 {
     const PrintConfig &config = print.config();
-    const size_t nozzle = print.objects().empty() ? 0 : support_flow_nozzle_index(*print.objects().front(), false);
+    const unsigned int filament = object ? print.sequential_filament(*object) : 0;
+    const size_t nozzle = filament ? resolve_flow_nozzle_index(print, filament) :
+                          print.objects().empty() ? 0 : support_flow_nozzle_index(*print.objects().front(), false);
     ConfigOptionFloatOrPercent width = nozzle_variant_option(config.initial_layer_line_width, nozzle);
     const char *key = "initial_layer_line_width";
     if (width.value <= 0. && !print.objects().empty()) {
-        width = nozzle_variant_option(print.objects().front()->config().line_width, nozzle);
+        width = nozzle_variant_option((filament ? object : print.objects().front())->config().line_width, nozzle);
         key = "line_width";
     }
-    return {frPerimeter, width, config.nozzle_diameter.get_at(nozzle), key};
+    return resolved_flow_width(print, frPerimeter, width, nozzle, key);
 }
 
-FlowWidthConfig resolve_brim_flow_width(const Print &print)
+FlowWidthConfig resolve_brim_flow_width(const Print &print, const PrintObject *object)
 {
-    const PrintRegionConfig &region = print.get_print_region(0).config();
-    const size_t nozzle = resolve_flow_nozzle_index(print, region.wall_filament.value);
+    const unsigned int filament = object ? print.sequential_filament(*object) : 0;
+    const PrintRegionConfig &region = filament ? object->printing_region(0).config() : print.get_print_region(0).config();
+    const size_t nozzle = resolve_flow_nozzle_index(print, filament ? filament : region.wall_filament.value);
     ConfigOptionFloatOrPercent width = nozzle_variant_option(print.config().initial_layer_line_width, nozzle);
     const char *key = "initial_layer_line_width";
     if (width.value <= 0.) {
@@ -367,10 +501,10 @@ FlowWidthConfig resolve_brim_flow_width(const Print &print)
         key = "inner_wall_line_width";
     }
     if (width.value <= 0.) {
-        width = nozzle_variant_option(print.objects().front()->config().line_width, nozzle);
+        width = nozzle_variant_option((filament ? object : print.objects().front())->config().line_width, nozzle);
         key = "line_width";
     }
-    return {frPerimeter, width, print.config().nozzle_diameter.get_at(nozzle), key};
+    return resolved_flow_width(print, frPerimeter, width, nozzle, key);
 }
 
 Flow support_material_flow(const PrintObject *object, float layer_height)
@@ -402,7 +536,8 @@ Flow support_material_interface_flow(const PrintObject *object, float layer_heig
         ConfigOptionFloatOrPercent _ironing_width =  ConfigOptionFloatOrPercent(ironing_width, false);
         const PrintConfig &print_config = object->print()->config();
         const size_t nozzle_index = support_flow_nozzle_index(*object, true);
-        const ConfigOptionFloatOrPercent default_width = nozzle_variant_option(object->config().line_width, nozzle_index);
+        const ConfigOptionFloatOrPercent default_width = resolved_flow_width(*object->print(), frSupportIroning,
+            nozzle_variant_option(object->config().line_width, nozzle_index), nozzle_index, "line_width").width;
         return Flow::new_from_config_width(
             frSupportIroning,
             // The width parameter accepted by new_from_config_width is of type ConfigOptionFloatOrPercent, the Flow class takes care of the percent to value substitution.

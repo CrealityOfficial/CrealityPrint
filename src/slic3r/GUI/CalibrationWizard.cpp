@@ -1,4 +1,5 @@
 #include "CalibrationWizard.hpp"
+#include "Widgets/DialogScroll.hpp"
 #include "I18N.hpp"
 #include "GUI_App.hpp"
 #include "MsgDialog.hpp"
@@ -53,7 +54,7 @@ CalibrationWizard::CalibrationWizard(wxWindow* parent, CalibMode mode, wxWindowI
 
     wxBoxSizer* main_sizer = new wxBoxSizer(wxVERTICAL);
 
-    m_scrolledWindow = new wxScrolledWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxHSCROLL | wxVSCROLL);
+    m_scrolledWindow = new DialogStyle::ScrollView(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxHSCROLL | wxVSCROLL);
     m_scrolledWindow->SetScrollRate(5, 5);
     m_scrolledWindow->SetBackgroundColour(*wxWHITE);
 
@@ -67,7 +68,7 @@ CalibrationWizard::CalibrationWizard(wxWindow* parent, CalibMode mode, wxWindowI
 
     m_scrolledWindow->SetSizer(padding_sizer);
 
-    main_sizer->Add(m_scrolledWindow, 1, wxEXPAND | wxALL, FromDIP(10));
+    main_sizer->Add(DialogStyle::ScrollArea(*m_scrolledWindow, true), 1, wxEXPAND | wxALL, FromDIP(10));
 
     this->SetSizer(main_sizer);
     this->Layout();

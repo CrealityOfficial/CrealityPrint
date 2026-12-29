@@ -34,6 +34,8 @@
 #define wxMSW false
 #endif
 
+class CheckBox;
+
 namespace Slic3r { namespace GUI {
 
 class Field;
@@ -241,6 +243,7 @@ public:
 	/// Fires the enable or disable function, based on the input.
     void			toggle(bool en);
     bool            is_enabled();
+    void            set_ui_available(bool available);
 
 	virtual wxString	get_tooltip_text(const wxString& default_string);
 
@@ -280,6 +283,8 @@ public:
 	const bool				combine_side_text()		{ return m_combine_side_text; } // BBS: new param style
 
 protected:
+    wxSize process_input_size() const;
+
 	// current value
 	boost::any			m_value;
     // last maeningful value
@@ -287,6 +292,8 @@ protected:
 
     int                 m_em_unit;
     bool m_combine_side_text = false;
+    bool m_ui_available = true;
+    bool m_requested_enabled = true;
 
     bool    bEnterPressed = false;
     wxString m_na_value    = _(L("N/A"));
@@ -600,6 +607,8 @@ public:
 };
 
 std::vector<std::pair<int, wxString>> get_multi_variant_input_layout(const std::string& opt_key);
+bool is_nozzle_type_auto_field(const std::string& opt_key);
+wxString get_multi_variant_input_unavailable_reason(const std::string& opt_key, int opt_index);
 
 class MultiVariantField : public Field {
     using Field::Field;
@@ -608,11 +617,13 @@ public:
     struct VariantControl {
         t_field       field;
         wxPanel*      row {nullptr};
+        wxPanel*      editor {nullptr};
         wxStaticText* label {nullptr};
-        wxCheckBox*   override_checkbox {nullptr};
+        ::CheckBox*   override_checkbox {nullptr};
         bool          override_allowed {true};
         int           opt_index {-1};
         wxString      label_text;
+        wxString      unavailable_reason;
 
         VariantControl() = default;
         VariantControl(t_field&& field_, wxPanel* row_, wxStaticText* label_, int opt_index_, wxString label_text_)
@@ -632,6 +643,7 @@ public:
     void refresh_layout();
     void release_windows();
     Field* get_field(int opt_index) const;
+    bool is_index_available(int opt_index) const;
     void set_index_value(int opt_index, const boost::any& value);
     void set_override_state(int opt_index, bool overridden, bool allowed);
     const std::vector<VariantControl>& controls() const { return m_controls; }
@@ -649,12 +661,15 @@ private:
     t_field create_field(int opt_index, wxWindow* parent);
     VariantControl create_control(int opt_index, const wxString& label_text);
     void clear_controls();
+    void refresh_availability(bool force_layout = false);
     void update_panel_size();
 
     wxPanel* m_panel {nullptr};
     wxBoxSizer* m_variant_sizer {nullptr};
     std::vector<VariantControl> m_controls;
 };
+
+bool consume_pooled_window_dpi_mismatch();
 
 } // GUI
 } // Slic3r

@@ -9,7 +9,7 @@ HybridVertexVector::HybridVertexVector(bool use_short_type)
 
 HybridVertexVector::~HybridVertexVector() {}
 
-HybridVertexVector::HybridVertexVector(HybridVertexVector&& other) 
+HybridVertexVector::HybridVertexVector(HybridVertexVector&& other) noexcept
 : m_use_short_type(other.m_use_short_type)
 , m_vector_f(std::move(other.m_vector_f))
 , m_vector_s(std::move(other.m_vector_s))
@@ -34,7 +34,7 @@ HybridVertexVector& HybridVertexVector::operator=(const HybridVertexVector& othe
     return *this;
 }
 
-HybridVertexVector& HybridVertexVector::operator=(HybridVertexVector&& other)
+HybridVertexVector& HybridVertexVector::operator=(HybridVertexVector&& other) noexcept
 {
     if (this != &other) {
         if (m_use_short_type == other.m_use_short_type) {
@@ -134,6 +134,19 @@ void HybridVertexVector::push_back(const float& _Val)
     }
 }
 
+void HybridVertexVector::append(const float* values, size_t count)
+{
+    if (count == 0)
+        return;
+
+    // 尾部范围插入只提交一次；short 模式保持原 float 到 short 的截断转换。
+    if (m_use_short_type) {
+        m_vector_s.insert(m_vector_s.end(), values, values + count);
+    } else {
+        m_vector_f.insert(m_vector_f.end(), values, values + count);
+    }
+}
+
 void HybridVertexVector::emplace_back(const unsigned short& _Val)
 {
     if (m_use_short_type) {
@@ -169,8 +182,6 @@ bool HybridVertexVector::empty() const
     }
 }
 
-#if 0
-
 void HybridVertexVector::reserve(size_t count)
 {
     if (m_use_short_type) {
@@ -179,6 +190,8 @@ void HybridVertexVector::reserve(size_t count)
         m_vector_f.reserve(count);
     }
 }
+
+#if 0
 
 float HybridVertexVector::front() const
 {

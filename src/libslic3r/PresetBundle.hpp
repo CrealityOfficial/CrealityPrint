@@ -2,9 +2,13 @@
 #define slic3r_PresetBundle_hpp_
 
 #include "Preset.hpp"
+#include "LegacyK3Project.hpp"
+#include "FilamentCompatibility.hpp"
 #include "AppConfig.hpp"
 #include "enum_bitmask.hpp"
+#include "SurfacePaint/SurfacePaintPaletteAppend.hpp"
 #include "MixedFilament.hpp"  // 添加这行
+#include "TextureMapping.hpp"
 
 #include <memory>
 #include <unordered_map>
@@ -35,6 +39,11 @@ enum VendorType {
 
 namespace Slic3r {
 
+// Preserve explicit project values across preset and GUI refreshes. Saved
+// matrices are authoritative even when their values resemble a default.
+bool preserve_project_owned_options(DynamicConfig &destination, const ConfigBase &project);
+class Model;
+
 struct NozzleVariantInfo
 {
     int              variant_index      = 0;
@@ -44,6 +53,20 @@ struct NozzleVariantInfo
     bool             is_default         = false;
     double           min_layer_height   = 0.0;
     double           max_layer_height   = 0.0;
+};
+
+// Availability is evaluated for one physical nozzle at a time before merging display rows.
+enum class FilamentNozzleAvailability {
+    Available,
+    NozzleNotInstalled,
+    FilamentNotSupported,
+    InvalidConfiguration
+};
+
+struct FilamentNozzleVariantChoice {
+    NozzleVariantInfo variant;
+    FilamentNozzleAvailability availability {FilamentNozzleAvailability::InvalidConfiguration};
+    std::string diagnostic;
 };
 
 // Bundle of Print + Filament + Printer presets.
@@ -78,9 +101,23 @@ public:
     // Incompatible changes leave this bundle untouched and return a reason.
     bool apply_profile_update(const PresetBundle &updated, std::string &reason);
 
-    // Load selections (current print, current filaments, current printer) from config.ini
-    // This is done just once on application start up.
-    //BBS: change it to public
+    struct PrinterSelection {
+        std::string       preset_name;
+        std::string       model;
+        PrinterTechnology technology {ptFFF};
+        bool              type_parameters {false};
+        std::vector<NozzleVariantInfo> installed_nozzles;
+        std::string       diameter;
+        bool              multi_diameter {false};
+        bool              project_installation {false};
+        bool              embedded {false};
+
+        bool requires_nozzle_reset(const PrinterSelection &target) const;
+    };
+    PrinterSelection printer_selection(bool capture_installation = false) const;
+    bool restore_nozzles_for_new_project(const PrinterSelection &previous, AppConfig &config);
+
+    // Restore startup preferences or select the printer offered by the configuration guide.
     void     load_selections(AppConfig &config, const PresetPreferences& preferred_selection = PresetPreferences());
 
     // BBS Load user presets
@@ -147,7 +184,23 @@ public:
     //BBS: project embedded preset logic
     void migrate_preset_references(DynamicPrintConfig &config) const;
     PresetsConfigSubstitutions load_project_embedded_presets(std::vector<Preset*> project_presets, ForwardCompatibilitySubstitutionRule substitution_rule);
+    // Only for a temporary bundle that the caller discards if loading fails.
+    PresetsConfigSubstitutions load_project_embedded_presets_in_place(std::vector<Preset*> project_presets, ForwardCompatibilitySubstitutionRule substitution_rule);
     std::vector<Preset*> get_current_project_embedded_presets();
+    static bool is_legacy_k3_project(const DynamicPrintConfig &config);
+    bool restore_legacy_k3_project(const std::string &path, const DynamicPrintConfig &config, Semver version,
+                                   const std::vector<Preset*> &presets, Model *model = nullptr);
+    std::unique_ptr<PresetBundle> prepare_legacy_k3_project(const std::string &path, const DynamicPrintConfig &config,
+        Semver version, const std::vector<Preset*> &presets, Model *model, const LegacyK3ConflictResolver &resolve,
+        LegacyProjectRecovery *recovery = nullptr) const;
+    // Construct a native project from local presets and translated, portable design settings.
+    std::unique_ptr<PresetBundle> prepare_foreign_nozzle_project(const DynamicPrintConfig &source,
+        const DynamicPrintConfig &target, std::vector<size_t> &unresolved_slots) const;
+    void restore_nozzle_type_project(const std::string &path, const DynamicPrintConfig &config, Semver version,
+                                     const std::vector<Preset*> &presets);
+    void restore_nozzle_type_project(const std::string &path, const DynamicPrintConfig &config, Semver version,
+                                     const std::vector<Preset*> &presets, const PresetBundle *system_rows);
+    const DynamicPrintConfig &nozzle_type_filament_config(const Preset &preset) const;
     void reset_project_embedded_presets();
 
     //BBS: find printer model
@@ -157,6 +210,8 @@ public:
 
     // Export selections (current print, current filaments, current printer) into config.ini
     void            export_selections(AppConfig &config);
+    void            remember_single_nozzle_process(AppConfig &config) const;
+    void            remember_nozzle_selection(AppConfig &config, bool save_installation);
     std::string     printer_model_identity(const Preset &preset) const;
     double          default_flush_multiplier() const;
     void            load_flush_multiplier(AppConfig &config);
@@ -170,14 +225,16 @@ public:
                         bool is_native_project);
 
     // BBS
-    void            set_num_filaments(unsigned int n, std::string new_col = "");
-    void         update_num_filaments(unsigned int to_del_flament_id, int replace_filament_id = -1);
+    bool            set_num_filaments(unsigned int n, std::string new_col = "");
+    bool         update_num_filaments(unsigned int to_del_flament_id, int replace_filament_id = -1);
+    void            initialize_added_filament_nozzles(size_t first_new_slot);
 
     unsigned int sync_ams_list(unsigned int & unknowns);
     //BBS: check whether this is the only edited filament
     bool is_the_only_edited_filament(unsigned int filament_index);
 
     // Orca: update selected filament and print
+    void           restore_printer_process(AppConfig &config);
     void           update_selections(AppConfig &config);
     void           update_selections(AppConfig &config, bool restore_flush_volumes);
     void set_calibrate_printer(std::string name);
@@ -219,8 +276,10 @@ public:
     // and they are being used by slicing core.
     DynamicPrintConfig          project_config;
 
-    // Mixed filament manager for virtual filament color mixing
+    // FullSpectrum and Texture Mapping intentionally keep independent managers.
     MixedFilamentManager        mixed_filaments;
+    TextureMappingManager       texture_mapping;
+    TextureMappingGlobalSettings texture_mapping_global_settings;
 
     // There will be an entry for each system profile loaded,
     // and the system profiles will point to the VendorProfile instances owned by PresetBundle::vendors.
@@ -243,6 +302,49 @@ public:
     NozzleVariantInfo              get_selected_nozzle_variant(size_t physical_extruder_id) const;
     std::vector<int>               get_selected_nozzle_variant_indices() const;
     bool                           has_mixed_selected_nozzle_variants() const;
+    // H2 transactions operate on source presets; physical installation is never changed by a mode switch.
+    bool synchronize_nozzle_type_preset_sources();
+    void invalidate_nozzle_mode_selection_snapshots();
+    // Explicit printer changes only; project loading restores its own nozzle state.
+    void reset_project_nozzle_state_for_printer_switch();
+    // Session-only return state, separate from persisted project metadata and preset edits.
+    void cache_nozzle_printer_switch_state();
+    bool restore_nozzle_printer_switch_state(bool restore_preset_selections);
+    void revalidate_nozzle_printer_switch_mapping();
+    PrinterSwitchEdits capture_printer_switch_edits(Preset::Type type, std::vector<std::string> options) const;
+    std::vector<std::string> apply_printer_switch_edits(const std::map<Preset::Type, PrinterSwitchEdits> &edits);
+    void cache_nozzle_type_preset_edits(Preset::Type type);
+    void restore_nozzle_type_preset_edits(Preset::Type type);
+    void forget_nozzle_type_preset_edits(Preset::Type type, const std::string &name);
+    bool set_nozzle_diameter_mode(bool multi, const std::string &single_diameter = {}, const std::string &printer_name = {},
+                                  const std::vector<NozzleVariantInfo> *physical_nozzles = nullptr,
+                                  AppConfig *local_config = nullptr, DynamicPrintConfig *validated_full_config = nullptr);
+    // Hardware edits preserve mode and source preset choices; unresolved material assignments remain visible.
+    bool set_physical_nozzle_variants(const std::vector<NozzleVariantInfo> &variants);
+    // Display all model-supported specifications, including unavailable ones and their reasons.
+    std::vector<FilamentNozzleVariantChoice> get_filament_nozzle_variant_choices(size_t filament) const;
+    // Installed, supported specifications usable by this material (warnings remain selectable).
+    std::vector<NozzleVariantInfo> get_filament_nozzle_variants(size_t filament) const;
+    // Additional check for printer-compatible menu candidates. Multi-diameter slots choose their own target.
+    bool is_filament_compatible_with_single_diameter(const Preset &preset) const;
+    NozzleVariantInfo get_selected_filament_nozzle_variant(size_t filament) const;
+    bool set_filament_nozzle_variant(size_t filament, const NozzleVariantInfo &variant,
+                                     bool validate_full_config = false,
+                                     DynamicPrintConfig *validated_full_config = nullptr);
+    // Read-only CFS preview: resolve and validate one material against one installed nozzle.
+    const Preset& resolve_device_filament_recipe(const std::string& preset_name, size_t physical_nozzle,
+                                                const NozzleVariantInfo& reported) const;
+    // Commit a device filament and its selected specification together.
+    bool select_device_filament(size_t filament, const std::string& preset_name, const std::string& color,
+                                const NozzleVariantInfo* variant = nullptr, int physical_nozzle = -1,
+                                DynamicPrintConfig* runtime_config = nullptr);
+    const Preset &find_nozzle_type_filament_recipe(const Preset &source, const std::string &diameter) const;
+    PresetCompatibilityResult evaluate_preset_compatibility(const Preset &preset, const Preset &printer,
+                                                           const Preset *process = nullptr) const;
+
+    FilamentCompatibilityMatrix    filament_compatibility_matrix() const;
+    // A single edited preset for the parameter page; nullptr uses project filament slots.
+    FilamentCompatibilityMatrix    filament_compatibility_matrix(const DynamicPrintConfig* filament_config) const;
     std::string                    initialize_project_filament_mapping();
     void                           sync_project_filament_mapping_mode();
     bool                           should_preserve_project_filament_mapping() const { return m_preserve_project_filament_mapping; }
@@ -254,9 +356,12 @@ public:
     std::vector<bool>              get_print_preset_nozzle_compatibility(const Preset &preset, bool hard_limits = false) const;
     bool                            is_print_preset_compatible_with_nozzle_variants(const Preset &preset, bool hard_limits = false) const;
 
-    DynamicPrintConfig          full_config() const;
+    enum class ConfigPurpose { Runtime, Project };
+    DynamicPrintConfig          full_config(ConfigPurpose purpose = ConfigPurpose::Runtime) const;
     // full_config() with the some "useless" config removed.
-    DynamicPrintConfig          full_config_secure() const;
+    DynamicPrintConfig          full_config_secure(ConfigPurpose purpose = ConfigPurpose::Runtime) const;
+    // Validate the complete material table carried by a project, including row ownership.
+    static bool                 has_project_filament_table(const DynamicPrintConfig &config);
 
 
     // Load user configuration and store it into the user profiles.
@@ -267,7 +372,12 @@ public:
     // Load configuration that comes from a model file containing configuration, such as 3MF et al.
     // This method is called by the Plater.
     void                        load_config_model(const std::string &name, DynamicPrintConfig config, Semver file_version = Semver(), bool isCreality3mf = true)
-        { this->load_config_file_config(name, true, std::move(config), file_version, false, false, isCreality3mf); }
+    {
+        // An omitted diameter map must replace the previous project's selections with the empty default.
+        if (Preset::printer_technology(config) == ptFFF && !has_nozzle_type_parameters(config))
+            config.option<ConfigOptionStrings>("filament_diameter_map", true);
+        this->load_config_file_config(name, true, std::move(config), file_version, false, false, isCreality3mf);
+    }
 
     // Load an external config file containing the print, filament and printer presets.
     // Instead of a config file, a G-code may be loaded containing the full set of parameters.
@@ -314,6 +424,8 @@ public:
     // Set the filament preset name. As the name could come from the UI selection box,
     // an optional "(modified)" suffix will be removed from the filament name.
     void                        set_filament_preset(size_t idx, const std::string &name);
+    // Apply a complete device selection in one transaction. No change keeps live references valid.
+    bool apply_filament_selections(const std::vector<std::string> &names, const std::vector<std::string> &colors);
 
     // Read out the number of extruders from an active printer preset,
     // update size and content of filament_presets.
@@ -333,15 +445,17 @@ public:
                                  unsigned int deleted_filament_id,
                                  int replace_filament_id = -1);
     
-    // Consume and clear the last filament ID remap
-    std::vector<unsigned int> consume_last_filament_id_remap();
+    // Consume the remap together with its strictly qualified physical-append context.
+    std::vector<unsigned int> consume_last_filament_id_remap(
+        SurfacePaintPhysicalPaletteAppend* palette_append = nullptr);
 
     // Update the is_compatible flag of all print and filament presets depending on whether they are marked
     // as compatible with the currently selected printer (and print in case of filament presets).
     // Also updates the is_visible flag of each preset.
     // If select_other_if_incompatible is true, then the print or filament preset is switched to some compatible
     // preset if the current print or filament preset is not compatible.
-    void                        update_compatible(PresetSelectCompatibleType select_other_print_if_incompatible, PresetSelectCompatibleType select_other_filament_if_incompatible);
+    void                        update_compatible(PresetSelectCompatibleType select_other_print_if_incompatible, PresetSelectCompatibleType select_other_filament_if_incompatible,
+                                                  bool switching_fff_model = false);
     void                        update_compatible(PresetSelectCompatibleType select_other_if_incompatible) { this->update_compatible(select_other_if_incompatible, select_other_if_incompatible); }
 
     // Set the is_visible flag for printer vendors, printer models and printer variants
@@ -421,6 +535,9 @@ private:
     // Update renamed_from and alias maps of system profiles.
     void 						update_system_maps();
 
+    bool load_selections(AppConfig &config, const PresetPreferences &preferred_selection, const PrinterSelection *previous_printer,
+                         const PresetBundle *previous_bundle);
+    void load_filament_slots_from_config(AppConfig &config, const std::string &printer_name);
     // Set the is_visible flag for filaments and sla materials,
     // apply defaults based on enabled printers when no filaments/materials are installed.
     void                        load_installed_filaments(AppConfig &config);
@@ -436,7 +553,66 @@ private:
     /*ConfigSubstitutions         load_config_file_config_bundle(
         const std::string &path, const boost::property_tree::ptree &tree, ForwardCompatibilitySubstitutionRule compatibility_rule);*/
 
-    DynamicPrintConfig          full_fff_config() const;
+    PresetsConfigSubstitutions load_project_embedded_presets_impl(std::vector<Preset*> presets, ForwardCompatibilitySubstitutionRule rule,
+                                                                 const PresetBundle &system_rows);
+    void load_nozzle_type_project_config(const std::string &path, const DynamicPrintConfig &config, Semver version,
+                                         const PresetBundle &system_rows);
+    // Complete source presets already owned by the project, independent of session edit caches.
+    std::map<std::pair<Preset::Type, std::string>, Preset> m_nozzle_project_sources;
+    // A 3MF may supply the installation even when it reuses a local printer preset.
+    std::string m_project_nozzle_printer;
+    std::vector<NozzleVariantInfo> resolve_nozzle_installation(const std::string &saved) const;
+    class NozzleTransactionGuard;
+    bool stage_physical_nozzle_variants(const std::vector<NozzleVariantInfo> &variants);
+    void complete_installed_nozzle_type_rows();
+    void activate_extruder_mode(bool multi);
+    bool synchronize_nozzle_type_preset_sources_impl(bool strict_recipes);
+    void synchronize_nozzle_type_filament_mapping();
+    unsigned int sync_ams_list_impl(unsigned int &unknowns);
+    void set_filament_preset_impl(size_t idx, const std::string &name);
+    void set_filament_nozzle_variant_impl(size_t filament, const NozzleVariantInfo &variant);
+    const Preset *try_find_nozzle_type_printer(const std::string &diameter, bool multi) const;
+    const Preset &find_nozzle_type_printer(const std::string &diameter, bool multi) const;
+    void project_nozzle_retraction_lengths(DynamicPrintConfig &runtime) const;
+    const DynamicPrintConfig &nozzle_type_preset_config(const Preset &preset) const;
+    PresetCompatibilityResult evaluate_nozzle_type_source_compatibility(const DynamicPrintConfig &config,
+                                                                       const Preset &printer, bool source_is_default) const;
+    bool nozzle_type_source_matches_printer(const DynamicPrintConfig &config, const std::string &name) const;
+    const Preset *preferred_nozzle_process(const Preset &printer, AppConfig *local_config = nullptr) const;
+    bool nozzle_type_recipe_matches(const Preset &recipe, const std::string &diameter) const;
+    const Preset *find_nozzle_type_filament_recipe_if_available(const Preset &source, const std::string &diameter) const;
+    void select_nozzle_type_preset(PresetCollection &collection, const std::string &name,
+                                  std::map<std::string, DynamicPrintConfig> &edits);
+    struct NozzlePrinterSwitchState {
+        DynamicPrintConfig selections;
+        std::string metadata;
+        std::set<std::pair<Preset::Type, std::string>> sources;
+        bool preserve_mapping = false;
+    };
+    std::map<std::pair<std::string, std::string>, NozzlePrinterSwitchState> m_nozzle_printer_switch_states;
+    std::map<std::string, DynamicPrintConfig> m_nozzle_printer_edits;
+    // An untagged K3 0.4 source serves both modes. The active edit stays in the normal preset cache.
+    struct ExtruderModeDraft {
+        bool active_multi;
+        DynamicPrintConfig inactive;
+    };
+    std::map<std::string, ExtruderModeDraft> m_extruder_mode_drafts;
+    std::map<std::string, DynamicPrintConfig> m_nozzle_process_edits;
+    std::map<std::string, DynamicPrintConfig> m_nozzle_filament_edits;
+    std::string m_single_nozzle_printer;
+    std::string m_single_nozzle_process;
+    std::vector<std::string> m_single_nozzle_targets;
+    std::vector<std::string> m_single_nozzle_filaments;
+    std::vector<int> m_single_nozzle_mapping;
+    std::vector<int> m_single_nozzle_flows;
+    std::string m_multi_nozzle_printer;
+    std::string m_multi_nozzle_process;
+    std::vector<std::string> m_multi_nozzle_targets;
+    std::vector<std::string> m_multi_nozzle_filaments;
+    std::vector<int> m_multi_nozzle_mapping;
+    std::vector<int> m_multi_nozzle_flows;
+
+    DynamicPrintConfig          full_fff_config(ConfigPurpose purpose) const;
     DynamicPrintConfig          full_sla_config() const;
 
     // Orca: used for validation only
@@ -446,8 +622,22 @@ private:
     bool m_isCrealityPrinter = false;
     bool m_isCrealityFilament = false;
     
+    // A detached workspace for count changes only, with no preset catalogues.
+    struct FilamentCountTransaction {};
+    PresetBundle(FilamentCountTransaction, const PresetBundle &source);
+
+    // Atomically applies a physical-filament count change. Runtime IDs for
+    // FullSpectrum and Texture suffixes are rebuilt by stable identity.
+    bool apply_filament_count_transaction(
+        const std::vector<std::string>              &new_filament_presets,
+        const std::vector<std::string>              &new_filament_colors,
+        const std::vector<std::vector<std::string>> &new_ams_multi_colors,
+        size_t deleted_filament_index = size_t(-1),
+        int    replacement_filament_index = -1);
+
     // Last filament ID remap table (old_id -> new_id)
     std::vector<unsigned int> m_last_filament_id_remap;
+    SurfacePaintPhysicalPaletteAppend m_last_filament_palette_append;
 };
 
 ENABLE_ENUM_BITMASK_OPERATORS(PresetBundle::LoadConfigBundleAttribute)

@@ -2518,125 +2518,48 @@ BooleanOperationResult GLGizmoMeshBoolean::perform_boolean_operation_async(
                 return result;
             }
 
-            // Object mode uses different algorithm than Part mode
-            // Object: A_i - (B1 ?ȠB2 ?Ƞ... ?ȠBn) for each A_i
-            // Part: A_i - B1 - B2 - ... - Bn for each A_i
             if (data.settings.target_mode == BooleanTargetMode::Object) {
-                // ===== OBJECT MODE: Same strategy as synchronous version (line 837-910) =====
-                // Progress allocation:
-                // - Phase 1 (Preparing B union): 0% ?? 30% (or 0% ?? 50% if many B objects)
-                // - Phase 2 (A - B operations): 30%/50% ?? 100%
-
-                const size_t b_union_ops = data.volumes_b.size() - 1;  // Number of union operations
-                const size_t a_diff_ops = data.volumes_a.size();       // Number of difference operations
-                const size_t total_ops = b_union_ops + a_diff_ops;
-
-                // Weight: B union phase gets proportional share based on operation count
-                const float b_union_weight = total_ops > 0 ? float(b_union_ops) / float(total_ops) : 0.0f;
-                const float a_diff_weight = 1.0f - b_union_weight;
-
-                // Build unified B mesh by unioning all B volumes first
-                TriangleMesh b_union;
-                bool b_union_init = false;
-                size_t b_idx = 0;
-
-                // Union all B volumes into one mesh (with progress reporting)
-                for (const auto& vol_b : data.volumes_b) {
-                    // Check cancellation
+                // A minus the union of all cutters equals successive differences. Keep each
+                // source volume in its own result slot, even if it is completely consumed.
+                const size_t total_steps = data.volumes_a.size() * data.volumes_b.size();
+                size_t step = 0;
+                int last_percent = -1;
+                MeshBoolean::mcut::BooleanProgressCB progress;
+                if (data.progress_cb) {
+                    progress = [&](float sub_percent) {
+                        const int percent = int((100.0 * step + sub_percent) / total_steps);
+                        if (percent > last_percent) {
+                            last_percent = percent;
+                            data.progress_cb(float(percent) / 100.f);
+                        }
+                    };
+                }
+                for (const auto &volume : data.volumes_a) {
                     if (data.cancel_cb && data.cancel_cb()) {
                         result.error_message = MeshBooleanWarnings::JOB_CANCELED;
                         return result;
                     }
-
-                    TriangleMesh b_mesh = vol_b.mesh;
-                    if (!b_union_init) {
-                        b_union = b_mesh;
-                        b_union_init = true;
-                    } else {
-                        // Create progress callback for this B union operation
-                        auto b_progress_cb = data.progress_cb ? [&data, b_union_weight, b_union_ops, b_idx](float sub_progress) {
-                            if (data.progress_cb) {
-                                // Map sub_progress (0-1) to B union phase progress
-                                float clamped_sub = std::min(1.0f, std::max(0.0f, sub_progress));
-                                float b_phase_progress = (float(b_idx - 1) + clamped_sub) / float(b_union_ops);
-                                float total_progress = b_phase_progress * b_union_weight;
-                                total_progress = std::min(1.0f, std::max(0.0f, total_progress));
-                                data.progress_cb(total_progress);
-                            }
-                        } : std::function<void(float)>();
-
-                        // Union this B volume with accumulated B union
-                        std::vector<TriangleMesh> union_meshes = {b_union, b_mesh};
-                        auto opt_union = m_boolean_engine.execute_boolean_on_meshes_async(
-                            union_meshes, MeshBooleanConfig::OP_UNION, data.cancel_cb, b_progress_cb);
-
-                        if (!opt_union.has_value()) {
-                            result.error_message = MeshBooleanWarnings::GROUPING;
+                    TriangleMesh mesh = volume.mesh;
+                    const size_t end_step = step + data.volumes_b.size();
+                    for (const auto &cutter : data.volumes_b) {
+                        if (mesh.empty())
+                            break;
+                        if (!MeshBoolean::mcut::subtract_volume(mesh, cutter.mesh, data.cancel_cb, progress)) {
+                            result.error_message = data.cancel_cb && data.cancel_cb() ?
+                                MeshBooleanWarnings::JOB_CANCELED : MeshBooleanWarnings::JOB_FAILED;
                             return result;
                         }
-                        b_union = *opt_union;
+                        ++step;
+                        if (progress)
+                            progress(0.f);
                     }
-                    b_idx++;
+                    step = end_step;
+                    data.current_step = static_cast<int>(step);
+                    if (progress)
+                        progress(0.f);
+                    result.result_meshes.emplace_back(std::move(mesh));
                 }
-
-                if (!b_union_init) {
-                    result.error_message = get_boolean_warning_by_mode(MeshBooleanOperation::Difference, data.settings.target_mode);
-                    return result;
-                }
-
-                // Initialize progress tracking for A - B phase
-                data.total_steps = static_cast<int>(data.volumes_a.size());
-                data.current_step = 0;
-
-                // Process each A volume: subtract the unified B mesh
-                for (size_t a_idx = 0; a_idx < data.volumes_a.size(); ++a_idx) {
-                    // Check for cancellation
-                    if (data.cancel_cb && data.cancel_cb()) {
-                        result.error_message = MeshBooleanWarnings::JOB_CANCELED;
-                        return result;
-                    }
-
-                    // Calculate progress callback for this A volume
-                    // Map to the remaining progress range: [b_union_weight, 1.0]
-                    const size_t total_a_volumes = data.volumes_a.size();
-                    auto progress_cb_for_a = data.progress_cb ? [&data, b_union_weight, a_diff_weight, total_a_volumes, a_idx](float sub_progress) {
-                        if (data.progress_cb) {
-                            // Map sub-progress (0-1) to this A volume's progress within A - B phase
-                            float clamped_sub = std::min(1.0f, std::max(0.0f, sub_progress));
-                            float a_phase_progress = (float(a_idx) + clamped_sub) / float(total_a_volumes);
-                            // Map to total progress: start from b_union_weight, span a_diff_weight
-                            float total_progress = b_union_weight + (a_phase_progress * a_diff_weight);
-                            total_progress = std::min(1.0f, std::max(0.0f, total_progress));
-                            data.progress_cb(total_progress);
-                        }
-                    } : std::function<void(float)>();
-
-                    // Subtract unified B mesh from this A volume: A_i - B_union
-                    std::vector<TriangleMesh> diff_meshes = {data.volumes_a[a_idx].mesh, b_union};
-                    auto opt_diff = m_boolean_engine.execute_boolean_on_meshes_async(
-                        diff_meshes, MeshBooleanConfig::OP_DIFFERENCE, data.cancel_cb, progress_cb_for_a);
-
-                    if (!opt_diff.has_value()) {
-                        // Check if cancelled
-                        if (data.cancel_cb && data.cancel_cb()) {
-                            result.error_message = MeshBooleanWarnings::JOB_CANCELED;
-                        } else {
-                            result.error_message = MeshBooleanWarnings::JOB_FAILED;
-                        }
-                        return result;
-                    }
-
-                    TriangleMesh result_mesh = *opt_diff;
-                    if (!result_mesh.empty()) {
-                        result.result_meshes.push_back(result_mesh);
-                        result.source_transforms.push_back(data.volumes_a[a_idx].transformation);
-                    }
-
-                    // Update step counter
-                    data.current_step = static_cast<int>(a_idx + 1);
-                }
-
-                result.success = !result.result_meshes.empty();
+                result.success = true;
                 break;
             }
 
@@ -2897,49 +2820,65 @@ void GLGizmoMeshBoolean::apply_boolean_result_from_job(const BooleanJobData& job
             return;
         }
 
-        // Create single new object (same as sync version)
-        ModelObject* new_obj = model->add_object();
-        new_obj->name = first_source_obj->name + "_Boolean";
-        new_obj->config.assign_config(first_source_obj->config);
-
-        // Copy instance
-        if (!first_source_obj->instances.empty() && first_source_obj->instances[0]) {
-            new_obj->add_instance(*first_source_obj->instances[0]);
-        } else {
-            new_obj->add_instance();
+        // Validate the source mapping before creating or deleting anything in the model.
+        const auto &meshes = job_data.result.result_meshes;
+        if (meshes.size() > job_data.volumes_a.size()) {
+            m_warning_manager.add_error(MeshBooleanWarnings::PREPAREING);
+            return;
         }
-
-        // Initialize assemble transformation
-        if (!new_obj->instances.empty() && new_obj->instances[0] &&
-            !new_obj->instances[0]->is_assemble_initialized()) {
-            new_obj->instances[0]->set_assemble_transformation(
-                new_obj->instances[0]->get_transformation());
-        }
-
-        // Add ALL result meshes to this single object (same as sync version)
-        for (size_t i = 0; i < job_data.result.result_meshes.size(); ++i) {
-            // Find source volume
-            ModelVolume* source_volume = nullptr;
-            if (i < job_data.volumes_a.size()) {
-                ModelObject* src_obj = find_object_by_volume_id(job_data.volumes_a[i].volume_id);
-                source_volume = src_obj ?
-                    find_volume_in_object(src_obj, job_data.volumes_a[i].volume_id) : nullptr;
+        std::vector<ModelVolume*> sources;
+        sources.reserve(meshes.size());
+        for (size_t i = 0; i < meshes.size(); ++i) {
+            const ObjectID &id = job_data.volumes_a[i].volume_id;
+            ModelObject *obj = find_object_by_volume_id(id);
+            if (!obj) {
+                m_warning_manager.add_error(MeshBooleanWarnings::PREPAREING);
+                return;
             }
-
-            if (!source_volume) continue;
-
-            // Create result volume
-            ModelVolume* new_volume = m_boolean_engine.create_result_volume(
-                new_obj, job_data.result.result_meshes[i], source_volume);
-
-            if (new_volume) {
-                // Force result to be MODEL_PART
-                new_volume->set_type(ModelVolumeType::MODEL_PART);
-            }
+            sources.push_back(find_volume_in_object(obj, id));
         }
 
-        // Attach non-model volumes BEFORE deletion (same as sync version line 1256)
-        attach_ignored_non_models_to_target(new_obj, job_data.settings);
+        // An entirely consumed object has no printable result to add to the plate.
+        ModelObject *new_obj = nullptr;
+        if (std::any_of(meshes.begin(), meshes.end(), [](const TriangleMesh &mesh) { return !mesh.empty(); })) {
+            new_obj = model->add_object();
+            new_obj->name = first_source_obj->name + "_Boolean";
+            new_obj->config.assign_config(first_source_obj->config);
+            if (!first_source_obj->instances.empty() && first_source_obj->instances[0])
+                new_obj->add_instance(*first_source_obj->instances[0]);
+            else
+                new_obj->add_instance();
+
+            auto *instance = new_obj->instances.front();
+            if (!instance->is_assemble_initialized())
+                instance->set_assemble_transformation(instance->get_transformation());
+
+            for (size_t i = 0; i < meshes.size(); ++i) {
+                if (meshes[i].empty())
+                    continue;
+                const bool difference = job_data.operation_mode == MeshBooleanOperation::Difference;
+                const auto &original = job_data.volumes_a[i];
+                ModelVolume *volume;
+                if (difference && meshes[i].its.indices == original.mesh.its.indices &&
+                    meshes[i].its.vertices == original.mesh.its.vertices) {
+                    // An untouched part keeps its original mesh and face-indexed paint annotations.
+                    volume = new_obj->add_volume(*sources[i], ModelVolumeType::MODEL_PART);
+                    volume->set_new_unique_id();
+                    volume->name += "_Boolean";
+                    volume->set_transformation(instance->get_matrix().inverse() * original.transformation);
+                } else {
+                    volume = m_boolean_engine.create_result_volume(new_obj, meshes[i], sources[i]);
+                    volume->set_type(ModelVolumeType::MODEL_PART);
+                    if (difference)
+                        volume->config.apply(sources[i]->config);
+                }
+                if (difference) {
+                    if (volume->extruder_id() != sources[i]->extruder_id())
+                        volume->config.set("extruder", sources[i]->extruder_id());
+                }
+            }
+            attach_ignored_non_models_to_target(new_obj, job_data.settings);
+        }
 
         // Collect source objects to delete (same logic as sync version line 1265-1301)
         auto& objects = *wxGetApp().obj_list()->objects();
@@ -2986,8 +2925,8 @@ void GLGizmoMeshBoolean::apply_boolean_result_from_job(const BooleanJobData& job
             wxGetApp().obj_list()->delete_from_model_and_list(items);
         }
 
-        // Ensure the new object is on the build plate (missing in original async implementation)
-        new_obj->ensure_on_bed();
+        if (new_obj)
+            new_obj->ensure_on_bed();
 
         // Add new object to sidebar and update UI (same as sync version line 1165-1173)
         auto* obj_list = wxGetApp().obj_list();
