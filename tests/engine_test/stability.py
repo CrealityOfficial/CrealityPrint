@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import json
 import os
@@ -49,14 +50,9 @@ def create_parser() -> argparse.ArgumentParser:
         "--timeout", type=int, default=900,
         help="每轮中单个案例的切片超时秒数，默认 900",
     )
-    parser.add_argument(
-        "--baseline-dir", type=Path,
-        help="与指定固定基线比较；不指定时各轮结果直接互比",
-    )
-    parser.add_argument(
-        "--manifest", type=Path, default=common.DEFAULT_MANIFEST,
-        help="案例清单，默认使用 engine_test/baseline/manifest.json",
-    )
+    common.add_case_pack_option(parser)
+    parser.add_argument("--compare-baseline", action="store_true",
+                        help="与案例包内审核基线比较；默认各轮直接互比")
     parser.add_argument(
         "--slicer", type=Path, default=common.DEFAULT_SLICER,
         help="要分析的 CrealityPrint.exe，默认使用 RelWithDebInfo 构建",
@@ -80,7 +76,7 @@ def run_snapshot(args: argparse.Namespace) -> int:
     if args.result_json is None:
         raise ValueError("内部采集缺少 --result-json")
     if args.worker_mode == "check" and args.baseline_dir is None:
-        raise ValueError("固定基线采集缺少 --baseline-dir")
+        raise ValueError("固定基线采集需要 --compare-baseline")
 
     manifest_path = args.manifest.resolve()
     executable = args.slicer.resolve()
@@ -768,14 +764,14 @@ def run_experiment(args: argparse.Namespace) -> int:
         command = [
             sys.executable, "-B", str(RUNNER),
             "--worker-mode", "check" if baseline_dir else "capture",
-            "--manifest", str(manifest),
+            "--case-pack", str(manifest.parent),
             "--slicer", str(slicer),
             "--work-dir", str(run_work_dir),
             "--timeout", str(args.timeout),
             "--result-json", str(result_path),
         ]
         if baseline_dir:
-            command.extend(("--baseline-dir", str(baseline_dir)))
+            command.append("--compare-baseline")
         for case_name in args.selected_cases or []:
             command.extend(("--case", case_name))
 
@@ -802,11 +798,31 @@ def main(argv=None) -> int:
     parser = create_parser()
     args = parser.parse_args(argv)
     try:
+        packs = common.case_packs(args)
+        common.validate_work_dir(args.work_dir, packs)
         if args.worker_mode:
+            if len(packs) != 1:
+                raise ValueError("内部worker只能使用一个包")
+            args.manifest = packs[0] / "manifest.json"
+            args.baseline_dir = packs[0] / "baselines" if args.compare_baseline else None
             return run_snapshot(args)
         if args.count <= 0:
             parser.error("--count 必须大于 0")
-        return run_experiment(args)
+        if not args.analyze_only:
+            for pack in packs:
+                cases = common.pack_cases(pack, args.selected_cases)
+                if args.compare_baseline:
+                    common.preflight_baselines(pack, cases, "gcode")
+        result = 0
+        for pack in packs:
+            run_args = copy.copy(args)
+            run_args.manifest = pack / "manifest.json"
+            run_args.baseline_dir = pack / "baselines" if args.compare_baseline else None
+            run_args.work_dir = args.work_dir / common.pack_key(pack)
+            if run_args.work_dir.resolve().is_relative_to(pack):
+                raise ValueError("运行产物目录不能放入案例包内")
+            result = max(result, run_experiment(run_args))
+        return result
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError,
             json.JSONDecodeError) as error:
         print(f"ERROR: {error}", file=sys.stderr)

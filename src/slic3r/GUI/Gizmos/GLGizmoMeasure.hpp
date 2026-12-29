@@ -22,6 +22,7 @@ enum class SLAGizmoEventType : unsigned char;
 
 class GLGizmoMeasure : public GLGizmoBase
 {
+protected:
     enum class EMode : unsigned char
     {
         FeatureSelection,
@@ -35,9 +36,11 @@ class GLGizmoMeasure : public GLGizmoBase
             bool is_center{ false };
             std::optional<Measure::SurfaceFeature> source;
             std::optional<Measure::SurfaceFeature> feature;
+            size_t volume_cache_idx{ size_t(-1) };
 
             bool operator == (const Item& other) const {
-                return this->is_center == other.is_center && this->source == other.source && this->feature == other.feature;
+                return this->is_center == other.is_center && this->source == other.source &&
+                       this->feature == other.feature && this->volume_cache_idx == other.volume_cache_idx;
             }
 
             bool operator != (const Item& other) const {
@@ -48,6 +51,7 @@ class GLGizmoMeasure : public GLGizmoBase
                 is_center = false;
                 source.reset();
                 feature.reset();
+                volume_cache_idx = size_t(-1);
             }
         };
 
@@ -75,10 +79,16 @@ class GLGizmoMeasure : public GLGizmoBase
         const ModelInstance* instance{ nullptr };
         const ModelVolume* volume{ nullptr };
         Transform3d world_trafo;
+        size_t facet_begin{ 0 };
+        size_t facet_end{ 0 };
+        int object_idx{ -1 };
+        int instance_idx{ -1 };
+        int volume_idx{ -1 };
 
         bool operator == (const VolumeCacheItem& other) const {
             return this->object == other.object && this->instance == other.instance && this->volume == other.volume &&
-                this->world_trafo.isApprox(other.world_trafo);
+                this->world_trafo.isApprox(other.world_trafo) && this->facet_begin == other.facet_begin &&
+                this->facet_end == other.facet_end;
         }
     };
 
@@ -111,6 +121,7 @@ class GLGizmoMeasure : public GLGizmoBase
     std::vector<std::shared_ptr<SceneRaycasterItem>> m_selected_sphere_raycasters;
     std::optional<Measure::SurfaceFeature> m_curr_feature;
     std::optional<Vec3d> m_curr_point_on_feature_position;
+    size_t m_curr_volume_cache_idx{ size_t(-1) };
     struct SceneRaycasterState
     {
         std::shared_ptr<SceneRaycasterItem> raycaster{ nullptr };
@@ -173,6 +184,7 @@ protected:
     void on_set_state() override;
 
     virtual void on_render_input_window(float x, float y, float bottom_limit, bool force_update_pos = false) override;
+    virtual void on_render_mode_controls() {}
     virtual void on_register_raycasters_for_picking() override;
     virtual void on_unregister_raycasters_for_picking() override;
 
@@ -180,7 +192,7 @@ protected:
     void update_measurement_result();
 
     // Orca
-    void show_tooltip_information(float caption_max, float x, float y);
+    void show_tooltip_information();
 
 private:
     // This map holds all translated description texts, so they can be easily referenced during layout calculations

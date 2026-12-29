@@ -2,22 +2,57 @@
 #define slic3r_ModelVolume_hpp_
 
 #include "ModelCommon.hpp"
+#include "SurfaceColorData.hpp"
 #include "TextConfiguration.hpp"
 #include "EmbossShape.hpp"
+#include "SurfacePaint/SurfacePaintAnnotationTarget.hpp"
+#include "SurfacePaint/SurfacePaintPaletteAppend.hpp"
+#include <stdexcept>
 #include "Geometry.hpp"
 #include "Format/bbs_3mf.hpp"
 
 namespace Slic3r {
 
 class ModelObject;
+enum class PaintReprojectRefinement;
 class FacetsAnnotation final : public ObjectWithTimestamp {
 public:
     // Assign the content if the timestamp differs, don't assign an ObjectID.
-    void assign(const FacetsAnnotation& rhs) { if (! this->timestamp_matches(rhs)) { m_data = rhs.m_data; this->copy_timestamp(rhs); } }
-    void assign(FacetsAnnotation&& rhs) { if (! this->timestamp_matches(rhs)) { m_data = std::move(rhs.m_data); this->copy_timestamp(rhs); } }
+    void assign(const FacetsAnnotation& rhs) { if (! this->timestamp_matches(rhs)) { auto copied = rhs.m_data; m_data = std::move(copied); m_encoded_publication_lease.reset(); this->copy_timestamp(rhs); } }
+    void assign(FacetsAnnotation&& rhs) { if (! this->timestamp_matches(rhs)) { m_data = std::move(rhs.m_data); m_encoded_publication_lease = std::move(rhs.m_encoded_publication_lease); this->copy_timestamp(rhs); } }
     //const std::pair<std::vector<std::pair<int, int>>, std::vector<bool>>& get_data() const throw() { return m_data; }
     const TriangleSelector::TriangleSplittingData& get_data() const noexcept { return m_data; }
+    // Compact transaction backup; restore with move-assign to retain the exact
+    // original timestamp without allocating on a cancellation path.
+    std::unique_ptr<FacetsAnnotation> copy_for_rollback() const
+    { return std::unique_ptr<FacetsAnnotation>(new FacetsAnnotation(*this)); }
     bool set(const TriangleSelector& selector);
+    bool set_serialized(TriangleSelector::TriangleSplittingData data)
+    {
+        if (data == m_data)
+            return false;
+        m_data = std::move(data);
+        m_encoded_publication_lease.reset();
+        this->touch();
+        return true;
+    }
+    // Trusted derived-view publication path. The caller has already compared
+    // immutable publication receipts, including the exact annotation token,
+    // before entering this method. Keeping that decision explicit avoids a
+    // second O(serialized facet count) equality pass on the GUI thread. The
+    // by-value argument is normally move-constructed, and vector move assignment
+    // plus timestamp update form the non-allocating publication boundary.
+    bool set_serialized_prevalidated(
+        TriangleSelector::TriangleSplittingData data, bool changed,
+        std::shared_ptr<const void> allocation_lease = {})
+    {
+        if (!changed)
+            return false;
+        m_data = std::move(data);
+        m_encoded_publication_lease.value = std::move(allocation_lease);
+        this->touch();
+        return true;
+    }
     indexed_triangle_set get_facets(const ModelVolume& mv, EnforcerBlockerType type) const;
     // BBS
     void get_facets(const ModelVolume& mv, std::vector<indexed_triangle_set>& facets_per_type) const;
@@ -68,8 +103,23 @@ private:
     explicit FacetsAnnotation(FacetsAnnotation &&rhs) = default;
 
     // called by ModelVolume::assign_copy()
-    FacetsAnnotation& operator=(const FacetsAnnotation &rhs) = default;
-    FacetsAnnotation& operator=(FacetsAnnotation &&rhs) = default;
+    FacetsAnnotation& operator=(const FacetsAnnotation &rhs) {
+        if (this != &rhs) {
+            auto copied = rhs.m_data;
+            ObjectWithTimestamp::operator=(rhs);
+            m_data = std::move(copied);
+            m_encoded_publication_lease.reset();
+        }
+        return *this;
+    }
+    FacetsAnnotation& operator=(FacetsAnnotation &&rhs) {
+        if (this != &rhs) {
+            ObjectWithTimestamp::operator=(std::move(rhs));
+            m_data = std::move(rhs.m_data);
+            m_encoded_publication_lease = std::move(rhs.m_encoded_publication_lease);
+        }
+        return *this;
+    }
 
     friend class cereal::access;
     friend class UndoRedo::StackImpl;
@@ -80,6 +130,20 @@ private:
     }
 
     //std::pair<std::vector<std::pair<int, int>>, std::vector<bool>> m_data;
+    // The admitted move-published allocation keeps its charge with its actual
+    // backing even when a transient compatibility owner disappears. Ordinary
+    // Model/Undo deep copies belong to Model storage, rather than the optional
+    // encoded-artifact pool, and therefore do not inherit this allocation token.
+    struct EncodedPublicationLease {
+        std::shared_ptr<const void> value;
+        EncodedPublicationLease() = default;
+        EncodedPublicationLease(const EncodedPublicationLease&) noexcept {}
+        EncodedPublicationLease& operator=(const EncodedPublicationLease&) noexcept { reset(); return *this; }
+        EncodedPublicationLease(EncodedPublicationLease&&) noexcept = default;
+        EncodedPublicationLease& operator=(EncodedPublicationLease&&) noexcept = default;
+        void reset() noexcept { value.reset(); }
+    };
+    EncodedPublicationLease m_encoded_publication_lease;
     TriangleSelector::TriangleSplittingData m_data;
 
     // To access set_new_unique_id() when copy / pasting a ModelVolume.
@@ -159,14 +223,14 @@ public:
     const TriangleMesh& mesh() const { return *m_mesh.get(); }
     const TriangleMesh& world_mesh() const { return *m_world_mesh.get(); }
     std::shared_ptr<const TriangleMesh> mesh_ptr() const { return m_mesh; }
-    void                set_mesh(const TriangleMesh &mesh) { m_mesh = std::make_shared<const TriangleMesh>(mesh); }
-    void                set_mesh(TriangleMesh &&mesh) { m_mesh = std::make_shared<const TriangleMesh>(std::move(mesh)); }
-    void                set_mesh(const indexed_triangle_set &mesh) { m_mesh = std::make_shared<const TriangleMesh>(mesh); }
-    void                set_mesh(indexed_triangle_set &&mesh) { m_mesh = std::make_shared<const TriangleMesh>(std::move(mesh)); }
+    void                set_mesh(const TriangleMesh &mesh) { m_mesh = std::make_shared<const TriangleMesh>(mesh); clear_gpu_paint_legacy_baselines(); }
+    void                set_mesh(TriangleMesh &&mesh) { m_mesh = std::make_shared<const TriangleMesh>(std::move(mesh)); clear_gpu_paint_legacy_baselines(); }
+    void                set_mesh(const indexed_triangle_set &mesh) { m_mesh = std::make_shared<const TriangleMesh>(mesh); clear_gpu_paint_legacy_baselines(); }
+    void                set_mesh(indexed_triangle_set &&mesh) { m_mesh = std::make_shared<const TriangleMesh>(std::move(mesh)); clear_gpu_paint_legacy_baselines(); }
     void                set_world_mesh(indexed_triangle_set&& worldmesh) { m_world_mesh = std::make_shared<const TriangleMesh>(std::move(worldmesh)); }
-    void                set_mesh(std::shared_ptr<const TriangleMesh> &mesh) { m_mesh = mesh; }
-    void                set_mesh(std::unique_ptr<const TriangleMesh> &&mesh) { m_mesh = std::move(mesh); }
-	void				reset_mesh() { m_mesh = std::make_shared<const TriangleMesh>(); }
+    void                set_mesh(std::shared_ptr<const TriangleMesh> &mesh) { m_mesh = mesh; clear_gpu_paint_legacy_baselines(); }
+    void                set_mesh(std::unique_ptr<const TriangleMesh> &&mesh) { m_mesh = std::move(mesh); clear_gpu_paint_legacy_baselines(); }
+	void				reset_mesh() { m_mesh = std::make_shared<const TriangleMesh>(); clear_gpu_paint_legacy_baselines(); }
     const std::shared_ptr<const TriangleMesh>& get_mesh_shared_ptr() const { return m_mesh; }
     // Configuration parameters specific to an object model geometry or a modifier volume, 
     // overriding the global Slic3r settings and the ModelObject settings.
@@ -180,6 +244,45 @@ public:
 
     // List of mesh facets painted for MMU segmentation.
     FacetsAnnotation    mmu_segmentation_facets;
+
+    // ImageMap surface colors. This is independent of MMU facet painting and
+    // explicitly owns exactly one active color source.
+    SurfaceColorData    surface_color_data;
+    // Process-local inherited baselines are independent for the four paint
+    // annotations. They are not serialized; the FacetsAnnotation payloads
+    // remain the persisted/slicing representation.
+    struct GpuPaintLegacyBaseline {
+        std::shared_ptr<const TriangleSelector::TriangleSplittingData> data;
+        uint64_t mesh_hash = 0u;
+    };
+    std::array<GpuPaintLegacyBaseline, 4> gpu_surface_paint_legacy_baselines;
+    GpuPaintLegacyBaseline& gpu_paint_legacy_baseline(SurfacePaintAnnotationTarget target)
+    { return gpu_surface_paint_legacy_baselines.at(static_cast<size_t>(target)); }
+    const GpuPaintLegacyBaseline& gpu_paint_legacy_baseline(SurfacePaintAnnotationTarget target) const
+    { return gpu_surface_paint_legacy_baselines.at(static_cast<size_t>(target)); }
+    void clear_gpu_paint_legacy_baselines()
+    { for (auto& baseline : gpu_surface_paint_legacy_baselines) baseline = {}; }
+
+    FacetsAnnotation& surface_paint_annotation(SurfacePaintAnnotationTarget target)
+    {
+        switch (target) {
+        case SurfacePaintAnnotationTarget::FdmSupports: return supported_facets;
+        case SurfacePaintAnnotationTarget::Seam: return seam_facets;
+        case SurfacePaintAnnotationTarget::FuzzySkin: return fuzzy_skin_facets;
+        case SurfacePaintAnnotationTarget::MmuSegmentation: return mmu_segmentation_facets;
+        }
+        throw std::out_of_range("Invalid surface paint annotation target");
+    }
+    const FacetsAnnotation& surface_paint_annotation(SurfacePaintAnnotationTarget target) const
+    {
+        switch (target) {
+        case SurfacePaintAnnotationTarget::FdmSupports: return supported_facets;
+        case SurfacePaintAnnotationTarget::Seam: return seam_facets;
+        case SurfacePaintAnnotationTarget::FuzzySkin: return fuzzy_skin_facets;
+        case SurfacePaintAnnotationTarget::MmuSegmentation: return mmu_segmentation_facets;
+        }
+        throw std::out_of_range("Invalid surface paint annotation target");
+    }
 
     // List of mesh facets painted for fuzzy skin.
     FacetsAnnotation    fuzzy_skin_facets;
@@ -222,6 +325,12 @@ public:
     bool                set_mesh_keep_paint(TriangleMesh &&mesh,
                                             const std::function<void(int, const char *)> &progress = nullptr,
                                             const std::function<bool()> &cancel = nullptr);
+    // Explicit Cut/repair policy; ordinary callers retain the original ABI and
+    // adaptive behavior. The same temporary-annotation atomic commit is used.
+    bool                set_mesh_keep_paint(TriangleMesh &&mesh,
+                                            const std::function<void(int, const char *)> &progress,
+                                            const std::function<bool()> &cancel,
+                                            PaintReprojectRefinement refinement);
     ModelMaterial*      material() const;
     void                set_material(t_model_material_id material_id, const ModelMaterial &material);
     // Extract the current extruder ID based on this ModelVolume's config and the parent ModelObject's config.
@@ -231,12 +340,21 @@ public:
     bool                is_splittable() const;
 
     // BBS
+    // Return only the 1-based runtime filament IDs referenced by MMU-painted facets.
+    // Legacy annotations without a populated used-state cache are recovered from their bitstream.
+    std::vector<int>    get_mmu_segmentation_extruders() const;
     std::vector<int>    get_extruders() const;
-    void                update_extruder_count(size_t extruder_count);
+    // Physical palette appends preserve an exact annotation/baseline when its
+    // complete used-state index proves that no legacy clearing is necessary.
+    bool                mmu_palette_append_preserves_annotation(
+        const SurfacePaintPhysicalPaletteAppend& palette_append) const noexcept;
+    void                update_extruder_count(size_t extruder_count,
+        const SurfacePaintPhysicalPaletteAppend& palette_append = {});
     void                update_extruder_count_when_delete_filament(size_t extruder_count, size_t filament_id, int replace_filament_id = -1);
     // Remap mmu_segmentation_facets states using the provided ID mapping table.
     // remap[i] = new filament ID for old filament ID (i+1); 0 means clear to NONE.
-    void                remap_mmu_painting_states(const std::vector<unsigned int>& remap);
+    void                remap_mmu_painting_states(const std::vector<unsigned int>& remap,
+        const SurfacePaintPhysicalPaletteAppend& palette_append = {});
     // Split this volume, append the result to the object owning this volume.
     // Return the number of volumes created from this one.
     // This is useful to assign different materials to different volumes of an object.
@@ -261,6 +379,7 @@ public:
     void                calculate_convex_hull();
     const TriangleMesh& get_convex_hull() const;
     const std::shared_ptr<const TriangleMesh>& get_convex_hull_shared_ptr() const { return m_convex_hull; }
+    void                set_convex_hull_shared_ptr(const std::shared_ptr<const TriangleMesh>& hull) { m_convex_hull = hull; }
     //BBS: add convex_hell_2d related logic
     const Polygon& get_convex_hull_2d(const Transform3d &trafo_instance) const;
     void invalidate_convex_hull_2d()
@@ -279,6 +398,41 @@ public:
     void set_transformation(const Geometry::Transformation& transformation) { m_transformation = transformation; }
     void set_transformation(const Transform3d& trafo) { m_transformation.set_matrix(trafo); }
 
+    // Assembly-view pose is independent from the prepare-side local transform.
+    // Until explicitly initialized, it follows the local transform for backward compatibility.
+    const Geometry::Transformation& get_assemble_transformation() const
+    {
+        return m_assemble_initialized ? m_assemble_transformation : m_transformation;
+    }
+    void set_assemble_transformation(const Geometry::Transformation& transformation)
+    {
+        m_assemble_initialized = true;
+        m_assemble_transformation = transformation;
+    }
+    void set_assemble_from_transform(const Transform3d& transform)
+    {
+        m_assemble_initialized = true;
+        m_assemble_transformation.set_matrix(transform);
+    }
+    void set_assemble_offset(const Vec3d& offset)
+    {
+        m_assemble_initialized = true;
+        m_assemble_transformation.set_offset(offset);
+    }
+    bool is_assemble_initialized() const { return m_assemble_initialized; }
+
+    // Stable logical-part identity shared by prepare and assembly models.
+    const std::string& part_guid() const { return m_part_guid; }
+    void set_part_guid(const std::string& guid) { m_part_guid = guid; }
+    const std::string& ensure_part_guid(bool force = false) const;
+
+    // Set only on assembly-side volumes; points back to the prepare-side part GUID.
+    const std::string& assembly_src_guid() const { return m_assembly_src_guid; }
+    void set_assembly_src_guid(const std::string& guid) { m_assembly_src_guid = guid; }
+    // Assembly view keeps printable state per volume so parts merged into one
+    // assembly object may still be greyed independently.
+    bool printable() const { return m_printable; }
+    void set_printable(bool printable) { m_printable = printable; }
     Vec3d get_offset() const { return m_transformation.get_offset(); }
 
     double get_offset(Axis axis) const { return m_transformation.get_offset(axis); }
@@ -316,6 +470,7 @@ public:
         this->supported_facets.set_new_unique_id();
         this->seam_facets.set_new_unique_id();
         this->mmu_segmentation_facets.set_new_unique_id();
+        this->surface_color_data.set_new_unique_id();
         this->fuzzy_skin_facets.set_new_unique_id();
     }
 
@@ -354,7 +509,11 @@ private:
     mutable Transform3d                 m_cached_trans_matrix; //BBS, used for convex_hell_2d acceleration
     mutable Polygon                     m_cached_2d_polygon;   //BBS, used for convex_hell_2d acceleration
     Geometry::Transformation        	m_transformation;
-
+    Geometry::Transformation            m_assemble_transformation;
+    bool                                m_assemble_initialized{false};
+    mutable std::string                 m_part_guid;
+    std::string                         m_assembly_src_guid;
+    bool                                m_printable{true};
     //BBS: add convex_hell_2d related logic
     void  calculate_convex_hull_2d(const Geometry::Transformation &transformation) const;
 
@@ -371,11 +530,13 @@ private:
         assert(this->supported_facets.id().valid());
         assert(this->seam_facets.id().valid());
         assert(this->mmu_segmentation_facets.id().valid());
+        assert(this->surface_color_data.id().valid());
         assert(this->fuzzy_skin_facets.id().valid());
         assert(this->id() != this->config.id());
         assert(this->id() != this->supported_facets.id());
         assert(this->id() != this->seam_facets.id());
         assert(this->id() != this->mmu_segmentation_facets.id());
+        assert(this->id() != this->surface_color_data.id());
         assert(this->id() != this->fuzzy_skin_facets.id());
         if (mesh.facets_count() > 1) {
             calculate_convex_hull();
@@ -392,11 +553,13 @@ private:
         assert(this->supported_facets.id().valid());
         assert(this->seam_facets.id().valid());
         assert(this->mmu_segmentation_facets.id().valid());
+        assert(this->surface_color_data.id().valid());
         assert(this->fuzzy_skin_facets.id().valid());
         assert(this->id() != this->config.id());
         assert(this->id() != this->supported_facets.id());
         assert(this->id() != this->seam_facets.id());
         assert(this->id() != this->mmu_segmentation_facets.id());
+        assert(this->id() != this->surface_color_data.id());
         assert(this->id() != this->fuzzy_skin_facets.id());
         if (mesh && mesh->facets_count() > 1) {
             calculate_convex_hull();
@@ -413,11 +576,13 @@ private:
         assert(this->supported_facets.id().valid());
         assert(this->seam_facets.id().valid());
         assert(this->mmu_segmentation_facets.id().valid());
+        assert(this->surface_color_data.id().valid());
         assert(this->fuzzy_skin_facets.id().valid());
         assert(this->id() != this->config.id());
         assert(this->id() != this->supported_facets.id());
         assert(this->id() != this->seam_facets.id());
         assert(this->id() != this->mmu_segmentation_facets.id());
+        assert(this->id() != this->surface_color_data.id());
         assert(this->id() != this->fuzzy_skin_facets.id());
 	}
 
@@ -426,30 +591,10 @@ private:
         ObjectBase(other),
         name(other.name), uuid(other.uuid), from_loaded_id(other.from_loaded_id), source(other.source), m_mesh(other.m_mesh), m_convex_hull(other.m_convex_hull),
         config(other.config), m_type(other.m_type), object(object), m_transformation(other.m_transformation),
+        m_assemble_transformation(other.m_assemble_transformation), m_assemble_initialized(other.m_assemble_initialized),
+        m_part_guid(other.m_part_guid), m_assembly_src_guid(other.m_assembly_src_guid), m_printable(other.m_printable),
         supported_facets(other.supported_facets), seam_facets(other.seam_facets), mmu_segmentation_facets(other.mmu_segmentation_facets),
-        fuzzy_skin_facets(other.fuzzy_skin_facets), cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape)
-    {
-		assert(this->id().valid()); 
-        assert(this->config.id().valid()); 
-        assert(this->supported_facets.id().valid());
-        assert(this->seam_facets.id().valid());
-        assert(this->mmu_segmentation_facets.id().valid());
-        assert(this->fuzzy_skin_facets.id().valid());
-        assert(this->id() != this->config.id());
-        assert(this->id() != this->supported_facets.id());
-        assert(this->id() != this->seam_facets.id());
-        assert(this->id() != this->mmu_segmentation_facets.id());
-		assert(this->id() == other.id());
-        assert(this->config.id() == other.config.id());
-        assert(this->supported_facets.id() == other.supported_facets.id());
-        assert(this->seam_facets.id() == other.seam_facets.id());
-        assert(this->mmu_segmentation_facets.id() == other.mmu_segmentation_facets.id());
-        assert(this->fuzzy_skin_facets.id() == other.fuzzy_skin_facets.id());
-        this->set_material_id(other.material_id());
-    }
-    // Providing a new mesh, therefore this volume will get a new unique ID assigned.
-    ModelVolume(ModelObject *object, const ModelVolume &other, TriangleMesh &&mesh) :
-        name(other.name), uuid(other.uuid), from_loaded_id(other.from_loaded_id), source(other.source), config(other.config), object(object), m_mesh(new TriangleMesh(std::move(mesh))), m_type(other.m_type), m_transformation(other.m_transformation),
+        surface_color_data(other.surface_color_data), fuzzy_skin_facets(other.fuzzy_skin_facets),
         cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape)
     {
 		assert(this->id().valid()); 
@@ -457,11 +602,41 @@ private:
         assert(this->supported_facets.id().valid());
         assert(this->seam_facets.id().valid());
         assert(this->mmu_segmentation_facets.id().valid());
+        assert(this->surface_color_data.id().valid());
         assert(this->fuzzy_skin_facets.id().valid());
         assert(this->id() != this->config.id());
         assert(this->id() != this->supported_facets.id());
         assert(this->id() != this->seam_facets.id());
         assert(this->id() != this->mmu_segmentation_facets.id());
+        assert(this->id() != this->surface_color_data.id());
+		assert(this->id() == other.id());
+        assert(this->config.id() == other.config.id());
+        assert(this->supported_facets.id() == other.supported_facets.id());
+        assert(this->seam_facets.id() == other.seam_facets.id());
+        assert(this->mmu_segmentation_facets.id() == other.mmu_segmentation_facets.id());
+        assert(this->surface_color_data.id() == other.surface_color_data.id());
+        assert(this->fuzzy_skin_facets.id() == other.fuzzy_skin_facets.id());
+        this->set_material_id(other.material_id());
+    }
+    // Providing a new mesh, therefore this volume will get a new unique ID assigned.
+    ModelVolume(ModelObject *object, const ModelVolume &other, TriangleMesh &&mesh) :
+        name(other.name), uuid(other.uuid), from_loaded_id(other.from_loaded_id), source(other.source), config(other.config), object(object), m_mesh(new TriangleMesh(std::move(mesh))), m_type(other.m_type), m_transformation(other.m_transformation),
+        m_assemble_transformation(other.m_assemble_transformation), m_assemble_initialized(other.m_assemble_initialized),
+        cut_info(other.cut_info), text_configuration(other.text_configuration), emboss_shape(other.emboss_shape),
+        m_printable(other.m_printable)
+    {
+		assert(this->id().valid()); 
+        assert(this->config.id().valid()); 
+        assert(this->supported_facets.id().valid());
+        assert(this->seam_facets.id().valid());
+        assert(this->mmu_segmentation_facets.id().valid());
+        assert(this->surface_color_data.id().valid());
+        assert(this->fuzzy_skin_facets.id().valid());
+        assert(this->id() != this->config.id());
+        assert(this->id() != this->supported_facets.id());
+        assert(this->id() != this->seam_facets.id());
+        assert(this->id() != this->mmu_segmentation_facets.id());
+        assert(this->id() != this->surface_color_data.id());
         assert(this->fuzzy_skin_facets.id() == other.fuzzy_skin_facets.id());
 		assert(this->id() != other.id());
         assert(this->config.id() == other.config.id());
@@ -478,11 +653,13 @@ private:
         assert(this->supported_facets.id() != other.supported_facets.id());
         assert(this->seam_facets.id() != other.seam_facets.id());
         assert(this->mmu_segmentation_facets.id() != other.mmu_segmentation_facets.id());
+        assert(this->surface_color_data.id() != other.surface_color_data.id());
         assert(this->fuzzy_skin_facets.id() != other.fuzzy_skin_facets.id());
         assert(this->id() != this->config.id());
         assert(this->supported_facets.empty());
         assert(this->seam_facets.empty());
         assert(this->mmu_segmentation_facets.empty());
+        assert(!this->surface_color_data.has_active_source());
         assert(this->fuzzy_skin_facets.empty());
     }
 
@@ -491,12 +668,13 @@ private:
 	friend class cereal::access;
 	friend class UndoRedo::StackImpl;
 	// Used for deserialization, therefore no IDs are allocated.
-	ModelVolume() : ObjectBase(-1), config(-1), supported_facets(-1), seam_facets(-1), mmu_segmentation_facets(-1), fuzzy_skin_facets(-1), object(nullptr) {
+	ModelVolume() : ObjectBase(-1), config(-1), supported_facets(-1), seam_facets(-1), mmu_segmentation_facets(-1), surface_color_data(-1), fuzzy_skin_facets(-1), object(nullptr) {
 		assert(this->id().invalid());
         assert(this->config.id().invalid());
         assert(this->supported_facets.id().invalid());
         assert(this->seam_facets.id().invalid());
         assert(this->mmu_segmentation_facets.id().invalid());
+        assert(this->surface_color_data.id().invalid());
         assert(this->fuzzy_skin_facets.id().invalid());
 
         // if m_convex_hull is null,  would cause crash problem when calling "ModelObject::instance_convex_hull_bounding_box"
@@ -508,6 +686,7 @@ private:
         bool mesh_changed = false;
         auto tr = m_transformation;
         ar(name, source, m_mesh, m_type, m_material_id, m_transformation, m_is_splittable, has_convex_hull, cut_info);
+        ar(m_assemble_transformation, m_assemble_initialized, m_part_guid, m_assembly_src_guid, m_printable);
         mesh_changed |= !(tr == m_transformation);
         auto t = supported_facets.timestamp();
         cereal::load_by_value(ar, supported_facets);
@@ -518,6 +697,16 @@ private:
         t = mmu_segmentation_facets.timestamp();
         cereal::load_by_value(ar, mmu_segmentation_facets);
         mesh_changed |= t != mmu_segmentation_facets.timestamp();
+        t = surface_color_data.timestamp();
+        cereal::load_by_value(ar, surface_color_data);
+        mesh_changed |= t != surface_color_data.timestamp();
+        t = fuzzy_skin_facets.timestamp();
+        // Do not clear the process-local immutable baseline here. This load()
+        // path also restores application Undo/Redo snapshots, whose retained
+        // Inherited Store history still composes against the same reload
+        // baseline. New 3MF objects start with a null member, while a changed
+        // mesh cannot consume a stale value because every authority request
+        // verifies the target baseline mesh_hash first.
         cereal::load_by_value(ar, fuzzy_skin_facets);
         mesh_changed |= t != fuzzy_skin_facets.timestamp();
         cereal::load_by_value(ar, config);
@@ -537,9 +726,11 @@ private:
 	template<class Archive> void save(Archive &ar) const {
 		bool has_convex_hull = m_convex_hull.get() != nullptr;
         ar(name, source, m_mesh, m_type, m_material_id, m_transformation, m_is_splittable, has_convex_hull, cut_info);
+        ar(m_assemble_transformation, m_assemble_initialized, m_part_guid, m_assembly_src_guid, m_printable);
         cereal::save_by_value(ar, supported_facets);
         cereal::save_by_value(ar, seam_facets);
         cereal::save_by_value(ar, mmu_segmentation_facets);
+        cereal::save_by_value(ar, surface_color_data);
         cereal::save_by_value(ar, fuzzy_skin_facets);
         cereal::save_by_value(ar, config);
         cereal::save(ar, text_configuration);

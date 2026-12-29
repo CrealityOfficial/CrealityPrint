@@ -1,4 +1,5 @@
 #include "AxisCtrlButton.hpp"
+#include "ControlAppearance.hpp"
 #include "Label.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -250,7 +251,7 @@ void AxisCtrlButton::render(wxDC& dc)
 	}
 
 	//draw text
-    if (!IsEnabled())
+    if (!Slic3r::GUI::enabled_for_paint(*this))
         gc->SetFont(Label::Body_12, text_color.colorForStates(StateColor::Disabled));
     else
 	    gc->SetFont(Label::Head_12, text_color.colorForStates(states));

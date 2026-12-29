@@ -4,11 +4,15 @@
 #define slic3r_ToolOrdering_hpp_
 
 #include "../libslic3r.h"
+#include "../Point.hpp"
 #include "../MixedFilament.hpp"
+#include "../FDM/FlushReceiver/Plan.hpp"
 
+#include <algorithm>
 #include <utility>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -17,14 +21,21 @@
 
 namespace Slic3r {
 
+class DynamicPrintConfig;
 class ExtrusionEntity;
 class ExtrusionEntityCollection;
 class LayerTools;
+class LayerRegion;
 class Print;
 class PrintObject;
 class PrintRegion;
+// Keep this header usable before ExtrusionEntity.hpp. The fixed underlying
+// type matches its definition without pulling geometry into every caller.
+enum ExtrusionRole : uint8_t;
 namespace CustomGCode { struct Item; }
 
+enum ExtrusionRole : uint8_t;
+class DynamicPrintConfig;
 class PrintConfig;
 float flush_volume_from_matrix(const std::vector<double>& flush_volumes_matrix, size_t nozzle_count, double flush_multiplier,
                                unsigned int old_extruder, unsigned int new_extruder);
@@ -40,6 +51,9 @@ float skeleton_wipe_volume(const Print& print, const PrintRegion& region, unsign
 class WipingExtrusions
 {
 public:
+    // One plan owns support and skeleton credits; legacy overrides stay separate.
+    FlushReceiver::LayerPlan& flush_receiver_plan() { return m_flush_receiver_plan; }
+    const FlushReceiver::LayerPlan& flush_receiver_plan() const { return m_flush_receiver_plan; }
     bool is_anything_overridden() const {   // if there are no overrides, all the agenda can be skipped - this function can tell us if that's the case
         return something_overridden;
     }
@@ -72,11 +86,16 @@ public:
     	this->something_overridable |= out;
     	return out;
     }
-    // For ByObject mode there is no PrintConfig here, but the object may still enable flushing overrides.
-    bool is_obj_overriddable(const ExtrusionEntityCollection &ee, const PrintObject &object) const;
-    bool is_obj_overriddable_and_mark(const ExtrusionEntityCollection &ee, const PrintObject &object)
+    // ByObject has no PrintConfig pointer, but region context is still required
+    // to protect mapped and mixed virtual paths from flush rewriting.
+    bool is_obj_overriddable(const ExtrusionEntityCollection &ee,
+                             const PrintObject               &object,
+                             const PrintRegion               &region) const;
+    bool is_obj_overriddable_and_mark(const ExtrusionEntityCollection &ee,
+                                      const PrintObject               &object,
+                                      const PrintRegion               &region)
     {
-        bool out = this->is_obj_overriddable(ee, object);
+        bool out = this->is_obj_overriddable(ee, object, region);
         this->something_overridable |= out;
         return out;
     }
@@ -100,6 +119,7 @@ public:
     void set_layer_tools_ptr(const LayerTools* lt) { m_layer_tools = lt; }
 
 private:
+    FlushReceiver::LayerPlan m_flush_receiver_plan;
     int first_nonsoluble_extruder_on_layer(const PrintConfig& print_config) const;
     int last_nonsoluble_extruder_on_layer(const PrintConfig& print_config) const;
 
@@ -131,6 +151,16 @@ private:
     const LayerTools* m_layer_tools = nullptr;    // so we know which LayerTools object this belongs to
 };
 
+// A half-open range of results in one physical Creality tower layer.
+// Ordinary layers have no range and follow the existing sequential path.
+struct SharedWipeTowerRange
+{
+    size_t tower_layer_idx;
+    size_t change_begin;
+    size_t change_end;
+    bool   last_in_group;
+};
+
 class LayerTools
 {
 public:
@@ -146,7 +176,11 @@ public:
 
     // Return a zero based extruder from the region, or extruder_override if overriden.
     unsigned int wall_filament(const PrintRegion &region) const;
+    unsigned int inner_wall_filament(const PrintRegion &region) const;
+    std::vector<unsigned int> inner_wall_filaments(const PrintRegion &region) const;
     unsigned int sparse_infill_filament(const PrintRegion &region) const;
+    // Generated texture paths may use a different physical filament on each layer.
+    unsigned int sparse_infill_filament(const LayerRegion &region) const;
     unsigned int solid_infill_filament(const PrintRegion &region) const;
     // Convert a 1-based support/interface filament to the zero-based physical tool collected for this layer.
     // Config value 0 returns a placeholder 0; the caller must still resolve automatic selection separately.
@@ -174,6 +208,7 @@ public:
     // Due to the support layers possibly interleaving the object layers,
     // wipe tower will be disabled for some support only layers.
     bool 						has_wipe_tower = false;
+    std::optional<SharedWipeTowerRange> shared_wipe_tower_range;
     bool                        extra_interlayer_wipe = false;
     // Number of wipe tower partitions to support the required number of tool switches
     // and to support the wipe tower partitions above this one.
@@ -261,6 +296,25 @@ public:
     // Used by resolve_mixed_sublayers() to identify which slots need sub-layer splitting.
     std::vector<unsigned int> raw_mixed_filament_ids_0based;
 
+    // Original 1-based runtime IDs that were resolved before being inserted
+    // into `extruders`. This is ordering-only metadata: support and support
+    // interface FullSpectrum slots need to remain visible to custom print
+    // sequences, but must not participate in object gradient/sublayer geometry.
+    std::vector<unsigned int> active_runtime_filament_ids_1based;
+
+    // Logical per-layer order retained across the minimum-flush pass. Physical
+    // entries are 0-based physical tools; FullSpectrum entries are their
+    // 0-based runtime slots. enforce_mixed_component_order() uses this order to
+    // put a complete component block back at the FullSpectrum slot's authored
+    // (or automatically selected) position instead of appending components at
+    // the end of the layer.
+    std::vector<unsigned int> logical_filament_order_0based;
+
+    // The representative physical component used while minimum-flush ordering
+    // is calculated for each active FullSpectrum slot. This preserves the
+    // bridge from the physical-only optimizer result back to the logical slot.
+    std::map<unsigned int, unsigned int> mixed_slot_order_anchor_0based;
+
     // True when `slot_id_0based` is a mixed virtual slot (>= num_physical and
     // has a valid MixedFilament entry in mixed_mgr).  Pure query, no side effects.
     bool is_mixed_slot(unsigned int slot_id_0based) const;
@@ -285,13 +339,17 @@ public:
     static std::vector<std::vector<unsigned int>> preview_extruder_order(
         const PrintConfig& config, const std::vector<unsigned int>& tools, size_t layer_count);
 
+    // Zero-based mixed slot -> physical components printed as a sublayer group.
+    using PreviewMixedGroups = std::map<unsigned, std::vector<unsigned>>;
+    static void apply_preview_mixed_groups(std::vector<std::vector<unsigned>>& orders, const PreviewMixedGroups& groups);
+
     // For the use case when each object is printed separately
     // (print->config().print_sequence == PrintSequence::ByObject is true).
     ToolOrdering(const PrintObject &object, unsigned int first_extruder, bool prime_multi_material = false);
 
     // For the use case when all objects are printed at once.
     // (print->config().print_sequence == PrintSequence::ByObject is false).
-    ToolOrdering(const Print& print, unsigned int first_extruder, bool prime_multi_material = false);
+    ToolOrdering(const Print& print, unsigned int first_extruder, bool prime_multi_material = false, bool full_height_tower = false);
 
     void 				clear() {
         m_layer_tools.clear(); m_tool_order_cache.clear();
@@ -338,7 +396,7 @@ private:
     void				reorder_extruders(unsigned int last_extruder_id);
     // BBS
     void                reorder_extruders(std::vector<unsigned int> tool_order_layer0);
-    void 				fill_wipe_tower_partitions(const PrintConfig &config, coordf_t object_bottom_z, coordf_t max_layer_height);
+    void 				fill_wipe_tower_partitions(const PrintConfig &config, coordf_t object_bottom_z, coordf_t max_layer_height, bool full_height_tower = false);
     bool                insert_wipe_tower_filament(const Print &print);
     void                count_wipe_tower_partitions();
     void                mark_skirt_layers(const PrintConfig &config, coordf_t max_layer_height);
@@ -356,13 +414,15 @@ private:
     // and append the physical component IDs to lt.extruders so the GCode
     // main loop visits them.  Must run AFTER reorder_extruders().
     void                      resolve_mixed_sublayers(const PrintConfig &config);
-    // Topological sort of lt.extruders to satisfy the ordering constraints
-    // imposed by mixed_sub_layer_groups.  Uses Kahn's algorithm.
+    // Expand FullSpectrum component blocks at their logical ordering position.
+    // Components belonging to overlapping active slots are coalesced into one
+    // physical block so no unrelated tool can be interleaved and no physical
+    // tool is visited twice.
     void                      enforce_mixed_component_order();
 
     // Resolve a 1-based filament ID through the mixed-filament manager.
-    // Returns the resolved physical extruder (1-based).  If the ID is not a
-    // mixed filament or no manager is set, returns the input unchanged.
+    // Physical IDs pass through; valid FullSpectrum IDs resolve to a physical
+    // component. Any other virtual-ID family is rejected before tool access.
     unsigned int resolve_mixed(unsigned int filament_id_1based,
                                int          layer_index,
                                float        layer_print_z = 0.f,
@@ -381,6 +441,7 @@ private:
     std::vector<unsigned int>  m_all_printing_extruders;
     std::map<std::pair<std::vector<unsigned int>, std::optional<unsigned int>>, std::vector<uint8_t>> m_tool_order_cache;
     const DynamicPrintConfig*  m_print_full_config = nullptr;
+    const Print*               m_print_ptr = nullptr;
     const PrintConfig*         m_print_config_ptr = nullptr;
     const PrintObject*         m_print_object_ptr = nullptr;
     bool                       m_is_BBL_printer = false;

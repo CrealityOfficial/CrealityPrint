@@ -7,7 +7,7 @@ namespace Slic3r {
 unsigned int PrintRegion::extruder(FlowRole role) const
 {
     size_t extruder = 0;
-    if (role == frPerimeter || role == frExternalPerimeter)
+    if (role == frExternalPerimeter || role == frPerimeter)
         extruder = m_config.wall_filament;
     else if (role == frInfill)
         extruder = m_config.sparse_infill_filament;
@@ -57,11 +57,15 @@ void PrintRegion::collect_object_printing_extruders(const Print &print, std::vec
     // PrintRegion, if used by some PrintObject, shall have all the extruders set to an existing printer extruder.
     // If not, then there must be something wrong with the Print::apply() function.
 #ifndef NDEBUG
-    // BBS
-    auto num_extruders = int(print.config().filament_diameter.size());
-    assert(this->config().wall_filament    <= num_extruders);
-    assert(this->config().sparse_infill_filament       <= num_extruders);
-    assert(this->config().solid_infill_filament <= num_extruders);
+    const TextureMappingLayout &layout = print.texture_mapping_manager().layout();
+    const size_t runtime_channels = layout.total_runtime_channels.value_or(
+        print.config().filament_diameter.size());
+    assert(this->config().wall_filament > 0 &&
+           static_cast<size_t>(this->config().wall_filament.value) <= runtime_channels);
+    assert(this->config().sparse_infill_filament > 0 &&
+           static_cast<size_t>(this->config().sparse_infill_filament.value) <= runtime_channels);
+    assert(this->config().solid_infill_filament > 0 &&
+           static_cast<size_t>(this->config().solid_infill_filament.value) <= runtime_channels);
 #endif
     collect_object_printing_extruders(print.config(), this->config(), print.has_brim(), object_extruders);
 }

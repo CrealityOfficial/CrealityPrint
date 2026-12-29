@@ -3,7 +3,7 @@
 // The bed shape dialog.
 // The dialog opens from Print Settins tab->Bed Shape : Set...
 
-#include "GUI_Utils.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "2DBed.hpp"
 #include "I18N.hpp"
 
@@ -145,6 +145,7 @@ private:
     void on_add_btn_clicked(wxEvent&);
     void* getLimitItem(size_t idx);
     void delLimitItem(size_t idx);
+    void refresh_list();
 
 private:
     wxScrolledWindow* m_scrolled_window = nullptr;
@@ -162,9 +163,9 @@ private:
     friend class AccelerationAndSpeedLimitDialog;
 };
 
-class AccelerationAndSpeedLimitDialog : public DPIDialog
+class AccelerationAndSpeedLimitDialog : public StyledDialog
 {
-    AccelerationAndSpeedLimitPanel* m_panel;
+    AccelerationAndSpeedLimitPanel* m_panel = nullptr;
 
 public:
     AccelerationAndSpeedLimitDialog(const std::string& type, const wxString& title, wxWindow* parent);

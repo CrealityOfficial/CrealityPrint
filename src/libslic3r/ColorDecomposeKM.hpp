@@ -73,15 +73,22 @@ LabColor srgb_to_lab(const SRgb& rgb);
 // CIE76 color difference (Euclidean distance in Lab).
 double delta_e76(const LabColor& a, const LabColor& b);
 
-// High-level helper: hex in, mixed hex out, mixing is done via K-M.
+// CIEDE2000 color difference with standard factors kL = kC = kH = 1.
+// Shared by recipe selection and texture matching; accepts unclipped Lab values.
+double delta_e2000(const LabColor& first, const LabColor& second);
+
+// Closed-library ranking of a pure filament against its own RGB and, when
+// available, its directly integrated measured spectrum. Display colors and
+// reported errors remain based on own_color. Invalid spectra return infinity.
+double pure_color_match_error(const SRgb& target, const SRgb& own_color,
+                             const ReflectanceSpectrum* spectrum = nullptr);
+
+// Legacy HEX-only helper. Without spectra it uses the library polynomial fallback.
 // Returns empty string when inputs are invalid.
 std::string km_blend_color_multi_hex(const std::vector<std::string>& hex_colors,
                                      const std::vector<int>& weights);
 
-// Same as above but caller supplies the spectra directly. When any spectrum
-// is missing (size 0) the entry is treated as the matching hex color and
-// falls back to sRGB-to-synthetic-spectrum conversion. A future enhancement
-// may replace the synthetic fallback with measured spectra.
+// Low-level measured-spectrum helper; no recipe or display-color overrides.
 std::string km_blend_color_multi_with_spectra(
     const std::vector<std::string>& hex_colors,
     const std::vector<ReflectanceSpectrum>& spectra,
@@ -97,40 +104,42 @@ std::string km_blend_color_multi_with_spectra(
 // build-system entry).
 namespace BaseColorSpectra {
 
-// Look up the measured reflectance spectrum whose official color matches
-// `color_hex` ("#RRGGBB"; a trailing alpha component is ignored). The eight
-// Hyper PLA base-color spectra ship in
-// resources/filament_mixing/base_color_spectra.json and are mirrored into
-// the data directory at startup (see GUI::BaseColorSpectraCache).
-//
-// Matching is by color only: the cache holds the official product-line
-// spectra and any filament whose color equals an official base color reuses
-// that measurement. (A material dimension was evaluated and dropped: preset
-// filament_type fields record the material family ("PLA") while the cache
-// records the product line ("Hyper PLA"), so type matching either never hit
-// or degenerated back to color matching. Revisit the hit rule here when the
-// spectrum cache grows beyond one product line.)
-//
-// Colors are matched exactly after normalization, then with a small
-// per-channel tolerance, so vendor-provided preset colors still match
-// spectra whose official_hex was recomputed from the measurement itself.
-//
-// The JSON index is loaded lazily on first use and cached in memory; call
-// invalidate() after rewriting the cache file.
+// Resolve a measured spectrum from either its integrated RGB or its product
+// display RGB. Display colors are joined by SKU from
+// profiles/Creality/filament/filaments_color.json; the spectral HEX is always
+// derived from the measurement. A known product family
+// (including a preset name with an @ printer suffix) disambiguates shared colors.
+// Exact matches precede a small spectral rounding tolerance; ambiguous matches
+// return false. The cache is lazy; invalidate it when its sources are updated.
 bool lookup_spectrum_by_color(const std::string& color_hex,
-                              ReflectanceSpectrum& out);
+                              ReflectanceSpectrum& out, const std::string& material = {});
 
-// Drop the in-memory index so the next lookup reloads it from disk.
+// Display RGB and spectrum RGB are separate. Unknown or ambiguous identities
+// retain the input. A product family disambiguates shared swatches (e.g. white).
+std::string spectral_color_hex(const std::string& color_hex, const std::string& material = {});
+std::string display_color_hex(const std::string& color_hex, const std::string& material = {});
+std::vector<std::string> spectral_color_hexes(const std::vector<std::string>& colors, const std::string& material = {});
+std::string display_color_for_sku(const std::string& sku, const std::string& fallback);
+
+// Shared closed-library prediction: measured recipe, spectrum, then polynomial.
+// Pure results use the physical filament display color. Search uses the same
+// mixed-color prediction. Pure ranking considers both the own color and its
+// measurement; the displayed pure color remains the physical product color.
+std::string predict_color_multi(const std::vector<std::string>& hex_colors,
+                               const std::vector<int>& weights,
+                               const std::string& material = {});
+
+// Synchronize resource locations before calls through another library adapter.
+void initialize();
+
+// Reload the closed-library color catalog after resource updates.
 void invalidate();
 
-// Blend N hex colors by integer weights, Kubelka-Munk first: when EVERY
-// color matches a measured base-color spectrum, blend via K-M so the
-// mixed-color preview agrees with the K-M-based color-decompose
-// recommendation; when any color has no matching measured spectrum, fall
-// back to the polynomial mixer (filament_mixer) so arbitrary colors keep
-// their existing behavior.
+// Compatibility name: prediction is now measured-recipe first, then spectra,
+// then polynomial. Pure colors retain their measurement for optical use.
 std::string blend_color_multi_spectrum_first(const std::vector<std::string>& hex_colors,
-                                             const std::vector<int>&        weights);
+                                             const std::vector<int>&        weights,
+                                             const std::string& material = {});
 
 } // namespace BaseColorSpectra
 

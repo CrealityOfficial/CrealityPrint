@@ -17,12 +17,15 @@ public:
     void SetIcon(const wxString& icon);
 
     void SetLineColour(wxColour color);
+    void HideRule() { show_rule = false; messureSize(); Refresh(); }
+    int GetTextInset() const;
     
     void Rescale();
 
 private:
     wxColour       lineColor;
     bool vertical;
+    bool show_rule = true;
     ScalableBitmap icon;
 
 private:

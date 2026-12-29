@@ -1,5 +1,10 @@
+#include "GpuSurfacePaint/Compute/ComputeBackend.hpp"
+#include "Widgets/DialogWindow.hpp"
+#include "GpuSurfacePaint/Compute/ComputeLifecycle.hpp"
+#include "GpuSurfacePaint/Policy/Acceleration.hpp"
 #include "libslic3r/libslic3r.h"
 #include "OpenGLManager.hpp"
+#include "GpuSurfacePaint/Rendering/SceneOverlayRenderer.hpp"
 
 #include "GUI.hpp"
 #include "I18N.hpp"
@@ -392,8 +397,12 @@ OpenGLManager::~OpenGLManager()
     if (s_os_info.major != 10 || s_os_info.minor != 9 || s_os_info.micro != 5)
     {
 #endif //__APPLE__
-        if (m_context != nullptr)
+        if (m_context != nullptr) {
             delete m_context;
+            gpu_paint_compact_context_destroyed(m_context);
+            paint_compute::context_destroyed(m_context);
+            m_context = nullptr;
+        }
 #ifdef __APPLE__
     }
 #endif //__APPLE__
@@ -408,7 +417,7 @@ bool OpenGLManager::init_gl(bool popup_error)
             if (popup_error) {
                 wxString message = from_u8((boost::format(
                     _utf8(L("Unable to load shaders:\n%s"))) % error).str());
-                wxMessageBox(message, _L("Error loading shaders"), wxOK | wxICON_ERROR);
+                show_dialog_message(message, _L("Error loading shaders"), wxOK | wxICON_ERROR);
             }
         }
         return result;
@@ -433,12 +442,26 @@ bool OpenGLManager::init_gl(bool popup_error)
         }
         BOOST_LOG_TRIVIAL(info) << "GLAD loaded OpenGL " << GLAD_VERSION_MAJOR(version) << "." << GLAD_VERSION_MINOR(version);
         m_gl_initialized = true;
+        // The saved preference is loaded before GL is available. Use the CPU
+        // admission checks for this session without changing the saved choice.
+        if (gpu_paint_current_driver_blocked()) {
+            gpu_paint_initialize_acceleration(false);
+            BOOST_LOG_TRIVIAL(warning) << "GPU painting disabled: Quadro P1000 driver 385.69 hangs linking gpu_paint_gouraud";
+        }
         if (GLAD_GL_EXT_texture_compression_s3tc)
             s_compressed_textures_supported = true;
         else
             s_compressed_textures_supported = false;
 
-        if (GLAD_GL_ARB_framebuffer_object) {
+        if (GLAD_GL_VERSION_3_2) {
+            GLint profile = 0;
+            glsafe(::glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile));
+            // Core contexts require a VAO for the scene and ImGui vertex inputs.
+            if (profile & GL_CONTEXT_CORE_PROFILE_BIT)
+                m_vao_type = EVAOType::Core;
+        }
+
+        if (GLAD_GL_VERSION_3_0 || GLAD_GL_ARB_framebuffer_object) {
             s_framebuffers_type = EFramebufferType::Arb;
             BOOST_LOG_TRIVIAL(info) << "Found Framebuffer Type ARB."<< std::endl;
         }
@@ -460,7 +483,7 @@ bool OpenGLManager::init_gl(bool popup_error)
             const wxString message = renderer_mode == 1
                 ? _L("The current display driver does not provide the required OpenGL support. The application has switched to software rendering, which may cause the interface and 3D operations to run slowly. Please update the display driver when possible.")
                 : _L("The application is using software rendering, which may cause the interface and 3D operations to run slowly.");
-            wxMessageBox(message, _L("Software rendering"), wxOK | wxICON_WARNING);
+            show_dialog_message(message, _L("Software rendering"), wxOK | wxICON_WARNING);
             SetEnvironmentVariableW(L"CREALITYPRINT_OPENGL_SOFTWARE_RENDERER", L"0");
         }
 #endif
@@ -476,7 +499,7 @@ bool OpenGLManager::init_gl(bool popup_error)
                     _utf8(L("The application cannot run normally because OpenGL version is lower than 2.0.\n")))).str());
                 message += "\n";
                 message += _L("Please upgrade your graphics card driver.");
-                wxMessageBox(message, _L("Unsupported OpenGL version"), wxOK | wxICON_ERROR);
+                show_dialog_message(message, _L("Unsupported OpenGL version"), wxOK | wxICON_ERROR);
 
                 if(wxGetApp().mainframe) {
                     wxCloseEvent close_evt(wxEVT_CLOSE_WINDOW);
@@ -497,6 +520,19 @@ bool OpenGLManager::init_gl(bool popup_error)
 
         if (m_valid_version)
         {
+#ifdef _WIN32
+            // The saved opt-in may come from another GPU. Match Preferences
+            // before the first paint entry, without changing the saved choice.
+            if (gpu_paint_acceleration_enabled()) {
+                GpuPaintAccelerationGate gate;
+                if (!gate.device_supported()) {
+                    gpu_paint_initialize_acceleration(false);
+                    BOOST_LOG_TRIVIAL(warning) << "phase=paint_device_admission backend=cpu reason="
+                        << gate.device_reason() << " renderer=\"" << s_gl_info.get_renderer()
+                        << "\" gl_version=\"" << s_gl_info.get_version() << "\"";
+                }
+            }
+#endif
             // load shaders
             load_shaders();
         }
@@ -529,6 +565,7 @@ bool OpenGLManager::init_gl(bool popup_error)
 #endif
     }
     
+    paint_compute::register_context_owner(m_context);
     return m_valid_version;
 }
 
@@ -538,11 +575,20 @@ wxGLContext* OpenGLManager::init_glcontext(wxGLCanvas& canvas)
         {
             wxLogNull logNo;
             wxGLContextAttrs attrs;
-            attrs.PlatformDefaults().CompatibilityProfile();
+#ifdef __APPLE__
+            // Device capability must remain queryable after the user chooses CPU
+            // painting. The render context profile does not enable paint compute.
+            if (paint_compute::platform_supported())
+                attrs.PlatformDefaults().CoreProfile().OGLVersion(3, 2);
+            else
+#endif
+                attrs.PlatformDefaults().CompatibilityProfile();
             attrs.EndList();
             m_context = new wxGLContext(&canvas, nullptr, &attrs);
             if (!m_context->IsOK()) {
                 delete m_context;
+                gpu_paint_compact_context_destroyed(m_context);
+            paint_compute::context_destroyed(m_context);
                 m_context = nullptr;
             }
         }
@@ -593,7 +639,20 @@ wxGLCanvas* OpenGLManager::create_wxglcanvas(wxWindow& parent)
     if (! can_multisample())
         attribList[12] = 0;
 
-    wxGLCanvas* canvas = new wxGLCanvas(&parent, wxID_ANY, attribList, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS);
+    const int* selected_attributes = attribList;
+#ifdef __APPLE__
+    // The NSOpenGL pixel format must request the same profile as wxGLContext.
+    // Append after optional MSAA truncation so a non-MSAA canvas keeps core.
+    std::vector<int> core_attributes;
+    if (paint_compute::platform_supported()) {
+        for (const int* p = attribList; *p; ++p) core_attributes.push_back(*p);
+        core_attributes.insert(core_attributes.end(), {WX_GL_CORE_PROFILE,
+            WX_GL_MAJOR_VERSION, 3, WX_GL_MINOR_VERSION, 2, 0});
+        if (wxGLCanvas::IsDisplaySupported(core_attributes.data()))
+            selected_attributes = core_attributes.data();
+    }
+#endif
+    wxGLCanvas* canvas = new wxGLCanvas(&parent, wxID_ANY, selected_attributes, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS);
     // The GL canvas paints its entire surface, so background erasing is unnecessary.
     canvas->SetBackgroundStyle(wxBG_STYLE_PAINT);
     return canvas;

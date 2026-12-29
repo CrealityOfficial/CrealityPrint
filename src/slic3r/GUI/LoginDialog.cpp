@@ -51,7 +51,7 @@ wxBEGIN_EVENT_TABLE(LoginDialog, wxDialog)
 wxEND_EVENT_TABLE()
 
         LoginDialog::LoginDialog(wxWindow* parent, const wxString& title)
-    : DPIDialog(parent, wxID_ANY, title, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
+    : DPIWebDialog(parent, wxID_ANY, title, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
     , m_webView(nullptr)
     , m_panel(nullptr)
     , m_mainSizer(nullptr)
@@ -120,7 +120,7 @@ wxEND_EVENT_TABLE()
 
                 // 显示错误信息给用户
                 wxStaticText* errorText = new wxStaticText(m_panel, wxID_ANY, 
-                    _("Failed to initialize web browser component.\nPlease ensure Microsoft Edge WebView2 is installed."));
+                    _L("Failed to initialize web browser component.\nPlease ensure Microsoft Edge WebView2 is installed."));
                 errorText->SetForegroundColour(*wxRED);
                 m_mainSizer->Add(errorText, 1, wxEXPAND | wxALL | wxALIGN_CENTER, FromDIP(20));
             } else {
@@ -226,7 +226,7 @@ wxEND_EVENT_TABLE()
             } else {
                 BOOST_LOG_TRIVIAL(error) << "LoginDialog::WebView is not initialized";
                 CallAfter([this]() {
-                    wxMessageBox(_("Failed to initialize web browser component."), _("Login Error"), wxOK | wxICON_ERROR, this);
+                    wxMessageBox(_L("Failed to initialize web browser component."), _L("Login Error"), wxOK | wxICON_ERROR, this);
                 });
             }
             // 静态文本不需同步 URL；点击事件直接读取 m_loginUrl

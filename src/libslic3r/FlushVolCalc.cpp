@@ -1,10 +1,61 @@
 #include "FlushVolCalc.hpp"
+#include "NozzlePreset.hpp"
+#include <algorithm>
 #include <cmath>
 #include <assert.h>
-#include "slic3r/Utils/ColorSpaceConvert.hpp"
+#include "ColorSpaceConversion.hpp"
 #include "libslic3r/Color.hpp"
 
 namespace Slic3r {
+
+static bool uses_shared_flush_matrix(const ConfigOptionResolver& printer, const ConfigOptionResolver& project)
+{
+    if (multi_nozzle_diameter_mode_enabled(project))
+        return is_multi_diameter_execution_candidate(printer, project);
+
+    // Single-diameter presets can share the same material table even away from the base diameter.
+    return has_independent_nozzle_mapping(printer) && nozzle_preset_capabilities(printer).supports_multi_diameter();
+}
+
+bool uses_shared_flush_matrix(const PresetBundle& bundle)
+{
+    return uses_shared_flush_matrix(bundle.printers.get_edited_preset().config, bundle.project_config);
+}
+
+bool uses_shared_flush_matrix(const ConfigOptionResolver& config)
+{
+    return uses_shared_flush_matrix(config, config);
+}
+
+bool collapse_flush_matrix(std::vector<double>& matrix, size_t filaments, size_t nozzles,
+                           const std::vector<int>& filament_map)
+{
+    if (!filaments || !nozzles || filaments > matrix.size() / filaments)
+        return false;
+    const size_t block = filaments * filaments;
+    if ((matrix.size() != block && (matrix.size() % block || matrix.size() / block != nozzles)) ||
+        std::any_of(matrix.begin(), matrix.end(), [](double v) { return !std::isfinite(v) || v < 0.; }))
+        return false;
+    if (matrix.size() == block)
+        return true;
+
+    // A column belongs to the destination filament. Do not guess an assignment
+    // for an unmapped material when its old nozzle-specific values disagree.
+    std::vector<double> result(matrix.begin(), matrix.begin() + block);
+    for (size_t to = 0; to < filaments; ++to) {
+        const int mapped = to < filament_map.size() ? filament_map[to] : 0;
+        for (size_t i = to; i < block; i += filaments) {
+            if (mapped > 0 && size_t(mapped) <= nozzles)
+                result[i] = matrix[(mapped - 1) * block + i];
+            else
+                for (size_t j = block + i; j < matrix.size(); j += block)
+                    if (matrix[j] != result[i])
+                        return false;
+        }
+    }
+    matrix = std::move(result);
+    return true;
+}
 
 const int g_min_flush_volume_from_support = 700.f;
 const int g_flush_volume_to_support = 230;
@@ -66,8 +117,8 @@ int FlushVolCalculator::calc_flush_vol(unsigned char src_a, unsigned char src_r,
     dst_b_f = (float)dst_b / 255.f;
 
     // Calculate color distance in HSV color space
-    RGB2HSV(src_r_f, src_g_f,src_b_f, &from_hsv_h, &from_hsv_s, &from_hsv_v);
-    RGB2HSV(dst_r_f, dst_g_f, dst_b_f, &to_hsv_h, &to_hsv_s, &to_hsv_v);
+    rgb_to_hsv(src_r_f, src_g_f,src_b_f, &from_hsv_h, &from_hsv_s, &from_hsv_v);
+    rgb_to_hsv(dst_r_f, dst_g_f, dst_b_f, &to_hsv_h, &to_hsv_s, &to_hsv_v);
     float hs_dist = DeltaHS_BBS(from_hsv_h, from_hsv_s, from_hsv_v, to_hsv_h, to_hsv_s, to_hsv_v);
 
     // 1. Color difference is more obvious if the dest color has high luminance
@@ -127,6 +178,7 @@ std::vector<int> get_min_flush_volumes(const DynamicPrintConfig& full_config, si
     const ConfigOptionFloats* filament_retraction_distances_when_cut_opt = full_config.option<ConfigOptionFloats>("filament_retraction_distances_when_cut");
     if (filament_retraction_distances_when_cut_opt) {
         filament_retraction_distance_when_cut = filament_retraction_distances_when_cut_opt->values;
+        filament_retraction_distance_when_cut.resize(filament_size, 18.0);
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": get filament_retraction_distance_when_cut from config, size=%1%, values=%2%")%filament_retraction_distance_when_cut.size() %filament_retraction_distances_when_cut_opt->serialize();
     }
 
@@ -139,6 +191,7 @@ std::vector<int> get_min_flush_volumes(const DynamicPrintConfig& full_config, si
     const ConfigOptionBools* filament_long_retractions_when_cut_opt = full_config.option<ConfigOptionBools>("filament_long_retractions_when_cut");
     if (filament_long_retractions_when_cut_opt) {
         filament_long_retractions_when_cut = filament_long_retractions_when_cut_opt->values;
+        filament_long_retractions_when_cut.resize(filament_size, 0);
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": get filament_long_retractions_when_cut from config, size=%1%, values=%2%")%filament_long_retractions_when_cut.size() %filament_long_retractions_when_cut_opt->serialize();
     }
 
@@ -190,12 +243,149 @@ int calc_flushing_volume_from_rgb(const Slic3r::ColorRGB& from_, const Slic3r::C
          255, to_.r_uchar(), to_.g_uchar(), to_.b_uchar());
 }
 
+static SharedFlushVolumes compute_shared_flush_volumes(const DynamicPrintConfig& config, const PresetBundle* bundle,
+                                                       int changed_filament, const std::vector<int>* old_map)
+{
+    const auto* colors    = config.option<ConfigOptionStrings>("filament_colour");
+    const auto* diameters = config.option<ConfigOptionFloats>("nozzle_diameter");
+    const auto* volumes   = config.option<ConfigOptionFloatsNullable>("nozzle_volume");
+    const auto* types     = config.option<ConfigOptionStrings>("filament_type");
+    const auto* supports  = config.option<ConfigOptionBools>("filament_is_support");
+    const auto* mapping   = (bundle ? bundle->project_config : config).option<ConfigOptionInts>("filament_map");
+    const auto* filaments = config.option<ConfigOptionFloats>("filament_diameter");
+    if (!colors || !diameters || diameters->empty() || !filaments)
+        return {};
+    const size_t count = bundle ? bundle->filament_presets.size() : filaments->size();
+    if (!count || colors->size() < count || (changed_filament >= 0 && size_t(changed_filament) >= count))
+        return {};
+
+    std::vector<std::vector<int>> minimums;
+    std::vector<int> type_minimums;
+    for (size_t p = 0; p < diameters->size(); ++p) {
+        auto minimum = get_min_flush_volumes(config, p);
+        if (minimum.size() < count)
+            return {};
+        minimum.resize(count);
+        minimums.emplace_back(std::move(minimum));
+        const size_t index = volumes && p < volumes->size() ? p : 0;
+        type_minimums.push_back(volumes && !volumes->empty() && !volumes->is_nil(index) ?
+                                3 * int(volumes->get_at(index)) : 0);
+    }
+
+    std::vector<std::vector<ColorRGBA>> palette(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (bundle && i < bundle->ams_multi_color_filment.size())
+            for (const auto& color : bundle->ams_multi_color_filment[i])
+                decode_color(color, palette[i].emplace_back());
+        if (palette[i].empty())
+            decode_color(colors->values[i], palette[i].emplace_back());
+    }
+    const auto support = [&](size_t i) { return supports && !supports->empty() && supports->get_at(i); };
+    SharedFlushVolumes result;
+    result.matrix.resize(count * count);
+    result.minimum.resize(count * count);
+    result.type_minimum.resize(count, -1);
+    const auto same_limits = [&](size_t a, size_t b) {
+        return type_minimums[a] == type_minimums[b] && minimums[a] == minimums[b];
+    };
+    bool common_limits = true;
+    for (size_t p = 1; p < diameters->size(); ++p)
+        common_limits &= same_limits(0, p);
+    for (size_t to = 0; to < count; ++to) {
+        const int mapped = mapping && to < mapping->size() ? mapping->values[to] : 0;
+        size_t p = 0;
+        if (mapped > 0 && size_t(mapped) <= diameters->size())
+            p = size_t(mapped - 1);
+        else if (!common_limits)
+            continue;
+        if (old_map && to < old_map->size()) {
+            const int old = (*old_map)[to];
+            if (old > 0 && size_t(old) <= diameters->size() && same_limits(size_t(old - 1), p))
+                continue;
+        }
+        result.type_minimum[to] = type_minimums[p];
+        for (size_t from = 0; from < count; ++from) {
+            const size_t i = from * count + to;
+            result.minimum[i] = minimums[p][from];
+            if (from == to || (changed_filament >= 0 && size_t(changed_filament) != from && size_t(changed_filament) != to))
+                continue;
+            if (support(to)) {
+                result.matrix[i] = g_flush_volume_to_support;
+                continue;
+            }
+            FlushVolCalculator calculator(minimums[p][from], g_max_flush_volume);
+            int volume = 0;
+            for (const auto& src : palette[from])
+                for (const auto& dst : palette[to])
+                    volume = std::max(volume, calculator.calc_flush_vol(
+                        src.a_uchar(), src.r_uchar(), src.g_uchar(), src.b_uchar(),
+                        dst.a_uchar(), dst.r_uchar(), dst.g_uchar(), dst.b_uchar()));
+            if (support(from))
+                volume = std::max(volume, g_min_flush_volume_from_support);
+            else if (types && !types->empty() && types->get_at(from) != types->get_at(to))
+                volume = std::max(volume, type_minimums[p]);
+            result.matrix[i] = volume;
+        }
+    }
+    return result;
+}
+
+SharedFlushVolumes calculate_shared_flush_volumes(const DynamicPrintConfig& config, const PresetBundle* bundle)
+{
+    return compute_shared_flush_volumes(config, bundle, -1, nullptr);
+}
+
+void update_shared_flush_volumes(PresetBundle& bundle, const DynamicPrintConfig& config, int changed_filament)
+{
+    auto& matrix = bundle.project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values;
+    const size_t count = bundle.filament_presets.size();
+    // Never merge conflicting historical blocks as a side effect of slicing.
+    if (!collapse_flush_matrix(matrix, count, bundle.get_printer_extruder_count()))
+        return;
+    const auto values = compute_shared_flush_volumes(config, &bundle, changed_filament, nullptr);
+    for (size_t i = 0; i < values.matrix.size(); ++i)
+        if (values.type_minimum[i % count] >= 0 &&
+            (changed_filament < 0 || i / count == size_t(changed_filament) || i % count == size_t(changed_filament)))
+            matrix[i] = values.matrix[i];
+}
+
+void refresh_remapped_flush_volumes(PresetBundle& bundle, DynamicPrintConfig& runtime, const std::vector<int>& old_map)
+{
+    if (!uses_shared_flush_matrix(bundle) || bundle.project_config.opt_bool("flush_volumes_changed"))
+        return;
+    auto& matrix = bundle.project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values;
+    const size_t count = bundle.filament_presets.size();
+    const auto* map = bundle.project_config.option<ConfigOptionInts>("filament_map");
+    if (!map || map->values == old_map || matrix.size() != count * count)
+        return;
+    const auto values = compute_shared_flush_volumes(runtime, &bundle, -1, &old_map);
+    for (size_t i = 0; i < values.matrix.size(); ++i)
+        if (values.type_minimum[i % count] >= 0)
+            matrix[i] = values.matrix[i];
+    runtime.option<ConfigOptionFloats>("flush_volumes_matrix", true)->values = matrix;
+}
+
 void recalc_flushing_volumes(DynamicPrintConfig& config, PresetBundle& preset_bundle)
 {
     ConfigOptionFloats* flush_matrix_opt = config.option<ConfigOptionFloats>("flush_volumes_matrix");
     const ConfigOptionStrings* filament_colours_opt = config.option<ConfigOptionStrings>("filament_colour");
     if (flush_matrix_opt == nullptr || filament_colours_opt == nullptr)
         return;
+
+    if (uses_shared_flush_matrix(preset_bundle)) {
+        auto values = calculate_shared_flush_volumes(config, &preset_bundle);
+        const size_t count = preset_bundle.filament_presets.size();
+        // Imported third-party volumes are not authoritative. Until grouping
+        // resolves a column, use the same default as a newly added material.
+        values.matrix.resize(count * count);
+        for (size_t to = 0; to < count; ++to) {
+            if (values.type_minimum.empty() || values.type_minimum[to] < 0)
+                for (size_t from = 0; from < count; ++from)
+                    values.matrix[from * count + to] = from == to ? 0. : 280.;
+        }
+        flush_matrix_opt->values = std::move(values.matrix);
+        return;
+    }
 
     const std::vector<std::string>& extruder_colours = filament_colours_opt->values;
     const size_t                    filament_count   = extruder_colours.size();

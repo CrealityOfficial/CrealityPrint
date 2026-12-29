@@ -92,19 +92,20 @@ bool SceneFilamentSourceSnapshotManager::build_items_from_current_config(
         return false;
 
     const auto* colors_opt = bundle->project_config.option<ConfigOptionStrings>("filament_colour");
-    if (colors_opt == nullptr || colors_opt->values.empty())
+    const auto& filament_presets = bundle->filament_presets;
+    if (filament_presets.empty())
         return false;
 
     out_items = nlohmann::json::array();
     std::ostringstream fingerprint;
 
-    const auto& filament_presets = bundle->filament_presets;
-    const size_t item_count = colors_opt->values.size();
+    const size_t item_count = filament_presets.size();
     for (size_t i = 0; i < item_count; ++i) {
         const int item_index = static_cast<int>(i);
-        const std::string source_color = colors_opt->values[i];
-        const std::string source_filament_preset =
-            i < filament_presets.size() ? filament_presets[i] : std::string();
+        const std::string source_color =
+            colors_opt != nullptr && i < colors_opt->values.size() ?
+                colors_opt->values[i] : "#26A69A";
+        const std::string source_filament_preset = filament_presets[i];
 
         std::string preset_display = source_filament_preset;
         std::string filament_type;

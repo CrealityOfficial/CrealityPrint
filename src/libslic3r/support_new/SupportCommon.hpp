@@ -47,6 +47,8 @@ SupportGeneratorLayersPtr generate_raft_base(
     std::vector<Polygons>           &buildplate_covered);
 
 void tree_supports_generate_paths(ExtrusionEntitiesPtr &dst, const Polygons &polygons, const Flow &flow, const SupportParameters &support_params);
+void tree_supports_generate_paths(ExtrusionEntitiesPtr &dst, const Polygons &polygons, const Flow &flow,
+                                  const SupportParameters &support_params, const ExPolygons *anchor_bearing, double seam_spacing);
 
 struct ContourSupportLayerInput {
     Polylines printed_paths;
@@ -65,12 +67,17 @@ struct ContourSupportLayerInput {
 struct ContourSupportPlan {
     std::vector<Polylines> patch_paths_by_layer;
     std::vector<Polylines> paths_to_support_by_layer;
+    // Producer-only ordering protection: repair demand, attachment and bearing
+    // neighborhoods, including the upper origin and terminal lower event.
+    // These regions never supply receiver capacity or alter repair geometry.
+    std::vector<Polygons> repair_influence_by_layer;
 };
 
 ContourSupportPlan plan_tree_contour_repair_paths(std::vector<ContourSupportLayerInput> layers,
                                                    size_t n_raft_layers,
                                                    double max_bridge_length,
-                                                   bool write_debug = false);
+                                                   bool write_debug = false,
+                                                   bool capture_receiver_influence = false);
 
 ContourSupportPlan plan_contour_support_paths(std::vector<ContourSupportLayerInput> layers,
                                                size_t n_raft_layers,
@@ -79,7 +86,7 @@ ContourSupportPlan plan_contour_support_paths(std::vector<ContourSupportLayerInp
                                                bool write_debug = false);
 
 void fill_expolygons_with_sheath_generate_paths(
-    ExtrusionEntitiesPtr &dst, const Polygons &polygons, Fill *filler, float density, ExtrusionRole role, const Flow &flow, const SupportParameters& support_params, bool with_sheath, bool no_sort);
+    ExtrusionEntitiesPtr &dst, const Polygons &polygons, Fill *filler, float density, ExtrusionRole role, const Flow &flow, const SupportParameters& support_params, int wall_count, bool no_sort);
 
 // returns sorted layers
 SupportGeneratorLayersPtr generate_support_layers(
@@ -94,6 +101,7 @@ SupportGeneratorLayersPtr generate_support_layers(
 // Produce the support G-code.
 // Used by both classic and tree supports.
 void generate_support_toolpaths(
+    const PrintObject                  &print_object,
 	SupportLayerPtrs    				&support_layers,
 	const PrintObjectConfig 			&config,
 	const SupportParameters 			&support_params,
@@ -103,7 +111,8 @@ void generate_support_toolpaths(
     const SupportGeneratorLayersPtr   	&top_contacts,
     const SupportGeneratorLayersPtr   	&intermediate_layers,
 	const SupportGeneratorLayersPtr   	&interface_layers,
-    const SupportGeneratorLayersPtr   	&base_interface_layers);
+    const SupportGeneratorLayersPtr   	&base_interface_layers,
+    bool interface_outline_fallback = false);
 
 // FN_HIGHER_EQUAL: the provided object pointer has a Z value >= of an internal threshold.
 // Find the first item with Z value >= of an internal threshold of fn_higher_equal.
@@ -188,7 +197,8 @@ int idx_lower_or_equal(const std::vector<T*> &vec, int idx, FN_LOWER_EQUAL fn_lo
                                        const Polygons& collision,
                                        coord_t         safe_step_size,
                                        coord_t         last_step_offset_without_check,
-                                       size_t          min_amount_offset);
+                                       size_t          min_amount_offset,
+                                       bool            input_is_normalized = false);
 
 /*!
  * \brief Offsets (increases the area of) a polygons object in multiple steps to ensure that it does not lag through over a given obstacle.

@@ -78,7 +78,7 @@ public:
 
     /// Build the user-facing slicer parameter schema array (same content the
     /// "get_config_options" action returns under the "options" field).
-    /// Pure function over print_config_def — no GUI/runtime state required.
+    /// Uses the live panel layout when available. Call on the GUI thread.
     static nlohmann::json BuildConfigSchemaArray();
 
     /// Harvest the professional-panel layout into a per-key name map:
@@ -89,7 +89,8 @@ public:
     /// Reads the live Tab layout, so must be called on the GUI thread after the
     /// tabs are built. Used by BuildConfigSchemaArray to compose the exported
     /// schema's disambiguated parameter display names.
-    static nlohmann::json BuildPanelNameMap();
+    /// Optionally collect process page titles by schema key, independent of display labels.
+    static nlohmann::json BuildPanelNameMap(std::unordered_map<std::string, std::string>* process_pages = nullptr);
 
     /// Dev-only helper: dump the schema array as pretty-printed JSON to the
     /// given UTF-8 file path. Returns true on success; on failure populates
@@ -128,6 +129,7 @@ private:
     nlohmann::json DoGetSlicerState(const nlohmann::json& params);
     nlohmann::json DoGetSceneDiagnostics(const nlohmann::json& params);
     nlohmann::json DoCaptureModelViews(const nlohmann::json& params);
+    nlohmann::json DoCaptureA2ARecommendationInput(const nlohmann::json& params);
     nlohmann::json DoCaptureGlobalRecommendationInput(const nlohmann::json& params);
     nlohmann::json DoImportModel(const nlohmann::json& params);
     nlohmann::json DoImportGeneratedModel(const nlohmann::json& params);

@@ -9,6 +9,8 @@
 #include <boost/format.hpp>
 #include "libslic3r/libslic3r.h"
 #include "slic3r/GUI/MainFrame.hpp"
+#include "slic3r/GUI/CloudFileDownloadDialog.hpp"
+#include "slic3r/GUI/CloudFileDownload.hpp"
 
 namespace fs = boost::filesystem;
 
@@ -17,6 +19,12 @@ using namespace Slic3r::GUI;
 namespace DM {
 ModelLibraryRoutes::ModelLibraryRoutes()
 {
+    this->Handler(CloudFileDownload::commands(),
+                  [](wxWebView* browse, const std::string&, const nlohmann::json& message, const std::string) {
+                      handle_download_file_command(browse, message);
+                      return true;
+                  });
+
     // Handle model download start
 
     // Handle 3mf download start

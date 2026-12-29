@@ -1,0 +1,528 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "project": "k3_original",
+      "role": "original K3 arrangement, CLI collision/preflight reference"
+    },
+    {
+      "project": "k3_saved_2041",
+      "role": "saved arrangement before moving the tower, GUI control"
+    },
+    {
+      "project": "k3_tower_only_moved",
+      "output": "k3_gui_output",
+      "role": "K3 final desktop GUI baseline"
+    },
+    {
+      "project": "k3_rearranged",
+      "output": "k3_rearranged_output",
+      "role": "K3 rearranged seven-object CLI reference"
+    },
+    {
+      "project": "k3_width56",
+      "role": "retained width-56 configuration, no paired desktop G-code"
+    },
+    {
+      "project": "bambu_project",
+      "output": "bambu_output",
+      "role": "Bambu H3C GUI reference, plate 1"
+    }
+  ],
+  "files": {
+    "bambu_output": {
+      "path": "bambu/创客腕表-红色款_v2_Maker Watch  创客腕表.gcode.3mf",
+      "expected": {
+        "bytes": 6064377,
+        "sha256": "7b41140635e6f867367f03451b7f7928eefdbf93d4f3bd42ef1abaeeb9f000de",
+        "gcode_members": {
+          "Metadata/plate_1.gcode": {
+            "bytes": 21605935,
+            "sha256": "ae59327ab9f66cbe3bc8a459ecca3cd8dc1878291b70724be34464d7e75fe6b2"
+          }
+        },
+        "tower": {
+          "whole_plate_command_count": 732396,
+          "whole_plate_command_sha256": "f0860768302b0b37b6b56f024bc31753bb82b7e8c2c204443b589eaeac56b428",
+          "tower_stroke_sha256": "6d3cf8ae02ce2d3cecf7548de130a0c446ee78f1b61580a97f8866a512ecd8a4",
+          "segments": 15791,
+          "tower_z_count": 153,
+          "tower_z_range_mm": [
+            0.1,
+            11.5
+          ],
+          "centerline_bbox_xyxy_mm": [
+            185.622,
+            30.774,
+            273.222,
+            105.162
+          ],
+          "swept_bbox_xyxy_mm": [
+            185.222,
+            30.374,
+            273.422,
+            105.562
+          ],
+          "swept_width_depth_mm": [
+            88.2,
+            75.188
+          ],
+          "filament_diameter_mm": [
+            1.75,
+            1.75,
+            1.75,
+            1.75,
+            2.85,
+            1.75
+          ],
+          "filament_density_g_cm3": [
+            1.26,
+            1.26,
+            1.26,
+            1.27,
+            1.18,
+            1.25
+          ],
+          "per_material_volume_mm3": [
+            3486.8772,
+            4589.1061,
+            1739.2028,
+            1520.7522,
+            5249.1761,
+            4983.4958
+          ],
+          "volume_mm3": 21568.6103,
+          "mass_g": 26.72189
+        },
+        "plate_tower_bbox_xyxy_mm": [
+          192.0191,
+          30.7653,
+          266.424,
+          105.1702
+        ]
+      }
+    },
+    "bambu_project": {
+      "path": "bambu/创客腕表-红色款_v2.3mf",
+      "expected": {
+        "bytes": 13861350,
+        "sha256": "afdf48b118c0a95ed2d28b0da0d094be14aaf42345ad54a56f78fac093d2c85d",
+        "gcode_members": {}
+      }
+    },
+    "k3_gui_output": {
+      "path": "creality/指针 Hands_PLA_11h49m.gcode",
+      "expected": {
+        "bytes": 30017945,
+        "sha256": "5f36ca042f9b5b1671576d7b9b61d86bfc4f6ebccb2f391fec5439cdbd2af567",
+        "tower": {
+          "whole_plate_command_count": 787916,
+          "whole_plate_command_sha256": "45f8f6e79a7584fb3652f3ee05141ccc82ef0d55cdf0665ff9e254610e5760f1",
+          "tower_stroke_sha256": "0a7aa6f90554951b010482ab994df7bded9b704449f8a9c736faafc53cc55355",
+          "segments": 104234,
+          "tower_z_count": 270,
+          "tower_z_range_mm": [
+            0.1,
+            11.5
+          ],
+          "centerline_bbox_xyxy_mm": [
+            18.113,
+            18.113,
+            57.888,
+            176.348
+          ],
+          "swept_bbox_xyxy_mm": [
+            18.0,
+            18.0005,
+            58.0005,
+            176.573
+          ],
+          "swept_width_depth_mm": [
+            40.0005,
+            158.5725
+          ],
+          "filament_diameter_mm": [
+            1.75,
+            1.75,
+            1.75,
+            1.75,
+            1.75,
+            1.75
+          ],
+          "filament_density_g_cm3": [
+            1.25,
+            1.25,
+            1.25,
+            1.25,
+            1.26,
+            1.25
+          ],
+          "per_material_volume_mm3": [
+            5791.9603,
+            15834.746,
+            7988.942,
+            1060.7315,
+            9721.8502,
+            7919.8212
+          ],
+          "volume_mm3": 48318.0513,
+          "mass_g": 60.49478,
+          "k3": {
+            "header_bbox_xyzxyz_mm": [
+              18.0,
+              18.0,
+              0.0,
+              58.0,
+              176.57,
+              11.5
+            ],
+            "printed_slot_y_intervals_mm": [
+              [
+                18.0005,
+                42.6735
+              ],
+              [
+                43.6735,
+                60.2255
+              ],
+              [
+                61.2255,
+                77.7765
+              ],
+              [
+                78.7765,
+                103.4505
+              ],
+              [
+                104.45,
+                112.903
+              ],
+              [
+                113.903,
+                123.191
+              ],
+              [
+                124.191,
+                132.644
+              ],
+              [
+                133.644,
+                142.933
+              ],
+              [
+                143.933,
+                155.996
+              ],
+              [
+                156.996,
+                166.285
+              ],
+              [
+                167.285,
+                176.573
+              ]
+            ],
+            "printed_slot_count": 11,
+            "source_path_z_count": 155,
+            "tower_only_z_count": 120,
+            "transactions": 698,
+            "transaction_totals_mm3": {
+              "required_mm3": 222523.9044,
+              "device_mm3": 206053.9044,
+              "tower_total_mm3": 48318.1543,
+              "tower_purge_mm3": 31635.0004,
+              "tower_credit_mm3": 16470.0
+            },
+            "transaction_marker_sha256": "c5e5d00b1e6868194d2fda6fcff93751a9ff6cdac25cfbf19adeb58ccc95d260",
+            "path_markers": 30668,
+            "path_marker_sha256": "e9299d21306f4eaa05c9745813fb1014de178d314aa5b59e0aef633d00b0f28e",
+            "transaction_minus_gcode_mm3": 0.103,
+            "first_three_fine_demands_z0250": [
+              {
+                "line": 18646,
+                "band": 11,
+                "material_1based": 2,
+                "bottom_mm": 0.175,
+                "height_mm": 0.075,
+                "path_volume_mm3": 44.9992,
+                "centerline_y_range_mm": [
+                  18.337,
+                  34.197
+                ],
+                "transaction_id": 30680,
+                "transaction_purge_mm3": 45.0
+              },
+              {
+                "line": 20277,
+                "band": 12,
+                "material_1based": 3,
+                "bottom_mm": 0.175,
+                "height_mm": 0.075,
+                "path_volume_mm3": 45.0002,
+                "centerline_y_range_mm": [
+                  44.217,
+                  59.888
+                ],
+                "transaction_id": 30681,
+                "transaction_purge_mm3": 45.0
+              },
+              {
+                "line": 20696,
+                "band": 13,
+                "material_1based": 1,
+                "bottom_mm": 0.175,
+                "height_mm": 0.075,
+                "path_volume_mm3": 45.0002,
+                "centerline_y_range_mm": [
+                  61.563,
+                  77.233
+                ],
+                "transaction_id": 30682,
+                "transaction_purge_mm3": 45.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    "k3_original": {
+      "path": "创客腕表-红色款_v2_K3多口径.3mf",
+      "expected": {
+        "bytes": 14511380,
+        "sha256": "589e05f7326de5fd62a4dce77034d44bfdbf3481c09b4cff924c5359e725ca74",
+        "gcode_members": {}
+      }
+    },
+    "k3_rearranged": {
+      "path": "切片验证/创客腕表-红色款_v2_K3多口径-重摆七件.3mf",
+      "expected": {
+        "bytes": 14330377,
+        "sha256": "d3d5f13d69d9c2ad4809394af49a94c1368dc3d7467c69f5da02b3552135953d",
+        "gcode_members": {}
+      }
+    },
+    "k3_rearranged_output": {
+      "path": "切片验证/创客腕表-红色款_v2_K3多口径-重摆七件.gcode",
+      "expected": {
+        "bytes": 30076536,
+        "sha256": "97f7d8b6356fb4017a9873acc42d26ae86480fac9f78528a86f4257a840a27ae",
+        "tower": {
+          "whole_plate_command_count": 795857,
+          "whole_plate_command_sha256": "b3f7da6a40560a764b8a1dc439973dac25600aa8bb216d3ce34043faa683f1cf",
+          "tower_stroke_sha256": "3375c00617248c2381f3cf149895e3eed60996e878d596b84c27b1364d373da3",
+          "segments": 111196,
+          "tower_z_count": 230,
+          "tower_z_range_mm": [
+            0.1,
+            11.5
+          ],
+          "centerline_bbox_xyxy_mm": [
+            216.613,
+            8.113,
+            256.387,
+            253.071
+          ],
+          "swept_bbox_xyxy_mm": [
+            216.5,
+            8.0005,
+            256.5,
+            253.296
+          ],
+          "swept_width_depth_mm": [
+            40.0,
+            245.2955
+          ],
+          "filament_diameter_mm": [
+            1.75,
+            1.75,
+            1.75,
+            1.75,
+            1.75,
+            1.75
+          ],
+          "filament_density_g_cm3": [
+            1.25,
+            1.25,
+            1.25,
+            1.25,
+            1.26,
+            1.25
+          ],
+          "per_material_volume_mm3": [
+            6042.3431,
+            20041.5561,
+            4360.9648,
+            1060.7315,
+            9568.7907,
+            8889.3095
+          ],
+          "volume_mm3": 49963.6958,
+          "mass_g": 62.55031,
+          "k3": {
+            "header_bbox_xyzxyz_mm": [
+              216.5,
+              8.0,
+              0.0,
+              256.5,
+              253.3,
+              11.5
+            ],
+            "printed_slot_y_intervals_mm": [
+              [
+                8.0005,
+                32.6735
+              ],
+              [
+                33.6735,
+                50.2255
+              ],
+              [
+                51.2255,
+                67.7765
+              ],
+              [
+                68.7765,
+                93.4505
+              ],
+              [
+                94.4505,
+                111.0015
+              ],
+              [
+                112.0015,
+                136.6755
+              ],
+              [
+                137.6755,
+                150.3595
+              ],
+              [
+                151.3595,
+                164.0435
+              ],
+              [
+                165.043,
+                173.496
+              ],
+              [
+                174.496,
+                183.784
+              ],
+              [
+                184.784,
+                193.237
+              ],
+              [
+                194.237,
+                203.525
+              ],
+              [
+                204.525,
+                213.814
+              ],
+              [
+                214.814,
+                223.267
+              ],
+              [
+                224.267,
+                232.72
+              ],
+              [
+                233.72,
+                243.008
+              ],
+              [
+                244.008,
+                253.296
+              ]
+            ],
+            "printed_slot_count": 17,
+            "source_path_z_count": 155,
+            "tower_only_z_count": 80,
+            "transactions": 750,
+            "transaction_totals_mm3": {
+              "required_mm3": 188788.9044,
+              "device_mm3": 174163.9044,
+              "tower_total_mm3": 49963.8392,
+              "tower_purge_mm3": 33930.0004,
+              "tower_credit_mm3": 14625.0
+            },
+            "transaction_marker_sha256": "921c84a21b28569dd879253e26340183a4703c6f30ded8c1d48cf1a61a860fbc",
+            "path_markers": 30867,
+            "path_marker_sha256": "c486e3dd37bd56bbb23f1f2b01b31485c5ebd8a60af17663e72aab1c0c8602d2",
+            "transaction_minus_gcode_mm3": 0.1434,
+            "first_three_fine_demands_z0250": [
+              {
+                "line": 19711,
+                "band": 20,
+                "material_1based": 2,
+                "bottom_mm": 0.175,
+                "height_mm": 0.075,
+                "path_volume_mm3": 44.9993,
+                "centerline_y_range_mm": [
+                  16.476,
+                  32.336
+                ],
+                "transaction_id": 30889,
+                "transaction_purge_mm3": 45.0
+              },
+              {
+                "line": 20725,
+                "band": 21,
+                "material_1based": 3,
+                "bottom_mm": 0.175,
+                "height_mm": 0.075,
+                "path_volume_mm3": 45.0003,
+                "centerline_y_range_mm": [
+                  34.011,
+                  49.681
+                ],
+                "transaction_id": 30890,
+                "transaction_purge_mm3": 45.0
+              },
+              {
+                "line": 21150,
+                "band": 22,
+                "material_1based": 1,
+                "bottom_mm": 0.175,
+                "height_mm": 0.075,
+                "path_volume_mm3": 45.0003,
+                "centerline_y_range_mm": [
+                  51.769,
+                  67.439
+                ],
+                "transaction_id": 30891,
+                "transaction_purge_mm3": 45.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    "k3_saved_2041": {
+      "path": "222创客腕表-红色款_v2_K3多口径.3mf",
+      "expected": {
+        "bytes": 13848024,
+        "sha256": "13d68814e42eb947922610e287aa1e9691b1874d94248177b466bf9a569c28eb",
+        "gcode_members": {}
+      }
+    },
+    "k3_tower_only_moved": {
+      "path": "creality/222创客腕表-红色款_v2_K3多口径_只移塔.3mf",
+      "expected": {
+        "bytes": 13847821,
+        "sha256": "d8944e1ed53e7146392c56bc3b5f34f994ffe33d46bcbe6c32a83efe23ccf487",
+        "gcode_members": {}
+      }
+    },
+    "k3_width56": {
+      "path": "切片验证/创客腕表-K3-保留1958摆放-塔宽56.3mf",
+      "expected": {
+        "bytes": 18089496,
+        "sha256": "a73e2df6f81802d0b2a43b6292e082fbbc5da49697d7c5dc660dd797ee3bb38a",
+        "gcode_members": {}
+      }
+    }
+  }
+}

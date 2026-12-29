@@ -663,6 +663,8 @@ namespace IMGUIZMO_NAMESPACE
       Colors[TEXT]                  = ImVec4(1.000f, 1.000f, 1.000f, 1.000f);
       Colors[TEXT_SHADOW]           = ImVec4(0.000f, 0.000f, 0.000f, 1.000f);
       Colors[FACE]                  = ImVec4(0.776f, 0.804f, 0.839f, 1.000f);
+      Colors[FACE_FRONT_SHADE]      = ImVec4(0.f, 0.f, 0.f, 0.f);
+      Colors[FACE_HOVER]            = ImVec4(0.f, 0.f, 0.f, 0.f);
 
       strcpy(AxisLabels[Axis_X], "x");
       strcpy(AxisLabels[Axis_Y], "y");
@@ -2854,8 +2856,9 @@ namespace IMGUIZMO_NAMESPACE
       // tag faces
       bool boxes[27]{};
       static int overBox = -1;
-      int presz = ImGui::GetFontSize();
-      //ImGui::setfont
+      ImFont* const labelFont = ImGui::GetFont();
+      const float labelSize = gContext.mStyle.FaceLabelSize;
+      const float baseLabelScale = 2.f / size.y;
       for (int iPass = 0; iPass < 2; iPass++)
       {
          for (int iFace = 0; iFace < 6; iFace++)
@@ -2895,23 +2898,26 @@ namespace IMGUIZMO_NAMESPACE
             const vec_t dx = directionUnary[perpXIndex];
             const vec_t dy = directionUnary[perpYIndex];
             const vec_t origin = directionUnary[normalIndex] - dx - dy;
-            ImU32 faceColor = GetColorU32(FACE);
-            ImU32 facesColor = GetColorU32(FACE_SELECT);
+            if (iPass)
+            {
+               // Fill each face once; only the hovered region gets a separate overlay.
+               const vec_t corners[] = { origin, origin + dy * 2.f, origin + (dx + dy) * 2.f, origin + dx * 2.f };
+               ImVec2 face[4];
+               for (int corner = 0; corner < 4; ++corner)
+                  face[corner] = worldToPos(corners[corner] * 0.5f * invert, res, position, size);
+
+               const ImVec2 a = face[1] - face[0], b = face[2] - face[0];
+               if (a.x * b.y - a.y * b.x < 0.f)
+                  ImSwap(face[1], face[3]);
+               const COLOR shade = iFace == FACE_FRONT ? FACE_FRONT_SHADE : FACE;
+               const ImU32 face_color = GetColorU32(shade);
+               gContext.mDrawList->AddConvexPolyFilled(face, 4, (face_color & IM_COL32_A_MASK) ? face_color : GetColorU32(FACE));
+            }
             for (int iPanel = 0; iPanel < 9; iPanel++)
             {
                vec_t boxCoord = boxOrigin + indexVectorX * float(iPanel % 3) + indexVectorY * float(iPanel / 3) + makeVect(1.f, 1.f, 1.f);
                const ImVec2 p = panelPosition[iPanel] * 2.f;
-               const ImVec2 s = panelSize[iPanel] * 2.f;
-               ImVec2 faceCoordsScreen[4];
-               vec_t panelPos[4] = { dx * p.x + dy * p.y,
-                                     dx * p.x + dy * (p.y + s.y),
-                                     dx * (p.x + s.x) + dy * (p.y + s.y),
-                                     dx * (p.x + s.x) + dy * p.y };
-
-               for (unsigned int iCoord = 0; iCoord < 4; iCoord++)
-               {
-                  faceCoordsScreen[iCoord] = worldToPos((panelPos[iCoord] + origin) * 0.5f * invert, res, position, size);
-               }
+               const ImVec2 end = p + panelSize[iPanel] * 2.f;
 
                const ImVec2 panelCorners[2] = { panelPosition[iPanel], panelPosition[iPanel] + panelSize[iPanel] };
                bool insidePanel = localx > panelCorners[0].x && localx < panelCorners[1].x && localy > panelCorners[0].y && localy < panelCorners[1].y;
@@ -2919,13 +2925,23 @@ namespace IMGUIZMO_NAMESPACE
                IM_ASSERT(boxCoordInt < 27);
                boxes[boxCoordInt] |= insidePanel && (!isDraging) && gContext.mbMouseOver;
 
-               // draw face with lighter color
                if (iPass)
                {
-                  gContext.mDrawList->AddConvexPolyFilled(faceCoordsScreen, 4, faceColor);
-                  if (boxes[boxCoordInt])
+                  const bool pressed = io.MouseDown[0] && isClicking && overBox == boxCoordInt;
+                  if (pressed || boxes[boxCoordInt])
                   {
-                     gContext.mDrawList->AddConvexPolyFilled(faceCoordsScreen, 4, facesColor);
+                     const vec_t panel[] = {dx * p.x + dy * p.y, dx * p.x + dy * end.y,
+                                            dx * end.x + dy * end.y, dx * end.x + dy * p.y};
+                     ImVec2 overlay[4];
+                     for (int i = 0; i < 4; ++i)
+                        overlay[i] = worldToPos((panel[i] + origin) * 0.5f * invert, res, position, size);
+                     const ImVec2 a = overlay[1] - overlay[0], b = overlay[2] - overlay[0];
+                     if (a.x * b.y - a.y * b.x < 0.f)
+                        ImSwap(overlay[1], overlay[3]);
+                     const bool down = io.MouseDown[0] && GImGui->ActiveId == 0;
+                     const ImU32 hover = GetColorU32(FACE_HOVER);
+                     const ImU32 feedback = pressed || down || !(hover & IM_COL32_A_MASK) ? GetColorU32(FACE_SELECT) : hover;
+                     gContext.mDrawList->AddConvexPolyFilled(overlay, 4, feedback);
 
 #if IMGUI_VERSION_NUM >= 18723
                      ImGui::SetNextFrameWantCaptureMouse(true);
@@ -2945,15 +2961,13 @@ namespace IMGUIZMO_NAMESPACE
                 // Draw face label
                 ImDrawList* drawList        = gContext.mDrawList;
                 int         vtx_write_start = drawList->VtxBuffer.Size;
-                const auto label       = gContext.mStyle.FaceLabels[iFace];
-                auto    labelOrigin = ImGui::CalcTextSize(label)/2;
-                float scale = labelOrigin.x>8?2:4;
-                float   scaleFactor = scale / size.y;
+                const char* label = gContext.mStyle.FaceLabels[iFace];
+                const ImVec2 labelOrigin = labelFont->CalcTextSizeA(labelSize, FLT_MAX, 0.f, label) * 0.5f;
                 static int s_map[6] = {4,10,12,22,16,14};
                 auto tcolor = GetColorU32(TEXT);
                 if (boxes[s_map[iFace]])
                     tcolor = GetColorU32(TEXT_SELECT);
-                drawList->AddText(NULL,0,ImVec2(0, 0),tcolor, label);
+                drawList->AddText(labelFont, labelSize, ImVec2(0, 0), tcolor, label);
                 ImDrawVert* vtx_write_end = drawList->_VtxWritePtr;
 
                 vec_t tdx = directionUnary[perpXIndex];
@@ -2983,8 +2997,11 @@ namespace IMGUIZMO_NAMESPACE
                     break;
                 }
 
+                // Counter some of the apparent shrinkage on angled faces.
+                const float faceScale = sqrtf(ImAbs(viewSpaceNormal.z));
+                const float labelScale = baseLabelScale / ImMax(0.8f, faceScale);
                 for (auto v = (drawList->VtxBuffer.Data + vtx_write_start); v < vtx_write_end; v++) {
-                    auto  pp = ((v->pos - labelOrigin) * scaleFactor * invert2 + ImVec2{0.5, 0.5}) * 2.f;
+                    auto  pp = ((v->pos - labelOrigin) * labelScale * invert2 + ImVec2{0.5, 0.5}) * 2.f;
                     vec_t pt = tdx * pp.x + tdy * pp.y;
                     v->pos   = worldToPos((pt + origin) * 0.5 * invert, res, position, size);
                 }

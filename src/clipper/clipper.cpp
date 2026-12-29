@@ -43,6 +43,7 @@
 #include <vector>
 #include <algorithm>
 #include <stdexcept>
+#include <new>
 #include <cstring>
 #include <cstdlib>
 #include <ostream>
@@ -2230,7 +2231,7 @@ void Clipper::ProcessHorizontal(TEdge *horzEdge)
 {
   Direction dir;
   cInt horzLeft, horzRight;
-  bool IsOpen = (horzEdge->OutIdx >= 0 && m_PolyOuts[horzEdge->OutIdx]->IsOpen);
+  const bool IsOpen = (horzEdge->WindDelta == 0);
 
   GetHorzDirection(*horzEdge, dir, horzLeft, horzRight);
 
@@ -2473,16 +2474,23 @@ void Clipper::BuildIntersectList(const cInt topY)
 {
   if ( !m_ActiveEdges ) return;
 
+  // Prepare X and detect inversions before constructing the sorting links.
+  bool unordered=false;
+  TEdge* previous=nullptr;
   //prepare for sorting ...
   TEdge* e = m_ActiveEdges;
-  m_SortedEdges = e;
+  m_SortedEdges = nullptr;
   while( e )
   {
-    e->PrevInSEL = e->PrevInAEL;
-    e->NextInSEL = e->NextInAEL;
     e->Curr.x() = TopX( *e, topY );
+    if(previous && !unordered)
+      unordered=previous->Curr.x()>e->Curr.x();
+    previous=e;
     e = e->NextInAEL;
   }
+
+  if(!unordered) return;
+  CopyAELToSEL();
 
   //bubblesort ...
   bool isModified;
@@ -2622,7 +2630,7 @@ void Clipper::ProcessEdgesAtTopOfScanbeam(const cInt topY)
     }
     else
     {
-      //2. promote horizontal edges, otherwise update Curr.x() and Curr.y() ...
+      //2. promote horizontal edges, otherwise advance Curr.y() (X is ready) ...
       if (IsIntermediate(e, topY) && IsHorizontal(*e->NextInLML))
       {
         UpdateEdgeIntoAEL(e);
@@ -2632,7 +2640,9 @@ void Clipper::ProcessEdgesAtTopOfScanbeam(const cInt topY)
       } 
       else
       {
-        e->Curr.x() = TopX( *e, topY );
+        // BuildIntersectList already evaluated X at this scanbeam's topY.
+        // Intersections/maxima only change topology or remove edges; horizontal
+        // promotions use the branch above. Reuse X for surviving ordinary edges.
         e->Curr.y() = topY;
 #ifdef CLIPPERLIB_USE_XYZ
         e->Curr.z() = topY == e->Top.y() ? e->Top.z() : (topY == e->Bot.y() ? e->Bot.z() : 0);
@@ -3782,15 +3792,61 @@ void ClipperOffset::DoRound(int j, int k)
 // If such a point is found, the loop is split into two pieces.
 // Search for the duplicate points is O(n^2)!
 // http://www.angusj.com/delphi/clipper/documentation/Docs/Units/ClipperLib/Classes/Clipper/Properties/StrictlySimple.htm
+// Return false only when the ring has no non-adjacent duplicate to split.
+// Keep allocation/unwinding and coordinate scans out of the original hot loop.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static bool PrepareSimplePolygonScan(OutPt*& start, size_t capacity)
+{
+  size_t count = 0;
+  const OutPt* cursor = start;
+  do { ++count; cursor = cursor->Next; } while (cursor != start && count < 1024);
+  if (count < 1024) return true;
+  try {
+    Path points;
+    points.reserve(capacity);
+    cursor = start;
+    do { points.emplace_back(cursor->Pt); cursor = cursor->Next; } while (cursor != start);
+    size_t anchor = 0, partner = 0;
+    bool found = false;
+    for (; anchor < points.size() && !found; ++anchor) {
+      for (partner = anchor + 1; partner < points.size(); ++partner) {
+        if (points[anchor] == points[partner] && partner != anchor + 1 &&
+            !(anchor == 0 && partner + 1 == points.size())) {
+          found = true;
+          break;
+        }
+      }
+    }
+    if (!found) return false;
+    --anchor;
+    // Earlier anchors cannot split. The original inner loop rechecks this anchor
+    // from its next point, preserving the first pair and all subsequent splits.
+    for (size_t step = 0; step < anchor; ++step) start = start->Next;
+  } catch (const std::bad_alloc&) {
+    // Coordinates never modified topology; retain the original allocation-free scan.
+  } catch (const std::length_error&) {
+  }
+  return true;
+}
+
 void Clipper::DoSimplePolygons()
 {
   CLIPPERLIB_PROFILE_FUNC();
+  const bool use_coordinate_scan = m_edges.size() == 1 && m_edges.front().size() >= 1024 &&
+      std::count_if(m_PolyOuts.begin(), m_PolyOuts.end(), [](const OutRec* record) {
+        return record->Pts != nullptr && !record->IsOpen;
+      }) == 1;
   size_t i = 0;
   while (i < m_PolyOuts.size()) 
   {
     OutRec* outrec = m_PolyOuts[i++];
     OutPt* op = outrec->Pts;
     if (!op || outrec->IsOpen) continue;
+    if (use_coordinate_scan && !PrepareSimplePolygonScan(op, m_edges.front().size())) continue;
     do //for each Pt in Polygon until duplicate found do ...
     {
       OutPt* op2 = op->Next;

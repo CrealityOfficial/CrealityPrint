@@ -7,6 +7,7 @@
 #include "Layer.hpp"
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -56,6 +57,7 @@ public:
      * Lightning Infill pattern.
      */
     const Layer& getTreesForLayer(const size_t& layer_id) const;
+    size_t layer_count() const { return m_lightning_layers.size(); }
 
     std::vector<Polygons>& Overhangs() { return m_overhang_per_layer; }
 
@@ -77,7 +79,9 @@ protected:
     /*!
      * Calculate the tree structure of all layers.
      */
-    void generateTrees(const PrintObject &print_object, const std::function<void()> &throw_on_cancel_callback);
+    using RegionsByRadius = std::map<coord_t, std::vector<size_t>>;
+    void generateTrees(const PrintObject &print_object, const RegionsByRadius &regions_by_radius,
+                       const std::function<void()> &throw_on_cancel_callback);
     void generateTreesforSupport(std::vector<Polygons>& contours, const std::function<void()> &throw_on_cancel_callback);
 
     float m_infill_extrusion_width;

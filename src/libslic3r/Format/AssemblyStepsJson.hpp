@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <cstddef>
 
@@ -256,6 +257,14 @@ struct AssembleSub : public AssembleBaseInfo
     void        from_json(const nlohmann::json &j) override;
 };
 
+// assembly_tree_checked uses runtime tree UIDs ("object:<idx>..."). Reconcile
+// those persisted keys after prepare-side object deletion/reordering so a new
+// object reusing a deleted index cannot inherit the old step membership.
+bool remap_assembly_tree_checked_object_indices(
+    std::optional<std::unordered_map<std::string, bool>> &checked,
+    const std::unordered_map<int, int>                   &old_to_new,
+    const std::unordered_set<int>                        &deleted_object_indices);
+
 
 // ---- KeyFrameEntry / KFNodeData ----
 struct KeyFrameEntry
@@ -365,7 +374,7 @@ public:
     static std::string get_debug_file_path();
 
     bool load(const std::string &path);
-    bool load_from_string(const std::string &json_str);
+    bool load_from_string(const std::string &json_str, std::string *error = nullptr);
     bool save(const std::string &path) const;
     std::string to_json_string() const;
 

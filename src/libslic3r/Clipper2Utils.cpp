@@ -157,6 +157,20 @@ ExPolygons diff_ex_2(const ExPolygons &subject, const ExPolygons &clip)
     return PolyTreeToExPolygons(std::move(solution));
 }
 
+bool try_union_2(const Polygons &polygons, Clipper2Lib::FillRule fill_rule, Polygons &result)
+{
+    Clipper2Lib::Clipper64 c;
+    c.AddSubject(Slic3rPolygons_to_Paths64(polygons));
+    Clipper2Lib::Paths64 paths;
+    if (!c.Execute(Clipper2Lib::ClipType::Union, fill_rule, paths))
+        return false;
+    result.clear();
+    result.reserve(paths.size());
+    for (const auto &path : paths)
+        result.emplace_back(Path64ToPoints(path));
+    return true;
+}
+
 ExPolygons union_ex_2(const Polygons& polygons)
 {
     Clipper2Lib::Clipper64 c;
@@ -264,8 +278,12 @@ ExPolygons offset2_ex_2_preserve_holes(const ExPolygons &expolygons, double delt
         return PolyTreeToExPolygons(std::move(result));
     };
 
+    ExPolygons normalized_input = union_paths(Slic3rExPolygons_to_Paths64(expolygons));
+    if (normalized_input.empty())
+        return {};
+
     Clipper2Lib::Paths64 first_offset =
-        offset_paths_individually(Slic3rExPolygons_to_Paths64(expolygons), delta1);
+        offset_paths_individually(Slic3rExPolygons_to_Paths64(normalized_input), delta1);
     ExPolygons first_merged = union_paths(std::move(first_offset));
     if (first_merged.empty())
         return {};

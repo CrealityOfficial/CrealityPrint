@@ -1,0 +1,7 @@
+{
+  "version": "shape_proxy_v1",
+  "erosion_line_width_factor": 2.5,
+  "long_shape_keep_length_mm": 30.0,
+  "ambiguous_core_area_share": 0.1,
+  "status": "source_inspired_initial_heuristics_not_fitted_production_thresholds"
+}

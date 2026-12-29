@@ -18,6 +18,7 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/MixedFilament.hpp"
+#include "libslic3r/VirtualFilamentResolver.hpp"
 #include "../../print_manage/data/DataCenter.hpp"
 
 #include <boost/beast/core/detail/base64.hpp>
@@ -78,30 +79,50 @@ std::vector<std::string> collect_professional_mode_filament_types()
 {
     std::vector<std::string> filament_types;
 
-    if (wxGetApp().preset_bundle == nullptr)
+    PresetBundle* bundle = wxGetApp().preset_bundle;
+    if (bundle == nullptr)
         return filament_types;
 
-    const std::vector<std::string> filament_presets = wxGetApp().preset_bundle->filament_presets;
-    filament_types.reserve(filament_presets.size());
+    const size_t num_physical = bundle->filament_presets.size();
+    const TextureMappingLayout layout = checked_texture_mapping_layout(
+        texture_mapping_id_context(num_physical, bundle->mixed_filaments),
+        bundle->texture_mapping.zone_count());
+    filament_types.reserve(
+        layout.total_runtime_channels.value_or(num_physical));
 
-    for (const auto& preset_name : filament_presets) {
+    // Emit exactly one entry for every physical slot. A missing preset is a
+    // broken row, not permission to compress every following runtime ID.
+    for (const std::string& preset_name : bundle->filament_presets) {
         std::string filament_type;
-        Slic3r::Preset* preset = wxGetApp().preset_bundle->filaments.find_preset(preset_name);
-        if (preset != nullptr) {
+        if (Preset* preset = bundle->filaments.find_preset(preset_name))
             preset->get_filament_type(filament_type);
-            filament_types.emplace_back(std::move(filament_type));
-        }
+        filament_types.emplace_back(
+            filament_type.empty() ? std::string("PLA") :
+                                    std::move(filament_type));
     }
 
-    const auto& mixed = wxGetApp().preset_bundle->mixed_filaments.mixed_filaments();
-    const size_t num_physical = filament_types.size();
-    for (const auto& mf : mixed) {
-        if (!mf.enabled || mf.deleted)
-            continue;
-
+    // The upload name only needs a representative material type, but its index
+    // is a runtime filament ID. Preserve every FullSpectrum and Texture slot,
+    // including unavailable placeholders, and derive ready virtual rows from
+    // their first physical component.
+    const VirtualFilamentResolver resolver(
+        num_physical, bundle->mixed_filaments, bundle->texture_mapping);
+    const size_t total_runtime_channels =
+        layout.total_runtime_channels.value_or(num_physical);
+    for (size_t runtime_index = num_physical;
+         runtime_index < total_runtime_channels; ++runtime_index) {
         std::string filament_type = "PLA";
-        if (mf.component_a >= 1 && static_cast<size_t>(mf.component_a) <= num_physical)
-            filament_type = filament_types[mf.component_a - 1];
+        const ResolvedVirtualFilament resolved =
+            resolver.resolve_with_physical_candidates(
+                static_cast<unsigned int>(runtime_index + 1));
+        if (resolved.status == VirtualFilamentStatus::Ready &&
+            !resolved.potential_physical_ids_1based.empty()) {
+            const size_t component_index =
+                resolved.potential_physical_ids_1based.front() - 1;
+            if (component_index < num_physical &&
+                !filament_types[component_index].empty())
+                filament_type = filament_types[component_index];
+        }
         filament_types.emplace_back(std::move(filament_type));
     }
 
@@ -509,6 +530,7 @@ std::vector<unsigned int> decode_gradient_component_ids_for_display(const std::s
     }
     return component_ids;
 }
+
 std::vector<int> decode_gradient_component_weights_for_display(
     const std::string& value,
     size_t expected_count)
@@ -536,30 +558,18 @@ std::vector<int> decode_gradient_component_weights_for_display(
     }
     return normalize_component_weights_to_percents(weights, expected_count);
 }
+
 std::vector<int> build_mixed_component_percents(
     const MixedFilament& mixed,
     const std::vector<unsigned int>& component_ids)
 {
     if (component_ids.empty())
         return {};
-    const std::vector<unsigned int> gradient_ids =
-        decode_gradient_component_ids_for_display(mixed.gradient_component_ids);
-    if (gradient_ids.size() >= 3) {
-        const std::vector<int> gradient_percents =
-            decode_gradient_component_weights_for_display(
-                mixed.gradient_component_weights,
-                gradient_ids.size());
-        std::unordered_map<unsigned int, int> percent_by_id;
-        for (size_t i = 0; i < gradient_ids.size(); ++i)
-            percent_by_id[gradient_ids[i]] = gradient_percents[i];
-        std::vector<int> ordered_percents;
-        ordered_percents.reserve(component_ids.size());
-        for (const unsigned int component_id : component_ids) {
-            const auto it = percent_by_id.find(component_id);
-            ordered_percents.push_back(it != percent_by_id.end() ? it->second : 0);
-        }
-        return normalize_component_weights_to_percents(ordered_percents, component_ids.size());
-    }
+
+    // Match MixedFilamentManager execution precedence exactly: a valid manual
+    // pattern overrides gradient metadata; gradient components are active only
+    // outside Simple mode. The display must describe the same physical set that
+    // resolve_with_physical_candidates() returned.
     const std::string normalized_pattern =
         MixedFilamentManager::normalize_manual_pattern(mixed.manual_pattern);
     if (!normalized_pattern.empty()) {
@@ -572,80 +582,153 @@ std::vector<int> build_mixed_component_percents(
                 component_id = mixed.component_b;
             else if (token >= '3' && token <= '9')
                 component_id = static_cast<unsigned int>(token - '0');
-            if (component_id == 0)
-                continue;
-            ++counts_by_id[component_id];
+            if (component_id != 0)
+                ++counts_by_id[component_id];
         }
         std::vector<int> ordered_counts;
         ordered_counts.reserve(component_ids.size());
         for (const unsigned int component_id : component_ids) {
             const auto it = counts_by_id.find(component_id);
-            ordered_counts.push_back(it != counts_by_id.end() ? it->second : 0);
+            ordered_counts.push_back(
+                it != counts_by_id.end() ? it->second : 0);
         }
-        return normalize_component_weights_to_percents(ordered_counts, component_ids.size());
+        return normalize_component_weights_to_percents(
+            ordered_counts, component_ids.size());
     }
+
+    const std::vector<unsigned int> gradient_ids =
+        decode_gradient_component_ids_for_display(
+            mixed.gradient_component_ids);
+    if (mixed.distribution_mode != int(MixedFilament::Simple) &&
+        gradient_ids.size() >= 3) {
+        const std::vector<int> gradient_percents =
+            decode_gradient_component_weights_for_display(
+                mixed.gradient_component_weights,
+                gradient_ids.size());
+        std::unordered_map<unsigned int, int> percent_by_id;
+        for (size_t index = 0; index < gradient_ids.size(); ++index)
+            percent_by_id[gradient_ids[index]] = gradient_percents[index];
+        std::vector<int> ordered_percents;
+        ordered_percents.reserve(component_ids.size());
+        for (const unsigned int component_id : component_ids) {
+            const auto it = percent_by_id.find(component_id);
+            ordered_percents.push_back(
+                it != percent_by_id.end() ? it->second : 0);
+        }
+        return normalize_component_weights_to_percents(
+            ordered_percents, component_ids.size());
+    }
+
     if (component_ids.size() == 1)
         return {100};
     std::vector<int> pair_weights;
     pair_weights.reserve(component_ids.size());
     for (const unsigned int component_id : component_ids) {
         if (component_id == mixed.component_a)
-            pair_weights.push_back(std::max(0, 100 - std::clamp(mixed.mix_b_percent, 0, 100)));
+            pair_weights.push_back(
+                std::max(0, 100 - std::clamp(mixed.mix_b_percent, 0, 100)));
         else if (component_id == mixed.component_b)
-            pair_weights.push_back(std::clamp(mixed.mix_b_percent, 0, 100));
+            pair_weights.push_back(
+                std::clamp(mixed.mix_b_percent, 0, 100));
         else
             pair_weights.push_back(0);
     }
-    return normalize_component_weights_to_percents(pair_weights, component_ids.size());
+    return normalize_component_weights_to_percents(
+        pair_weights, component_ids.size());
 }
+
 std::vector<RGB8> build_preview_match_colors(
     const json& mapping_items,
     const MixedFilamentManager* mixed_manager)
 {
+    Plater* plater = wxGetApp().plater();
+    PresetBundle* preset_bundle = wxGetApp().preset_bundle;
+    if (plater == nullptr || preset_bundle == nullptr)
+        return {};
+
+    const RGB8 unavailable_color = hex_to_rgb8("#808080");
+    std::vector<RGB8> colors;
+    for (const std::string& color :
+         plater->get_extruder_colors_from_plater_config())
+        colors.emplace_back(hex_to_rgb8(color));
+
+    // Keep the vector index equal to runtime ID - 1 even for a stale reference.
+    // Normal projects are already sized to N+M+T by Plater; this extension only
+    // supplies a neutral fail-safe cell for an invalid used ID.
     int max_item_index = -1;
+    const int max_runtime_index =
+        static_cast<int>(kMaxTextureMappingRuntimeChannels - 1);
     if (mapping_items.is_array()) {
         for (const auto& item : mapping_items) {
             if (!item.is_object())
                 continue;
-            max_item_index = std::max(max_item_index, item.value("item_index", -1));
+            const int item_index = item.value("item_index", -1);
+            if (item_index >= 0 && item_index <= max_runtime_index)
+                max_item_index = std::max(max_item_index, item_index);
         }
     }
-    auto* plater = wxGetApp().plater();
-    auto* preset_bundle = wxGetApp().preset_bundle;
-    PartPlate* plate = plater != nullptr ? plater->get_partplate_list().get_curr_plate() : nullptr;
-    const size_t num_physical = preset_bundle != nullptr ? preset_bundle->filament_presets.size() : 0;
-    if (mixed_manager != nullptr && plate != nullptr && num_physical > 0) {
-        const std::vector<int> used_extruders = plate->get_model_volume_extruders();
-        for (const int extruder_id : used_extruders) {
-            if (extruder_id > 0)
+    PartPlate* plate = plater->get_partplate_list().get_curr_plate();
+    if (plate != nullptr) {
+        for (const int extruder_id : plate->get_extruders(true)) {
+            if (extruder_id > 0 &&
+                extruder_id <=
+                    static_cast<int>(kMaxTextureMappingRuntimeChannels))
                 max_item_index = std::max(max_item_index, extruder_id - 1);
         }
     }
-    std::vector<RGB8> colors;
-    if (max_item_index < 0)
+    if (max_item_index >= 0 &&
+        static_cast<size_t>(max_item_index) >= colors.size())
+        colors.resize(static_cast<size_t>(max_item_index + 1),
+                      unavailable_color);
+    if (colors.empty())
         return colors;
-    colors.resize(static_cast<size_t>(max_item_index + 1));
-    for (const auto& item : mapping_items) {
-        if (!item.is_object())
-            continue;
-        const int item_index = item.value("item_index", -1);
-        if (item_index < 0 || item_index >= static_cast<int>(colors.size()))
-            continue;
-        colors[static_cast<size_t>(item_index)] = hex_to_rgb8(resolve_effective_mapping_item_color(item));
+
+    const size_t num_physical = preset_bundle->filament_presets.size();
+    if (mapping_items.is_array()) {
+        for (const auto& item : mapping_items) {
+            if (!item.is_object())
+                continue;
+            const int item_index = item.value("item_index", -1);
+            if (item_index < 0 ||
+                static_cast<size_t>(item_index) >= num_physical ||
+                static_cast<size_t>(item_index) >= colors.size())
+                continue;
+            colors[static_cast<size_t>(item_index)] =
+                hex_to_rgb8(resolve_effective_mapping_item_color(item));
+        }
     }
-    if (mixed_manager != nullptr && plate != nullptr && num_physical > 0) {
-        const std::vector<int> used_extruders = plate->get_model_volume_extruders();
-        for (const int extruder_id : used_extruders) {
-            if (extruder_id <= 0 || static_cast<size_t>(extruder_id) <= num_physical)
-                continue;
+
+    const MixedFilamentManager& runtime_mixed_manager =
+        mixed_manager != nullptr ? *mixed_manager :
+                                   preset_bundle->mixed_filaments;
+    const VirtualFilamentResolver resolver(
+        num_physical, runtime_mixed_manager,
+        preset_bundle->texture_mapping);
+    for (size_t runtime_index = num_physical;
+         runtime_index < colors.size(); ++runtime_index) {
+        const unsigned int runtime_id =
+            static_cast<unsigned int>(runtime_index + 1);
+        const ResolvedVirtualFilament resolved =
+            resolver.resolve_with_physical_candidates(runtime_id);
+        if (resolved.kind == VirtualFilamentKind::FullSpectrum) {
             const MixedFilament* mixed =
-                mixed_manager->mixed_filament_from_id(static_cast<unsigned int>(extruder_id), num_physical);
-            if (mixed == nullptr)
-                continue;
-            const int item_index = extruder_id - 1;
-            if (item_index < 0 || item_index >= static_cast<int>(colors.size()))
-                continue;
-            colors[static_cast<size_t>(item_index)] = hex_to_rgb8(mixed->display_color);
+                runtime_mixed_manager.mixed_filament_from_id(
+                    runtime_id, num_physical);
+            colors[runtime_index] =
+                resolved.status == VirtualFilamentStatus::Ready &&
+                mixed != nullptr ? hex_to_rgb8(mixed->display_color) :
+                                   unavailable_color;
+        } else if (resolved.kind ==
+                   VirtualFilamentKind::TextureMappingZone) {
+            colors[runtime_index] = unavailable_color;
+            if (resolved.status == VirtualFilamentStatus::Ready &&
+                !resolved.potential_physical_ids_1based.empty()) {
+                const size_t component_index =
+                    resolved.potential_physical_ids_1based.front() - 1;
+                if (component_index < num_physical &&
+                    component_index < colors.size())
+                    colors[runtime_index] = colors[component_index];
+            }
         }
     }
     return colors;
@@ -737,76 +820,126 @@ json build_mixed_filament_display_items(
     const MixedFilamentManager& mixed_manager,
     int preferred_plate_index)
 {
-    json mixed_items = json::array();
-    auto* plater = wxGetApp().plater();
-    auto* preset_bundle = wxGetApp().preset_bundle;
+    json virtual_items = json::array();
+    Plater* plater = wxGetApp().plater();
+    PresetBundle* preset_bundle = wxGetApp().preset_bundle;
     if (plater == nullptr || preset_bundle == nullptr)
-        return mixed_items;
+        return virtual_items;
+
     PartPlateList& plate_list = plater->get_partplate_list();
     const int plate_index = resolve_active_plate_index(preferred_plate_index);
     PartPlate* plate = plate_index >= 0 ? plate_list.get_plate(plate_index) : nullptr;
     if (plate == nullptr)
-        return mixed_items;
+        return virtual_items;
+
     const size_t num_physical = preset_bundle->filament_presets.size();
     if (num_physical == 0)
-        return mixed_items;
+        return virtual_items;
+
     std::unordered_map<int, json> source_by_index;
     if (source_mapping_items.is_array()) {
         for (const auto& source_item : source_mapping_items) {
             if (!source_item.is_object())
                 continue;
             const int item_index = source_item.value("item_index", -1);
-            if (item_index < 0)
-                continue;
-            source_by_index[item_index] = source_item;
+            if (item_index >= 0 && static_cast<size_t>(item_index) < num_physical)
+                source_by_index[item_index] = source_item;
         }
     }
+
     std::unordered_map<int, json> effective_by_index;
     if (effective_mapping_items.is_array()) {
         for (const auto& effective_item : effective_mapping_items) {
             if (!effective_item.is_object())
                 continue;
             const int item_index = effective_item.value("item_index", -1);
-            if (item_index < 0)
-                continue;
-            effective_by_index[item_index] = effective_item;
+            if (item_index >= 0 && static_cast<size_t>(item_index) < num_physical)
+                effective_by_index[item_index] = effective_item;
         }
     }
-    std::vector<int> used_extruders = plate->get_model_volume_extruders();
-    for (const int extruder_id : used_extruders) {
-        if (extruder_id <= 0 || static_cast<size_t>(extruder_id) <= num_physical)
+
+    const ConfigOptionStrings* project_colors =
+        preset_bundle->project_config.option<ConfigOptionStrings>(
+            "filament_colour");
+    const VirtualFilamentResolver resolver(
+        num_physical, mixed_manager, preset_bundle->texture_mapping);
+    const auto status_name = [](VirtualFilamentStatus status) {
+        switch (status) {
+        case VirtualFilamentStatus::Ready:            return "ready";
+        case VirtualFilamentStatus::Disabled:         return "disabled";
+        case VirtualFilamentStatus::BrokenDefinition: return "broken_definition";
+        case VirtualFilamentStatus::NotApplicable:    return "not_applicable";
+        }
+        return "unavailable";
+    };
+
+    std::unordered_set<int> seen_runtime_ids;
+    for (const int extruder_id : plate->get_extruders(true)) {
+        if (extruder_id <= 0 ||
+            static_cast<size_t>(extruder_id) <= num_physical ||
+            !seen_runtime_ids.insert(extruder_id).second)
             continue;
-        const MixedFilament* mixed = mixed_manager.mixed_filament_from_id(static_cast<unsigned int>(extruder_id), num_physical);
-        if (mixed == nullptr)
+
+        const ResolvedVirtualFilament resolved =
+            resolver.resolve_with_physical_candidates(
+                static_cast<unsigned int>(extruder_id));
+        const bool is_full_spectrum =
+            resolved.kind == VirtualFilamentKind::FullSpectrum;
+        const bool is_texture_mapping =
+            resolved.kind == VirtualFilamentKind::TextureMappingZone;
+        if (!is_full_spectrum && !is_texture_mapping)
             continue;
-        const std::vector<unsigned int> component_ids = FilamentMappingService::resolve_physical_source_filament_ids(static_cast<unsigned int>(extruder_id), num_physical);
-        if (component_ids.empty())
-            continue;
+
+        const MixedFilament* mixed = is_full_spectrum ?
+            mixed_manager.mixed_filament_from_id(
+                static_cast<unsigned int>(extruder_id), num_physical) :
+            nullptr;
+        const std::vector<unsigned int>& component_ids =
+            resolved.potential_physical_ids_1based;
+
         json component_items = json::array();
         json component_labels = json::array();
         json component_colors = json::array();
-        const std::vector<int> component_percents =
-            build_mixed_component_percents(*mixed, component_ids);
-        for (unsigned int component_id : component_ids) {
+        for (const unsigned int component_id : component_ids) {
+            const int component_index = static_cast<int>(component_id) - 1;
             json component_item = json::object();
-            const int component_index = int(component_id) - 1;
             const auto effective_it = effective_by_index.find(component_index);
             if (effective_it != effective_by_index.end())
                 component_item = effective_it->second;
-            else {
-                const auto source_it = source_by_index.find(component_index);
-                if (source_it != source_by_index.end())
-                    component_item = source_it->second;
-            }
-            component_item["item_index"] = int(component_id) - 1;
-            component_item["extruderId"] = int(component_id);
-            component_item["sourceKind"] = "mixed_component";
+            else if (const auto source_it = source_by_index.find(component_index);
+                     source_it != source_by_index.end())
+                component_item = source_it->second;
+
+            if (component_item.value("sourceColor", std::string()).empty() &&
+                project_colors != nullptr && component_index >= 0 &&
+                static_cast<size_t>(component_index) <
+                    project_colors->values.size())
+                component_item["sourceColor"] =
+                    project_colors->values[static_cast<size_t>(component_index)];
+            if (component_item.value("presetDisplay", std::string()).empty() &&
+                component_index >= 0 &&
+                static_cast<size_t>(component_index) <
+                    preset_bundle->filament_presets.size())
+                component_item["presetDisplay"] =
+                    preset_bundle->filament_presets[
+                        static_cast<size_t>(component_index)];
+
+            component_item["item_index"] = component_index;
+            component_item["extruderId"] = static_cast<int>(component_id);
+            component_item["sourceKind"] = is_full_spectrum ?
+                "mixed_component" : "texture_mapping_component";
             component_item["readonly"] = true;
             component_items.push_back(component_item);
-            const std::string component_label = component_item.value("presetDisplay", std::string());
-            component_labels.push_back(component_label.empty() ? std::to_string(component_id) : component_label);
-            component_colors.push_back(resolve_effective_mapping_item_color(component_item));
+
+            const std::string component_label = component_item.value(
+                "presetDisplay", std::string());
+            component_labels.push_back(
+                component_label.empty() ? std::to_string(component_id) :
+                                          component_label);
+            component_colors.push_back(
+                resolve_effective_mapping_item_color(component_item));
         }
+
         std::string component_summary;
         for (const auto& label_value : component_labels) {
             const std::string label = label_value.get<std::string>();
@@ -816,42 +949,72 @@ json build_mixed_filament_display_items(
                 component_summary += " + ";
             component_summary += label;
         }
+        const std::string virtual_label =
+            (is_full_spectrum ? std::string("Virtual ") :
+                                std::string("Texture Mapping ")) +
+            std::to_string(extruder_id);
         if (component_summary.empty())
-            component_summary = std::string("Virtual ") + std::to_string(extruder_id);
-        json mixed_item;
-        mixed_item["item_index"] = extruder_id - 1;
-        mixed_item["extruderId"] = extruder_id;
-        mixed_item["mapped"] = true;
-        mixed_item["readonly"] = true;
-        mixed_item["mixedSummary"] = true;
-        mixed_item["sourceKind"] = "mixed";
-        mixed_item["is_virtual_mixed"] = true;
-        mixed_item["virtual_filament_id"] = extruder_id;
-        mixed_item["sourceColor"] = mixed->display_color;
-        mixed_item["presetDisplay"] = std::string("Virtual ") + std::to_string(extruder_id);
-        mixed_item["sourceFilamentPreset"] = std::string();
-        mixed_item["extruderFilamentType"] = std::string("Mixed");
-        mixed_item["mixed_component_ids"] = component_ids;
-        mixed_item["mixed_component_labels"] = component_labels;
-        mixed_item["mixed_component_colors"] = component_colors;
-        mixed_item["mixed_component_percents"] = component_percents;
-        mixed_item["mixed_component_items"] = component_items;
-        mixed_item["mixed_component_summary"] = component_summary;
-        mixed_item["slotLabel"] = std::string();
-        mixed_item["matchColor"] = mixed->display_color;
-        mixed_item["boxType"] = -1;
-        mixed_item["boxId"] = -1;
-        mixed_item["materialId"] = -1;
-        mixed_item["materialType"] = std::string();
-        mixed_item["materialName"] = std::string();
-        mixed_item["selection_token"] = std::string();
-        mixed_item["sharedSlot"] = false;
-        mixed_item["autoReused"] = false;
-        mixed_item["mappingWarning"] = std::string();
-        mixed_item["source_snapshot"] = true;
-        mixed_items.push_back(std::move(mixed_item));
+            component_summary = virtual_label;
+
+        std::string display_color = "#808080";
+        if (is_full_spectrum && mixed != nullptr)
+            display_color = mixed->display_color;
+        else if (is_texture_mapping && !component_colors.empty()) {
+            const std::string first_component_color =
+                component_colors.front().get<std::string>();
+            if (!first_component_color.empty())
+                display_color = first_component_color;
+        }
+
+        const std::vector<int> component_percents =
+            is_full_spectrum && mixed != nullptr ?
+                build_mixed_component_percents(*mixed, component_ids) :
+                std::vector<int>();
+        json virtual_item;
+        virtual_item["item_index"] = extruder_id - 1;
+        virtual_item["extruderId"] = extruder_id;
+        virtual_item["mapped"] =
+            resolved.status == VirtualFilamentStatus::Ready;
+        virtual_item["readonly"] = true;
+        virtual_item["mixedSummary"] = true;
+        virtual_item["sourceKind"] =
+            is_full_spectrum ? "mixed" : "texture_mapping";
+        virtual_item["is_virtual_mixed"] = is_full_spectrum;
+        virtual_item["is_virtual_texture_mapping"] = is_texture_mapping;
+        virtual_item["virtual_filament_id"] = extruder_id;
+        virtual_item["virtual_filament_status"] = status_name(resolved.status);
+        virtual_item["sourceColor"] = display_color;
+        virtual_item["presetDisplay"] = virtual_label;
+        virtual_item["sourceFilamentPreset"] = std::string();
+        virtual_item["extruderFilamentType"] =
+            is_full_spectrum ? "Mixed" : "Texture Mapping";
+        virtual_item["mixed_component_ids"] = component_ids;
+        virtual_item["mixed_component_labels"] = component_labels;
+        virtual_item["mixed_component_colors"] = component_colors;
+        virtual_item["mixed_component_percents"] = component_percents;
+        virtual_item["mixed_component_items"] = component_items;
+        virtual_item["mixed_component_summary"] = component_summary;
+        virtual_item["spatial_components"] = is_texture_mapping;
+        virtual_item["slotLabel"] = std::string();
+        virtual_item["matchColor"] = display_color;
+        virtual_item["boxType"] = -1;
+        virtual_item["boxId"] = -1;
+        virtual_item["materialId"] = -1;
+        virtual_item["materialType"] = std::string();
+        virtual_item["materialName"] = std::string();
+        virtual_item["selection_token"] = std::string();
+        virtual_item["sharedSlot"] = false;
+        virtual_item["autoReused"] = false;
+        virtual_item["mappingWarning"] =
+            resolved.status == VirtualFilamentStatus::Ready ?
+                std::string() :
+                (is_full_spectrum ?
+                    std::string("FullSpectrum definition is unavailable") :
+                    std::string("Texture Mapping definition is unavailable"));
+        virtual_item["source_snapshot"] = true;
+        virtual_items.push_back(std::move(virtual_item));
     }
-    return mixed_items;
+    return virtual_items;
 }
 
 void filter_draft_selection_tokens_to_plate(
@@ -879,37 +1042,11 @@ void filter_draft_selection_tokens_to_plate(
 
 json filter_mapping_items_to_plate(const json& mapping_items, int preferred_plate_index)
 {
-    if (!mapping_items.is_array())
-        return json::array();
-
-    int item_count_hint = 0;
-    for (const auto& item : mapping_items) {
-        if (!item.is_object())
-            continue;
-
-        const int item_index = item.value("item_index", -1);
-        if (item_index < 0)
-            continue;
-
-        item_count_hint = std::max(item_count_hint, item_index + 1);
-    }
-
-    const auto plate_item_indices = FilamentMappingService::collect_plate_item_indices(item_count_hint, preferred_plate_index);
-    if (plate_item_indices.empty())
-        return mapping_items;
-
-    json filtered = json::array();
-    for (const auto& item : mapping_items) {
-        if (!item.is_object())
-            continue;
-
-        const int item_index = item.value("item_index", -1);
-        if (plate_item_indices.count(item_index) == 0)
-            continue;
-
-        filtered.push_back(item);
-    }
-    return filtered;
+    // Keep AI mapping on the same physical-component projection as the resident
+    // mapper. In particular, an empty/broken virtual resolution is not a signal
+    // to fall back to every scene filament.
+    return FilamentMappingService::filter_source_items_to_plate(
+        mapping_items, preferred_plate_index);
 }
 
 constexpr std::size_t kDefaultVisibleMappingCount = 5;
@@ -2451,7 +2588,7 @@ std::pair<std::string, std::string> AISendWorkflowService::resolve_gcode_file(co
         plate = plate_index >= 0 ? plate_list.get_plate(plate_index) : plate_list.get_curr_plate();
         if (plate != nullptr)
             plate_index = plate->get_index();
-        if (plate)
+        if (plate && !plate->has_tower_overlap())
             file_path = plate->get_tmp_gcode_path();
     }
 

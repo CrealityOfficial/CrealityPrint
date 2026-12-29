@@ -129,7 +129,11 @@ public:
         // Ensure that messages from the worker thread to the UI thread are
         // processed continuously.
         , on_idle_evt(plater, wxEVT_IDLE, [this](wxIdleEvent&) { process_events(); })
-        , on_paint_evt(plater, wxEVT_PAINT, [this](wxPaintEvent&) { process_events(); })
+        // Observe repaints without swallowing the window's own paint handler.
+        , on_paint_evt(plater, wxEVT_PAINT, [this](wxPaintEvent& event) {
+            event.Skip();
+            process_events();
+        })
     {
     }
 

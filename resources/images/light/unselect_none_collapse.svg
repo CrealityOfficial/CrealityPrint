@@ -4,6 +4,6 @@
  width="12px" height="76px">
 <path fill-rule="evenodd"  fill="none"
  d="M-0.000,0.000 L12.000,0.000 L12.000,76.000 L-0.000,76.000 L-0.000,0.000 Z"/>
-<path fill-rule="evenodd"  fill="rgb(51, 51, 51)"
- d="M3.985,41.000 L4.984,41.000 L4.984,39.999 L5.984,39.999 L5.984,39.000 L6.985,39.000 L6.985,38.000 L7.986,38.000 L7.986,37.001 L6.985,37.001 L6.985,36.000 L5.984,36.000 L5.984,35.000 L4.984,35.000 L4.984,33.999 L3.985,33.999 L3.985,41.000 Z"/>
+<path fill="none" stroke="rgb(51, 51, 51)" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"
+ d="M4 34 L7.5 37.5 L4 41"/>
 </svg>

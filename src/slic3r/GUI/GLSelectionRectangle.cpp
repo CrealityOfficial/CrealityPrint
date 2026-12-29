@@ -1,3 +1,4 @@
+#include "GLCompatState.hpp"
 #include "GLSelectionRectangle.hpp"
 #include "Camera.hpp"
 #include "CameraUtils.hpp"
@@ -78,7 +79,7 @@ namespace GUI {
 
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-        glsafe(::glPushAttrib(GL_ENABLE_BIT));
+        glsafe(gl_compat_push_attrib(GL_ENABLE_BIT));
 #endif
         
 
@@ -126,7 +127,7 @@ namespace GUI {
         
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-        glsafe(::glPopAttrib());
+        glsafe(gl_compat_pop_attrib());
 #endif
     }
 

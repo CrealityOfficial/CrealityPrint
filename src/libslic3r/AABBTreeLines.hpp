@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Slic3r {
@@ -313,7 +314,7 @@ namespace AABBTreeLines {
         }
 
         explicit LinesDistancer(std::vector<LineType>&& lines)
-            : lines(lines)
+            : lines(std::move(lines))
         {
             tree = AABBTreeLines::build_aabb_tree_over_indexed_lines(this->lines);
         }
@@ -351,10 +352,10 @@ namespace AABBTreeLines {
             return dist;
         }
 
-    	std::vector<size_t> all_lines_in_radius(const Vec<2, Scalar> &point, Floating radius)
-    	{
-        	return AABBTreeLines::all_lines_in_radius(this->lines, this->tree, point.template cast<Floating>(), radius * radius);
-    	}
+        std::vector<size_t> all_lines_in_radius(const Vec<2, Scalar> &point, Floating radius) const
+        {
+            return AABBTreeLines::all_lines_in_radius(this->lines, this->tree, point.template cast<Floating>(), radius * radius);
+        }
 
         template <bool sorted>
         std::vector<std::pair<Vec<2, Scalar>, size_t>> intersections_with_line(const LineType& line) const

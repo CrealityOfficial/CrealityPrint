@@ -95,7 +95,7 @@ protected:
     void OnDraw(wxDC& dc) override;
 };
 
-class UpdateVersionDialog : public DPIDialog
+class UpdateVersionDialog : public DPIWebDialog
 {
 public:
     UpdateVersionDialog(wxWindow *parent = nullptr);
@@ -133,7 +133,7 @@ public:
     std::string       m_update_url; // Store update URL
 };
 
-class SecondaryCheckDialog : public DPIFrame
+class SecondaryCheckDialog : public DPIDialog
 {
 private:
     wxWindow* event_parent { nullptr };
@@ -185,7 +185,7 @@ public:
     std::string show_again_config_text = "";
 };
 
-class PrintErrorDialog : public DPIFrame
+class PrintErrorDialog : public DPIDialog
 {
 private:
     wxWindow* event_parent{ nullptr };

@@ -108,10 +108,12 @@ pipeline {
                     command -v ninja
                     command -v ccache
                     xcodebuild -version
-                    test -f "$ARM_DEPS/include/cr_km_recipe.h"
-                    test -f "$ARM_DEPS/lib/libcr_km_recipe.a"
-                    test -f "$X86_DEPS/include/cr_km_recipe.h"
-                    test -f "$X86_DEPS/lib/libcr_km_recipe.a"
+                    if [[ ! -f cmake/SyncClosedDeps.cmake ]]; then
+                        test -f "$ARM_DEPS/include/cr_km_recipe.h"
+                        test -f "$ARM_DEPS/lib/libcr_km_recipe.a"
+                        test -f "$X86_DEPS/include/cr_km_recipe.h"
+                        test -f "$X86_DEPS/lib/libcr_km_recipe.a"
+                    fi
                     test -f "$X86_DEPS/lib/libpng_opencv.a"
                     test -f "$X86_DEPS/lib/libzstd.a"
                     test -f "$APP_STORE_KEYCHAIN"
@@ -130,6 +132,9 @@ pipeline {
         }
 
         stage('Sync Closed-source Deps') {
+            // Only legacy checkouts install into the shared dependency trees.
+            // Newer checkouts stage both libraries in each architecture's build directory.
+            when { expression { !fileExists('cmake/SyncClosedDeps.cmake') } }
             steps {
                 sh '''#!/bin/bash
                     set -euo pipefail

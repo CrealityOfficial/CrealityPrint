@@ -1,4 +1,5 @@
 #include "libslic3r/DataDirectoryMigration.hpp"
+#include "Widgets/DialogWindow.hpp"
 #include "GUI_Init.hpp"
 
 #include "libslic3r/AppConfig.hpp"
@@ -117,7 +118,9 @@ int GUI_Run(int argc, char **argv)
 }
 int GUI_Run(GUI_InitParams &params)
 {
+#ifndef __linux__
     ::Label::initSysFont();
+#endif
 
     params.input_gcode = !params.input_files.empty() &&
         std::all_of(
@@ -402,10 +405,10 @@ int GUI_Run(GUI_InitParams &params)
         return 1;
     } catch (const Slic3r::Exception &ex) {
         BOOST_LOG_TRIVIAL(error) << ex.what() << std::endl;
-        wxMessageBox(boost::nowide::widen(ex.what()), _L("Creality Print GUI initialization failed"), wxICON_STOP);
+        show_dialog_message(boost::nowide::widen(ex.what()), _L("Creality Print GUI initialization failed"), wxICON_STOP);
     } catch (const std::exception &ex) {
         BOOST_LOG_TRIVIAL(error) << ex.what() << std::endl;
-        wxMessageBox(format_wxstr(_L("Fatal error, exception catched: %1%"), ex.what()), _L("Creality Print GUI initialization failed"), wxICON_STOP);
+        show_dialog_message(format_wxstr(_L("Fatal error, exception catched: %1%"), ex.what()), _L("Creality Print GUI initialization failed"), wxICON_STOP);
     }
     // error
     return 1;

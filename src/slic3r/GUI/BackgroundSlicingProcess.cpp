@@ -305,15 +305,20 @@ void BackgroundSlicingProcess::process_fff()
 			return this->render_thumbnails(params);
 		}, [this](const PlateObjectBitmapParams& params) {
 			return this->render_plate_object_bitmaps(params);
-		});
+		}, nullptr, MultiDiameter::ObjectPathConflictPolicy::Report);
 		{
 			auto _ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - _perf_export_start).count();
 			BOOST_LOG_TRIVIAL(error) << "[PERF_TIMING] GCODE_EXPORT END elapsed=" << _ms << "ms";
 		}
 
 
-		if (m_fff_print->is_BBL_printer())
-			run_post_process_scripts(m_temp_output_path, false, "File", m_temp_output_path, m_fff_print->full_print_config());
+		if (m_fff_print->is_BBL_printer()) {
+			const auto config = m_fff_print->full_print_config();
+			const auto* post_process = config.opt<ConfigOptionStrings>("post_process");
+			if (post_process != nullptr && !post_process->values.empty())
+				m_fff_print->wait_for_gcode_write();
+			run_post_process_scripts(m_temp_output_path, false, "File", m_temp_output_path, config);
+		}
 
 		BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": export gcode finished");
 	}
@@ -332,12 +337,17 @@ void BackgroundSlicingProcess::process_fff()
 				== PathologicalProbeLifecycle::Running
 			&& m_gcode_result->pathological_line_probe
 			&& !m_gcode_result->filename.empty()) {
+			// This event promises that its file path is ready for consumers.
+			m_fff_print->wait_for_gcode_write();
 			auto* probe_event = new wxCommandEvent(m_event_gcode_ready_id);
 			const int probe_plate_index = m_current_plate ? m_current_plate->get_index() : -1;
 			probe_event->SetString(wxString::Format("probe_ready:%d:%s", probe_plate_index, wxString::FromUTF8(m_gcode_result->filename)));
 			wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, probe_event);
 		}
-	}	if (this->set_step_started(bspsGCodeFinalize)) {
+	}
+    if ((!m_export_path.empty() || !m_upload_job.empty()) && m_current_plate && m_current_plate->has_tower_overlap())
+        throw SlicingError(_u8L("The prime tower overlaps the model, support, brim or skirt. Move the prime tower and slice again."));
+    if (this->set_step_started(bspsGCodeFinalize)) {
 		if (!m_export_path.empty()) {
 			wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, new wxCommandEvent(m_event_export_began_id));
 			if (!m_fff_print->is_BBL_printer())
@@ -361,6 +371,9 @@ void BackgroundSlicingProcess::process_fff()
 
 			m_print->set_status(100, _utf8(L("Slicing complete")));
 		}
+		// Completion consumers bind file metadata and memory-map the G-code.
+		// Publish successful finalization only after that file is available.
+		m_fff_print->wait_for_gcode_write();
 		this->set_step_done(bspsGCodeFinalize);
 #ifdef _WIN32
 		if (Slic3r::BLCompareTestFlow::enabled())
@@ -391,6 +404,9 @@ void BackgroundSlicingProcess::process_fff()
 		}
 #endif
 		
+	} else {
+		// The completion event still exposes the cached file to UI consumers.
+		m_fff_print->wait_for_gcode_write();
 	}
 	
 	BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " end memory info " << log_memory_info();
@@ -430,7 +446,7 @@ void BackgroundSlicingProcess::process_sla()
             zipper.finalize();
 
             //m_print->set_status(100, (boost::format(_utf8(L("Masked SLA file exported to %1%"))) % export_path).str());
-			m_print->set_status(100, (boost::format(_utf8("Masked SLA file exported to %1%")) % export_path).str());
+			m_print->set_status(100, (boost::format(_u8L("Masked SLA file exported to %1%")) % export_path).str());
         } else {
 			//m_print->set_status(100, _utf8(L("Slicing complete")));
 			m_print->set_status(100, _utf8("Slicing complete"));
@@ -582,6 +598,9 @@ void BackgroundSlicingProcess::call_process(std::exception_ptr &ex) throw()
 		// Canceled, this is all right.
 		assert(m_print->canceled());
 		ex = std::current_exception();
+		// Explicit cancellation also stops a writer submitted before cancellation.
+		if (m_print->technology() == ptFFF)
+			m_fff_print->cancel_gcode_write();
 		BOOST_LOG_TRIVIAL(error) <<__FUNCTION__ << ":got cancelled exception" << std::endl;
 #ifdef SLIC3R_ZAA_DEBUG_EXCEPTION_WHAT
 	} catch (const std::exception &exception) {
@@ -830,14 +849,15 @@ StringObjectException BackgroundSlicingProcess::validate(StringObjectException *
 }
 
 std::optional<StringObjectException> BackgroundSlicingProcess::try_validate(StringObjectException* warning, Polygons* collison_polygons,
-    std::vector<std::pair<Polygon, float>>* height_polygons, bool before_filament_mapping, const WipeTowerPreviewLookup& lookup)
+    std::vector<std::pair<Polygon, float>>* height_polygons, bool before_filament_mapping, const WipeTowerPreviewLookup& lookup,
+    WipeTowerBedCheck* tower_check)
 {
     assert(m_print != nullptr);
     if (m_print != m_fff_print)
         return m_print->validate(warning, collison_polygons, height_polygons);
     m_fff_print->set_is_BBL_printer(wxGetApp().preset_bundle->is_bbl_vendor());
     m_fff_print->set_is_CX_printer(wxGetApp().preset_bundle->is_cx_vendor());
-    return m_fff_print->try_validate(warning, collison_polygons, height_polygons, before_filament_mapping, lookup);
+    return m_fff_print->try_validate(warning, collison_polygons, height_polygons, before_filament_mapping, lookup, tower_check);
 }
 
 
@@ -1126,6 +1146,7 @@ void BackgroundSlicingProcess::finalize_gcode()
 	// collide with the G-code viewer memory mapping of the unprocessed G-code. G-code viewer maps unprocessed G-code, because m_gcode_result 
 	// is calculated for the unprocessed G-code and it references lines in the memory mapped G-code file by line numbers.
 	// export_path may be changed by the post-processing script as well if the post processing script decides so, see GH #6042.
+	m_fff_print->wait_for_gcode_write();
 	bool post_processed = run_post_process_scripts(output_path, true, "File", export_path, m_fff_print->full_print_config());
 	auto remove_post_processed_temp_file = [post_processed, &output_path]() {
 		if (post_processed)
@@ -1191,6 +1212,8 @@ void BackgroundSlicingProcess::finalize_gcode()
 // Copy the final G-code to target location (possibly a SD card, if it is a removable media, then verify that the file was written without an error).
 void BackgroundSlicingProcess::export_gcode()
 {
+	// This path copies the published G-code to the selected destination.
+	m_fff_print->wait_for_gcode_write();
 	// Perform the final post-processing of the export path by applying the print statistics over the file name.
 	std::string export_path = m_fff_print->print_statistics().finalize_output_path(m_export_path);
 	std::string output_path = m_temp_output_path;
@@ -1254,6 +1277,7 @@ void BackgroundSlicingProcess::prepare_upload()
         } else {
 		    m_print->set_status(95, _utf8(L("Running post-processing scripts")));
 		    std::string error_message;
+		    m_fff_print->wait_for_gcode_write();
 		    if (copy_file(m_temp_output_path, source_path.string(), error_message) != SUCCESS)
 		    	throw Slic3r::RuntimeError(_utf8(L("Copying of the temporary G-code to the output G-code failed")));
             m_upload_job.upload_data.upload_path = m_fff_print->print_statistics().finalize_output_path(m_upload_job.upload_data.upload_path.string());

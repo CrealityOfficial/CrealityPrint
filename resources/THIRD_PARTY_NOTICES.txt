@@ -1,0 +1,37 @@
+Assembly guide third-party notices
+==================================
+
+The assembly guide uses the following third-party components when the
+corresponding build option is enabled:
+
+HarmonyOS Sans
+  Copyright 2021 Huawei Device Co., Ltd.
+  Used by the UI and as the bundled Unicode fallback for PDF export.
+  The font files are distributed unmodified. The complete agreement is in
+  resources/licenses/HarmonyOS_Sans_LICENSE.txt.
+  Upstream agreement source:
+  https://github.com/openharmony/global_system_resources/blob/master/LICENSE_Fonts
+
+NanumGothic
+  Copyright (c) 2010, NHN Corporation.
+  Licensed under the SIL Open Font License 1.1. The complete license is in
+  resources/fonts/OFL.txt.
+
+Noto Sans Thai
+  Licensed under the SIL Open Font License 1.1. The complete license is in
+  resources/fonts/OFL-NotoSansThai.txt.
+
+minimp4 / minih264
+  Used for assembly-guide H.264 encoding and MP4 muxing when
+  ENABLE_ASSEMBLY_GUIDE_MP4 is enabled. Distributed under CC0 1.0 Universal.
+  The complete terms are installed as resources/licenses/minimp4-CC0.txt.
+
+libharu
+  Copyright (C) 1999-2006 Takeshi Kanno.
+  Copyright (C) 2007-2009 Antony Dovgal.
+  Used for assembly-guide PDF generation when ENABLE_ASSEMBLY_GUIDE_PDF is
+  enabled. The complete terms are installed as
+  resources/licenses/libharu-LICENSE.txt.
+
+This notice supplements the main application license and does not replace the
+license text shipped for each component.

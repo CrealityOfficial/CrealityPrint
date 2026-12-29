@@ -1,4 +1,6 @@
 #include "Smoothing.hpp"
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 
 namespace Slic3r {
 
@@ -87,7 +89,7 @@ float SmoothCalculator::recaculate_layer_time(int layer_id, std::vector<PerExtru
     }
 
     float layer_time = 0;
-    for (PerExtruderAdjustments extruder : extruder_adjustments) {
+    for (PerExtruderAdjustments& extruder : extruder_adjustments) {
         layer_time += extruder.collection_line_times_of_extruder();
     }
 
@@ -112,9 +114,100 @@ void SmoothCalculator::init_object_node_range()
     }
 }
 
+void SmoothCalculator::layer_speed_filter(const std::vector<CoolingNode*>& nodes)
+{
+    const int start_pos = guassian_filter.size() / 2;
+    const int layer_end = static_cast<int>(nodes.size()) - 1;
+    for (int layer_id = 0; layer_id <= layer_end; ++layer_id) {
+        if (nodes[layer_id] == nullptr)
+            continue;
+        CoolingNode& node = *nodes[layer_id];
+        if (node.outwall_line.empty())
+            continue;
+        double conv_sum = 0;
+        for (int filter_pos_idx = 0; filter_pos_idx < guassian_filter.size(); ++filter_pos_idx) {
+            int remap_data_pos = layer_id - start_pos + filter_pos_idx;
+            if (remap_data_pos < 0)
+                remap_data_pos = 0;
+            else if (remap_data_pos > layer_end)
+                remap_data_pos = layer_end;
+            double remap_data = node.filter_feedrate;
+            const CoolingNode* neighbor = nodes[remap_data_pos];
+            if (neighbor != nullptr && !neighbor->outwall_line.empty())
+                remap_data = neighbor->filter_feedrate;
+            conv_sum += guassian_filter[filter_pos_idx] * remap_data;
+        }
+        double filter_res = conv_sum / filter_sum;
+        if (filter_res < node.filter_feedrate)
+            node.filter_feedrate = filter_res;
+    }
+}
+
+bool SmoothCalculator::speed_filter_continue(const std::vector<CoolingNode*>& nodes)
+{
+    for (size_t layer_id = 0; layer_id + 1 < nodes.size(); ++layer_id) {
+        const CoolingNode* current = nodes[layer_id];
+        const CoolingNode* next = nodes[layer_id + 1];
+        // A non-participating layer has no speed to compare; do not fabricate zero.
+        if (current != nullptr && next != nullptr &&
+            std::abs(next->filter_feedrate - current->filter_feedrate) > guassian_stop_threshold)
+            return true;
+    }
+    return false;
+}
+
 void SmoothCalculator::smooth_layer_speed()
 {
     init_object_node_range();
+
+    // Only complete chains can avoid the legacy map insertion/break behavior.
+    // Validate every chain before starting any worker; otherwise retain the
+    // entire original serial traversal below.
+    bool complete = true;
+    size_t node_count = 0;
+    std::vector<std::vector<CoolingNode*>> chains;
+    for (size_t object = 0; object < objects_node_range.size() && complete; ++object) {
+        for (const auto& entry : objects_node_range[object]) {
+            const int first = entry.second.first;
+            const int last = entry.second.second;
+            if (first >= last)
+                continue;
+            std::vector<CoolingNode*> nodes;
+            nodes.reserve(size_t(last - first + 1));
+            for (int layer = first; layer <= last; ++layer) {
+                if (layer < 0 || size_t(layer) >= layers_wall_collection.size() ||
+                    object >= layers_wall_collection[layer].size()) {
+                    complete = false;
+                    break;
+                }
+                auto& collection = layers_wall_collection[layer][object].cooling_nodes;
+                const auto found = collection.find(entry.first);
+                if (found == collection.end()) {
+                    complete = false;
+                    break;
+                }
+                nodes.push_back(&found->second);
+            }
+            if (!complete)
+                break;
+            node_count += nodes.size();
+            chains.push_back(std::move(nodes));
+        }
+    }
+    if (complete && chains.size() > 1 && node_count >= 128) {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, chains.size()),
+            [&](const tbb::blocked_range<size_t>& range) {
+                for (size_t i = range.begin(); i != range.end(); ++i) {
+                    int step_count = 0;
+                    while (step_count < max_steps_count && speed_filter_continue(chains[i])) {
+                        ++step_count;
+                        layer_speed_filter(chains[i]);
+                    }
+                }
+            });
+        return;
+    }
+
 
     for (size_t obj_id = 0; obj_id < objects_node_range.size(); ++obj_id) {
         auto it = objects_node_range[obj_id].begin();

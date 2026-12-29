@@ -413,6 +413,8 @@ void Slic3r::GUI::NotificationManager::SlicingProgressNotification::render_text(
 		push_style_color(ImGuiCol_Text, iv, m_state == EState::FadingOut, m_current_fade_opacity);
 		ImGui::SetCursorScreenPos(pos);
 		imgui.text(m_text1.substr(0, m_endlines[0]).c_str());
+        if (m_endlines[0] < m_text1.size() && ImGui::IsItemHovered())
+            imgui.tooltip(m_text1, 360.f * scale);
 		ImGui::PopStyleColor();
 	}
 }
@@ -424,17 +426,20 @@ void Slic3r::GUI::NotificationManager::SlicingProgressNotification::render_bar(c
 
 	ImGuiWrapper& imgui = *wxGetApp().imgui();
 
-	//ImColor progress_color = ImColor(0, 150, 136, (int)(255 * m_current_fade_opacity));
-	//ImColor bg_color = ImColor(217, 217, 217, (int)(255 * m_current_fade_opacity));
-	ImColor progress_color = ImColor(23, 204, 95, (int)(255 * m_current_fade_opacity));
-    ImColor bg_color       = ImColor(74, 74, 77, (int) (255 * m_current_fade_opacity));
+    ImVec4 active = ImGuiWrapper::COL_CREALITY;
+    active.w *= m_current_fade_opacity;
+    const ImU32 progress_color = ImGui::ColorConvertFloat4ToU32(active);
+    const ImU32 track_color = IM_COL32(74, 74, 77, int(255 * m_current_fade_opacity));
+    const ImVec2 line_end = pos + size;
+    const ImVec2 fill_end(pos.x + size.x * ImClamp(m_percentage, 0.0f, 1.0f), line_end.y);
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    draw_list->AddRectFilled(pos, line_end, track_color, 4.0f, ImDrawFlags_RoundCornersAll);
+    if (fill_end.x > pos.x) {
+        const int fill_start = draw_list->VtxBuffer.Size;
+        draw_list->AddRectFilled(pos, fill_end, progress_color, 4.0f, ImDrawFlags_RoundCornersAll);
+        ImGui::ShadeProgressGradient(draw_list, fill_start, pos, fill_end.y, progress_color);
+    }
 
-	ImVec2 lineStart = pos;
-	ImVec2 lineEnd = lineStart + size;
-	ImVec2 midPoint = ImVec2(lineStart.x + (lineEnd.x - lineStart.x) * m_percentage, lineEnd.y);
-    ImGui::GetWindowDrawList()->AddRectFilled(lineStart, lineEnd, bg_color, 4.0f, ImDrawFlags_RoundCornersAll);
-    ImGui::GetWindowDrawList()->AddRectFilled(lineStart, midPoint, progress_color, 4.0f, ImDrawFlags_RoundCornersAll);
-	
 	// percentage text
 	//ImVec2 text_pos = ImVec2(pos.x, pos.y + size.y + m_line_height * 0.2f);
     float textGap  = 8.0f;

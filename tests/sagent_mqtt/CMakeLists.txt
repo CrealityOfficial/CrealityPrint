@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.16)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(SAgentMqttTests LANGUAGES CXX)
+    enable_testing()
+    set(Boost_USE_STATIC_LIBS ON)
+    find_package(Boost REQUIRED COMPONENTS log thread filesystem)
+    add_library(boost_libs INTERFACE)
+    target_link_libraries(boost_libs INTERFACE ${Boost_LIBRARIES})
+endif()
+
+find_package(PahoMqttCpp REQUIRED)
+set(src "${CMAKE_CURRENT_LIST_DIR}/../../src")
+add_executable(sagent_mqtt_publish_tests
+    sagent_mqtt_publish_tests.cpp
+    "${src}/slic3r/GUI/simple/bridge/SAgentMqttBridge.cpp"
+    "${src}/slic3r/GUI/print_manage/App/mqtt_client.cpp")
+target_compile_features(sagent_mqtt_publish_tests PRIVATE cxx_std_17)
+target_include_directories(sagent_mqtt_publish_tests PRIVATE "${src}")
+target_link_libraries(sagent_mqtt_publish_tests PRIVATE boost_libs PahoMqttCpp::paho-mqttpp3-static)
+if(MSVC)
+    target_compile_options(sagent_mqtt_publish_tests PRIVATE /utf-8 /bigobj)
+    target_compile_definitions(sagent_mqtt_publish_tests PRIVATE NOMINMAX _WIN32_WINNT=0x0602)
+endif()
+add_test(NAME sagent_mqtt_publish COMMAND sagent_mqtt_publish_tests)
+set_tests_properties(sagent_mqtt_publish PROPERTIES TIMEOUT 35)

@@ -2,6 +2,7 @@
 #define slic3r_GUI_ObjectTable_hpp_
 
 #include <wx/wx.h>
+#include "Widgets/StyledDialog.hpp"
 #include <wx/intl.h>
 #include <wx/generic/gridsel.h>
 #include <wx/grid.h>
@@ -598,6 +599,7 @@ private:
     wxStaticText*       m_page_text{nullptr};
     ScalableButton*     m_global_reset{nullptr};
     wxScrolledWindow*   m_side_window{nullptr};
+    wxWindow*           m_side_scrollbar{nullptr};
     ObjectTableSettings* m_object_settings{ nullptr };
     Model*              m_model{nullptr};
     ModelConfig*        m_config {nullptr};
@@ -619,7 +621,7 @@ private:
     wxDECLARE_EVENT_TABLE();
 };
 
-class ObjectTableDialog : public GUI::DPIDialog
+class ObjectTableDialog : public GUI::StyledDialog
 {
     const int POPUP_WIDTH   = FromDIP(512);
     const int POPUP_HEIGHT  = FromDIP(1024);

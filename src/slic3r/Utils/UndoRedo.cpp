@@ -1,4 +1,8 @@
 #include "UndoRedo.hpp"
+#include "UndoHistoryPolicy.hpp"
+#include "UndoHistoryRetention.hpp"
+#include "UndoPaintArchive.hpp"
+#include "UndoArchiveBuffer.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -7,6 +11,7 @@
 #include <limits>
 #include <sstream>
 #include <typeinfo>
+#include <type_traits>
 #include <cassert>
 #include <cstddef>
 
@@ -28,6 +33,7 @@
 #include <libslic3r/ModelVolume.hpp>
 #include <libslic3r/ModelInstance.hpp>
 #include <libslic3r/Utils.hpp>
+#include <libslic3r/PaintProfiling.hpp>
 
 #include "slic3r/GUI/3DScene.hpp"
 #include <boost/foreach.hpp>
@@ -96,6 +102,7 @@ class ObjectHistoryBase
 {
 public:
 	virtual ~ObjectHistoryBase() {}
+    virtual std::unique_ptr<ObjectHistoryBase> clone() const = 0;
 
 	// Is the object captured by this history mutable or immutable?
 	virtual bool is_mutable() const = 0;
@@ -242,6 +249,7 @@ class ImmutableObjectHistory : public ObjectHistory<Interval>
 public:
 	ImmutableObjectHistory(std::shared_ptr<const T>	shared_object, bool optional) : m_shared_object(shared_object), m_optional(optional) {}
 	~ImmutableObjectHistory() override {}
+    std::unique_ptr<ObjectHistoryBase> clone() const override { return std::make_unique<ImmutableObjectHistory>(*this); }
 
 	bool is_mutable() const override { return false; }
 	bool is_immutable() const override { return true; }
@@ -253,11 +261,11 @@ public:
 	size_t memsize() const override {
 		size_t memsize = sizeof(*this);
 		if (this->is_serialized())
-			memsize += m_serialized.size();
+			memsize += m_serialized.capacity();
 		else if (m_shared_object.use_count() == 1)
 			// Only count the shared object's memsize into the total Undo / Redo stack memsize if it is referenced from the Undo / Redo stack only.
 			memsize += m_shared_object->memsize();
-		memsize += m_history.size() * sizeof(Interval);
+		memsize += m_history.capacity() * sizeof(Interval);
 		return memsize;
 	}
 
@@ -355,7 +363,7 @@ private:
 		char 		data[1];
 
 		// The serialized data matches the data stored here.
-		bool 		matches(const std::string& rhs) { return this->size == rhs.size() && memcmp(this->data, rhs.data(), this->size) == 0; }
+		bool 		matches(const char* data, size_t size) const { return this->size == size && memcmp(this->data, data, size) == 0; }
 
 		// The timestamp matches the timestamp serialized in the data stored here.
 		bool 		matches_timestamp(uint64_t timestamp) { assert(timestamp > 0);  assert(this->size > 8); return memcmp(this->data, &timestamp, 8) == 0; }
@@ -372,15 +380,36 @@ public:
 		memcpy(m_data->data, input_data.data(), input_data.size());
 	}
 
+	// The caller fills this private allocation completely before publishing it.
+	MutableHistoryInterval(const Interval &interval, size_t size) : m_interval(interval), m_data(nullptr) {
+		if (size > (std::numeric_limits<size_t>::max)() - offsetof(Data, data))
+			throw cereal::Exception("Undo object allocation length overflow");
+		m_data = (Data*)new char[offsetof(Data, data) + size];
+		m_data->refcnt = 1;
+		m_data->size = size;
+	}
+
 	MutableHistoryInterval(const Interval &interval, MutableHistoryInterval &other) : m_interval(interval), m_data(other.m_data) {
 		++ m_data->refcnt;
 	}
 
+    MutableHistoryInterval(const MutableHistoryInterval& rhs) : m_interval(rhs.m_interval), m_data(rhs.m_data)
+    { if (m_data) ++m_data->refcnt; }
+
 	// as a key for std::lower_bound
 	MutableHistoryInterval(const size_t begin, const size_t end) : m_interval(begin, end), m_data(nullptr) {}
 
-	MutableHistoryInterval(MutableHistoryInterval&& rhs) : m_interval(rhs.m_interval), m_data(rhs.m_data) { rhs.m_data = nullptr; }
-	MutableHistoryInterval& operator=(MutableHistoryInterval&& rhs) { m_interval = rhs.m_interval; m_data = rhs.m_data; rhs.m_data = nullptr; return *this; }
+	MutableHistoryInterval(MutableHistoryInterval&& rhs) noexcept : m_interval(rhs.m_interval), m_data(rhs.m_data) { rhs.m_data = nullptr; }
+	MutableHistoryInterval& operator=(MutableHistoryInterval&& rhs) noexcept {
+		if (this != &rhs) {
+			if (m_data != nullptr && --m_data->refcnt == 0)
+				delete[] (char*)m_data;
+			m_interval = rhs.m_interval;
+			m_data = rhs.m_data;
+			rhs.m_data = nullptr;
+		}
+		return *this;
+	}
 
 	~MutableHistoryInterval() {
 		if (m_data != nullptr && -- m_data->refcnt == 0)
@@ -399,20 +428,22 @@ public:
 	bool 		operator==(const MutableHistoryInterval& rhs) const { return m_interval == rhs.m_interval; }
 
 	const char* data() const { return m_data->data; }
+	char*       writable_data() { return m_data->data; }
 	size_t  	size() const { return m_data->size; }
 	size_t		refcnt() const { return m_data->refcnt; }
-	bool		matches(const std::string& data) { return m_data->matches(data); }
+	bool		matches(const std::string& data) const { return m_data->matches(data.data(), data.size()); }
+	bool		matches(const MutableHistoryInterval& other) const { return m_data->matches(other.data(), other.size()); }
 	bool		matches_timestamp(uint64_t timestamp) { return m_data->matches_timestamp(timestamp); }
 	size_t 		memsize() const {
+		const size_t allocated_bytes = offsetof(Data, data) + m_data->size;
 		return m_data->refcnt == 1 ?
 			// Count just the size of the snapshot data.
-			m_data->size :
+			allocated_bytes :
 			// Count the size of the snapshot data divided by the number of references, rounded up.
-			(m_data->size + m_data->refcnt - 1) / m_data->refcnt;
+			allocated_bytes / m_data->refcnt + size_t(allocated_bytes % m_data->refcnt != 0);
 	}
 
 private:
-	MutableHistoryInterval(const MutableHistoryInterval &rhs);
 	MutableHistoryInterval& operator=(const MutableHistoryInterval &rhs);
 };
 
@@ -428,6 +459,7 @@ template<typename T>
 class MutableObjectHistory : public ObjectHistory<MutableHistoryInterval>
 {
 public:
+    std::unique_ptr<ObjectHistoryBase> clone() const override { return std::make_unique<MutableObjectHistory>(*this); }
 	~MutableObjectHistory() override {}
 
 	bool is_mutable() const override { return true; }
@@ -436,7 +468,7 @@ public:
 	// Estimated size in memory, to be used to drop least recently used snapshots.
 	size_t memsize() const override {
 		size_t memsize = sizeof(*this);
-		memsize += m_history.size() * sizeof(MutableHistoryInterval);
+		memsize += m_history.capacity() * sizeof(MutableHistoryInterval);
 		for (const MutableHistoryInterval &interval : m_history)
 			memsize += interval.memsize();
 		return memsize;
@@ -484,16 +516,33 @@ public:
 		}
 	}
 
-	std::string load(size_t timestamp) const {
-		assert(! m_history.empty());
+	void save_prepared(size_t active_snapshot_time, size_t current_time, MutableHistoryInterval&& prepared) {
+		assert(m_history.empty() || m_history.back().end() <= active_snapshot_time);
+		assert(prepared.begin() == current_time && prepared.end() == current_time + 1);
+		if (!m_history.empty() && m_history.back().matches(prepared)) {
+			if (m_history.back().end() < active_snapshot_time)
+				m_history.emplace_back(Interval(current_time, current_time + 1), m_history.back());
+			else
+				m_history.back().extend_end(current_time + 1);
+		} else {
+			if (!m_history.empty() && m_history.back().end() == active_snapshot_time)
+				prepared.extend_begin(active_snapshot_time);
+			m_history.emplace_back(std::move(prepared));
+		}
+	}
+
+	const MutableHistoryInterval& load(size_t timestamp) const {
+		if (m_history.empty())
+			throw cereal::Exception("Undo object history is empty");
 		auto it = std::lower_bound(m_history.begin(), m_history.end(), MutableHistoryInterval(timestamp, timestamp));
 		if (it == m_history.end() || it->begin() > timestamp) {
 			//assert(it != m_history.begin());
 			if (it != m_history.begin())
 				--it;
 		}
-		//assert(timestamp >= it->begin() && timestamp < it->end());
-		return std::string(it->data(), it->data() + it->size());
+		if (it == m_history.end() || timestamp < it->begin() || timestamp >= it->end())
+			throw cereal::Exception("Undo object history does not cover the requested state");
+		return *it;
 	}
 
 	// Currently all mutable snapshots are mandatory.
@@ -558,6 +607,16 @@ public:
 	// Initially enable Undo / Redo stack to occupy maximum 10% of the total system physical memory.
 	StackImpl() : m_memory_limit(std::min(Slic3r::total_physical_memory() / 10, size_t(1 * 16384 * 65536 / UNDO_REDO_DEBUG_LOW_MEM_FACTOR))), m_active_snapshot_time(0), m_current_time(0) {}
 
+    StackImpl(const StackImpl& source)
+        : m_memory_limit(source.m_memory_limit), m_shared_ptr_to_object_id(source.m_shared_ptr_to_object_id),
+          m_snapshots(source.m_snapshots), m_active_snapshot_time(source.m_active_snapshot_time),
+          m_saved_snapshot_time(source.m_saved_snapshot_time), m_current_time(source.m_current_time),
+          m_selection(source.m_selection)
+    {
+        assert(source.m_reusable_objects.empty());
+        for (const auto& item : source.m_objects) m_objects.emplace(item.first, item.second->clone());
+    }
+
 	void clear() {
 		m_objects.clear();
 		m_shared_ptr_to_object_id.clear();
@@ -578,7 +637,12 @@ public:
 	size_t get_memory_limit() const { return m_memory_limit; }
 
 	size_t memsize() const {
-		size_t memsize = 0;
+		size_t memsize = m_snapshots.capacity() * sizeof(Snapshot);
+		for (const auto& snapshot : m_snapshots) {
+			memsize += snapshot.name.capacity() + 1u;
+			if (const auto& slot = snapshot.snapshot_data.paint_history)
+				memsize += sizeof(PaintHistorySlot) + slot->retained_bytes;
+		}
 		for (const auto &object : m_objects)
 			memsize += object.second->memsize();
 		return memsize;
@@ -587,7 +651,7 @@ public:
     // Store the current application state onto the Undo / Redo stack, remove all snapshots after m_active_snapshot_time.
 	void take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const Slic3r::GUI::PartPlateList& plate_list, const SnapshotData& snapshot_data);
     void take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const SnapshotData &snapshot_data);
-    void reduce_noisy_snapshots(const std::string& new_name);
+    size_t reduce_noisy_snapshots(const std::string& new_name, const std::vector<size_t>& preserved_boundaries, bool painting);
     bool load_snapshot(size_t timestamp, Slic3r::Model& model, Slic3r::GUI::GLGizmosManager& gizmos, Slic3r::GUI::PartPlateList& plate_list);
 
 	bool has_undo_snapshot() const;
@@ -595,7 +659,7 @@ public:
 	bool has_redo_snapshot() const;
     bool undo(Slic3r::Model &model, const Slic3r::GUI::Selection &selection, Slic3r::GUI::GLGizmosManager &gizmos, Slic3r::GUI::PartPlateList& plate_list, const SnapshotData &snapshot_data, size_t jump_to_time);
     bool redo(Slic3r::Model &model, Slic3r::GUI::GLGizmosManager &gizmos, Slic3r::GUI::PartPlateList& plate_list, size_t jump_to_time);
-	void release_least_recently_used();
+	void release_least_recently_used(const std::vector<size_t>& preferred_targets);
 
 	// Snapshot history (names with timestamps).
 	const std::vector<Snapshot>& 	snapshots() const { return m_snapshots; }
@@ -853,13 +917,38 @@ template<typename T> ObjectID StackImpl::save_mutable_object(const T &object)
 			needs_to_save = ! object_history->try_save_timestamp(m_active_snapshot_time, m_current_time, timestamp);
 	}
 	if (needs_to_save) {
-		// Serialize the object into a string.
-		std::ostringstream oss;
-		{
-			Slic3r::UndoRedo::OutputArchive archive(*this, oss);
-			archive(object);
+		if constexpr (std::is_same_v<T, FacetsAnnotation>) {
+			const auto usage = PaintArchive::byte_usage(object.m_data);
+			const uint64_t total_bytes = PaintArchive::detail::checked_add(sizeof(uint64_t), usage.archive_bytes);
+			if (total_bytes > uint64_t((std::numeric_limits<size_t>::max)()))
+				throw cereal::Exception("Undo paint object length overflow");
+			MutableHistoryInterval prepared(Interval(m_current_time, m_current_time + 1), size_t(total_bytes));
+			ArchiveBuffer::OutputStream stream(prepared.writable_data(), prepared.size());
+			{
+				OutputArchive archive(*this, stream);
+				archive(static_cast<const ObjectWithTimestamp&>(object));
+				PaintArchive::save(archive, object.m_data);
+			}
+			if (stream.written() != prepared.size())
+				throw cereal::Exception("Undo paint object was not written completely");
+			object_history->save_prepared(m_active_snapshot_time, m_current_time, std::move(prepared));
+			PaintProfiling::log_info([&](auto& log) {
+				log << "phase=gpu_paint_application_undo_storage result=stored format=packed_bits_v1"
+					<< " object_id=" << object.id().id << " annotation_timestamp=" << object.timestamp()
+					<< " snapshot_time=" << m_current_time << " mapping_count=" << usage.mapping_count
+					<< " bit_count=" << usage.bit_count << " used_state_count=" << usage.used_state_count
+					<< " serialized_bytes=" << total_bytes << " expanded_payload_bytes=" << usage.expanded_payload_bytes
+					<< " scratch_bytes=" << usage.scratch_bytes << " full_payload_staging_copies=0";
+			});
+		} else {
+			// Serialize other application objects using their existing format.
+			std::ostringstream oss;
+			{
+				Slic3r::UndoRedo::OutputArchive archive(*this, oss);
+				archive(object);
+			}
+			object_history->save(m_active_snapshot_time, m_current_time, oss.str());
 		}
-		object_history->save(m_active_snapshot_time, m_current_time, oss.str());
 	}
 	return object.id();
 }
@@ -914,10 +1003,23 @@ template<typename T> void StackImpl::load_mutable_object(const Slic3r::ObjectID 
 	assert(it_object_history != m_objects.end());
 	auto *object_history = static_cast<const MutableObjectHistory<T>*>(it_object_history->second.get());
 	// Then get the data associated with the object history and m_active_snapshot_time.
-	std::istringstream iss(object_history->load(m_active_snapshot_time));
+	const auto& interval = object_history->load(m_active_snapshot_time);
+	ArchiveBuffer::InputStream iss(interval.data(), interval.size());
 	Slic3r::UndoRedo::InputArchive archive(*this, iss);
-	target.m_id = id;
-	archive(target);
+	if constexpr (std::is_same_v<T, FacetsAnnotation>) {
+		FacetsAnnotation candidate(-1);
+		archive(static_cast<ObjectWithTimestamp&>(candidate));
+		PaintArchive::load(archive, candidate.m_data, uint64_t(iss.remaining()));
+		if (iss.remaining() != 0u)
+			throw cereal::Exception("Undo paint object has trailing data");
+		target.m_data = std::move(candidate.m_data);
+		target.m_encoded_publication_lease.reset();
+		target.copy_timestamp(candidate);
+		target.m_id = id;
+	} else {
+		target.m_id = id;
+		archive(target);
+	}
 }
 
 // Store the current application state onto the Undo / Redo stack, remove all snapshots after m_active_snapshot_time.
@@ -966,6 +1068,8 @@ void StackImpl::take_snapshot(const std::string& snapshot_name, const Slic3r::Mo
 	// Save snapshot info of the last "current" aka "top most" state, that is only being serialized
 	// if undoing an action. Such a snapshot has an invalid Model ID assigned if it was not taken yet.
 	m_snapshots.emplace_back(topmost_snapshot_name, m_active_snapshot_time, 0, snapshot_data);
+	// The marker represents the state after the action, never its predecessor.
+	m_snapshots.back().snapshot_data.paint_history.reset();
 	// Release empty objects from the history.
 	this->collect_garbage();
 	assert(this->valid());
@@ -977,7 +1081,7 @@ void StackImpl::take_snapshot(const std::string& snapshot_name, const Slic3r::Mo
 	plate_list.print();
 }
 
-void StackImpl::reduce_noisy_snapshots(const std::string& new_name)
+size_t StackImpl::reduce_noisy_snapshots(const std::string& new_name, const std::vector<size_t>& preserved_boundaries, bool painting)
 {
 	const auto log_rejected = [this, &new_name](const char *reason, size_t boundary_index) {
 		std::ostringstream log;
@@ -1014,14 +1118,14 @@ void StackImpl::reduce_noisy_snapshots(const std::string& new_name)
 	// This keeps a malformed interval intact for normal undo / redo and for diagnostics.
 	if (m_snapshots.size() < 2) {
 		log_rejected("too_few_snapshots", m_snapshots.size());
-		return;
+		return m_snapshots.size();
 	}
 
 	const size_t topmost_index = m_snapshots.size() - 1;
 	const Snapshot &topmost = m_snapshots[topmost_index];
 	if (! topmost.is_topmost() || topmost.timestamp != m_active_snapshot_time) {
 		log_rejected("invalid_topmost", topmost_index);
-		return;
+		return m_snapshots.size();
 	}
 
 	const size_t leaving_index = topmost_index - 1;
@@ -1029,65 +1133,32 @@ void StackImpl::reduce_noisy_snapshots(const std::string& new_name)
 	if (leaving_type != SnapshotType::LeavingGizmoNoAction &&
 		leaving_type != SnapshotType::LeavingGizmoWithAction) {
 		log_rejected("invalid_leaving_snapshot", leaving_index);
-		return;
+		return m_snapshots.size();
 	}
 
-	size_t entering_index = std::numeric_limits<size_t>::max();
-	size_t scan_index = leaving_index;
-	while (scan_index > 0) {
-		-- scan_index;
-		const Snapshot &snapshot = m_snapshots[scan_index];
-		const SnapshotType type = snapshot.snapshot_data.snapshot_type;
-		if (type == SnapshotType::EnteringGizmo) {
-			entering_index = scan_index;
-			break;
-		}
-
-		// Only Gizmo actions and selection changes belong inside a valid Gizmo interval.
-		// In particular, never search past another LeavingGizmo or a project boundary,
-		// otherwise actions from two independent tools could be merged.
-		if (snapshot.is_topmost() ||
-			(type != SnapshotType::GizmoAction && type != SnapshotType::Selection)) {
-			log_rejected("boundary_before_entering", scan_index);
-			return;
-		}
+	const auto range = gizmo_history_range(m_snapshots, leaving_index, painting);
+	if (!range.valid) {
+		log_rejected(range.first == m_snapshots.size() ? "missing_entering_gizmo" : "boundary_before_entering", range.first);
+		return m_snapshots.size();
 	}
-
-	if (entering_index == std::numeric_limits<size_t>::max()) {
-		log_rejected("missing_entering_gizmo", m_snapshots.size());
-		return;
-	}
-
 	if (leaving_type == SnapshotType::LeavingGizmoNoAction)
-		return;
+		return m_snapshots.size();
 
-	// The interval is valid. Collapse each consecutive GizmoAction run to its
-	// earliest snapshot, which preserves the state before that run for undo.
-	scan_index = leaving_index;
-	while (scan_index > entering_index + 1) {
-		-- scan_index;
-		if (m_snapshots[scan_index].snapshot_data.snapshot_type != SnapshotType::GizmoAction)
-			continue;
-
-		const size_t action_run_end = scan_index;
-		size_t action_run_begin = action_run_end;
-		while (action_run_begin > entering_index + 1 &&
-			m_snapshots[action_run_begin - 1].snapshot_data.snapshot_type == SnapshotType::GizmoAction)
-			-- action_run_begin;
-
-		m_snapshots[action_run_begin].name = new_name;
-		if (action_run_begin < action_run_end) {
-			const size_t release_begin_time = m_snapshots[action_run_begin].timestamp;
-			const size_t release_end_time = m_snapshots[action_run_end + 1].timestamp;
+	visit_gizmo_runs(m_snapshots, range.first, leaving_index, preserved_boundaries,
+		[&](size_t begin, size_t end) {
+			// A conversion's own snapshot keeps its operation name.
+			const size_t time = m_snapshots[begin].timestamp;
+			if (std::find(preserved_boundaries.begin(), preserved_boundaries.end(), time) == preserved_boundaries.end())
+				m_snapshots[begin].name = new_name;
+			if (end == begin + 1) return;
 			for (auto &kvp : m_objects)
-				kvp.second->release_between_timestamps(release_begin_time, release_end_time);
-			this->release_snapshots(
-				m_snapshots.begin() + action_run_begin + 1,
-				m_snapshots.begin() + action_run_end + 1);
-		}
-
-		scan_index = action_run_begin;
-	}
+				kvp.second->release_between_timestamps(time, m_snapshots[end].timestamp);
+			this->release_snapshots(m_snapshots.begin() + begin + 1, m_snapshots.begin() + end);
+		});
+	if (painting)
+		for (size_t i = range.first; i + 2 < m_snapshots.size(); ++i)
+			m_snapshots[i].snapshot_data.flags |= SnapshotData::CLOSED_PAINT;
+	return range.first;
 }
 
 bool StackImpl::load_snapshot(size_t timestamp, Slic3r::Model& model, Slic3r::GUI::GLGizmosManager& gizmos, Slic3r::GUI::PartPlateList& plate_list)
@@ -1150,13 +1221,7 @@ bool StackImpl::has_undo_snapshot() const
 	if (!this->valid())
 		return false;
 #endif
-	// BBS: undo-redo until modify record
-	auto it = std::lower_bound(m_snapshots.begin(), m_snapshots.end(), Snapshot(m_active_snapshot_time));
-	for (auto it2 = m_snapshots.begin(); it2 != it; ++it2) {
-		if (snapshot_modifies_project(*it2))
-			return true;
-	}
-	return false;
+	return previous_undo_snapshot(m_snapshots, m_active_snapshot_time) != m_snapshots.end();
 }
 
 bool StackImpl::has_undo_snapshot(size_t time_to_load) const
@@ -1171,13 +1236,7 @@ bool StackImpl::has_redo_snapshot() const
 		return false;
 #endif
 
-	// BBS: undo-redo until modify record
-	auto it = std::lower_bound(m_snapshots.begin(), m_snapshots.end(), Snapshot(m_active_snapshot_time));
-	for (it; it != m_snapshots.end(); ++it) {
-		if (snapshot_modifies_project(*it))
-			return true;
-	}
-	return false;
+	return next_redo_snapshot(m_snapshots, m_active_snapshot_time) != m_snapshots.end();
 }
 
 bool StackImpl::undo(Slic3r::Model &model, const Slic3r::GUI::Selection &selection, Slic3r::GUI::GLGizmosManager &gizmos, Slic3r::GUI::PartPlateList& plate_list, const SnapshotData &snapshot_data, size_t time_to_load)
@@ -1185,10 +1244,10 @@ bool StackImpl::undo(Slic3r::Model &model, const Slic3r::GUI::Selection &selecti
 	BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(":time_to_load %1%") % time_to_load;
 	assert(this->valid());
 	if (time_to_load == SIZE_MAX) {
-		auto it_current = std::lower_bound(m_snapshots.begin(), m_snapshots.end(), Snapshot(m_active_snapshot_time));
-		if (-- it_current == m_snapshots.begin())
+		const auto target = previous_undo_snapshot(m_snapshots, m_active_snapshot_time);
+		if (target == m_snapshots.end())
 			return false;
-		time_to_load = it_current->timestamp;
+		time_to_load = target->timestamp;
 	}
 	assert(time_to_load < m_active_snapshot_time);
 	assert(std::binary_search(m_snapshots.begin(), m_snapshots.end(), Snapshot(time_to_load)));
@@ -1227,10 +1286,10 @@ bool StackImpl::redo(Slic3r::Model& model, Slic3r::GUI::GLGizmosManager& gizmos,
 	BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(":time_to_load %1%") % time_to_load;
 	assert(this->valid());
 	if (time_to_load == SIZE_MAX) {
-		auto it_current = std::lower_bound(m_snapshots.begin(), m_snapshots.end(), Snapshot(m_active_snapshot_time));
-		if (++ it_current == m_snapshots.end())
+		const auto target = next_redo_snapshot(m_snapshots, m_active_snapshot_time);
+		if (target == m_snapshots.end())
 			return false;
-		time_to_load = it_current->timestamp;
+		time_to_load = target->timestamp;
 	}
 	assert(time_to_load > m_active_snapshot_time);
 	assert(std::binary_search(m_snapshots.begin(), m_snapshots.end(), Snapshot(time_to_load)));
@@ -1286,88 +1345,65 @@ void StackImpl::collect_garbage()
 	}
 }
 
-void StackImpl::release_least_recently_used()
+void StackImpl::release_least_recently_used(const std::vector<size_t>& preferred_targets)
 {
 	assert(this->valid());
 	size_t current_memsize = this->memsize();
-#ifdef SLIC3R_UNDOREDO_DEBUG
-	bool released = false;
-#endif
+	const size_t memory_before = current_memsize;
+	const size_t snapshots_before = m_snapshots.size();
+	size_t preferred_evicted = 0u;
 	// First try to release the optional immutable data (for example the convex hulls),
 	// or the shared vertices of triangle meshes.
 	for (auto it = m_objects.begin(); current_memsize > m_memory_limit && it != m_objects.end();) {
 		const void *ptr = it->second->immutable_object_ptr();
-		size_t mem_released = it->second->release_optional();
+		it->second->release_optional();
 		if (it->second->empty()) {
 			if (ptr != nullptr)
 				// Release the immutable object from the ptr to ObjectID map.
 				m_shared_ptr_to_object_id.erase(ptr);
-			mem_released += it->second->memsize();
 			it = m_objects.erase(it);
 		} else
 			++ it;
-		assert(current_memsize >= mem_released);
-		if (current_memsize >= mem_released)
-			current_memsize -= mem_released;
-		else
-			current_memsize = 0;
+		current_memsize = this->memsize();
 	}
 	while (current_memsize > m_memory_limit && m_snapshots.size() >= 3) {
 		// From which side to remove a snapshot?
 		assert(m_snapshots.front().timestamp < m_active_snapshot_time);
-		size_t mem_released = 0;
 		if (m_snapshots[1].timestamp == m_active_snapshot_time) {
-			// Remove the last snapshot.
-#if 0
-			for (auto it = m_objects.begin(); it != m_objects.end();) {
-				mem_released += it->second->release_after_timestamp(m_snapshots.back().timestamp);
-				if (it->second->empty()) {
-					if (it->second->immutable_object_ptr() != nullptr)
-						// Release the immutable object from the ptr to ObjectID map.
-						m_shared_ptr_to_object_id.erase(it->second->immutable_object_ptr());
-					mem_released += it->second->memsize();
-					it = m_objects.erase(it);
-				} else
-					++ it;
-			}
-			m_snapshots.pop_back();
-			m_snapshots.back().name = topmost_snapshot_name;
-#else
 			// Rather don't release the last snapshot as it will be very confusing to the user
 			// as of why he cannot jump to the top most state. The Undo / Redo stack maximum size
 			// should be set low enough to accomodate for the top most snapshot.
 			break;
-#endif
 		} else {
-			// FIX: reduce_noisy_snapshots
 			if (m_snapshots.front().snapshot_data.snapshot_type == SnapshotType::EnteringGizmo) {
-                auto it_last = m_snapshots.begin() + 1;
-                if (it_last->snapshot_data.snapshot_type == SnapshotType::GizmoAction) {
-                    auto it = m_snapshots.begin();
-                    // Drop (it, it_last>
-                    for (auto &kvp : m_objects)
-                        // Drop products of <it + 1, it_last + 1>
-                        mem_released += kvp.second->release_between_timestamps(it->timestamp, (it_last + 1)->timestamp);
-                    m_snapshots.erase(it + 1, it_last + 1);
-                    assert(current_memsize >= mem_released);
-                    if (current_memsize >= mem_released)
-                        current_memsize -= mem_released;
-                    else
-                        current_memsize = 0;
+				const size_t candidate = oldest_gizmo_history_retention_candidate(
+					m_snapshots, m_active_snapshot_time, preferred_targets);
+				if (candidate != m_snapshots.size()) {
+					const size_t preferred_count = (std::min)(preferred_targets.size(), kUndoHistoryPreferredTargetLimit);
+					const auto preferred_end = preferred_targets.begin() + preferred_count;
+					if (std::find(preferred_targets.begin(), preferred_end, m_snapshots[candidate].timestamp) != preferred_end)
+						++preferred_evicted;
+					const size_t before = m_snapshots[candidate - 1u].timestamp;
+					const size_t after = m_snapshots[candidate + 1u].timestamp;
+					for (auto& object : m_objects)
+						object.second->release_between_timestamps(before, after);
+					this->release_snapshots(m_snapshots.begin() + candidate, m_snapshots.begin() + candidate + 1u);
+					this->collect_garbage();
+					// Shared bytes remain charged until their last interval is gone.
+					current_memsize = this->memsize();
 					continue;
-                }
-				if (it_last->snapshot_data.snapshot_type != SnapshotType::LeavingGizmoWithAction &&
-                       it_last->snapshot_data.snapshot_type != SnapshotType::LeavingGizmoNoAction)
+				}
+				const auto type = m_snapshots[1].snapshot_data.snapshot_type;
+				if (type != SnapshotType::LeavingGizmoWithAction && type != SnapshotType::LeavingGizmoNoAction)
 					break;
             }
 			// Remove the first snapshot.
 			for (auto it = m_objects.begin(); it != m_objects.end();) {
-				mem_released += it->second->release_before_timestamp(m_snapshots[1].timestamp);
+				it->second->release_before_timestamp(m_snapshots[1].timestamp);
 				if (it->second->empty()) {
 					if (it->second->immutable_object_ptr() != nullptr)
 						// Release the immutable object from the ptr to ObjectID map.
 						m_shared_ptr_to_object_id.erase(it->second->immutable_object_ptr());
-					mem_released += it->second->memsize();
 					it = m_objects.erase(it);
 				} else
 					++ it;
@@ -1377,16 +1413,21 @@ void StackImpl::release_least_recently_used()
 				m_saved_snapshot_time = size_t(-1);
 			m_snapshots.erase(m_snapshots.begin());
 		}
-		assert(current_memsize >= mem_released);
-		if (current_memsize >= mem_released)
-			current_memsize -= mem_released;
-		else
-			current_memsize = 0;
-#ifdef SLIC3R_UNDOREDO_DEBUG
-		released = true;
-#endif
+		current_memsize = this->memsize();
 	}
 	assert(this->valid());
+	if (memory_before > m_memory_limit || !preferred_targets.empty())
+		PaintProfiling::log_info([&](auto& log) {
+			log << "phase=gpu_paint_application_undo_gc result="
+				<< (current_memsize > m_memory_limit ? "required_state_over_budget" : "within_budget")
+				<< " memory_before_bytes=" << memory_before << " memory_after_bytes=" << current_memsize
+				<< " limit_bytes=" << m_memory_limit << " snapshots_before=" << snapshots_before
+				<< " snapshots_after=" << m_snapshots.size() << " active_time=" << m_active_snapshot_time
+				<< " preferred_targets=" << (std::min)(preferred_targets.size(), kUndoHistoryPreferredTargetLimit)
+				<< " preferred_evicted=" << preferred_evicted << " shared_payload_recounted=1"
+				<< " topmost_captured=" << m_snapshots.back().is_topmost_captured()
+				<< " has_undo=" << this->has_undo_snapshot() << " has_redo=" << this->has_redo_snapshot();
+		});
 #ifdef SLIC3R_UNDOREDO_DEBUG
 	std::cout << "After release_least_recently_used" << std::endl;
  	this->print();
@@ -1460,18 +1501,25 @@ bool StackImpl::has_real_change_from(size_t time) const
 // Wrappers of the private implementation.
 Stack::Stack() : pimpl(new StackImpl()) {}
 Stack::~Stack() {}
+std::unique_ptr<Stack> Stack::checkpoint() const
+{
+    auto result = std::make_unique<Stack>();
+    result->pimpl = std::make_unique<StackImpl>(*pimpl);
+    return result;
+}
+void Stack::swap(Stack& other) noexcept { pimpl.swap(other.pimpl); }
 void Stack::clear() { pimpl->clear(); }
 bool Stack::empty() const { return pimpl->empty(); }
 
 void Stack::set_memory_limit(size_t memsize) { pimpl->set_memory_limit(memsize); }
 size_t Stack::get_memory_limit() const { return pimpl->get_memory_limit(); }
 size_t Stack::memsize() const { return pimpl->memsize(); }
-void Stack::release_least_recently_used() { pimpl->release_least_recently_used(); }
+void Stack::release_least_recently_used(const std::vector<size_t>& preferred_targets) { pimpl->release_least_recently_used(preferred_targets); }
 void Stack::take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const SnapshotData &snapshot_data)
 	{ pimpl->take_snapshot(snapshot_name, model, selection, gizmos, snapshot_data); }
 void Stack::take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const Slic3r::GUI::PartPlateList& plate_list, const SnapshotData& snapshot_data)
 	{ pimpl->take_snapshot(snapshot_name, model, selection, gizmos, plate_list, snapshot_data); }
-void Stack::reduce_noisy_snapshots(const std::string& new_name) { pimpl->reduce_noisy_snapshots(new_name); }
+size_t Stack::reduce_noisy_snapshots(const std::string& new_name, const std::vector<size_t>& preserved_boundaries, bool painting) { return pimpl->reduce_noisy_snapshots(new_name, preserved_boundaries, painting); }
 bool Stack::has_undo_snapshot() const { return pimpl->has_undo_snapshot(); }
 bool Stack::has_undo_snapshot(size_t time_to_load) const { return pimpl->has_undo_snapshot(time_to_load); }
 bool Stack::has_redo_snapshot() const { return pimpl->has_redo_snapshot(); }

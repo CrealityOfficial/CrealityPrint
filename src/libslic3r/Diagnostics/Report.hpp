@@ -28,6 +28,8 @@ class Report final
 public:
     void begin_plate(int plate_id);
     void record(const Scope &scope, std::string path, std::string fingerprint);
+    void record_module_boundary(const Scope &scope, const std::string &module, bool input, std::string fingerprint);
+    bool has_open_module_boundary(const Scope &scope, const std::string &module) const;
     void record_error(const Scope &scope, std::string path, std::string message) noexcept;
     bool save(const std::string &path, std::string &error) const;
 

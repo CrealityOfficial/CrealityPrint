@@ -1,0 +1,37 @@
+{
+    "activate_air_filtration": [
+        "0"
+    ],
+    "alias": "Generic PA-CF",
+    "compatible_printers": [
+        "Creality K3 0.8 nozzle"
+    ],
+    "enable_pressure_advance": [
+        "1"
+    ],
+    "filament_deretraction_speed": [
+        "30"
+    ],
+    "filament_flow_ratio": [
+        "0.9"
+    ],
+    "filament_id": "00009",
+    "filament_retraction_length": [
+        "0.8"
+    ],
+    "filament_retraction_minimum_travel": [
+        "2"
+    ],
+    "filament_retraction_speed": [
+        "30"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_pa_cf_k3",
+    "instantiation": "true",
+    "name": "Generic PA-CF @Creality K3 0.8 nozzle",
+    "pressure_advance": [
+        "0.028"
+    ],
+    "setting_id": "CPF-9c92454a56ecf3b35e0d93de905e85a0",
+    "type": "filament"
+}

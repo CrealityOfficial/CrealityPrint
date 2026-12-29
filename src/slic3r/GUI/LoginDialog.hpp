@@ -15,7 +15,7 @@
 namespace Slic3r {
 namespace GUI {
 
-class LoginDialog : public DPIDialog
+class LoginDialog : public DPIWebDialog
 {
 public:
     LoginDialog(wxWindow* parent, const wxString& title = _L("Login"));

@@ -1,5 +1,7 @@
 #ifndef slic3r_Utils_ColorSpaceConvert_hpp_
 #define slic3r_Utils_ColorSpaceConvert_hpp_
+#include <algorithm>
+#include <cmath>
 #include <string>
 const int CUSTOM_COLOR_COUNT = 16;
 
@@ -14,6 +16,8 @@ void Lab2RGB(float L, float a, float b, float* R, float* G, float* B);
 void RGB2XYZ(float R, float G, float B, float* X, float* Y, float* Z);
 void XYZ2Lab(float X, float Y, float Z, float* L, float* a, float* b);
 void RGB2Lab(float R, float G, float B, float* L, float* a, float* b);
+// The input r, g, b values should be in range [0, 1]. The output h is in range [0, 360], s is in range [0, 1] and v is in range [0, 1].
+// Implemented once in libslic3r/Color.cpp for both core and GUI consumers.
 void RGB2HSV(float r, float g, float b, float* h, float* s, float* v);
 
 float DeltaE00(float l1, float a1, float b1, float l2, float a2, float b2);

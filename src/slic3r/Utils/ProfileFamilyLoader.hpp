@@ -1,6 +1,7 @@
 #ifndef PROFILEFAMILYLOADER_HPP
 #define PROFILEFAMILYLOADER_HPP
 
+#include <atomic>
 #include <mutex>
 #include <map>
 #include <string>
@@ -27,6 +28,8 @@ public:
 
     void request_and_wait();
     void wait_until_loaded();
+    // Stop new work and drain the worker before wxWidgets resources disappear.
+    void shutdown();
 
     // Reload only machineList.json (the series / printer grouping used by the
     // "add printer" navigation tree) and replace the cached machine json.
@@ -47,6 +50,11 @@ public:
         profile_json = m_profile_json;
         machine_json = m_machine_json;
         load_custome_from_bundle = m_load_curstom_from_bundle;
+    }
+    json machine_list()
+    {
+        std::lock_guard<std::mutex> lock(m_state_mutex);
+        return m_machine_json;
     }
     void get_filament_result(json& filament_json)
     {
@@ -87,6 +95,7 @@ private:
 
 private:
     mutable std::mutex m_state_mutex;
+    std::atomic<bool>  m_stopping { false };
     bool              m_first_frame_loading = false;
     bool              m_first_frame_loaded = false;
     json              m_machine_json; // machine json 

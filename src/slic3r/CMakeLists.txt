@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.13)
 project(libslic3r_gui)
 
 include(PrecompiledHeader)
+include(GUI/GpuSurfacePaint/sources.cmake)
+add_custom_target(gpu_paint_verify_metal_kernels
+    COMMAND ${CMAKE_COMMAND} -DPAINT_ROOT=${CMAKE_SOURCE_DIR}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/GUI/GpuSurfacePaint/Compute/VerifyKernels.cmake
+    COMMENT "Verify shared GPU paint kernel bindings" VERBATIM)
 
 set(SLIC3R_GUI_SOURCES
     pchheader.cpp
@@ -28,6 +33,22 @@ set(SLIC3R_GUI_SOURCES
     GUI/Widgets/SideMenuPopup.cpp
     GUI/Widgets/DropDown.cpp
     GUI/Widgets/DropDown.hpp
+    GUI/Widgets/StyledDialog.cpp
+    GUI/Widgets/StyledDialog.hpp
+    GUI/Widgets/DialogWindow.hpp
+    GUI/Widgets/DownloadStatusDialog.hpp
+    GUI/Widgets/DownloadStatusDialog.cpp
+    GUI/Widgets/ImGuiDialogStyle.hpp
+    GUI/Widgets/DialogOutline.hpp
+    GUI/Widgets/DialogOwner.hpp
+    GUI/Widgets/ModelessDialogs.hpp
+    GUI/Widgets/ControlAppearance.hpp
+    GUI/Widgets/DialogList.hpp
+    GUI/Widgets/DialogScroll.hpp
+    GUI/Widgets/DialogScroll.cpp
+    GUI/Widgets/DialogRaster.hpp
+    GUI/Widgets/CommandMenuPopup.cpp
+    GUI/Widgets/CommandMenuPopup.hpp
     GUI/Widgets/PopupWindow.cpp
     GUI/Widgets/PopupWindow.hpp
     GUI/Widgets/Label.cpp
@@ -42,6 +63,7 @@ set(SLIC3R_GUI_SOURCES
     GUI/Widgets/ImageSwitchButton.hpp
     GUI/Widgets/SwitchButton.cpp
     GUI/Widgets/SwitchButton.hpp
+    GUI/Widgets/InputMetrics.hpp
     GUI/Widgets/SpinInput.cpp
     GUI/Widgets/SpinInput.hpp
     GUI/Widgets/StaticLine.cpp
@@ -78,12 +100,23 @@ set(SLIC3R_GUI_SOURCES
     GUI/Widgets/ErrorMsgStaticText.hpp
     GUI/MixedFilamentDialog.cpp
     GUI/MixedFilamentDialog.hpp
+    GUI/DoubleWallConfig.hpp
+    GUI/WipeTowerPreview.hpp
+    GUI/FilamentSelection.hpp
+    GUI/DoubleWallColorChange.hpp
+    GUI/OneClickMixDialog.cpp
+    GUI/OneClickMixDialog.hpp
     GUI/ColorDecomposeDialog.cpp
     GUI/ColorDecomposeDialog.hpp
     GUI/ColorDecomposeSupport.cpp
     GUI/ColorDecomposeSupport.hpp
     GUI/GradientCurveEditor.cpp
     GUI/GradientCurveEditor.hpp
+    GUI/TextureMappingDialog.cpp
+    GUI/TextureMappingDialog.hpp
+    GUI/ImageProjectionController.cpp
+    GUI/ImageProjectionController.hpp
+    GUI/SurfaceColorPreviewLimits.hpp
     GUI/Widgets/TextDisplay.hpp
     GUI/Widgets/TextDisplay.cpp
     GUI/Widgets/HoverBorderIcon.hpp
@@ -121,6 +154,25 @@ set(SLIC3R_GUI_SOURCES
     GUI/GLShader.hpp
     GUI/GLCanvas3D.hpp
     GUI/GLCanvas3D.cpp
+    GUI/Overview/AssemblyExportProgressWindow.hpp
+    GUI/Overview/AssemblyExportProgressWindow.cpp
+    GUI/Overview/AssemblyPdfExportDialog.hpp
+    GUI/Overview/AssemblyPdfExportDialog.cpp
+    GUI/Overview/AssemblyStepsUtils.hpp
+    GUI/Overview/AssemblyStepsUtils.cpp
+    GUI/Overview/AssemblyStepsUtilsInternal.hpp
+    GUI/Overview/AssemblyStepsUtilsImgui.cpp
+    GUI/Overview/OverviewUtils.hpp
+    GUI/Overview/OverviewUtils.cpp
+    GUI/Overview/TinyExportMardDown.hpp
+    GUI/Overview/TinyExportMardDown.cpp
+    GUI/MP4/PBOReader.hpp
+    GUI/MP4/PBOReader.cpp
+    GUI/MP4/Mp4Recorder.hpp
+    GUI/FilamentBitmapUtils.cpp
+    GUI/FilamentBitmapUtils.hpp
+    GUI/GuiColor.cpp
+    GUI/GuiColor.hpp
     GUI/GLEnums.hpp
     GUI/LinuxDisplayBackend.cpp
     GUI/LinuxDisplayBackend.hpp
@@ -166,6 +218,10 @@ set(SLIC3R_GUI_SOURCES
     GUI/Gizmos/GLGizmoSVG.hpp
     GUI/Gizmos/GLGizmoMmuSegmentation.cpp
     GUI/Gizmos/GLGizmoMmuSegmentation.hpp
+    GUI/Gizmos/GLGizmoTextureMapping.cpp
+    GUI/Gizmos/GLGizmoTextureMapping.hpp
+    GUI/Gizmos/GLGizmoImageProjection.cpp
+    GUI/Gizmos/GLGizmoImageProjection.hpp
     GUI/Gizmos/GLGizmoSimplePaint.cpp
     GUI/Gizmos/GLGizmoSimplePaint.hpp
     GUI/Gizmos/GLGizmoClone.hpp
@@ -174,6 +230,8 @@ set(SLIC3R_GUI_SOURCES
     #GUI/Gizmos/GLGizmoFaceDetector.hpp
 	GUI/Gizmos/GLGizmoMeasure.cpp
     GUI/Gizmos/GLGizmoMeasure.hpp
+    GUI/Gizmos/GLGizmoAssembly.cpp
+    GUI/Gizmos/GLGizmoAssembly.hpp
     GUI/Gizmos/GLGizmoBrimEars.cpp
     GUI/Gizmos/GLGizmoBrimEars.hpp
     GUI/Gizmos/GLGizmoSeam.cpp
@@ -184,6 +242,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/Gizmos/GLGizmoMeshBoolean.hpp
     GUI/UIHelpers/MeshBooleanUI.cpp
     GUI/UIHelpers/MeshBooleanUI.hpp
+    GUI/UIHelpers/ImGuiFilamentWidgets.cpp
+    GUI/UIHelpers/ImGuiFilamentWidgets.hpp
     GUI/UIHelpers/TextEllipsis.cpp
     GUI/UIHelpers/TextEllipsis.hpp
     GUI/GLSelectionRectangle.cpp
@@ -269,6 +329,7 @@ set(SLIC3R_GUI_SOURCES
     GUI/BBLTopbar.hpp
     GUI/Plater.cpp
     GUI/Plater.hpp
+    GUI/SidebarSnapshot.hpp
     GUI/PartPlate.cpp
     GUI/PartPlate.hpp
     GUI/UserNotification.cpp
@@ -357,6 +418,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/print_manage/PrinterMgr.hpp
     GUI/print_manage/App/PrinterMgrView.cpp
     GUI/print_manage/App/PrinterMgrView.hpp
+    GUI/print_manage/App/FilamentMgrView.cpp
+    GUI/print_manage/App/FilamentMgrView.hpp
     GUI/print_manage/App/TimeLapseShareTypes.cpp
     GUI/print_manage/App/TimeLapseShareTypes.hpp
     GUI/print_manage/App/DeviceVideoDownloader.cpp
@@ -480,6 +543,7 @@ set(SLIC3R_GUI_SOURCES
     GUI/TransmittanceDialog.cpp
     GUI/PlateSettingsDialog.cpp
     GUI/PlateSettingsDialog.hpp
+    GUI/ImGuiFontSources.hpp
     GUI/ImGuiWrapper.hpp
     GUI/ImGuiWrapper.cpp
     GUI/DeviceManager.hpp
@@ -518,6 +582,10 @@ set(SLIC3R_GUI_SOURCES
     GUI/DownloadProgressDialog.cpp
     GUI/CloudDownloadProgressDialog.hpp
     GUI/CloudDownloadProgressDialog.cpp
+    GUI/CloudFileDownload.hpp
+    GUI/CloudFileDownload.cpp
+    GUI/CloudFileDownloadDialog.hpp
+    GUI/CloudFileDownloadDialog.cpp
     GUI/UpdateDialogs.cpp
     GUI/UpdateDialogs.hpp
     GUI/Jobs/Job.hpp
@@ -591,6 +659,7 @@ set(SLIC3R_GUI_SOURCES
     GUI/Search.hpp
     GUI/NotificationManager.cpp
     GUI/NotificationManager.hpp
+    GUI/NotificationTextBitmap.hpp
     GUI/UnsavedChangesDialog.cpp
     GUI/UnsavedChangesDialog.hpp
     GUI/ExtraRenderers.cpp
@@ -651,6 +720,7 @@ set(SLIC3R_GUI_SOURCES
     GUI/BedShapeDialog.cpp
     GUI/CreatePresetsDialog.hpp
     GUI/CreatePresetsDialog.cpp
+    GUI/PrinterCreationCatalog.hpp
     Utils/json_diff.hpp
     Utils/json_diff.cpp
     GUI/KBShortcutsDialog.hpp
@@ -680,6 +750,10 @@ set(SLIC3R_GUI_SOURCES
     GUI/GCodeRenderer/BaseRenderer.cpp
     GUI/GCodeRenderer/LegacyRenderer.hpp
     GUI/GCodeRenderer/LegacyRenderer.cpp
+    GUI/GCodeRenderer/ColorBandLOD.hpp
+    GUI/GCodeRenderer/IroningPlanes.hpp
+    GUI/GCodeRenderer/PreviewPathBoundary.hpp
+    GUI/GCodeRenderer/PreviewRenderPolicy.hpp
     Utils/Http.cpp
     Utils/Http.hpp
     Utils/DeviceTlsPolicy.cpp
@@ -813,7 +887,25 @@ set(SLIC3R_GUI_SOURCES
     GUI/SystemId/SystemId.cpp
 )
 
+list(APPEND SLIC3R_GUI_SOURCES ${GPU_SURFACE_PAINT_SOURCES})
+
 option(GUI_SIMPLE "Enable GUI Simple Mode" ON)
+option(ENABLE_ASSEMBLY_GUIDE_DEBUG "Enable internal assembly guide diagnostics and debug UI" OFF)
+option(ENABLE_ASSEMBLY_GUIDE_PDF "Enable assembly guide PDF export through libharu" ON)
+option(ENABLE_ASSEMBLY_GUIDE_MP4 "Enable assembly guide MP4 export through minih264/minimp4" ON)
+
+if (ENABLE_ASSEMBLY_GUIDE_MP4)
+    list(APPEND SLIC3R_GUI_SOURCES
+        GUI/MP4/Mp4Recorder.cpp
+        GUI/MP4/minimp4_impl.c
+        GUI/MP4/minih264_impl.c
+    )
+else ()
+    list(APPEND SLIC3R_GUI_SOURCES
+        GUI/MP4/Mp4RecorderStub.cpp
+    )
+endif ()
+
 if(GUI_SIMPLE)
     list(APPEND SLIC3R_GUI_SOURCES
         GUI/simple/GLSimpleUtils.hpp
@@ -869,6 +961,9 @@ if(GUI_SIMPLE)
         GUI/simple/sendWorkflow/CxCloudPrintExecutor.cpp
         GUI/simple/MCPChatPanel.hpp
         GUI/simple/MCPChatPanel.cpp
+        GUI/simple/MCPChatPanelHistory.cpp
+        GUI/simple/AIConversationStore.hpp
+        GUI/simple/AIConversationStore.cpp
         GUI/simple/toolcalls/MCPToolCalls.cpp
         GUI/simple/toolcalls/MCPToolCallsRegistration.cpp
         GUI/simple/toolcalls/MCPToolCallsPrinter.cpp
@@ -884,6 +979,14 @@ if(GUI_SIMPLE)
         GUI/simple/toolcalls/MCPToolCallsCommon.hpp
         GUI/simple/toolcalls/MCPToolCallsCommon.cpp
         GUI/simple/bridge/SlicerAction.hpp
+        GUI/simple/parameterRecommendation/RecommendationMeshSnapshot.hpp
+        GUI/simple/parameterRecommendation/RecommendationMeshSnapshot.cpp
+        GUI/simple/parameterRecommendation/RecommendationComputeClient.hpp
+        GUI/simple/parameterRecommendation/RecommendationComputeClient.cpp
+        GUI/simple/parameterRecommendation/RecommendationComputeTask.hpp
+        GUI/simple/parameterRecommendation/RecommendationComputeTask.cpp
+        GUI/simple/parameterRecommendation/RecommendationComputeService.hpp
+        GUI/simple/parameterRecommendation/RecommendationComputeService.cpp
         GUI/simple/bridge/CxAgentClientBridge.hpp
         GUI/simple/bridge/CxAgentClientBridge.cpp
         GUI/simple/bridge/SAgentMqttBridge.hpp
@@ -934,6 +1037,7 @@ if (APPLE)
             GUI/InstanceCheckMac.mm
             GUI/InstanceCheckMac.h
             GUI/simple/gpu/GpuOrientMetal.mm
+            GUI/GpuSurfacePaint/Compute/ComputeMetal.mm
             GUI/wxMediaCtrl2.mm
             GUI/wxMediaCtrl2.h
         )
@@ -947,6 +1051,7 @@ if (APPLE)
     FIND_LIBRARY(METAL_LIBRARY Metal REQUIRED)
     set_source_files_properties(
         GUI/simple/gpu/GpuOrientMetal.mm
+        GUI/GpuSurfacePaint/Compute/ComputeMetal.mm
         PROPERTIES COMPILE_FLAGS "-fobjc-arc"
     )
 else ()
@@ -963,6 +1068,20 @@ if (UNIX AND NOT APPLE)
 endif ()
 
 add_library(libslic3r_gui STATIC ${SLIC3R_GUI_SOURCES})
+# GUI_App and standalone GUI consumers share the production error-report dialog.
+target_sources(libslic3r_gui PRIVATE ../CrealityrintDump.cpp ../CrealityrintDump.hpp)
+
+if (ENABLE_ASSEMBLY_GUIDE_DEBUG)
+    target_compile_definitions(libslic3r_gui PRIVATE SLIC3R_ASSEMBLY_GUIDE_DEBUG=1)
+else ()
+    target_compile_definitions(libslic3r_gui PRIVATE SLIC3R_ASSEMBLY_GUIDE_DEBUG=0)
+endif ()
+
+if (ENABLE_ASSEMBLY_GUIDE_MP4)
+    target_compile_definitions(libslic3r_gui PRIVATE SLIC3R_ASSEMBLY_HAS_MP4=1)
+else ()
+    target_compile_definitions(libslic3r_gui PRIVATE SLIC3R_ASSEMBLY_HAS_MP4=0)
+endif ()
 # Headers of the vendored static Firebase Auth SDK (unified Apple login).
 set(FIREBASE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../deps/Darwin/FirebaseAuthSDK")
 if(CREALITYPRINT_APP_STORE AND EXISTS "${FIREBASE_SDK_DIR}/FirebaseAuth.framework")
@@ -1007,7 +1126,35 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SLIC3R_GUI_SOURCES})
 
 encoding_check(libslic3r_gui)
 
-target_link_libraries(libslic3r_gui libslic3r cereal::cereal imgui imguizmo minilzo glad OpenGL::GL hidapi ${wxWidgets_LIBRARIES} glfw  libcurl OpenSSL::SSL OpenSSL::Crypto noise::noise)
+# Assembly guide PDF export uses the optional libharu dependency installed by deps.
+if (ENABLE_ASSEMBLY_GUIDE_PDF)
+    find_path(HPDF_INCLUDE_DIR NAMES hpdf/hpdf.h)
+    if (WIN32)
+        find_library(HPDF_LIBRARY_RELEASE NAMES hpdf)
+        find_library(HPDF_LIBRARY_DEBUG NAMES hpdfd hpdf PATH_SUFFIXES Debug)
+        if (NOT HPDF_LIBRARY_DEBUG)
+            set(HPDF_LIBRARY_DEBUG ${HPDF_LIBRARY_RELEASE})
+        endif ()
+        set(HPDF_LIBRARY
+            $<$<CONFIG:Debug>:${HPDF_LIBRARY_DEBUG}>
+            $<$<NOT:$<CONFIG:Debug>>:${HPDF_LIBRARY_RELEASE}>)
+        set(HPDF_LIBRARY_FOUND ${HPDF_LIBRARY_RELEASE})
+    else ()
+        find_library(HPDF_LIBRARY NAMES hpdf hpdfd HINTS lib)
+        set(HPDF_LIBRARY_FOUND ${HPDF_LIBRARY})
+    endif ()
+    if (NOT HPDF_INCLUDE_DIR OR NOT HPDF_LIBRARY_FOUND)
+        message(FATAL_ERROR "libharu was not found. Build dep_libharu or configure with -DENABLE_ASSEMBLY_GUIDE_PDF=OFF.")
+    endif ()
+    target_include_directories(libslic3r_gui PRIVATE ${HPDF_INCLUDE_DIR})
+    target_compile_definitions(libslic3r_gui PRIVATE SLIC3R_ASSEMBLY_HAS_HPDF=1)
+    target_link_libraries(libslic3r_gui ${HPDF_LIBRARY})
+else ()
+    target_compile_definitions(libslic3r_gui PRIVATE SLIC3R_ASSEMBLY_HAS_HPDF=0)
+endif ()
+
+add_dependencies(libslic3r_gui gpu_paint_verify_metal_kernels)
+target_link_libraries(libslic3r_gui libslic3r slic3r_wx_config cereal::cereal imgui imguizmo minilzo glad OpenGL::GL hidapi ${wxWidgets_LIBRARIES} glfw  libcurl OpenSSL::SSL OpenSSL::Crypto noise::noise)
 if (HAS_IMATISTL)
     if (IMATISTL_TARGET)
         target_link_libraries(libslic3r_gui ${IMATISTL_TARGET})
@@ -1016,7 +1163,7 @@ if (HAS_IMATISTL)
     endif()
 endif()
 if(WIN32)
-    target_link_libraries(libslic3r_gui iphlpapi)
+    target_link_libraries(libslic3r_gui iphlpapi advapi32)
 endif()
 
 
@@ -1048,12 +1195,6 @@ elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
 elseif (APPLE)
     target_link_libraries(libslic3r_gui ${DISKARBITRATION_LIBRARY} ${METAL_LIBRARY})
-endif()
-
-if (SLIC3R_STATIC)
-    # FIXME: This was previously exported by wx-config but the wxWidgets
-    # cmake build forgets this and the build fails in debug mode (or on raspberry release)
-    target_compile_definitions(libslic3r_gui PUBLIC -DwxDEBUG_LEVEL=0)
 endif()
 
 if (HAVE_SPNAV)

@@ -1,4 +1,6 @@
 #include "ImageGrid.h"
+#include "Widgets/ButtonPaint.hpp"
+#include <wx/renderer.h>
 #include "Printer/PrinterFileSystem.h"
 #include "wxExtensions.hpp"
 #include "Widgets/Label.hpp"
@@ -41,8 +43,6 @@ ImageGrid::ImageGrid(wxWindow * parent)
             std::make_pair(0x3B4446, (int) StateColor::Pressed),
             std::make_pair(*wxLIGHT_GREY, (int) StateColor::Hovered),
             std::make_pair(*wxWHITE, (int) StateColor::Normal)))
-    , m_checked_icon(this, "check_on", 16)
-    , m_unchecked_icon(this, "check_off", 16)
     , m_model_time_icon(this, "model_time", 14)
     , m_model_weight_icon(this, "model_weight", 14)
 {
@@ -336,7 +336,7 @@ void ImageGrid::mouseDown(wxMouseEvent& event)
         auto hit  = HitTest(event.GetPosition());
         m_hit_type = hit.first;
         m_hit_item = hit.second;
-        if (m_hit_type >= HIT_ACTION)
+        if (m_hit_type >= HIT_ACTION || (m_selecting && m_hit_type == HIT_ITEM))
             Refresh();
         SetFocus();
     }
@@ -610,13 +610,7 @@ void Slic3r::GUI::ImageGrid::renderContent1(wxDC &dc, wxPoint const &pt, int ind
         dc.SetUserScale(1, 1);
         if (m_file_sys->GetGroupMode() != PrinterFileSystem::G_NONE) { dc.DrawBitmap(m_title_mask, pt); }
     }
-    bool show_download_state_always = true;
-    // Draw checked icon
-    if (m_selecting && !show_download_state_always)
-        dc.DrawBitmap(selected ? m_checked_icon.bmp() : m_unchecked_icon.bmp(), pt + wxPoint{10, 10});
-    // can't handle alpha
-    // dc.GradientFillLinear({pt.x, pt.y, m_border_size.GetWidth(), 60}, wxColour(0x6F, 0x6F, 0x6F, 0x99), wxColour(0x6F, 0x6F, 0x6F, 0), wxBOTTOM);
-    else if (m_file_sys->GetGroupMode() == PrinterFileSystem::G_NONE) {
+    if (m_file_sys->GetGroupMode() == PrinterFileSystem::G_NONE) {
         wxString nonHoverText;
         wxString secondAction = m_show_download ? _L("Download") : "";
         wxString thirdAction;
@@ -663,8 +657,12 @@ void Slic3r::GUI::ImageGrid::renderContent1(wxDC &dc, wxPoint const &pt, int ind
         auto date = wxDateTime((time_t) file.time).Format(_L(TIME_FORMATS[m_file_sys->GetGroupMode()]));
         dc.DrawText(date, pt + wxPoint{24, 16});
     }
-    if (m_selecting && show_download_state_always)
-        dc.DrawBitmap(selected ? m_checked_icon.bmp() : m_unchecked_icon.bmp(), pt + wxPoint{10, 10});
+    if (m_selecting) {
+        const bool hovered = m_hovered && m_hit_type == HIT_ITEM && m_hit_item == size_t(index);
+        const int state = (selected ? wxCONTROL_CHECKED : 0) | (IsEnabled() ? 0 : wxCONTROL_DISABLED) |
+                          (hovered ? wxCONTROL_CURRENT : 0) | (hovered && m_pressed ? wxCONTROL_PRESSED : 0);
+        paint_dialog_checkbox(dc, *this, wxRect(pt + wxPoint(10, 10), FromDIP(wxSize(16, 16))), state);
+    }
 }
 
 void Slic3r::GUI::ImageGrid::renderContent2(wxDC &dc, wxPoint const &pt, int index, bool hit)

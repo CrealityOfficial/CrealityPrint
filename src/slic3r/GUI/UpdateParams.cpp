@@ -1,5 +1,7 @@
 #include "UpdateParams.hpp"
 #include "ProfileUpdatePolicy.hpp"
+#include "ProfilePackageIO.hpp"
+#include "NativeProfileBundle.hpp"
 
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
@@ -7,6 +9,7 @@
 
 #include "GUI.hpp"
 #include "GUI_App.hpp"
+#include "GUI_Utils.hpp"
 #include "Plater.hpp"
 #include "NotificationManager.hpp"
 #include "MsgDialog.hpp"
@@ -36,6 +39,108 @@ std::map<std::string, std::string> nsUpdateParams::loadInstalledPrinterVersions(
     return {};
 }
 
+// The legacy parameter-package installer cannot preserve diameter-specific type presets.
+// Discover upgraded models from bundled resources instead of blocking other printers.
+const std::set<std::string>& nsUpdateParams::bundledTypeNozzleModels()
+{
+    static const std::set<std::string> models = [] {
+        try {
+            return ProfilePackageIO::type_nozzle_models(std::filesystem::u8path(resources_dir()) / "profiles");
+        } catch (const std::exception& error) {
+            BOOST_LOG_TRIVIAL(error) << "Failed to inspect bundled nozzle parameter schemas: " << error.what();
+            return std::set<std::string>{};
+        }
+    }();
+    return models;
+}
+
+static const std::set<std::string>& multi_config_required_models()
+{
+    static const auto models = ProfilePackageIO::multi_config_required_models(
+        std::filesystem::u8path(resources_dir()) / "printers" / "preset_policy");
+    return models;
+}
+
+void nsUpdateParams::filterPresetPackages(nlohmann::json& printers)
+{
+    ProfileUpdatePolicy::filter_preset_packages(printers, multi_config_required_models());
+}
+
+static const json& bundled_machine_catalog()
+{
+    static const auto bundled = [] {
+        boost::nowide::ifstream input((fs::path(resources_dir()) / "profiles" / "Creality" / "machineList.json").string());
+        return json::parse(input);
+    }();
+    return bundled;
+}
+
+std::string nsUpdateParams::packageNozzleSizes(const json& package)
+{
+    try {
+        const auto sizes = ProfileUpdatePolicy::package_nozzle_sizes(package);
+        if (!sizes.empty() || !package.value("isMultiConfigInOne", false)) return sizes;
+        const auto id = package.value("printerIntName", std::string());
+        if (id.empty()) return {};
+        for (const auto& printer : bundled_machine_catalog().at("printerList"))
+            if (printer.value("printerIntName", std::string()) == id)
+                return ProfileUpdatePolicy::package_nozzle_sizes(printer);
+    } catch (const std::exception& error) {
+        BOOST_LOG_TRIVIAL(warning) << "Cannot read package nozzle sizes: " << error.what();
+    }
+    return {};
+}
+
+void nsUpdateParams::prepareMachineCatalog(nlohmann::json& catalog)
+{
+    filterPresetPackages(catalog.at("printerList"));
+    try {
+        const auto& bundled = bundled_machine_catalog();
+        ProfileUpdatePolicy::restore_bundled_printers(catalog, bundled, multi_config_required_models());
+    } catch (const std::exception& error) {
+        BOOST_LOG_TRIVIAL(warning) << "Cannot restore bundled printer catalog entries: " << error.what();
+    }
+}
+
+std::map<std::string, nlohmann::json> nsUpdateParams::selectAddedUpdates(const nlohmann::json& catalog,
+    const std::set<std::string>& added, const std::map<std::string, std::string>& installed,
+    const std::set<std::string>& existing_files)
+{
+    auto updates = ProfileUpdatePolicy::select_added_updates(catalog, added, installed, existing_files);
+    const auto root = fs::path(data_dir()) / "system" / "Creality";
+    for (const auto& entry : ProfileUpdatePolicy::select_packages(catalog)) {
+        const auto model = ProfileUpdatePolicy::printer_model(entry.second);
+        if (!bundledTypeNozzleModels().count(model)) continue;
+        updates.erase(entry.first);
+        const auto id = entry.second.value("printerIntName", std::string());
+        if (!NativeProfileBundle::safe_path(id) || id.find('/') != std::string::npos) continue;
+
+        bool model_added = false;
+        bool files_present = true;
+        for (const auto& name : added) {
+            if (ProfileUpdatePolicy::belongs_to_model(name, model)) {
+                model_added = true;
+                files_present = files_present && existing_files.count(name) != 0;
+            }
+        }
+        if (!model_added) continue;
+        std::string installed_url;
+        try {
+            boost::nowide::ifstream input((root / ".packages" / (id + ".json")).string());
+            if (input) {
+                const auto receipt = json::parse(input);
+                if (receipt.at("package_id") == "Creality/" + id && receipt.at("printer_model") == model)
+                    installed_url = receipt.value("source_zip_url", std::string());
+            }
+        } catch (const std::exception& error) {
+            BOOST_LOG_TRIVIAL(warning) << "Cannot read native package receipt: " << error.what();
+        }
+        if (ProfileUpdatePolicy::needs_native_update(files_present, installed_url, entry.second.value("zipUrl", std::string())))
+            updates.emplace(entry);
+    }
+    return updates;
+}
+
 int nsUpdateParams::CXCloud::getAvailablePackages(json &packages, const std::string &url,
                                                  const std::map<std::string, std::string> &headers,
                                                  const std::atomic<bool> &cancel)
@@ -57,6 +162,7 @@ int nsUpdateParams::CXCloud::getAvailablePackages(json &packages, const std::str
                     if (response.value("code", -1) == 0 && response.contains("result") &&
                         response["result"].contains("printerList") && response["result"]["printerList"].is_array()) {
                         list = response["result"]["printerList"];
+                        filterPresetPackages(list);
                         ok = true;
                     }
                 } catch (const std::exception &error) {
@@ -111,7 +217,7 @@ json current_added_updates(const json &catalog)
     for (const auto &name : added)
         if (fs::exists(fs::path(data_dir()) / "system" / "Creality" / "machine" / (name + ".json"))) files.insert(name);
     json pending = json::array();
-    for (const auto &item : ProfileUpdatePolicy::select_added_updates(catalog, added, nsUpdateParams::loadInstalledPrinterVersions(), files))
+    for (const auto &item : nsUpdateParams::selectAddedUpdates(catalog, added, nsUpdateParams::loadInstalledPrinterVersions(), files))
         pending.push_back(item.second);
     return pending;
 }
@@ -176,6 +282,7 @@ void UpdateParams::checkParamsNeedUpdate(bool manual)
         wxGetApp().CallAfter([this, manual] { checkParamsNeedUpdate(manual); });
         return;
     }
+    if (!manual && automation_suppresses_dialogs()) return;
     if (m_dialog) { if (manual) m_dialog->Raise(); return; }
     auto &app = wxGetApp();
     if (!app.plater() || !app.preset_bundle || app.native_profile_update_running()) return;
@@ -242,7 +349,8 @@ void UpdateParams::begin_check(bool manual)
 
 void UpdateParams::present_pending()
 {
-    if (m_stopping || !context_matches()) {
+    // The dialog policy can change during the download or while waiting for an idle frame.
+    if (m_stopping || (!m_manual && automation_suppresses_dialogs()) || !context_matches()) {
         if (m_present_timer) m_present_timer->Stop();
         return;
     }
@@ -339,7 +447,7 @@ void UpdateParams::hasUpdateParams() {
     closeParamsUpdateTip();
 }
 
-std::set<std::string> nsUpdateParams::getAddedPrinterNames()
+std::set<std::string> nsUpdateParams::getAddedPrinterNames(bool creality_only)
 {
     std::set<std::string> printers;
 
@@ -348,6 +456,9 @@ std::set<std::string> nsUpdateParams::getAddedPrinterNames()
         if (!preset.is_visible || preset.is_default || preset.is_project_embedded)
             continue;
         const Preset* system = preset.is_user() ? collection.get_preset_base(preset) : &preset;
+        const bool is_creality = system && system->is_system && system->vendor && system->vendor->id == "Creality";
+        if (creality_only && !is_creality)
+            continue;
         if (!system || !system->is_system) {
             // Preserve the added identity when a user preset's parent is missing.
             if (!preset.inherits().empty())
@@ -355,8 +466,9 @@ std::set<std::string> nsUpdateParams::getAddedPrinterNames()
             continue;
         }
         const auto* nozzles = system->config.option<ConfigOptionFloats>("nozzle_diameter");
-        if (system->vendor && system->vendor->id == "Creality" && nozzles && nozzles->values.size() > 1 &&
-            system->config.has("printer_model") && system->config.has("printer_variant")) {
+        if (is_creality && nozzles && nozzles->values.size() > 1 &&
+            system->config.has("printer_model") && system->config.has("printer_variant") &&
+            !bundledTypeNozzleModels().count(system->config.opt_string("printer_model"))) {
             printers.insert(ProfileUpdatePolicy::local_profile_name(system->name, system->config.opt_string("printer_model"),
                 system->config.opt_string("printer_variant"), nozzles->values.size()));
         } else {

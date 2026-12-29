@@ -2,6 +2,7 @@
 #define slic3r_GUI_NotificationManager_hpp_
 
 #include "GUI_App.hpp"
+#include "GpuSurfacePaint/Policy/PaintDisplayFeedback.hpp"
 #include "Plater.hpp"
 #include "GLCanvas3D.hpp"
 #include "Event.hpp"
@@ -15,6 +16,7 @@
 #include <wx/time.h>
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <deque>
 #include <unordered_set>
@@ -37,6 +39,7 @@ using CancelFn = std::function<void()>;
 
 class GLCanvas3D;
 class ImGuiWrapper;
+class NotificationTextBitmap;
 enum class InfoItemType;
 
 #define BBL_NOTICE_PLATEINFO_OBJID      1024+1
@@ -158,6 +161,23 @@ enum class NotificationType
 	SupportManualHint,
     // Filament vendor tip
     FilamentVendorTip,
+    // Sliced geometry indicates a risk of variable-section layer lines.
+    VariableSectionRisk,
+    GpuPaintPreviewIncomplete,
+    PetgSupportWarning,
+    // Filament compatibility risks allow slicing and never request confirmation.
+    FilamentCompatibilityWarning,
+    FilamentNozzleCompatibilityError,
+    ProjectVersionNotice,
+    WipeTowerBed,
+    GpuPaintVisibilityIssue,
+    GpuPaintEntryStatus,
+    GpuPaintOperationStatus,
+    GpuPaintFinishStatus,
+    ProjectSaveStatus,
+    GpuPaintInputBusy,
+    GpuPaintSceneStatus,
+    ProjectExportStatus,
 };
 
 class NotificationManager
@@ -200,6 +220,10 @@ public:
 	void push_notification(const std::string& text, int timestamp = 0);
 	// Push a NotificationType::CustomNotification with provided notification level and 10s for RegularNotificationLevel.
 	// ErrorNotificationLevel are never faded out.
+    void push_paint_issue(NotificationType type, const std::string& message);
+    void clear_paint_feedback();
+    void clear_paint_operation_feedback();
+    void update_paint_display(GLCanvas3D& canvas, bool base_only, bool denied);
     void push_notification(NotificationType type, NotificationLevel level, const std::string& text, const std::string& hypertext = "",
                            std::function<bool(wxEvtHandler*)> callback = std::function<bool(wxEvtHandler*)>(), int timestamp = 0);
 	// Pushes basic_notification with delay. See push_delayed_notification_data.
@@ -215,15 +239,16 @@ public:
 	void set_upload_job_notification_percentage(int id, const std::string& filename, const std::string& host, float percentage);
 	void upload_job_notification_show_canceled(int id, const std::string& filename, const std::string& host);
 	void upload_job_notification_show_error(int id, const std::string& filename, const std::string& host);
-    void push_slicing_serious_warning_notification(const std::string &text, std::vector<ModelObject const *> objs);
+    void push_slicing_serious_warning_notification(const std::string &text, std::vector<ModelObject const *> objs, bool offer_ai = false, const json& diagnostic_context = json::object());
     void close_slicing_serious_warning_notification(const std::string &text);
+    void push_variable_section_warning_notification(std::function<bool(wxEvtHandler*)> ask_ai = {});
     // update params tip
     void push_update_params_tip(const std::string& tipInfo);
     void close_update_params_tip(const std::string& tipInfo);
     void push_checked_3rd_filament_vendor_tip(const std::string& tipInfo);
     void close_checked_3rd_filament_vendor_tip(const std::string& tipInfo);
 	// Creates Slicing Error notification with a custom text and no fade out.
-    void push_slicing_error_notification(const std::string &text, std::vector<ModelObject const *> objs);
+    void push_slicing_error_notification(const std::string &text, std::vector<ModelObject const *> objs, const json& diagnostic_context = json::object());
 	// Creates Slicing Warning notification with a custom text and no fade out.
     void push_slicing_warning_notification(const std::string &text, bool gray, ModelObject const *obj, ObjectID oid, int warning_step, int warning_msg_id, int current_plate_index, const std::string &opt_key, NotificationLevel level = NotificationLevel::WarningNotificationLevel);
 	// marks slicing errors as gray
@@ -238,9 +263,9 @@ public:
 	// living_oids is expected to be sorted.
 	void remove_slicing_warnings_of_released_objects(const std::vector<ObjectID>& living_oids);
 	// Object partially outside of the printer working space, cannot print. No fade out.
-	void push_plater_error_notification(const std::string& text);
+	void push_plater_error_notification(const std::string& text, bool offer_ai = false, const json& diagnostic_context = json::object());
 	// Object fully out of the printer working space and such. No fade out.
-	void push_plater_warning_notification(const std::string& text);
+	void push_plater_warning_notification(const std::string& text, bool offer_ai = false, const json& diagnostic_context = json::object());
 	// Closes error or warning of the same text
 	void close_plater_error_notification(const std::string& text);
 	void close_plater_warning_notification(const std::string& text);
@@ -309,8 +334,15 @@ public:
 	void new_export_began(bool on_removable);
 	// finds ExportFinished notification and closes it if it was to removable device
 	void device_ejected();
+
+    struct PrepareNotificationLayout {
+        float bottom_offset;
+        float printer_panel_bottom;
+    };
+    PrepareNotificationLayout layout_prepare_notifications(GLCanvas3D& canvas, float overlay_width, float printer_panel_top);
 	// renders notifications in queue and deletes expired ones
-    void render_notifications(GLCanvas3D &canvas, float overlay_width);
+    // Returns the lower limit for the G-code preview panel in canvas coordinates.
+    float render_notifications(GLCanvas3D &canvas, float overlay_width, const PrepareNotificationLayout* prepare_layout = nullptr);
 	// finds and closes all notifications of given type
 	void close_notification_of_type(const NotificationType type);
     // Immediately removes notifications of a type. Call only outside notification rendering.
@@ -325,8 +357,6 @@ public:
 	bool update_notifications(GLCanvas3D& canvas);
 	// returns number of all notifications shown
 	size_t get_notification_count() const;
-
-    size_t get_warning_and_error_notification_count() const;
 
 	//BBS Notice
 
@@ -348,7 +378,8 @@ public:
     void bbl_close_plugin_install_notification();
 
 	//BBS--Objects Info
-	void bbl_show_objectsinfo_notification(const std::string &text, bool is_warning, bool is_hidden);
+	void bbl_show_objectsinfo_notification(const std::string &text, bool has_mesh_error, bool is_hidden,
+                                           const json& facts = json::object());
     void bbl_close_objectsinfo_notification();
 
     void bbl_show_seqprintinfo_notification(const std::string &text);
@@ -395,6 +426,8 @@ private:
 		int                      sub_msg_id {-1};
 		std::string        ori_text;
         bool                use_warn_color { false };
+        bool                offer_ai { false };
+        json                diagnostic_context = json::object();
 	};
 
 	// Cache of IDs to identify and reuse ImGUI windows.
@@ -430,15 +463,18 @@ private:
 		};
 
 		PopNotification(const NotificationData &n, NotificationIDProvider &id_provider, wxEvtHandler* evt_handler);
-		virtual ~PopNotification() { if (m_id) m_id_provider.release_id(m_id); }
+		virtual ~PopNotification();
 		virtual void render(GLCanvas3D& canvas, float &initial_y, bool move_from_overlay, float overlay_width);
         virtual void bbl_render_block_notification(GLCanvas3D &canvas, float &initial_y, bool move_from_overlay, float overlay_width);
+        ImVec2 measure_card(ImGuiWrapper& imgui, float width, bool block);
 		// close will dissapear notification on next render
 		virtual void           close() { m_state = EState::ClosePending; wxGetApp().plater()->get_current_canvas3D()->schedule_extra_frame(0);}
 		// data from newer notification of same type
 		void                   update(const NotificationData& n);
 		void                   append(const std::string& append_str);
 		bool                   is_finished() const;
+        bool                   is_visible() const { return m_state != EState::Hidden && !is_finished(); }
+        bool                   is_object_info_card() const { return m_data.type == NotificationType::BBLObjectInfo && !m_data.use_warn_color; }
         void                   reinit() { m_state = EState::Unknown; }
 		// returns top after movement
 		float                  get_top() const { return m_top_y; }
@@ -447,11 +483,12 @@ private:
 
 		const NotificationType get_type() const { return m_data.type; }
 		const NotificationData& get_data() const { return m_data; }
+        NotificationLevel get_display_level() const;
         std::string             get_text1() const { return m_text1; }
 		const bool             is_gray() const { return m_is_gray; }
 		void                   set_gray(bool g) { m_is_gray = g; }
 		virtual bool           compare_text(const std::string& text) const;
-        void                   hide(bool h) { if (is_finished()) return; m_state = h ? EState::Hidden : EState::Unknown; }
+        void                   hide(bool hidden);
 		// sets m_next_render with time of next mandatory rendering. Delta is time since last render.
 		virtual bool           update_state(bool paused, const int64_t delta);
 		int64_t 		       next_render() const { return is_finished() ? 0 : m_next_render; }
@@ -483,6 +520,9 @@ private:
 		virtual void bbl_render_block_notif_text(ImGuiWrapper& imgui,
 			const float win_size_x, const float win_size_y,
 			const float win_pos_x, const float win_pos_y);
+        bool has_diagnostic_action() const;
+        json diagnostic_context() const;
+        void render_diagnostic_actions(ImGuiWrapper& imgui);
 		virtual void bbl_render_block_notif_buttons(ImGuiWrapper& imgui,
 			ImVec2 win_size,
 			ImVec2 win_pos);
@@ -501,6 +541,10 @@ private:
 		virtual void count_spaces();
 		// Part of init(), counts end lines
 		virtual void count_lines();
+        bool prepare_native_text(ImFont* font, std::string_view text, float size, float first_width, float width);
+        bool draw_native_rows(size_t& row, size_t& next_byte, float row_height, size_t visible_rows);
+        std::unique_ptr<NotificationTextBitmap> m_native_text;
+        size_t m_native_first_row = std::string::npos;
 
 		// used this function instead of reading directly m_data.duration. Some notifications might need to return changing value.
 		virtual int  get_duration() { return m_data.duration; }
@@ -510,7 +554,7 @@ private:
 		bool m_is_dark = false;
         bool m_is_dark_inited = false;
 
-		const NotificationData m_data;
+		NotificationData m_data;
 		// For reusing ImGUI windows.
 		NotificationIDProvider &m_id_provider;
 		int              m_id{ 0 };
@@ -587,6 +631,13 @@ private:
 		float m_scale = 1.0f;
 	};
 
+
+    class VariableSectionNotification : public PopNotification
+    {
+    public:
+        VariableSectionNotification(const NotificationData& data, NotificationIDProvider& id_provider, wxEvtHandler* handler)
+            : PopNotification(data, id_provider, handler) { m_multiline = true; }
+    };
 
 	class ObjectInfoNotification : public PopNotification
 	{
@@ -889,7 +940,8 @@ private:
 	//finds older notification of same type and moves it to the end of queue. returns true if found
 	bool activate_existing(const NotificationManager::PopNotification* notification);
 	// Put the more important notifications to the bottom of the list.
-	void sort_notifications();
+    void render_object_info_cards(GLCanvas3D& canvas, float& bottom_offset, float overlay_width);
+	void sort_notifications(bool prioritize_alerts = false);
 	// If there is some error notification active, then the "Export G-code" notification after the slicing is finished is suppressed.
     bool has_slicing_error_notification();
 	size_t get_standard_duration(NotificationLevel level)
@@ -922,6 +974,7 @@ private:
 	std::unordered_set<int>      m_used_timestamps;
 	// True if G-code preview is active. False if the Plater is active.
 	bool                         m_in_preview { false };
+    PaintDisplayFeedback m_paint_display;
 	int                          m_in_view{ 0 };
 	// True if the layer editing is enabled in Plater, so that the notifications are shifted left of it.
 	bool                         m_move_from_overlay { false };
@@ -930,6 +983,7 @@ private:
 	// Notification types that can be shown multiple types at once (compared by text)
 	const std::vector<NotificationType> m_multiple_types = {
 		NotificationType::CustomNotification,
+		NotificationType::ProjectVersionNotice,
 		NotificationType::PlaterWarning,
 		NotificationType::ProgressBar,
 		NotificationType::PrintHostUpload,

@@ -13,6 +13,12 @@
 #include "slic3r/Utils/TestHelper.hpp"
 
 #include <glad/gl.h>
+#include <boost/filesystem.hpp>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+
+#include <array>
 
 #define SHORT_TYPE_POSITION_SCALE (50.0)
 #define SHORT_TYPE_POSITION_SCALE_INVERSE (1.0 / SHORT_TYPE_POSITION_SCALE)
@@ -136,7 +142,7 @@ bool LegacyRenderer::Path::matches(const GCodeProcessorResult::MoveVertex& move)
                move.position.z() <= sub_paths.front().first.position.z() && feedrate == move.feedrate && fan_speed == move.fan_speed &&
                height == round_to_bin(move.height) && width == round_to_bin(move.width) &&
                matches_percent(volumetric_rate, move.volumetric_rate(), 0.05f) && layer_time == move.layer_duration &&
-               acceleration == move.acceleration;
+               acceleration == move.acceleration && flush_receiver_kind == move.flush_receiver_kind;
     }
     case EMoveType::Travel: {
         return type == move.type && feedrate == move.feedrate && extruder_id == move.extruder_id && cp_color_id == move.cp_color_id;
@@ -179,6 +185,7 @@ void LegacyRenderer::TBuffer::add_path(const GCodeProcessorResult::MoveVertex& m
                      move.acceleration,
                      move.extruder_id,
                      move.cp_color_id,
+                     move.flush_receiver_kind,
                      {{endpoint, endpoint}}});
 }
 
@@ -465,18 +472,11 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
     // format data into the buffers to be rendered as lines
     auto add_vertices_as_line = [this, enable_mem_compress](const GCodeProcessorResult::MoveVertex& prev, const GCodeProcessorResult::MoveVertex& curr, VertexBuffer& vertices) {
        
-        auto add_vertex = [this, &vertices, enable_mem_compress](const Vec3f& position) {
-            if (enable_mem_compress) {
-                Vec3f en_position = encode_position(position);
-                vertices.push_back(en_position.x());
-                vertices.push_back(en_position.y());
-                vertices.push_back(en_position.z());
-            } else {
-                
-                vertices.push_back(position.x());
-                vertices.push_back(position.y());
-                vertices.push_back(position.z());
-            }
+        auto add_vertex = [this, enable_mem_compress](float* dst, const Vec3f& position) {
+            const Vec3f stored_position = enable_mem_compress ? encode_position(position) : position;
+            dst[0] = stored_position.x();
+            dst[1] = stored_position.y();
+            dst[2] = stored_position.z();
         };
 
         // x component of the normal to the current segment (the normal is parallel to the XY plane)
@@ -485,10 +485,13 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
         for (size_t i = 0; i < loop_num + 1; i++) {
             const Vec3f &previous = (i == 0? prev.position : curr.interpolation_points[i-1]);
             const Vec3f &current = (i == loop_num? curr.position : curr.interpolation_points[i]);
+            // 每个直线或圆弧插值子段的两个顶点一次提交。
+            float segment_vertices[2 * 3];
             // add previous vertex
-            add_vertex(previous);
+            add_vertex(segment_vertices, previous);
             // add current vertex
-            add_vertex(current);
+            add_vertex(segment_vertices + 3, current);
+            vertices.append(segment_vertices, 2 * 3);
         }
     };
     //BBS: modify a lot to support arc travel
@@ -514,30 +517,27 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
 
     // format data into the buffers to be rendered as solid.
     auto add_vertices_as_solid = [this, enable_mem_compress](const GCodeProcessorResult::MoveVertex& prev, const GCodeProcessorResult::MoveVertex& curr, TBuffer& buffer, unsigned int vbuffer_id, VertexBuffer& vertices, size_t move_id) {
-        auto store_vertex = [this, enable_mem_compress](VertexBuffer& vertices, const Vec3f& position, const Vec3f& normal) {
-			if (enable_mem_compress) {
+        auto store_vertex = [this, enable_mem_compress](float*& dst, const Vec3f& position, const Vec3f& normal) {
+            if (enable_mem_compress) {
                 // append position
                 Vec3f en_position = encode_position(position);
-                vertices.push_back(en_position.x());
-                vertices.push_back(en_position.y());
-                vertices.push_back(en_position.z());
+                *dst++ = en_position.x();
+                *dst++ = en_position.y();
+                *dst++ = en_position.z();
                 // append normal
-                vertices.push_back(normal.x() * SHORT_TYPE_NORMAL_SCALE);
-                vertices.push_back(normal.y() * SHORT_TYPE_NORMAL_SCALE);
-                vertices.push_back(normal.z() * SHORT_TYPE_NORMAL_SCALE);
-
-			} else {
+                *dst++ = static_cast<float>(normal.x() * SHORT_TYPE_NORMAL_SCALE);
+                *dst++ = static_cast<float>(normal.y() * SHORT_TYPE_NORMAL_SCALE);
+                *dst++ = static_cast<float>(normal.z() * SHORT_TYPE_NORMAL_SCALE);
+            } else {
                 // append position
-                vertices.push_back(position.x());
-                vertices.push_back(position.y());
-                vertices.push_back(position.z());
+                *dst++ = position.x();
+                *dst++ = position.y();
+                *dst++ = position.z();
                 // append normal
-                vertices.push_back(normal.x());
-                vertices.push_back(normal.y());
-                vertices.push_back(normal.z());
-
-			}
-            
+                *dst++ = normal.x();
+                *dst++ = normal.y();
+                *dst++ = normal.z();
+            }
         };
 
         if (buffer.paths.empty() || preview_move_type(prev, m_is_lite_mode) != curr.type || !buffer.paths.back().matches(curr)) {
@@ -567,33 +567,41 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
             const float half_height = (enable_mem_compress && 0.5f * last_path.height < SHORT_TYPE_POSITION_SCALE_INVERSE) ?
                                           SHORT_TYPE_POSITION_SCALE_INVERSE * 1.50:
                                           0.5f * last_path.height;
-            /*const Vec3f prev_pos = prev_position - half_height * up;
-            const Vec3f curr_pos = curr_position - half_height * up;*/
-            Vec3f prev_pos = prev_position - half_height * up;
-			Vec3f curr_pos = curr_position - half_height * up;
-            if (enable_mem_compress && curr.extrusion_role == ExtrusionRole::erIroning) {
-                prev_pos += Vec3f(0.0f, 0.0f, SHORT_TYPE_POSITION_SCALE_INVERSE * 1.50);
-                curr_pos += Vec3f(0.0f, 0.0f, SHORT_TYPE_POSITION_SCALE_INVERSE * 1.50);
+            // The packed preview historically lifts thin ironing. In moire removal
+            // mode both roles must quantize the same G-code top, even on a terrace.
+            Vec3f prev_top = prev_position;
+            Vec3f curr_top = curr_position;
+            if (enable_mem_compress && curr.extrusion_role == erIroning && !remove_moire_enabled()) {
+                prev_top.z() += SHORT_TYPE_POSITION_SCALE_INVERSE * 1.50;
+                curr_top.z() += SHORT_TYPE_POSITION_SCALE_INVERSE * 1.50;
             }
             const Vec3f d_up = half_height * up;
+            const Vec3f prev_pos = prev_top - d_up;
+            const Vec3f curr_pos = curr_top - d_up;
             const Vec3f d_down = -half_height * up;
             const Vec3f d_right = half_width * right;
             const Vec3f d_left = -half_width * right;
 
+            // 每段最多 8 个顶点、每顶点 6 个分量；只提交实际生成的 36 或 48 个分量。
+            float segment_vertices[8 * 6];
+            float* dst = segment_vertices;
             if ((last_path.vertices_count() == 1 || vertices.empty()) && i == 0) {
-                store_vertex(vertices, prev_pos + d_up, up);
-                store_vertex(vertices, prev_pos + d_right, right);
-                store_vertex(vertices, prev_pos + d_down, down);
-                store_vertex(vertices, prev_pos + d_left, left);
+                store_vertex(dst, prev_top, up);
+                store_vertex(dst, prev_pos + d_right, right);
+                store_vertex(dst, prev_pos + d_down, down);
+                store_vertex(dst, prev_pos + d_left, left);
             } else {
-                store_vertex(vertices, prev_pos + d_right, right);
-                store_vertex(vertices, prev_pos + d_left, left);
+                store_vertex(dst, prev_pos + d_right, right);
+                store_vertex(dst, prev_pos + d_left, left);
             }
 
-            store_vertex(vertices, curr_pos + d_up, up);
-            store_vertex(vertices, curr_pos + d_right, right);
-            store_vertex(vertices, curr_pos + d_down, down);
-            store_vertex(vertices, curr_pos + d_left, left);
+            store_vertex(dst, curr_top, up);
+            store_vertex(dst, curr_pos + d_right, right);
+            store_vertex(dst, curr_pos + d_down, down);
+            store_vertex(dst, curr_pos + d_left, left);
+            const size_t segment_size = static_cast<size_t>(dst - segment_vertices);
+            assert(segment_size == 6 * 6 || segment_size == 8 * 6);
+            vertices.append(segment_vertices, segment_size);
         }
 
         last_path.sub_paths.back().last = { vbuffer_id, vertices.size(), move_id, curr.position };
@@ -950,6 +958,26 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
     std::vector<InstancesOffsets> instances_offsets(m_buffers.size());
     std::vector<float> options_zs;
 
+    m_initially_hidden_buffers.clear();
+    const uint32_t visible_at_load = m_extrusions.role_visibility_flags;
+    const auto hidden_role = [this, visible_at_load](const GCodeProcessorResult::MoveVertex& move) {
+        return remove_moire_enabled() && move.type == EMoveType::Extrude && !(visible_at_load & (uint32_t{1} << move.extrusion_role))
+            ? move.extrusion_role : erCount;
+    };
+    std::vector<ExtrusionRole> extrusion_buffer_roles;
+    std::unordered_map<unsigned int, ExtrusionRole> hidden_vbos;
+    const auto upload_or_keep_hidden = [this](ExtrusionRole role, unsigned int target, unsigned int id,
+                                              const void* data, size_t bytes) {
+        if (role == erCount) {
+            glsafe(::glBindBuffer(target, id));
+            glsafe(::glBufferData(target, bytes, data, GL_STATIC_DRAW));
+            glsafe(::glBindBuffer(target, 0));
+        } else if (bytes != 0) {
+            const auto* first = static_cast<const unsigned char*>(data);
+            m_initially_hidden_buffers[role].push_back({target, id, {first, first + bytes}});
+        }
+    };
+
     size_t seams_count = 0;
     std::vector<size_t> biased_seams_ids;
 
@@ -997,7 +1025,10 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
         // ensure there is at least one vertex buffer
         if (v_multibuffer.empty()) {
             BOOST_LOG_TRIVIAL(warning) << "v_multibuffer.empty(),  v_multibuffer.push_back(VertexBuffer())";
-            v_multibuffer.push_back(VertexBuffer(enable_mem_compress));        
+            //v_multibuffer.push_back(VertexBuffer(enable_mem_compress));   
+            v_multibuffer.emplace_back(enable_mem_compress);
+            // 按原分段上限预留元素，short/float 模式的逻辑元素数一致。
+            v_multibuffer.back().reserve(t_buffer.vertices.max_size_bytes() / sizeof(float));
         }
 
 
@@ -1071,14 +1102,21 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
 
         }   
         
-        if (v_multibuffer.back().size() * sizeof(float) > t_buffer.vertices.max_size_bytes() - vertices_size_to_add) {
-            v_multibuffer.push_back(VertexBuffer(enable_mem_compress));
+        const auto role = hidden_role(curr);
+        const bool split_hidden_role = curr.type == EMoveType::Extrude && !extrusion_buffer_roles.empty() &&
+                                       extrusion_buffer_roles.back() != role;
+        if (split_hidden_role || v_multibuffer.back().size() * sizeof(float) > t_buffer.vertices.max_size_bytes() - vertices_size_to_add) {
+            v_multibuffer.emplace_back(enable_mem_compress);
+            v_multibuffer.back().reserve(t_buffer.vertices.max_size_bytes() / sizeof(float));
             if (t_buffer.render_primitive_type == TBuffer::ERenderPrimitiveType::Triangle) {
                 Path& last_path = t_buffer.paths.back();
                 if (preview_move_type(prev, m_is_lite_mode) == curr.type && last_path.matches(curr))
                     last_path.add_sub_path(prev, static_cast<unsigned int>(v_multibuffer.size()) - 1, 0, move_id - 1);
             }
         }
+
+        if (curr.type == EMoveType::Extrude && extrusion_buffer_roles.size() != v_multibuffer.size())
+            extrusion_buffer_roles.push_back(role);
 
         VertexBuffer& v_buffer = v_multibuffer.back();
 
@@ -1142,7 +1180,7 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
     for (size_t i = 0; i < m_moves_count - biased_seams_ids.size(); i++)
         m_ssid_to_moveid_map.push_back(extract_move_id(i));
 
-    // Build arc-interpolation-points prefix-sum for O(1) range queries in refresh_render_paths.
+    // Build arc-interpolation-points prefix-sum for O(1) range queries in corner smoothing and refresh_render_paths.
     // m_ssid_arc_extra_segments[i] = cumulative extra arc segments for all s_ids in [0, i].
     {
         const size_t ssid_count = m_ssid_to_moveid_map.size();
@@ -1183,10 +1221,12 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
                 VertexBuffer& vbuffer = v_multibuffer[prev_sub_path.first.b_id];
                 // offset into the vertex buffer of the next segment 1st vertex
                 size_t temp_offset = prev_sub_path.last.s_id - curr_s_id;
-                for (size_t i = prev_sub_path.last.s_id; i > curr_s_id; i--) {
+                /*for (size_t i = prev_sub_path.last.s_id; i > curr_s_id; i--) {
                     size_t move_id = m_ssid_to_moveid_map[i];
                     temp_offset += (gcode_result.moves[move_id].is_arc_move() ? gcode_result.moves[move_id].interpolation_points.size() : 0);
-                }
+                }*/
+                // The prefix difference counts extra arc segments in (curr_s_id, last.s_id].
+                temp_offset += m_ssid_arc_extra_segments[prev_sub_path.last.s_id] - m_ssid_arc_extra_segments[curr_s_id];
                 if (is_internal_point) {
                     size_t move_id = m_ssid_to_moveid_map[curr_s_id];
                     temp_offset += (gcode_result.moves[move_id].interpolation_points.size() - interpolation_point_id);
@@ -1225,10 +1265,12 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
                 VertexBuffer& vbuffer = v_multibuffer[prev_sub_path.first.b_id];
                 // offset into the vertex buffer of the next segment 1st vertex
                 size_t temp_offset = prev_sub_path.last.s_id - curr_s_id;
-                for (size_t i = prev_sub_path.last.s_id; i > curr_s_id; i--) {
+				/*for (size_t i = prev_sub_path.last.s_id; i > curr_s_id; i--) {
                     size_t move_id = m_ssid_to_moveid_map[i];
                     temp_offset += (gcode_result.moves[move_id].is_arc_move() ? gcode_result.moves[move_id].interpolation_points.size() : 0);
-                }
+                }*/
+                // The prefix difference counts extra arc segments in (curr_s_id, last.s_id].
+                temp_offset += m_ssid_arc_extra_segments[prev_sub_path.last.s_id] - m_ssid_arc_extra_segments[curr_s_id];
                 if (is_internal_point) {
                     size_t move_id = m_ssid_to_moveid_map[curr_s_id];
                     temp_offset += (gcode_result.moves[move_id].interpolation_points.size() - interpolation_point_id);
@@ -1262,7 +1304,7 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
         };
 
         size_t vertex_size_floats = t_buffer.vertices.vertex_size_floats();
-        for (const Path& path : t_buffer.paths) {
+        auto smooth_path = [&](const Path& path) {
             //BBS: the two segments of the path sharing the current vertex may belong
             //to two different vertex buffers
             size_t prev_sub_path_id = 0;
@@ -1349,7 +1391,12 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
                     }
                 }
             }
-        }
+        };
+
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, t_buffer.paths.size()), [&](const tbb::blocked_range<size_t>& range) {
+            for (size_t i = range.begin(); i != range.end(); ++i)
+                smooth_path(t_buffer.paths[i]);
+        });
     };
 
 #if ENABLE_GCODE_VIEWER_STATISTICS
@@ -1420,7 +1467,15 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
                 }
             }
             const MultiVertexBuffer& v_multibuffer = vertices[i];
-            for (const VertexBuffer& v_buffer : v_multibuffer) {
+            if (v_multibuffer.empty())
+                continue;
+
+            t_buffer.vertices.vbos.resize(v_multibuffer.size());
+            t_buffer.vertices.sizes.reserve(v_multibuffer.size());
+            glsafe(::glGenBuffers(static_cast<GLsizei>(v_multibuffer.size()), t_buffer.vertices.vbos.data()));
+
+            for (size_t j = 0; j < v_multibuffer.size(); ++j) {
+                const VertexBuffer& v_buffer = v_multibuffer[j];
                 const size_t size_elements = v_buffer.size();
                 const size_t size_bytes     = size_elements * v_buffer.size_of_element_type();
                 const size_t vertices_count = size_elements / (t_buffer.vertices.vertex_size_floats() * v_buffer.size_of_element_type());
@@ -1432,15 +1487,15 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
                 ++m_statistics.vbuffers_count;
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
 
-                GLuint id = 0;
-                glsafe(::glGenBuffers(1, &id));
-                glsafe(::glBindBuffer(GL_ARRAY_BUFFER, id));
-                glsafe(::glBufferData(GL_ARRAY_BUFFER, size_bytes, v_buffer.data(), GL_STATIC_DRAW));
-                glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
+                const GLuint id = t_buffer.vertices.vbos[j];
+                const auto role = i == buffer_id(EMoveType::Extrude) ? extrusion_buffer_roles[j] : erCount;
+                if (role != erCount)
+                    hidden_vbos.emplace(id, role);
+                upload_or_keep_hidden(role, GL_ARRAY_BUFFER, id, v_buffer.data(), size_bytes);
 
-                t_buffer.vertices.vbos.push_back(static_cast<unsigned int>(id));
                 t_buffer.vertices.sizes.push_back(size_bytes);
             }
+            glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
         }
     }
 
@@ -1558,7 +1613,9 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
         // create another index buffer
         // BBS: support multi points in one MoveVertice, should multiply point number
         size_t vertices_size_to_add = (t_buffer.render_primitive_type == TBuffer::ERenderPrimitiveType::BatchedModel) ? t_buffer.model.data.vertices_size_bytes() : points_num * t_buffer.max_vertices_per_segment_size_bytes();
-        if (curr_vertex_buffer.second * t_buffer.vertices.vertex_size_bytes() > t_buffer.vertices.max_size_bytes() - vertices_size_to_add) {
+        const bool split_hidden_role = curr.type == EMoveType::Extrude &&
+                                       extrusion_buffer_roles[curr_vertex_buffer.first] != hidden_role(curr);
+        if (split_hidden_role || curr_vertex_buffer.second * t_buffer.vertices.vertex_size_bytes() > t_buffer.vertices.max_size_bytes() - vertices_size_to_add) {
 #if ENABLE_VECTOR_HYBRID_BACKEND
             if (!i_multibuffer.empty()) {
                 i_multibuffer.back().flush_memory_and_close();
@@ -1621,7 +1678,15 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
         TBuffer& t_buffer = m_buffers[i];
         if (t_buffer.render_primitive_type != TBuffer::ERenderPrimitiveType::InstancedModel) {
             MultiIndexBuffer& i_multibuffer = indices[i];
-            for (IndexBuffer& i_buffer : i_multibuffer) {
+            if (i_multibuffer.empty())
+                continue;
+
+            t_buffer.indices.reserve(i_multibuffer.size());
+            std::vector<GLuint> ibos(i_multibuffer.size());
+            glsafe(::glGenBuffers(static_cast<GLsizei>(ibos.size()), ibos.data()));
+
+            for (size_t j = 0; j < i_multibuffer.size(); ++j) {
+                IndexBuffer& i_buffer = i_multibuffer[j];
                 const size_t size_elements = i_buffer.size();
                 const size_t size_bytes = size_elements * sizeof(IBufferType);
 
@@ -1637,43 +1702,21 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
                 ++m_statistics.ibuffers_count;
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
 
-                glsafe(::glGenBuffers(1, &ibuf.ibo));
+                ibuf.ibo = ibos[j];
                 glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibuf.ibo));
 
+                const auto hidden = hidden_vbos.find(ibuf.vbo);
+                const auto role = hidden == hidden_vbos.end() ? erCount : hidden->second;
 #if ENABLE_VECTOR_HYBRID_BACKEND
                 if (enable_mem_compress) {
-#if 0
-                    glsafe(::glBufferData(GL_ELEMENT_ARRAY_BUFFER, size_bytes, nullptr, GL_STATIC_DRAW));
-
-                    Slic3r::ChunkCallback callback = [](const std::vector<unsigned short>& chunk, const int offset,
-                                                               const int chunk_size) {
-                        glsafe(::glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, offset * sizeof(unsigned short),
-                                                chunk_size * sizeof(unsigned short),
-                                          chunk.data()));
-                    };
-                    bool result = i_buffer.loop_load_chunks(callback);
-                    if (result == false) {
-						//
-					}
+                    if (i_buffer.load_all_data(tmp_index_buffer) != size_elements)
+                        throw std::runtime_error("Cannot read preview index data");
+                    upload_or_keep_hidden(role, GL_ELEMENT_ARRAY_BUFFER, ibuf.ibo, tmp_index_buffer.data(), size_bytes);
+                } else
 #endif
-					size_t loaded_size = i_buffer.load_all_data(tmp_index_buffer);
-					if (loaded_size == size_elements) {
-                        glsafe(::glBufferData(GL_ELEMENT_ARRAY_BUFFER, size_bytes, tmp_index_buffer.data(), GL_STATIC_DRAW));
-                    } else {
-						// something error happen;
-					}
-					
-				} else {
-                    glsafe(::glBufferData(GL_ELEMENT_ARRAY_BUFFER, size_bytes, i_buffer.data(), GL_STATIC_DRAW));
-                }
-#else
-                
-				glsafe(::glBufferData(GL_ELEMENT_ARRAY_BUFFER, size_bytes, i_buffer.data(), GL_STATIC_DRAW));
-
-#endif // ENABLE_VECTOR_HYBRID_BACKEND
-                
-				glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
+                    upload_or_keep_hidden(role, GL_ELEMENT_ARRAY_BUFFER, ibuf.ibo, i_buffer.data(), size_bytes);
             }
+            glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
         }
     }
 
@@ -1718,27 +1761,22 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
     // dismiss indices data, no more needed
     std::vector<MultiIndexBuffer>().swap(indices);
 
+
 	MARKING_DIALOG("END_#5");
 
     // layers zs / roles / extruder ids -> extract from result
     size_t last_travel_s_id = 0;
     seams_count = 0;
-    std::vector<size_t> move_ids_mapper;
-    //std::vector<const GCodeProcessorResult::MoveVertex*> vertices_mapper;
+    std::array<bool, 256> seen_roles{}, seen_extruder_ids{}; // Both fields are 8-bit values.
+
     system_memory_stats("move_ids_mapper.resize ");
-    if(m_moves_count > 0)
-        move_ids_mapper.resize(m_moves_count, -1);
 
     for (size_t i = 0; i < m_moves_count; ++i) {
         const GCodeProcessorResult::MoveVertex& move = gcode_result.moves[i];
         if (move.type == EMoveType::Seam)
             ++seams_count;
-        //else
-            //vertices_mapper.push_back(&move);
 
         size_t move_id = i - seams_count;
-        if(move_ids_mapper[move_id] == -1)
-            move_ids_mapper[move_id] = i;
         if (move.type == EMoveType::Extrude || move.type == EMoveType::Extrude_Alter) {
         //if (move.type == EMoveType::Extrude) {
             // layers zs
@@ -1750,10 +1788,10 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
                 m_layers.get_endpoints().back().last = move_id;
             }
             // extruder ids
-            m_extruder_ids.emplace_back(move.extruder_id);
+            seen_extruder_ids[move.extruder_id] = true;
             // roles
             if (i > 0)
-                m_roles.emplace_back(move.extrusion_role);
+                seen_roles[move.extrusion_role] = true;
         }
         else if (move.type == EMoveType::Travel) {
             if (move_id - last_travel_s_id > 1 && !m_layers.empty())
@@ -1781,7 +1819,7 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
                 Layers::Endpoints& next_endpoint = endpoints[i + 1];
                 for(size_t j = endpoint.last; j > endpoint.first; --j)
                 {
-                    if(gcode_result.moves[move_ids_mapper[j]].type == EMoveType::Extrude)
+                    if(gcode_result.moves[m_sid_to_moveid[j]].type == EMoveType::Extrude)
                     {
                         endpoint.last = j;
                         next_endpoint.first = j + 1;
@@ -1793,12 +1831,14 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
     }
 
 
-    // roles -> remove duplicates
-    sort_remove_duplicates(m_roles);
+    // Emit unique values in ascending order; reset() cleared both containers before loading.
+    for (size_t id = 0; id < seen_roles.size(); ++id) {
+        if (seen_roles[id])
+            m_roles.emplace_back(static_cast<ExtrusionRole>(id));
+        if (seen_extruder_ids[id])
+            m_extruder_ids.emplace_back(static_cast<unsigned char>(id));
+    }
     m_roles.shrink_to_fit();
-
-    // extruder ids -> remove duplicates
-    sort_remove_duplicates(m_extruder_ids);
     m_extruder_ids.shrink_to_fit();
 
     std::vector<int> plater_extruder;
@@ -1833,6 +1873,8 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
         tbb::parallel_for(tbb::blocked_range<size_t>(0, extrude_buffer.paths.size()), [&extrude_buffer, &options_zs](const tbb::blocked_range<size_t>& range) {
             for (size_t i = range.begin(); i != range.end(); ++i) {
                 Path& path = extrude_buffer.paths[i];
+                if (path.sub_paths.empty())
+                    continue;
                 const float z = path.sub_paths.front().first.position.z();
                 if (std::find_if(options_zs.begin(), options_zs.end(), [z](float f) { return f - EPSILON <= z && z <= f + EPSILON; }) !=
                     options_zs.end())
@@ -1841,6 +1883,8 @@ bool LegacyRenderer::load_toolpaths(const GCodeProcessorResult& gcode_result, co
         });
 #else
         for (Path& path : extrude_buffer.paths) {
+            if (path.sub_paths.empty())
+                continue;
             const float z = path.sub_paths.front().first.position.z();
             if (std::find_if(options_zs.begin(), options_zs.end(), [z](float f) { return f - EPSILON <= z && z <= f + EPSILON; }) != options_zs.end())
                 path.cp_color_id = 255 - path.cp_color_id;
@@ -1885,13 +1929,59 @@ void LegacyRenderer::refresh_render_paths()
 	refresh_render_paths(false, false);
 }
 
-void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bool keep_sequential_current_last) const
+std::unique_lock<std::mutex> LegacyRenderer::lock_loaded_result() const
 {
-    if (!m_bLoaded) {
-        return;
+    if (!is_gcode_result_valid())
+        return {};
+
+    // Re-slicing reuses the result object. The cached paths and move indices
+    // belong only to the generation loaded by this renderer.
+    std::unique_lock<std::mutex> lock(m_gcode_result->result_mutex, std::try_to_lock);
+    if (!lock || m_gcode_result->id != m_last_result_id || m_moves_count == 0 ||
+        m_gcode_result->moves.size() != m_moves_count)
+        return {};
+    return lock;
+}
+
+void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bool keep_sequential_current_last, bool invalidate_color_bands) const
+{
+    auto lock = lock_loaded_result();
+    if (lock)
+        refresh_render_paths_locked(keep_sequential_current_first, keep_sequential_current_last, invalidate_color_bands);
+}
+
+void LegacyRenderer::refresh_render_paths_locked(bool keep_sequential_current_first, bool keep_sequential_current_last, bool invalidate_color_bands) const
+{
+    const uint32_t wall_lod_roles = color_band_lod_roles();
+    const bool color_band_lod_enabled = wall_lod_roles != 0;
+    m_color_bands_dirty = m_color_bands_dirty || invalidate_color_bands || m_wall_lod_roles != wall_lod_roles;
+    m_wall_lod_roles = wall_lod_roles;
+
+    m_draw_role_visibility = m_extrusions.role_visibility_flags;
+    // Normally all role geometry is already resident. On the first reveal after
+    // a load with unchecked roles, upload their saved buffers exactly once.
+    for (auto it = m_initially_hidden_buffers.begin(); it != m_initially_hidden_buffers.end();) {
+        if (!is_extrusion_role_visible(it->first)) {
+            ++it;
+            continue;
+        }
+        for (const auto& block : it->second) {
+            glsafe(::glBindBuffer(block.target, block.id));
+            glsafe(::glBufferData(block.target, block.bytes.size(), block.bytes.data(), GL_STATIC_DRAW));
+            glsafe(::glBindBuffer(block.target, 0));
+        }
+        it = m_initially_hidden_buffers.erase(it);
     }
 
-    if (!m_gcode_result) {
+    if (m_layers.empty() || m_layers_z_range[0] > m_layers_z_range[1]) {
+        for (TBuffer& buffer : const_cast<std::vector<TBuffer>&>(m_buffers))
+            buffer.render_paths.clear();
+        const_cast<SequentialView*>(&m_sequential_view)->current = {0, 0};
+        m_no_render_path = true;
+        m_color_bands = {};
+        m_path_color_band_ids.clear();
+        m_color_bands_dirty = true;
+        m_preserve_physical_colors = true;
         return;
     }
 
@@ -1908,6 +1998,11 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
     auto extrusion_color = [this](const Path& path) {
         ColorRGBA color;
         switch (m_view_type) {
+        case EViewType::FlushPurpose: {
+            const unsigned char kind = path.flush_receiver_kind <= 2 ? path.flush_receiver_kind : 0;
+            color = Flush_Purpose_Colors[kind];
+            break;
+        }
         case EViewType::FeatureType: {
             color = Extrusion_Role_Colors[static_cast<unsigned int>(path.role)];
             break;
@@ -1980,6 +2075,87 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
         return color;
     };
 
+    if (m_color_bands_dirty) {
+        m_color_bands = {};
+        m_path_color_band_ids.clear();
+        m_path_color_band_ids.resize(m_buffers.size());
+        const bool all_tools_visible = std::all_of(m_tools.m_tool_visibles.begin(), m_tools.m_tool_visibles.end(),
+                                                  [](bool visible) { return visible; });
+        if (color_band_lod_enabled && supports_color_band_recolor(m_view_type) && all_tools_visible) {
+            auto build_patterns = [&]() {
+                std::vector<ColorBandLOD::Sample> samples;
+                std::vector<std::pair<size_t, size_t>> owners;
+                std::set<std::pair<int, ExtrusionRole>> nonplanar_objects;
+                for (size_t b = 0; b < m_buffers.size(); ++b) {
+                    const auto& paths = m_buffers[b].paths;
+                    m_path_color_band_ids[b].resize(paths.size(), 0);
+                    for (size_t p = 0; p < paths.size(); ++p) {
+                        const Path& path = paths[p];
+                        if (path.type != EMoveType::Extrude || path.sub_paths.empty() ||
+                            !supports_wall_lod_role(m_view_type, path.role, wall_lod_roles))
+                            continue;
+                        if (path.extruder_id >= m_tools.m_tool_colors.size())
+                            return;
+                        const size_t first = path.sub_paths.front().first.s_id;
+                        const size_t last = path.sub_paths.back().last.s_id;
+                        if (first >= last || last >= m_ssid_to_moveid_map.size())
+                            return;
+                        const size_t first_move = m_ssid_to_moveid_map[first + 1];
+                        if (first_move >= m_gcode_result->moves.size())
+                            return;
+                        auto object_at = [&](size_t id) {
+                            if (path.role == erWipeTower)
+                                return -1;
+                            return color_band_object_id(id);
+                        };
+                        const int object = object_at(first_move);
+                        if (object == ColorBandLOD::unresolved_object_id)
+                            continue;
+                        const float z = m_gcode_result->moves[first_move].position.z();
+                        // Imported G-code may have no model-derived gradient flag.
+                        // Sublayer recognition uses the actual, unrounded heights.
+                        const bool variable_sublayers = m_gcode_result->mixed_color_sublayer;
+                        const float sample_height = variable_sublayers ? m_gcode_result->moves[first_move].height : path.height;
+                        bool planar = std::isfinite(z) && std::isfinite(path.height) && path.height > ColorBandLOD::epsilon;
+                        for (size_t sid = first + 1; sid <= last; ++sid) {
+                            const size_t id = m_ssid_to_moveid_map[sid];
+                            if (id == 0 || id >= m_gcode_result->moves.size())
+                                return;
+                            const auto& move = m_gcode_result->moves[id];
+                            const int move_object = object_at(id);
+                            if (move_object != object) {
+                                nonplanar_objects.emplace(move_object, color_band_planarity_group(path.role));
+                                planar = false;
+                            }
+                            if (move_object != object || move.type != EMoveType::Extrude || move.extrusion_role != path.role ||
+                                std::abs(move.position.z() - z) > ColorBandLOD::epsilon ||
+                                std::abs(m_gcode_result->moves[id - 1].position.z() - z) > ColorBandLOD::epsilon ||
+                                std::abs(round_to_bin(move.height) - path.height) > ColorBandLOD::epsilon)
+                                planar = false;
+                            if (variable_sublayers && std::abs(move.height - sample_height) > ColorBandLOD::epsilon)
+                                planar = false;
+                            if (!ColorBandLOD::arc_points_are_planar(move, z))
+                                planar = false;
+                        }
+                        if (!planar)
+                            nonplanar_objects.emplace(object, color_band_planarity_group(path.role));
+                        samples.push_back({z, sample_height, extrusion_color(path).get_data(), object, int(path.role)});
+                        owners.emplace_back(b, p);
+                    }
+                }
+                for (auto& sample : samples)
+                    if (nonplanar_objects.count({sample.object_id, color_band_planarity_group(ExtrusionRole(sample.role))}) != 0)
+                        sample.height = 0.f;
+                m_color_bands = ColorBandLOD::recognize(samples, m_gcode_result->mixed_color_sublayer);
+                for (size_t i = 0; i < owners.size(); ++i)
+                    m_path_color_band_ids[owners[i].first][owners[i].second] = m_color_bands.ids[i];
+                std::vector<unsigned int>().swap(m_color_bands.ids);
+            };
+            build_patterns();
+        }
+        m_color_bands_dirty = false;
+    }
+
     auto travel_color = [](const Path& path) {
         return (path.delta_extruder < 0.0f) ? Travel_Colors[2] /* Retract */ :
                                               ((path.delta_extruder > 0.0f) ? Travel_Colors[1] /* Extrude */ : Travel_Colors[0] /* Move */);
@@ -2001,7 +2177,7 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
         if (path_id >= buffer.paths.size())
             return false;
 
-        Path path = buffer.paths[path_id];
+        const Path& path = buffer.paths[path_id];
         // size_t first = path_id;
         // size_t last = path_id;
 
@@ -2031,19 +2207,22 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
 
     const bool top_layer_only     = true;
-    const bool enable_preview_lod = GUI::wxGetApp().app_config->get_bool("enable_preview_lod") && m_gcode_result->should_enable_preview_lod;
-    const_cast<bool&>(m_is_lod)   = enable_preview_lod;
+    // Each mixed sublayer carries one filament's share of the extrusion. Sampling
+    // by layer index can discard the same filament on every color cycle.
+    const bool enable_preview_lod = legacy_preview_lod_enabled(m_preview_lod_mode,
+        m_gcode_result->should_enable_preview_lod && !m_gcode_result->mixed_color_sublayer);
+    const_cast<bool&>(m_is_lod) = enable_preview_lod;
     // BBS
     SequentialView::Endpoints global_endpoints    = {m_sequential_view.gcode_ids.size(), 0};
     SequentialView::Endpoints top_layer_endpoints = global_endpoints;
     SequentialView*           sequential_view     = const_cast<SequentialView*>(&m_sequential_view);
     if (top_layer_only || !keep_sequential_current_first)
         sequential_view->current.first = 0;
-    // BBS
-    if (!keep_sequential_current_last)
-        sequential_view->current.last = m_sequential_view.gcode_ids.size();
+    // The last visible move represents the complete preview. Follow that endpoint
+    // when filtering changes it, but keep a deliberately selected intermediate step.
+    const bool keep_current_step = keep_sequential_current_last && sequential_view->current.last != sequential_view->global.last;
 
-    bool show_surface = show_gcode_surface();
+    const bool show_surface = m_surface_only = show_gcode_surface();
 
     // first pass: collect visible paths and update sequential view data
     // Store layer index as signed int to preserve sentinel values (e.g. -1) and avoid narrowing later.
@@ -2089,8 +2268,24 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
 
             for (size_t i = 0; i < buffer.paths.size(); ++i) {
                 const Path&  path       = buffer.paths[i];
+                if (path.sub_paths.empty())
+                    continue;
                 const size_t path_front = path.sub_paths.front().first.s_id;
                 const size_t path_back  = path.sub_paths.back().last.s_id;
+
+                if (path.type == EMoveType::Extrude && !is_visible(path))
+                    continue;
+
+                if (m_tools.m_tool_visibles.size() <= path.extruder_id)
+                    continue;
+
+                if ((remove_moire_enabled() || m_view_type == EViewType::ColorPrint) && !m_tools.m_tool_visibles[path.extruder_id])
+                    continue;
+
+				// some path type = Travel and role = erSolidInfill should not be filtered
+                if (show_surface && path.type == EMoveType::Extrude && role_been_filtered_in_lite_mode(path.role) &&
+                    !(m_view_type == EViewType::FlushPurpose && path.flush_receiver_kind != 0))
+                    continue;
 
                 if (path.type == EMoveType::Travel) {
                     // Travel: accept if either endpoint falls within the layer range (path may span layers).
@@ -2100,42 +2295,28 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
                 } else if (path_front < s_range_min || path_back > s_range_max)
                     continue;
 
-                if (path.type == EMoveType::Extrude && !is_visible(path))
-                    continue;
-
-                if (m_tools.m_tool_visibles.size() <= path.extruder_id)
-                    continue;
-
-                if (m_view_type == EViewType::ColorPrint && !m_tools.m_tool_visibles[path.extruder_id])
-                    continue;
-
-				// some path type = Travel and role = erSolidInfill should not be filtered
-                if (show_surface && path.type == EMoveType::Extrude && role_been_filtered_in_lite_mode(path.role))
-                    continue;
-
-                if (enable_preview_lod) {
+                int layer_idx = ref_layer_idx;
+                if (remove_moire_enabled() || enable_preview_lod) {
                     Layers::Endpoints endpoints = m_layers.get_endpoints_at(ref_layer_idx);
 
-                    int layer_idx = -1; // get path layer index
                     if (endpoints.first <= path_front && path_back <= endpoints.last) {
                         layer_idx = ref_layer_idx;
                     } else {
-                        layer_idx     = get_layer_index(path);
-                        ref_layer_idx = layer_idx;
+                        layer_idx = get_layer_index(path);
+                        if (layer_idx >= 0)
+                            ref_layer_idx = layer_idx;
                     }
 
-                    /*if (layer_idx > -1 && stride > 0 && should_be_filtered_of_layer(stride, layer_idx))
-                        continue;*/
-
-                    if (path.role == ExtrusionRole::erTopSolidInfill || path.role == ExtrusionRole::erBrim) {
-                        special_surface_layer.insert(ref_layer_idx);
+                    if (layer_idx >= 0 && (!remove_moire_enabled() || path.type == EMoveType::Extrude) &&
+                        (path.role == ExtrusionRole::erTopSolidInfill || path.role == ExtrusionRole::erBrim)) {
+                        special_surface_layer.insert(layer_idx);
                     }
                 }
 
-                // store valid path
+                // Keep layer ownership so only interior paths can be sampled at draw time.
                 for (size_t j = 0; j < path.sub_paths.size(); ++j) {
                     paths.emplace_back(static_cast<unsigned char>(b), path.sub_paths[j].first.b_id, static_cast<unsigned int>(i),
-                                       static_cast<unsigned int>(j), ref_layer_idx);
+                                       static_cast<unsigned int>(j), layer_idx);
                 }
 
                 global_endpoints.first = std::min(global_endpoints.first, path_front);
@@ -2170,10 +2351,13 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
         sequential_view->current.last = global_endpoints.last;
     } else {
         m_no_render_path              = false;
-        sequential_view->current.last = keep_sequential_current_last ?
+        sequential_view->current.last = keep_current_step ?
                                             std::clamp(sequential_view->current.last, global_endpoints.first, global_endpoints.last) :
                                             global_endpoints.last;
     }
+
+    m_preserve_physical_colors = sequential_view->current.first != global_endpoints.first ||
+        sequential_view->current.last != global_endpoints.last;
 
     // get the world position from the vertex buffer
     bool found = false;
@@ -2241,9 +2425,13 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
                         glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
 
 #else
-                        size_t move_id                    = m_ssid_to_moveid_map[m_sequential_view.current.last];
-                        Vec3f  position                   = m_gcode_result->moves[move_id].position;
-                        sequential_view->current_position = position;
+                        const size_t sid = m_sequential_view.current.last;
+                        if (sid >= m_ssid_to_moveid_map.size())
+                            continue;
+                        const size_t move_id = m_ssid_to_moveid_map[sid];
+                        if (move_id >= m_gcode_result->moves.size())
+                            continue;
+                        sequential_view->current_position = m_gcode_result->moves[move_id].position;
 #endif
                         sequential_view->current_offset = Vec3f::Zero();
                         found                           = true;
@@ -2258,6 +2446,9 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
     }
 
     // second pass: filter paths by sequential data and collect them by color
+    const bool protect_cuts = color_band_lod_enabled && m_gcode_result->mixed_color_sublayer &&
+        supports_color_band_recolor(m_view_type);
+    const auto bands = ColorBandLOD::band_layers(protect_cuts, m_layers_z_range[0], m_layers_z_range[1], m_layers.size());
     RenderPath* render_path = nullptr;
     for (const auto& [tbuffer_id, ibuffer_id, path_id, sub_path_id, layer_idx] : paths) {
         TBuffer&              buffer   = const_cast<TBuffer&>(m_buffers[tbuffer_id]);
@@ -2266,15 +2457,28 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
         if (m_sequential_view.current.last < sub_path.first.s_id || sub_path.last.s_id < m_sequential_view.current.first)
             continue;
 
+        const bool neutral_history = path.type == EMoveType::Extrude && top_layer_only &&
+            m_sequential_view.current.last != global_endpoints.last &&
+            !is_in_layers_range(path, m_layers_z_range[1], m_layers_z_range[1]);
+        float wall_height = 0.f;
+        bool preserve_boundary = false;
+        if (path.type == EMoveType::Extrude && (!m_preserve_physical_colors || neutral_history) &&
+            supports_wall_lod_role(m_view_type, path.role, wall_lod_roles) &&
+            std::isfinite(path.height) && path.height > ColorBandLOD::epsilon &&
+            sub_path.first.s_id < sub_path.last.s_id && sub_path.last.s_id < m_ssid_to_moveid_map.size()) {
+            const size_t first_move = m_ssid_to_moveid_map[sub_path.first.s_id + 1];
+            preserve_boundary = preserve_preview_path_boundary(m_view_type, path.role,
+                first_move < m_mixed_model_paths.size() && m_mixed_model_paths[first_move]);
+            wall_height = m_ironing_planes.wall_lod_height(*m_gcode_result, first_move, path.height);
+        }
+
         // Creality:for appearance shortage
 #if ENABLE_AUE_CUSTOM_PREVIEW
         if (path.type == EMoveType::Extrude && m_view_type == EViewType::Custom &&
             buffer.render_primitive_type == TBuffer::ERenderPrimitiveType::Triangle) {
-            const bool can_highlight = (!top_layer_only || m_sequential_view.current.last == global_endpoints.last ||
-                                        is_in_layers_range(path, m_layers_z_range[1], m_layers_z_range[1]));
             // Keep the same per-layer filtering semantics as the original preview:
             // when other layers are neutralized, the ROI highlight must not "leak" through.
-            if (can_highlight) {
+            if (!neutral_history) {
                 const ColorRGBA  base_color       = extrusion_color(path);
                 const ColorRGBA  filament_color   = (path.extruder_id < m_tools.m_tool_colors.size()) ?
                                                         m_tools.m_tool_colors[path.extruder_id] :
@@ -2304,7 +2508,11 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
                 auto append_chunk = [&](size_t chunk_min_s_id, size_t chunk_max_s_id, const ColorRGBA& chunk_color,
                                         bool skip_start_corner_cap) {
                     RenderPath key{tbuffer_id, chunk_color, static_cast<unsigned int>(ibuffer_id), path_id, layer_idx};
-                    if (enable_preview_lod) {
+                    key.use_old_layer_lod = enable_preview_lod || preview_path_uses_layer_lod(
+                        m_view_type, path.role, show_surface, remove_moire_enabled(), wall_lod_roles);
+                    key.wall_layer_height = wall_height;
+                    key.preserve_path_boundary = preserve_boundary;
+                    if (key.use_old_layer_lod) {
                         if (render_path == nullptr || !RenderPathPropertyEqual_WithLayerNo()(*render_path, key)) {
                             buffer.render_paths.emplace_back(key);
                             render_path = const_cast<RenderPath*>(&buffer.render_paths.back());
@@ -2406,17 +2614,12 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
             break;
         }
         case EMoveType::Extrude: {
-            if (!top_layer_only || m_sequential_view.current.last == global_endpoints.last ||
-                is_in_layers_range(path, m_layers_z_range[1], m_layers_z_range[1]))
-                color = extrusion_color(path);
-            else
-                color = Neutral_Color;
-
+            color = neutral_history ? Neutral_Color : extrusion_color(path);
             break;
         }
         case EMoveType::Travel: {
             if (!top_layer_only || m_sequential_view.current.last == global_endpoints.last ||
-                is_travel_in_layers_range(path_id, m_layers_z_range[1], m_layers_z_range[1]))
+                is_travel_in_layers_range(path_id, m_layers_z_range[1], m_layers_z_range[1])) {
 #if ENABLE_AUE_CUSTOM_PREVIEW
                 color = (m_view_type == EViewType::Feedrate || m_view_type == EViewType::Tool || m_view_type == EViewType::Custom) ?
                             extrusion_color(path) :
@@ -2424,7 +2627,10 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
 #else
                 color = (m_view_type == EViewType::Feedrate || m_view_type == EViewType::Tool) ? extrusion_color(path) : travel_color(path);
 #endif // ENABLE_AUE_CUSTOM_PREVIEW
-            else
+                // Flat travel lines bypass the lighting shaders.
+                if (remove_moire_enabled())
+                    color = color * (1.f - preview_dimming);
+            } else
                 color = Neutral_Color;
 
             break;
@@ -2440,7 +2646,31 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
         }
 
         RenderPath key{tbuffer_id, color, static_cast<unsigned int>(ibuffer_id), path_id, layer_idx};
-        if (enable_preview_lod) {
+        key.neutral_history = remove_moire_enabled() && neutral_history;
+        key.use_old_layer_lod = enable_preview_lod || (path.type == EMoveType::Extrude &&
+            preview_path_uses_layer_lod(m_view_type, path.role, show_surface, remove_moire_enabled(), wall_lod_roles));
+        key.wall_layer_height = wall_height;
+        key.preserve_path_boundary = preserve_boundary;
+        if (!m_preserve_physical_colors && !neutral_history && tbuffer_id < m_path_color_band_ids.size() &&
+            path_id < m_path_color_band_ids[tbuffer_id].size()) {
+            // Decide before batching: the regular key deliberately ignores layer_no.
+            const auto id = m_path_color_band_ids[tbuffer_id][path_id];
+            key.color_band_id = id;
+            if (protect_cuts && id != 0) {
+                if (m_is_mem_optim) {
+                    // Only recognized planar bands have a validated first move and uniform height.
+                    const size_t first = path.sub_paths.front().first.s_id + 1;
+                    const auto& move = m_gcode_result->moves[m_ssid_to_moveid_map[first]];
+                    key.packed_sublayer = {move.position.z(), move.height};
+                }
+                if (!bands.contains(layer_idx)) {
+                    key.color_band_id = 0;
+                    key.preserve_path_boundary = true;
+                }
+            }
+        }
+        // Only paths subject to old layer filtering must remain split by layer.
+        if (key.use_old_layer_lod) {
             if (render_path == nullptr || !RenderPathPropertyEqual_WithLayerNo()(*render_path, key)) {
                 buffer.render_paths.emplace_back(key);
                 render_path = const_cast<RenderPath*>(&buffer.render_paths.back());
@@ -2527,7 +2757,7 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
 #endif
     }
 
-    // Removes empty render paths and sort.
+    // Remove empty render paths.
     for (size_t b = 0; b < m_buffers.size(); ++b) {
         TBuffer* buffer = const_cast<TBuffer*>(&m_buffers[b]);
         buffer->render_paths.erase(std::remove_if(buffer->render_paths.begin(), buffer->render_paths.end(),
@@ -2548,7 +2778,7 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
             continue;
 
         buffer.model.instances.render_ranges.ranges.push_back({0, 0, 0, buffer.model.color});
-        bool has_second_range = top_layer_only && m_sequential_view.current.last != m_sequential_view.global.last;
+        const bool has_second_range = top_layer_only && m_sequential_view.current.last != global_endpoints.last;
         if (has_second_range)
             buffer.model.instances.render_ranges.ranges.push_back({0, 0, 0, Neutral_Color});
 
@@ -2556,7 +2786,7 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
             buffer.model.instances.s_ids.front() <= m_sequential_view.current.last) {
             for (size_t id : buffer.model.instances.s_ids) {
                 if (has_second_range) {
-                    if (id < m_sequential_view.endpoints.first) {
+                    if (id < top_layer_endpoints.first) {
                         ++buffer.model.instances.render_ranges.ranges.front().offset;
                         if (id <= m_sequential_view.current.first)
                             ++buffer.model.instances.render_ranges.ranges.back().offset;
@@ -2640,13 +2870,8 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
                 // extract color from render path
                 size_t offset_bytes = offset * sizeof(IBufferType);
                 for (const RenderPath& render_path : buffer.render_paths) {
-                    if (render_path.ibuffer_id == ibuffer_id) {
-                        for (size_t j = 0; j < render_path.offsets.size(); ++j) {
-                            if (render_path.contains(offset_bytes)) {
-                                cap.color = render_path.color;
-                                break;
-                            }
-                        }
+                    if (render_path.ibuffer_id == ibuffer_id && render_path.contains(offset_bytes)) {
+                        cap.color = render_path.color;
                     }
                 }
             }
@@ -2690,13 +2915,8 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
                 // extract color from render path
                 size_t offset_bytes = offset * sizeof(IBufferType);
                 for (const RenderPath& render_path : buffer.render_paths) {
-                    if (render_path.ibuffer_id == ibuffer_id) {
-                        for (size_t j = 0; j < render_path.offsets.size(); ++j) {
-                            if (render_path.contains(offset_bytes)) {
-                                cap.color = render_path.color;
-                                break;
-                            }
-                        }
+                    if (render_path.ibuffer_id == ibuffer_id && render_path.contains(offset_bytes)) {
+                        cap.color = render_path.color;
                     }
                 }
             }
@@ -2731,6 +2951,11 @@ void LegacyRenderer::refresh_render_paths(bool keep_sequential_current_first, bo
 
 void LegacyRenderer::reset()
 {
+    m_initially_hidden_buffers.clear();
+    m_color_bands = {};
+    m_path_color_band_ids.clear();
+    m_color_bands_dirty = true;
+    m_preserve_physical_colors = true;
     // BBS: should also reset the result id
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": current result id %1% ") % m_last_result_id;
     
@@ -2790,15 +3015,28 @@ void LegacyRenderer::render(int canvas_width, int canvas_height)
 
     // Loading may yield to the UI with partially populated toolpath data.
     // Shells can render independently, but paths, markers and sliders cannot.
-    if (empty_roles || !is_gcode_result_valid())
+    if (empty_roles)
         return;
+
+    auto result_lock = lock_loaded_result();
+    if (!result_lock)
+        return;
+
+    if (remove_moire_enabled() && m_draw_role_visibility != m_extrusions.role_visibility_flags)
+        refresh_render_paths_locked(true, true, true);
+
+    // Slider ranges can be finalized after refresh_render_paths(). Recheck the
+    // shared surface policy before drawing, including compressed-memory preview.
+    if (remove_moire_enabled() && (m_surface_only != show_gcode_surface() || m_wall_lod_roles != color_band_lod_roles()))
+        refresh_render_paths_locked(true, true, false);
 
     if ((!m_no_render_path) && (!is_capture_mode)) {
         render_marker_sequential_view(canvas_width, canvas_height);
     }
     
-    if (m_bLoaded)
-        render_toolpaths();
+    render_toolpaths();
+    // Legend and slider callbacks can request another refresh.
+    result_lock.unlock();
     
     if (!is_capture_mode && m_legend_enabled) {
         render_legend(canvas_width, canvas_height);
@@ -2835,7 +3073,8 @@ void LegacyRenderer::render_toolpaths()
         return;
     }
 
-    const Camera& camera = wxGetApp().plater()->get_camera();
+    Camera& camera = wxGetApp().plater()->get_camera();
+    const bool color_band_lod_enabled = use_color_band_lod() && !use_original_preview_rendering();
     const double zoom = camera.get_zoom();
 
     auto render_as_lines = [
@@ -2856,69 +3095,85 @@ void LegacyRenderer::render_toolpaths()
         }
     };
 
-    auto render_as_triangles = [
-#if ENABLE_GCODE_VIEWER_STATISTICS
-        this
-#endif // ENABLE_GCODE_VIEWER_STATISTICS
-    ](std::vector<RenderPath>::iterator it_path, std::vector<RenderPath>::iterator it_end, GLShaderProgram& shader, int uniform_color) {
+    const int layer_stride = (remove_moire_enabled() || m_is_lod)
+        ? get_dynamic_stride(estimate_pixels_of_one_layer()) : 0;
+    auto render_as_triangles = [this, layer_stride](std::vector<RenderPath>::iterator it_path, std::vector<RenderPath>::iterator it_end,
+                                                   GLShaderProgram& shader, int uniform_color, int shading_uniform) {
+        const int band_uniform = shader.get_uniform_location("color_band");
+        const int wall_height_uniform = shader.get_uniform_location("wall_layer_height");
+        const int neutral_uniform = shader.get_uniform_location("neutral_history");
+        const int boundary_uniform = shader.get_uniform_location("preserve_path_boundary");
+        const int packed_uniform = m_is_mem_optim && band_uniform >= 0 ? shader.get_uniform_location("packed_sublayer") : -1;
+        std::array<float, 2> previous_sublayer{0.f, -1.f};
+        int previous_boundary = -1;
+        int previous_neutral = -1;
+        float wall_min_z = 0.f, wall_max_z = 0.f, history_max_z = 0.f;
+        Vec2f band_range = Vec2f::Zero();
+        if (neutral_uniform >= 0) {
+            wall_min_z = float(m_layers_z_range[0] > 0 ?
+                m_layers.get_z_at(m_layers_z_range[0] - 1) : m_paths_bounding_box.min.z());
+            wall_max_z = float(m_layers.get_z_at(m_layers_z_range[1]));
+            history_max_z = m_layers_z_range[1] > 0 ?
+                float(m_layers.get_z_at(m_layers_z_range[1] - 1)) : wall_min_z;
+            const auto bands = ColorBandLOD::band_layers(m_gcode_result->mixed_color_sublayer,
+                m_layers_z_range[0], m_layers_z_range[1], m_layers.size());
+            if (bands.begin < bands.end)
+                band_range = Vec2f(bands.begin ? float(m_layers.get_z_at(bands.begin - 1)) : wall_min_z,
+                                   float(m_layers.get_z_at(bands.end - 1)));
+        }
+        float previous_wall_height = std::numeric_limits<float>::quiet_NaN();
+        unsigned int previous_band_id = std::numeric_limits<unsigned int>::max();
+        int previous_filtered_layer = -1;
+        bool filtered = false;
         for (auto it = it_path; it != it_end && it_path->ibuffer_id == it->ibuffer_id; ++it) {
             const RenderPath& path = *it;
+            if (path.use_old_layer_lod && (!remove_moire_enabled() || (layer_stride > 0 && path.layer_no >= 0))) {
+                if (previous_filtered_layer != path.layer_no) {
+                    previous_filtered_layer = path.layer_no;
+                    filtered = should_be_filtered_of_layer(layer_stride, path.layer_no);
+                }
+                if (filtered)
+                    continue;
+            }
             // Some OpenGL drivers crash on empty glMultiDrawElements, see GH #7415.
             assert(! path.sizes.empty());
             assert(! path.offsets.empty());
             shader.set_uniform(uniform_color, path.color);
-            draw_ranges(GL_TRIANGLES, path.sizes, path.offsets);
-#if ENABLE_GCODE_VIEWER_STATISTICS
-            ++m_statistics.gl_multi_triangles_calls_count;
-#endif // ENABLE_GCODE_VIEWER_STATISTICS
-        }
-    };
-
-
-	auto render_as_triangles_2 = [this, render_as_triangles](std::vector<RenderPath>::iterator it_path, std::vector<RenderPath>::iterator it_end, GLShaderProgram& shader, int uniform_color, const int dynamic_stride, const Camera& camera) {
-		
-		/*const std::vector<double>& z_offsets = get_filtered_layers_z_offset(dynamic_stride); 
-
-		if (z_offsets.size() != m_layers.size()) {
-            render_as_triangles(it_path, it_end, shader, uniform_color);
-			return;
-		}*/
-
-		//int last_layer_no = -1;
-        int last_filtered_layer = -1;
-        bool last_filtered_layer_result = false;
-	
-        for (auto it = it_path; it != it_end && it_path->ibuffer_id == it->ibuffer_id; ++it) {
-            
-			const RenderPath& path = *it;
-            // Some OpenGL drivers crash on empty glMultiDrawElements, see GH #7415.
-            assert(!path.sizes.empty());
-            assert(!path.offsets.empty());
-
-			int current_layer = path.layer_no;
-            /*if (should_be_filtered_of_layer(dynamic_stride, current_layer))
-                continue;*/
-
-			if (last_filtered_layer == current_layer) {
-                if (last_filtered_layer_result)
-                    continue;
-            } else {
-                last_filtered_layer        = current_layer;
-                last_filtered_layer_result = should_be_filtered_of_layer(dynamic_stride, current_layer);
-                if (last_filtered_layer_result)
-                    continue;
-			}
-			
-            shader.set_uniform(uniform_color, path.color);
-
-			/*if (last_layer_no != current_layer && dynamic_stride > 2) {
-                last_layer_no = current_layer;
-                float z_offset = z_offsets[current_layer];
-
-                const Transform3d model_matrix = Geometry::assemble_transform((z_offset * Vec3f::UnitZ()).cast<double>());
-                shader.set_uniform("view_model_matrix", camera.get_view_matrix() * model_matrix);
-			}*/
-			
+            if (neutral_uniform >= 0 && (previous_neutral != int(path.neutral_history) ||
+                (previous_band_id == 0) != (path.color_band_id == 0))) {
+                // Do not stretch an interior bead across a slider cut.
+                shader.set_uniform("wall_lod_z_range", path.color_band_id != 0 ? band_range :
+                    Vec2f(wall_min_z, path.neutral_history ? history_max_z : wall_max_z));
+            }
+            if (previous_neutral != int(path.neutral_history)) {
+                if (shading_uniform >= 0)
+                    shader.set_uniform(shading_uniform, path.neutral_history ? default_shading : preview_shading);
+                if (neutral_uniform >= 0)
+                    shader.set_uniform(neutral_uniform, path.neutral_history);
+                previous_neutral = int(path.neutral_history);
+            }
+            if (boundary_uniform >= 0 && previous_boundary != int(path.preserve_path_boundary)) {
+                shader.set_uniform(boundary_uniform, path.preserve_path_boundary);
+                previous_boundary = int(path.preserve_path_boundary);
+            }
+            if (packed_uniform >= 0 && previous_sublayer != path.packed_sublayer) {
+                shader.set_uniform(packed_uniform, path.packed_sublayer);
+                previous_sublayer = path.packed_sublayer;
+            }
+            if (wall_height_uniform >= 0 && previous_wall_height != path.wall_layer_height) {
+                shader.set_uniform(wall_height_uniform, path.wall_layer_height);
+                previous_wall_height = path.wall_layer_height;
+            }
+            if (band_uniform >= 0 && previous_band_id != path.color_band_id) {
+                const auto& pattern = m_color_bands.patterns[path.color_band_id];
+                shader.set_uniform(band_uniform, pattern.band);
+                shader.set_uniform("band_gradient", pattern.gradient);
+                if (path.color_band_id != 0) {
+                    shader.set_uniform("band_color_first", pattern.first);
+                    shader.set_uniform("band_color_second", pattern.second);
+                }
+                previous_band_id = path.color_band_id;
+            }
             draw_ranges(GL_TRIANGLES, path.sizes, path.offsets);
 #if ENABLE_GCODE_VIEWER_STATISTICS
             ++m_statistics.gl_multi_triangles_calls_count;
@@ -2950,11 +3205,7 @@ void LegacyRenderer::render_toolpaths()
         }
     };
 
-#if ENABLE_GCODE_VIEWER_STATISTICS
-        auto render_as_batched_model = [this](TBuffer& buffer, GLShaderProgram& shader, int position_id, int normal_id) {
-#else
-        auto render_as_batched_model = [this](TBuffer& buffer, GLShaderProgram& shader, int position_id, int normal_id) {
-#endif // ENABLE_GCODE_VIEWER_STATISTICS
+    auto render_as_batched_model = [this](TBuffer& buffer, GLShaderProgram& shader, int position_id, int normal_id, int shading_uniform) {
         struct Range
         {
             unsigned int first;
@@ -3004,6 +3255,10 @@ void LegacyRenderer::render_toolpaths()
                 const Range range_range = { range.offset, range.offset + range.count };
                 if (range_range.intersects(buffer_range)) {
                     shader.set_uniform("uniform_color", range.color);
+                    // The first range holds active markers, the optional second range is gray history.
+                    if (shading_uniform >= 0)
+                        shader.set_uniform(shading_uniform, &range == &buffer.model.instances.render_ranges.ranges.front()
+                            ? preview_shading : default_shading);
                     const unsigned int offset = (range_range.first > buffer_range.first) ? range_range.first - buffer_range.first : 0;
                     const size_t offset_bytes = static_cast<size_t>(offset) * indices_per_instance * sizeof(IBufferType);
                     const Range render_range = { std::max(range_range.first, buffer_range.first), std::min(range_range.last, buffer_range.last) };
@@ -3033,9 +3288,6 @@ void LegacyRenderer::render_toolpaths()
         return (zoom < 5.0) ? 1.0 : (1.0 + 5.0 * (zoom - 5.0) / (100.0 - 5.0));
     };
 
-	double pixes  = estimate_pixels_of_one_layer();
-    int    stride = get_dynamic_stride(pixes);
-
     const unsigned char begin_id = buffer_id(EMoveType::Retract);
     const unsigned char end_id   = buffer_id(EMoveType::Count);
 
@@ -3049,11 +3301,40 @@ void LegacyRenderer::render_toolpaths()
         if (!buffer.visible || !buffer.has_data())
             continue;
 
-        GLShaderProgram* shader = wxGetApp().get_shader(m_is_mem_optim ? ("gcode_" + buffer.shader).c_str() : buffer.shader.c_str());
+        const bool extrusion_shader = i == buffer_id(EMoveType::Extrude) && buffer.shader == "gouraud_light";
+        const bool band_shader = color_band_lod_enabled && extrusion_shader;
+        const std::string shader_name = extrusion_shader
+            ? (band_shader ? (m_is_mem_optim ? "gcode_color_band" : "color_band")
+                           : (m_is_mem_optim ? "gcode_gouraud_light" : "gouraud_light"))
+            : (m_is_mem_optim ? "gcode_" + buffer.shader : buffer.shader);
+        GLShaderProgram* shader = wxGetApp().get_shader(shader_name.c_str());
         if (shader == nullptr)
             continue;
 
         shader->start_using();
+        // Travel is already drawn flat. All lit paths and markers share the legend correction.
+        const int shading_uniform = buffer.shader == "gouraud_light" && remove_moire_enabled()
+            ? shader->get_uniform_location("preview_shading") : -1;
+        if (band_shader) {
+            const bool stepping = m_sequential_view.current.last < m_sequential_view.global.last;
+            shader->set_uniform("step_highlight", stepping ? step_highlight_strength : 0.f);
+            shader->set_uniform("step_history_highlight", stepping ? step_history_highlight_strength : 0.f);
+            shader->set_uniform("filament_step_tuning",
+                                remove_moire_enabled() && stepping && m_view_type == EViewType::ColorPrint);
+            const auto& viewport = camera.get_viewport();
+            const Matrix4d vp = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+            const Vec3d target = camera.get_target();
+            const float pixels_per_mm = (calc_pt_in_screen(target + camera.get_dir_up().normalized(), vp, viewport[2], viewport[3]) -
+                                         calc_pt_in_screen(target, vp, viewport[2], viewport[3])).norm();
+            shader->set_uniform("minimum_band_width", std::isfinite(pixels_per_mm) && pixels_per_mm > 0.f ?
+                ColorBandLOD::target_band_pixels / pixels_per_mm : 0.f);
+            shader->set_uniform("color_cycle_scale", ColorBandLOD::color_cycle_scale(
+                m_gcode_result && m_gcode_result->mixed_color_sublayer));
+            shader->set_uniform("sublayer_filter_extra",
+                m_gcode_result && m_gcode_result->mixed_color_sublayer ? ColorBandLOD::sublayer_filter_extra : 0.f);
+            set_color_band_camera_uniforms(*shader, Matrix3d::Identity(),
+                                           camera.get_view_matrix() * transform, camera.get_dir_forward());
+        }
         shader->set_uniform("view_model_matrix", camera.get_view_matrix() * transform);
         shader->set_uniform("projection_matrix", camera.get_projection_matrix());
         shader->set_uniform("view_normal_matrix", (Matrix3d)Matrix3d::Identity());
@@ -3071,7 +3352,7 @@ void LegacyRenderer::render_toolpaths()
             shader->set_uniform("emission_factor", 0.25f);
             const int position_id = shader->get_attrib_location("v_position");
             const int normal_id   = shader->get_attrib_location("v_normal");
-            render_as_batched_model(buffer, *shader, position_id, normal_id);
+            render_as_batched_model(buffer, *shader, position_id, normal_id, shading_uniform);
             shader->set_uniform("emission_factor", 0.0f);
         }
         else {
@@ -3082,6 +3363,8 @@ void LegacyRenderer::render_toolpaths()
             auto it_path = buffer.render_paths.begin();
             for (unsigned int ibuffer_id = 0; ibuffer_id < static_cast<unsigned int>(buffer.indices.size()); ++ibuffer_id) {
                 const IBuffer& i_buffer = buffer.indices[ibuffer_id];
+                if (i_buffer.count == 0)
+                    continue;
                 // Skip all paths with ibuffer_id < ibuffer_id.
                 for (; it_path != buffer.render_paths.end() && it_path->ibuffer_id < ibuffer_id; ++it_path);
                 if (it_path == buffer.render_paths.end() || it_path->ibuffer_id > ibuffer_id)
@@ -3128,11 +3411,8 @@ void LegacyRenderer::render_toolpaths()
                     break;
                 }
                 case TBuffer::ERenderPrimitiveType::Triangle: {
-                    if (!m_is_lod) {
-                        render_as_triangles(it_path, buffer.render_paths.end(), *shader, uniform_color);
-                    } else {
-                        render_as_triangles_2(it_path, buffer.render_paths.end(), *shader, uniform_color, stride, camera);
-                    }
+                    // Legacy LOD samples all triangle paths; moire removal samples only interior paths.
+                    render_as_triangles(it_path, buffer.render_paths.end(), *shader, uniform_color, shading_uniform);
                     break;
                 }
                 default: { break; }
@@ -3148,6 +3428,9 @@ void LegacyRenderer::render_toolpaths()
             }
         }
 
+        // The original Gouraud programs are also used outside the G-code preview.
+        if (shading_uniform >= 0)
+            shader->set_uniform(shading_uniform, default_shading);
         shader->stop_using();
     }
 
@@ -3203,9 +3486,14 @@ void LegacyRenderer::render_toolpaths()
         }
 
         shader->set_uniform("uniform_color", cap.color);
+        const bool tint_cap = remove_moire_enabled() && buffer->shader == "gouraud_light";
+        if (tint_cap)
+            shader->set_uniform("preview_shading", preview_shading);
 
         glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, cap.ibo));
         glsafe(::glDrawElements(GL_TRIANGLES, (GLsizei)cap.indices_count(), GL_UNSIGNED_SHORT, nullptr));
+        if (tint_cap)
+            shader->set_uniform("preview_shading", default_shading);
         glsafe(::glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
 
 #if ENABLE_GCODE_VIEWER_STATISTICS
@@ -3226,6 +3514,27 @@ void LegacyRenderer::render_toolpaths()
         if (m_sequential_range_caps[i].is_renderable())
             render_sequential_range_cap(m_sequential_range_caps[i]);
     }
+}
+
+bool LegacyRenderer::use_color_band_lod() const
+{
+    return color_band_lod_roles() != 0;
+}
+
+bool LegacyRenderer::show_gcode_surface() const
+{
+    if (remove_moire_enabled())
+        return BaseRenderer::show_gcode_surface();
+    if (!m_gcode_result || !m_layers_slider || !m_moves_slider)
+        return false;
+    uint32_t present = 0;
+    for (ExtrusionRole role : m_roles)
+        if (role < erCount)
+            present |= uint32_t{1} << role;
+    const bool all_filaments_visible = std::all_of(m_tools.m_tool_visibles.begin(), m_tools.m_tool_visibles.end(),
+                                                  [](bool visible) { return visible; });
+    return legacy_preview_surface_only(m_layers_slider->is_full_span(), m_moves_slider->is_higher_at_max(),
+        all_filaments_visible, m_gcode_result->all_surface_with_shell, present, m_extrusions.role_visibility_flags);
 }
 
 bool LegacyRenderer::can_export_toolpaths() const
@@ -3307,10 +3616,16 @@ void LegacyRenderer::export_toolpaths_to_obj(const char* filename) const
         size_t offset;
     };
     std::vector<VerticesOffset> vertices_offsets;
-    vertices_offsets.push_back({ t_buffer.vertices.vbos.front(), 0 });
+
+    std::set<unsigned int> visible_vbos;
+    for (const RenderPath& path : t_buffer.render_paths)
+        visible_vbos.insert(t_buffer.indices[path.ibuffer_id].vbo);
 
     // get vertices/normals data from vertex buffers on gpu
     for (size_t i = 0; i < t_buffer.vertices.vbos.size(); ++i) {
+        if (!visible_vbos.count(t_buffer.vertices.vbos[i]))
+            continue;
+        vertices_offsets.push_back({t_buffer.vertices.vbos[i], out_vertices.size()});
         const size_t floats_count = t_buffer.vertices.sizes[i] / sizeof(float);
         VertexBuffer vertices(floats_count);
         glsafe(::glBindBuffer(GL_ARRAY_BUFFER, t_buffer.vertices.vbos[i]));
@@ -3323,8 +3638,6 @@ void LegacyRenderer::export_toolpaths_to_obj(const char* filename) const
             out_normals.push_back({ vertices[base + 3], vertices[base + 4], vertices[base + 5] });
         }
 
-        if (i < t_buffer.vertices.vbos.size() - 1)
-            vertices_offsets.push_back({ t_buffer.vertices.vbos[i + 1], vertices_offsets.back().offset + vertices_count });
     }
 
     // save vertices to file
@@ -3389,6 +3702,9 @@ void LegacyRenderer::export_toolpaths_to_obj(const char* filename) const
 
 void LegacyRenderer::update_sequential_view_current(unsigned int first, unsigned int last) 
 {
+    if (remove_moire_enabled() && m_moves_slider_position_valid && first == m_sequential_view.current.first && last == m_sequential_view.current.last &&
+        m_surface_only == show_gcode_surface() && m_wall_lod_roles == color_band_lod_roles())
+        return;
     auto is_visible = [this](unsigned int id) {
         for (const TBuffer& buffer : m_buffers) {
             if (buffer.visible) {
@@ -3423,11 +3739,14 @@ void LegacyRenderer::update_sequential_view_current(unsigned int first, unsigned
         }
     }
 
+    // Layer changes may already have rebuilt the range written back by the slider.
+    const bool range_changed = new_first != m_sequential_view.current.first ||
+                               new_last != m_sequential_view.current.last;
     m_sequential_view.current.first = new_first;
     m_sequential_view.current.last  = new_last;
     m_sequential_view.last_current  = m_sequential_view.current;
 
-    refresh_render_paths(true, true);
+    refresh_render_paths(true, true, false);
 
     if (new_first != first || new_last != last) {
         update_moves_slider();
@@ -3442,11 +3761,46 @@ void LegacyRenderer::set_layers_z_range(const std::array<unsigned int, 2>& layer
         return;
     }
 
+    if (remove_moire_enabled() && m_moves_slider_position_valid && *range == m_layers_z_range && m_surface_only == show_gcode_surface() &&
+        m_wall_lod_roles == color_band_lod_roles())
+        return;
+
     bool keep_sequential_current_first = (*range)[0] >= m_layers_z_range[0];
     bool keep_sequential_current_last  = (*range)[1] <= m_layers_z_range[1];
     m_layers_z_range                   = *range;
-    refresh_render_paths(keep_sequential_current_first, keep_sequential_current_last);
+    refresh_render_paths(keep_sequential_current_first, keep_sequential_current_last, false);
     update_moves_slider(true);
+}
+
+void LegacyRenderer::update_moves_slider(bool set_to_max)
+{
+    const BaseRenderer::SequentialView& view = get_sequential_view();
+    // this should not be needed, but it is here to try to prevent rambling crashes on Mac Asan
+    if (view.endpoints.last < view.endpoints.first)
+        return;
+
+    if (set_to_max && m_moves_slider_position_valid && m_moves_slider->GetMaxValue() > m_moves_slider->GetMinValue()) {
+        m_moves_slider_keep_min = m_moves_slider->GetActiveValue() == m_moves_slider->GetMinValue();
+    }
+
+    std::vector<double> values(view.endpoints.last - view.endpoints.first + 1);
+    std::vector<double> alternate_values(view.endpoints.last - view.endpoints.first + 1);
+    unsigned int        count = 0;
+    for (unsigned int i = view.endpoints.first; i <= view.endpoints.last; ++i) {
+        values[count] = static_cast<double>(i + 1);
+        if (view.gcode_ids[i] > 0)
+            alternate_values[count] = static_cast<double>(view.gcode_ids[i]);
+        ++count;
+    }
+
+    m_moves_slider->SetSliderValues(values);
+    m_moves_slider->SetSliderAlternateValues(alternate_values);
+    m_moves_slider->SetMaxValue(view.endpoints.last - view.endpoints.first);
+    m_moves_slider->SetSelectionSpan(view.current.first - view.endpoints.first, view.current.last - view.endpoints.first);
+    if (set_to_max) {
+        m_moves_slider->SetHigherValue(m_moves_slider_keep_min ? m_moves_slider->GetMinValue() : m_moves_slider->GetMaxValue());
+    }
+    m_moves_slider_position_valid = true;
 }
 
 bool LegacyRenderer::is_toolpath_move_type_visible(EMoveType type) const
@@ -3519,7 +3873,8 @@ void LegacyRenderer::update_marker_curr_move()
             marker.update_curr_move(*it);
     }
 #else
-    if ((int) m_last_result_id == -1 || m_sequential_view.current.last >= m_sid_to_moveid.size())
+    auto lock = lock_loaded_result();
+    if (!lock || m_sequential_view.current.last >= m_sid_to_moveid.size())
         return;
 
     // Direct O(1) lookup using pre-built s_id -> move_id mapping
@@ -3559,57 +3914,6 @@ int LegacyRenderer::get_layer_index(const Path& path) const
     return -1;
 }
 
-bool LegacyRenderer::show_gcode_surface() const
-{ 
-	
-	//BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format("verify m_gcode_result begin");
-    //boost::log::core::get()->flush();
-
-	if (m_gcode_result) {
-        if (m_gcode_result->all_surface_with_shell == false) 
-			return false;
-	}	
-
-	//BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format("verify m_gcode_result end");
-    //boost::log::core::get()->flush();
-
-	for (size_t i = 0; i < m_tools.m_tool_visibles.size(); i++) 
-	{
-        if (m_tools.m_tool_visibles.at(i) == false)
-			return false;
-	}
-
-	bool full_range   = m_layers_slider->is_higher_at_max() && m_layers_slider->is_lower_at_min() && m_moves_slider->is_higher_at_max();
-    bool show_surface = full_range && is_visible(ExtrusionRole::erExternalPerimeter);  //show outer wall
-
-    if (show_surface) {
-        bool has_top    = false;
-        bool has_bottom = false;
-        for (size_t i = 0; i < m_roles.size(); i++) {
-            const ExtrusionRole& role = m_roles.at(i);
-            if (role == ExtrusionRole::erTopSolidInfill) {
-                has_top = true;
-            } else if (role == ExtrusionRole::erBottomSurface) {
-                has_bottom = true;
-            }
-        }
-	
-		// has top and show
-        if (has_top) {
-            show_surface = is_visible(ExtrusionRole::erTopSolidInfill);
-		}
-
-		// has bottom and show
-		if (show_surface) {
-            if (has_bottom) {
-                show_surface = is_visible(ExtrusionRole::erBottomSurface);  
-			}
-		}
-    }
-
-	return show_surface;
-}
-
 double LegacyRenderer::estimate_pixels_of_one_layer() const
 { 
 	auto                      camera        = GUI::wxGetApp().plater()->get_camera();
@@ -3634,13 +3938,8 @@ double LegacyRenderer::estimate_pixels_of_one_layer() const
 
 int LegacyRenderer::get_dynamic_stride(double layer_height_of_pixel) const
 {
-    if (layer_height_of_pixel <= 0.1) return 2;
-    //int s = std::max((int) (m_stride_factor * layer_height_of_pixel), 3);
-	int s = std::max((int)ceilf(m_stride_factor * layer_height_of_pixel), 3);
-    if (s > 6) {
-		return 0;
-	}
-	return s;
+    return remove_moire_enabled() ? preview_layer_lod_stride(layer_height_of_pixel, m_stride_factor)
+                                 : legacy_preview_layer_lod_stride(layer_height_of_pixel, m_stride_factor);
 }
 
 bool LegacyRenderer::should_be_filtered_of_layer(int stride, int layer) const
@@ -3650,27 +3949,8 @@ bool LegacyRenderer::should_be_filtered_of_layer(int stride, int layer) const
 	if (layers_num == 0 || layer < m_layers_z_range[0] || layer > m_layers_z_range[1] || layer < 0 || layer > layers_num)
         return true;
 
-	if (stride <= 0 || layer == m_layers_z_range[0] || layer == m_layers_z_range[1]) 
-		return false;	
-	
-	if (m_top_surface_layer.find(layer) != m_top_surface_layer.end()) 
-		return false;
-
-	//const Camera& camera = wxGetApp().plater()->get_camera();
-
-	
-	//if (!camera.is_looking_downward()) {
-        /*if ((layer - m_layers_z_range[0]) % stride == 0) {
-            return true;
-        }*/
- //   } else {
-	//	// from top to bottom
-        if ((m_layers_z_range[1] - layer) % stride == 0) {
-            return true;
-        }
-	//}
-	
-	return false;
+    return preview_layer_lod_skip(stride, unsigned(layer), m_layers_z_range[0], m_layers_z_range[1],
+                                  m_top_surface_layer.find(layer) != m_top_surface_layer.end());
 }
 
 const std::vector<double>& LegacyRenderer::get_filtered_layers_z_offset(const int dynamic_stride)
@@ -4100,7 +4380,6 @@ void LegacyRenderer::render_calibration_thumbnail(ThumbnailData& thumbnail_data,
     m_extrusions.role_visibility_flags = m_extrusions.role_visibility_flags | (1 << erBottomSurface);
 
     refresh_render_paths(false, false);
-
     _render_calibration_thumbnail_framebuffer(thumbnail_data, w, h, thumbnail_params, partplate_list, opengl_manager);
 
     // restore values and refresh render
@@ -4137,8 +4416,8 @@ void LegacyRenderer::log_memory_used(const std::string& label, int64_t additiona
 
 void LegacyRenderer::on_visibility_changed()
 {
-    // update buffers' render paths
-    refresh_render_paths();
+    // Keep resident geometry and rebuild the visible draw ranges and LOD assignments.
+    refresh_render_paths(remove_moire_enabled(), remove_moire_enabled());
     update_moves_slider();
     BaseRenderer::on_visibility_changed();
 }

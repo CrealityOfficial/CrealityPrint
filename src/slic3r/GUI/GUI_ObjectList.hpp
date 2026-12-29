@@ -5,6 +5,8 @@
 #include <vector>
 #include <set>
 #include <memory>
+#include <chrono>
+#include <functional>
 
 #include <wx/bitmap.h>
 #include <wx/dataview.h>
@@ -307,10 +309,21 @@ private:
     wxDataViewItem m_last_selected_item {nullptr};
 
     std::unique_ptr<ObjList_Png_Texture_Wrapper> m_png_textures;
+    ImTextureID m_toolbar_printer_edit_texture{nullptr};
+    unsigned    m_toolbar_printer_edit_size{0};
+    ImTextureID m_toolbar_printer_settings_texture{nullptr};
+    unsigned    m_toolbar_printer_settings_size{0};
     ImTextureID m_printer_setting_svg_texture{nullptr};
     ImTextureID m_printer_collapse_svg_texture{nullptr};
+    ImTextureID m_nozzle_card_svg_texture{nullptr};
+    ImTextureID m_nozzle_sync_svg_texture{nullptr};
+    ImTextureID m_nozzle_setting_svg_texture{nullptr};
     unsigned    m_printer_setting_svg_size{0};
     unsigned    m_printer_collapse_svg_size{0};
+    bool        m_printer_collapse_svg_dark{false};
+    unsigned    m_nozzle_card_svg_size{0};
+    unsigned    m_nozzle_sync_svg_size{0};
+    unsigned    m_nozzle_setting_svg_size{0};
 
     struct device_list_data
     {
@@ -371,6 +384,7 @@ private:
     bool                       m_device_list_dirty_mark_fluidd = true;
     std::string                m_last_printer_model;
     uint64_t                   m_last_printer_cover_revision = 0;
+    wxRect                     m_printer_cover_bounds;
 
 #ifdef __WXMSW__
     // Workaround for entering the column editing mode on Windows. Simulate keyboard enter when another column of the active line is selected.
@@ -405,6 +419,7 @@ private:
     void update_printer_model_texture();
     void update_printer_device_list_data(std::string vendor, bool bForce = false);
     void update_other_printer_device_list_data(bool bForce = false);
+    void render_device_list_popup(const ImVec2& position, float scale, bool is_dark);
     void draw_device_list_popup();
     void draw_device_list_content();
     bool set_cur_device_by_mac(std::string mac_addr);
@@ -433,6 +448,7 @@ public:
     void                update_objects_list_filament_column(size_t filaments_count);
     void                update_objects_list_filament_column_when_delete_filament(size_t filament_id, size_t filaments_count, int replace_filament_id = -1);
     void                update_filament_colors();
+    void request_bound_device_nozzles_for_filament_menu(std::function<void()> on_ready);
     // show/hide "Extruder" column for Objects List
     void                set_filament_column_hidden(const bool hide) const;
     // BBS
@@ -445,6 +461,10 @@ public:
     // update changed name in the object model
     void                update_name_in_model(const wxDataViewItem& item) const;
     void                update_name_in_list(int obj_idx, int vol_idx) const;
+    // Refresh the filament column from ModelObject/ModelVolume config without
+    // writing the displayed values back into the model.
+    void                sync_name_from_model(int obj_idx, int vol_idx);
+    void                sync_filament_from_model();
     void                update_filament_values_for_items(const size_t filaments_count);
     void                update_filament_values_for_items_when_delete_filament(const size_t filament_id, const int replace_id = -1);
     //BBS: update plate
@@ -509,6 +529,7 @@ public:
     void                del_info_item(const int obj_idx, InfoItemType type);
     void                split();
     void                merge(bool to_multipart_object);
+    void                merge_objects(const std::vector<size_t>& obj_idxs);
     // void                merge_volumes(); // BBS: merge parts to single part
     void                layers_editing();
 
@@ -678,8 +699,10 @@ public:
     void selected_object(ObjectDataViewModelNode* item);
     bool get_left_panel_fold() { return m_left_panel_fold; }
     void set_left_panel_fold(bool fold) { m_left_panel_fold = fold; }
-    void render_printer_preset_by_ImGui(bool folded_view = false);
-    void render_plate_tree_by_ImGui();
+    void render_printer_preset_by_ImGui(bool folded_view = false, bool toolbar_summary = false, float* nozzle_top = nullptr);
+    void render_printer_options_by_ImGui(bool attached);
+    void render_plate_tree_by_ImGui(float height_limit = -1.0f);
+    void open_nozzle_settings();
     void render_unfold_button();
 
     bool get_object_list_window_focus();
@@ -744,13 +767,18 @@ public:
         wxDataViewItemArray& selecteds);
 
     void render_current_device_name(const float max_right);
-    void request_nozzle_information_from_bound_device();
+    bool render_type_nozzle_controls(float scale, bool is_dark);
+    bool m_nozzle_settings_dialog_active{false};
+    void request_nozzle_information_from_bound_device(bool apply_to_project = true);
     bool sync_nozzle_information_from_bound_device();
 
     std::string   m_pending_nozzle_sync_device_mac;
     std::uint64_t m_nozzle_sync_request_serial {0};
     std::uint64_t m_pending_nozzle_sync_request_id {0};
     int           m_pending_nozzle_sync_updates_left {0};
+    bool          m_apply_nozzle_sync_to_project {true};
+    std::function<void()> m_filament_menu_nozzles_ready;
+    std::chrono::steady_clock::time_point m_nozzle_request_time;
 
     void request_scroll_to_node_imgui(ObjectDataViewModelNode* node);
     void consume_scroll_request_imgui(ObjectDataViewModelNode* node, float center = 0.5f);

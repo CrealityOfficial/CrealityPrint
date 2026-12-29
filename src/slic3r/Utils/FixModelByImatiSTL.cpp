@@ -1,5 +1,6 @@
 #include "FixModelByWin10.hpp"
 #include "libslic3r/Exception.hpp"
+#include "libslic3r/PaintReproject.hpp"
 
 #ifndef HAS_WIN10SDK
 
@@ -277,6 +278,14 @@ bool fix_model_by_imati_stl_gui(ModelObject& model_object, int volume_idx,
                                 GUI::ProgressDialog& progress_dialog, const wxString& msg_header,
                                 std::string& fix_result)
 {
+    return fix_model_by_imati_stl_gui(model_object, volume_idx, progress_dialog, msg_header, fix_result,
+                                     PaintReprojectRefinement::LegacyAdaptive);
+}
+
+bool fix_model_by_imati_stl_gui(ModelObject& model_object, int volume_idx,
+                                GUI::ProgressDialog& progress_dialog, const wxString& msg_header,
+                                std::string& fix_result, PaintReprojectRefinement refinement)
+{
     const uint64_t trace_id = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
 
     if (!has_mesh_repair_backend()) {
@@ -318,7 +327,7 @@ bool fix_model_by_imati_stl_gui(ModelObject& model_object, int volume_idx,
         condition.notify_all();
     };
 
-    auto worker_thread = std::thread([&model_object, &volumes, &ivolume, &phase, &on_progress, &success, &canceled, &finished, &condition, &mtx, &progress, &trace_id]() {
+    auto worker_thread = std::thread([&model_object, &volumes, &ivolume, &phase, &on_progress, &success, &canceled, &finished, &condition, &mtx, &progress, &trace_id, refinement]() {
 #ifdef HAS_IMATISTL
         RepairMessageBridge bridge;
 #endif
@@ -352,7 +361,7 @@ bool fix_model_by_imati_stl_gui(ModelObject& model_object, int volume_idx,
                         [&on_progress](int percent, const char* message) {
                             on_progress(message, unsigned(percent));
                         },
-                        [&canceled]() { return canceled.load(); }))
+                        [&canceled]() { return canceled.load(); }, refinement))
                     throw RepairCanceledException();
                 volumes[i]->calculate_convex_hull();
                 volumes[i]->invalidate_convex_hull_2d();
@@ -407,9 +416,17 @@ bool fix_model_by_imati_stl_gui(ModelObject& model_object, int volume_idx,
     return !canceled;
 }
 
-inline bool fix_model_by_win10_sdk_gui(ModelObject& model_object, int volume_idx, GUI::ProgressDialog& progress_dialog,
+bool fix_model_by_win10_sdk_gui(ModelObject& model_object, int volume_idx, GUI::ProgressDialog& progress_dialog,
                                 const wxString& msg_header, std::string& fix_result)
 {
+    return fix_model_by_win10_sdk_gui(model_object, volume_idx, progress_dialog, msg_header, fix_result,
+                                      PaintReprojectRefinement::LegacyAdaptive);
+}
+
+bool fix_model_by_win10_sdk_gui(ModelObject& model_object, int volume_idx, GUI::ProgressDialog& progress_dialog,
+                                const wxString& msg_header, std::string& fix_result, PaintReprojectRefinement refinement)
+{
+    (void)refinement;
     return false;
 }
 
@@ -422,10 +439,17 @@ namespace Slic3r {
 bool fix_model(ModelObject& model_object, int volume_idx, GUI::ProgressDialog& progress_dialog,
                const wxString& msg_header, std::string& fix_result)
 {
+    return fix_model(model_object, volume_idx, progress_dialog, msg_header, fix_result,
+                     PaintReprojectRefinement::LegacyAdaptive);
+}
+
+bool fix_model(ModelObject& model_object, int volume_idx, GUI::ProgressDialog& progress_dialog,
+               const wxString& msg_header, std::string& fix_result, PaintReprojectRefinement refinement)
+{
 #ifdef HAS_WIN10SDK
-    return fix_model_by_win10_sdk_gui(model_object, volume_idx, progress_dialog, msg_header, fix_result);
+    return fix_model_by_win10_sdk_gui(model_object, volume_idx, progress_dialog, msg_header, fix_result, refinement);
 #else
-    return fix_model_by_imati_stl_gui(model_object, volume_idx, progress_dialog, msg_header, fix_result);
+    return fix_model_by_imati_stl_gui(model_object, volume_idx, progress_dialog, msg_header, fix_result, refinement);
 #endif
 }
 

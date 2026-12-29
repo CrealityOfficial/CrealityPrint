@@ -1,5 +1,7 @@
 #include "SmoothSpeedAndAcc.hpp"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace Slic3r
 {
@@ -102,6 +104,44 @@ namespace Slic3r
         return  acceleration_limit_height_enable;
     }
 
+    SmoothSpeedAcc::ReplayState SmoothSpeedAcc::replay_state() const
+    {
+        return {current_limit_speed, current_limit_Acc, peak_weight_g};
+    }
+
+    void SmoothSpeedAcc::ReplayState::rebase_peak(double live_peak_g, double weight_shift_g)
+    {
+        peak_weight_g = std::max(live_peak_g, peak_weight_g + weight_shift_g);
+    }
+
+    bool SmoothSpeedAcc::can_replay(const ReplayState& start, const ReplayState& end, double weight_shift_g) const
+    {
+        if (start.speed != current_limit_speed || start.acceleration != current_limit_Acc ||
+            !std::isfinite(weight_shift_g) || weight_shift_g < 0.)
+            return false;
+        if (!acceleration_limit_mess_enable)
+            return true;
+        if (!std::isfinite(peak_weight_g) || !std::isfinite(end.peak_weight_g))
+            return false;
+        // Identical E registers reproduce every mass query. With a different
+        // prefix the whole segment must stay strictly below every mass range.
+        if (weight_shift_g == 0.)
+            return true;
+        const double bound = std::max(peak_weight_g, end.peak_weight_g + weight_shift_g);
+        for (const LimitData& limit : vctacceleration_limit_mass)
+            if (!(bound < limit.value1))
+                return false;
+        return true;
+    }
+
+    void SmoothSpeedAcc::restore_replay(ReplayState end, double weight_shift_g)
+    {
+        end.rebase_peak(peak_weight_g, weight_shift_g);
+        current_limit_speed = end.speed;
+        current_limit_Acc = end.acceleration;
+        peak_weight_g = end.peak_weight_g;
+    }
+
     void SmoothSpeedAcc::detect_speed(double& speed, const double value_e, const double current_layer_z)
     {
         if (acceleration_limit_mess_enable || acceleration_limit_height_enable)
@@ -201,7 +241,8 @@ namespace Slic3r
         {
             //double volume = value_e * (0.25 * material_diameter * material_diameter * 3.1415926);
             //value = volume * (material_density / 1000.0);
-            value = value_e ;
+            value = value_e;
+            peak_weight_g = std::isfinite(value) ? std::max(peak_weight_g, value) : std::numeric_limits<double>::infinity();
         }
         else if (limitType == LimitType::LIMIT_HEIGHT)
         {
@@ -212,26 +253,19 @@ namespace Slic3r
             return false;
 
         // Determine which limit configuration applies to current value
-        std::vector<LimitData> limit_data;
-        if (limitType == LimitType::LIMIT_MESS) {
-            limit_data = vctacceleration_limit_mass;
-        }
-        else if (limitType == LimitType::LIMIT_HEIGHT) {
-            limit_data = vctacceleration_limit_height;
-        }
-
-        for (size_t i = 0; i < limit_data.size(); i++)
+        const auto& limit_data = limitType == LimitType::LIMIT_MESS ?
+            vctacceleration_limit_mass : vctacceleration_limit_height;
+        for (const LimitData& limit : limit_data)
         {
-            LimitData& limit = limit_data[i];
-            double& value1 = limit.value1;
-            double& value2 = limit.value2;
+            const double value1 = limit.value1;
+            const double value2 = limit.value2;
 
             if (value <= value2 && value >= value1)
             {
                 //Acc
                 {
-                    double& s1 = limit.Acc1;
-                    double& s2 = limit.Acc2;
+                    const double s1 = limit.Acc1;
+                    const double s2 = limit.Acc2;
                     if ((value2 - value1) && (s1 - s2))
                     {
                         //y = ax + b
@@ -269,26 +303,19 @@ namespace Slic3r
             return false;
 
         // Determine which limit configuration applies to current value
-        std::vector<LimitData> limit_data;
-        if (limitType == LimitType::LIMIT_MESS) {
-            limit_data = vctacceleration_limit_mass;
-        }
-        else if (limitType == LimitType::LIMIT_HEIGHT) {
-            limit_data = vctacceleration_limit_height;
-        }
-
-        for (size_t i = 0; i < limit_data.size(); i++)
+        const auto& limit_data = limitType == LimitType::LIMIT_MESS ?
+            vctacceleration_limit_mass : vctacceleration_limit_height;
+        for (const LimitData& limit : limit_data)
         {
-            LimitData& limit = limit_data[i];
-            double& value1 = limit.value1;
-            double& value2 = limit.value2;
+            const double value1 = limit.value1;
+            const double value2 = limit.value2;
 
             if (value <= value2 && value >= value1)
             {
                 //Temp
                 {
-                    double& s1 = limit.Temp1;
-                    double& s2 = limit.Temp2;
+                    const double s1 = limit.Temp1;
+                    const double s2 = limit.Temp2;
                     if ((value2 - value1) && (s1 - s2))
                     {
                         //y = ax + b
@@ -316,7 +343,8 @@ namespace Slic3r
         {
             //double volume = value_e * (0.25 * material_diameter * material_diameter * 3.1415926);
             //value = volume * (material_density / 1000.0);
-            value = value_e  ;
+            value = value_e;
+            peak_weight_g = std::isfinite(value) ? std::max(peak_weight_g, value) : std::numeric_limits<double>::infinity();
         }
         else if (limitType == LimitType::LIMIT_HEIGHT)
         {
@@ -327,26 +355,19 @@ namespace Slic3r
             return false;
 
         // Determine which limit configuration applies to current value
-        std::vector<LimitData> limit_data;
-        if (limitType == LimitType::LIMIT_MESS) {
-            limit_data = vctacceleration_limit_mass;
-        }
-        else if (limitType == LimitType::LIMIT_HEIGHT) {
-            limit_data = vctacceleration_limit_height;
-        }
-
-        for (size_t i = 0; i < limit_data.size(); i++)
+        const auto& limit_data = limitType == LimitType::LIMIT_MESS ?
+            vctacceleration_limit_mass : vctacceleration_limit_height;
+        for (const LimitData& limit : limit_data)
         {
-            LimitData& limit = limit_data[i];
-            double& value1 = limit.value1;
-            double& value2 = limit.value2;
+            const double value1 = limit.value1;
+            const double value2 = limit.value2;
 
             if (value <= value2 && value >= value1)
             {
                 //speed
                 {
-                    double& s1 = limit.speed1;
-                    double& s2 = limit.speed2;
+                    const double s1 = limit.speed1;
+                    const double s2 = limit.speed2;
                     if ((value2 - value1) && (s1 - s2))
                     {
                         //y = ax + b

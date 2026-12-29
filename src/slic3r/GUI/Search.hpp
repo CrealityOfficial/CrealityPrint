@@ -15,6 +15,10 @@
 #include <wx/checkbox.h>
 #include <wx/dialog.h>
 #include <wx/srchctrl.h>
+#include <wx/weakref.h>
+#if defined(__WXMSW__) || defined(__WXOSX__)
+#include <wx/eventfilter.h>
+#endif
 
 #include "wxExtensions.hpp"
 #include "GUI_Utils.hpp"
@@ -22,6 +26,7 @@
 #include "Widgets/ScrolledWindow.hpp"
 #include "Widgets/TextInput.hpp"
 #include "Widgets/PopupWindow.hpp"
+#include "Widgets/PopupListStyle.hpp"
 #include "GUI_ObjectList.hpp"
 
 namespace Slic3r {
@@ -161,12 +166,10 @@ class SearchItem : public wxWindow
 {
 public:
     wxString      m_text;
-    int           m_index;
-    SearchDialog* m_sdialog{ nullptr };
     SearchObjectDialog* m_search_object_dialog{ nullptr };
     GUI::ObjectDataViewModelNode* m_item{ nullptr };
 
-    SearchItem(wxWindow *parent, wxString text, int index, SearchDialog *sdialog = nullptr, SearchObjectDialog* search_dialog = nullptr, wxString tooltip = "");
+    SearchItem(wxWindow* parent, wxString text, SearchObjectDialog* search_dialog, wxString tooltip);
     ~SearchItem(){};
 
     wxSize DrawTextString(wxDC &dc, const wxString &text, const wxPoint &pt, bool bold);
@@ -182,74 +185,60 @@ public:
 //------------------------------------------
 class SearchListModel;
 class SearchDialog : public PopupWindow
+#if defined(__WXMSW__) || defined(__WXOSX__)
+                   , private wxEventFilter
+#endif
 {
 public:
-    wxString search_str;
-    wxString default_string;
+    SearchDialog(OptionsSearcher* searcher, Preset::Type type, wxWindow* parent, TextInput* input, wxWindow* search_btn);
+    ~SearchDialog() override;
 
-    bool prevent_list_events{false};
-
-    wxColour m_text_color;
-    wxColour m_bg_colour;
-    wxColour m_hover_colour;
-    wxColour m_bold_colour;
-    wxColour m_thumb_color;
-
-    wxBoxSizer *m_sizer_body{nullptr};
-    wxBoxSizer *m_sizer_main{nullptr};
-    wxBoxSizer *m_sizer_border{nullptr};
-    wxBoxSizer *m_listsizer{nullptr};
-
-    wxWindow *m_border_panel{nullptr};
-    wxWindow *m_client_panel{nullptr};
-    wxWindow *m_listPanel{nullptr};
-
-    wxWindow *m_event_tag{nullptr};
-    wxWindow *m_search_item_tag{nullptr};
-
-    int       em;
-    const int POPUP_WIDTH  = 38;
-    const int POPUP_HEIGHT = 40;
-
-    TextInput *  search_line{nullptr};
-    wxTextCtrl *  search_line2{nullptr};
-    Preset::Type     search_type = Preset::TYPE_INVALID;
-
-    wxDataViewCtrl * search_list{nullptr};
-    ScrolledWindow * m_scrolledWindow{nullptr};
-    SearchListModel *search_list_model{nullptr};
-    wxCheckBox *     check_category{nullptr};
-
-    OptionsSearcher *searcher{nullptr};
-
-    void OnInputText(wxCommandEvent &event);
-    void OnLeftUpInTextCtrl(wxEvent &event);
-    void OnKeyDown(wxKeyEvent &event);
-
-    void OnActivate(wxDataViewEvent &event);
-    void OnSelect(wxDataViewEvent &event);
-
-    void OnCheck(wxCommandEvent &event);
-    void OnMotion(wxMouseEvent &event);
-    void OnLeftDown(wxMouseEvent &event);
-
-    void update_list();
-
-public:
-    SearchDialog(OptionsSearcher *searcher, Preset::Type type, wxWindow *parent, TextInput *input, wxWindow *search_btn);
-    ~SearchDialog();
-
-    void MSWDismissUnfocusedPopup();
-    void Popup(wxPoint position = wxDefaultPosition);
-    void OnDismiss();
-    void Dismiss();
+    void Popup(wxWindow* focus = nullptr) override;
+#ifdef __WXMSW__
+    void Refresh(bool erase_background = true, const wxRect* rect = nullptr) override;
+#endif
     void Die();
-    void ProcessSelection(wxDataViewItem selection);
     void msw_rescale();
-    // void on_sys_color_changed() override;
 
 protected:
-    // void on_dpi_changed(const wxRect& suggested_rect) override { msw_rescale(); }
+    void OnDismiss() override;
+
+private:
+    void OnInputText(wxCommandEvent& event);
+#if defined(__WXMSW__) || defined(__WXOSX__)
+    int FilterEvent(wxEvent& event) override;
+#endif
+#ifdef __WXMSW__
+    WXLRESULT MSWWindowProc(WXUINT message, WXWPARAM wparam, WXLPARAM lparam) override;
+    void present_layered();
+#endif
+    void update_list();
+    void paint(wxPaintEvent& event);
+    void render(wxDC& dc, bool composite_corners = false);
+    int header_height() const;
+    int row_height() const;
+    int content_height() const;
+    int item_at(const wxPoint& point) const;
+    void set_scroll(int offset);
+    void detach_input();
+
+    OptionsSearcher* m_searcher;
+    Preset::Type m_search_type;
+    wxWeakRef<TextInput> m_trigger;
+    wxWeakRef<wxTextCtrl> m_input;
+    wxWeakRef<wxWindow> m_anchor;
+    TextInput* m_popup_input = nullptr;
+#ifdef __WXMSW__
+    GUI::PopupListStyle::LightPopupShadow m_light_shadow;
+    bool m_layered = false;
+    bool m_repaint_pending = false;
+#endif
+    std::vector<wxString> m_results;
+    int m_scroll = 0;
+    int m_hover = -1;
+    int m_pressed = -1;
+    int m_thumb_grab = -1;
+    bool m_finished = false;
 };
 
 // ----------------------------------------------------------------------------

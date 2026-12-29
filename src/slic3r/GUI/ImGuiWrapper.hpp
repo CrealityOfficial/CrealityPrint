@@ -30,6 +30,7 @@ struct ImRect;
 namespace Slic3r {
 namespace GUI {
 
+enum class ScopeSwitchThumbLayer;
 
 bool get_data_from_svg(const std::string &filename, unsigned int max_size_px, ThumbnailData &thumbnail_data);
 
@@ -56,14 +57,17 @@ class ImGuiWrapper
     bool m_font_cjk{ false };
     bool m_is_korean{ false };
     float m_font_size{ 18.0 };
+    float m_tool_popup_font_size{ 16.0f };
     unsigned m_font_texture{ 0 };
+    int m_scope_thumb_rim_rect = -1;
+    int m_scope_thumb_fill_rect = -1;
     unsigned m_font_another_texture{ 0 };
     float m_style_scaling{ 1.0 };
     unsigned m_mouse_buttons{ 0 };
     bool m_disabled{ false };
     bool m_new_frame_open{ false };
-    // 修复: 字体纹理构建失败（低内存）后的退避状态，避免每帧反复申请大块内存造成 retry storm。
-    // 失败后在 m_font_init_retry_delay 内不再重试，超时后允许再次尝试以便内存恢复时自愈。
+    // 修复: 字体纹理构建失败（低内存）后的退避状态，避免每帧反复申请大块内存造成 retry storm�?
+    // 失败后在 m_font_init_retry_delay 内不再重试，超时后允许再次尝试以便内存恢复时自愈�?
     bool m_font_init_failed{ false };
     std::chrono::steady_clock::time_point m_font_init_last_fail_time{};
     static constexpr std::chrono::seconds m_font_init_retry_delay{ 10 };
@@ -72,6 +76,14 @@ class ImGuiWrapper
 #endif // ENABLE_ENHANCED_IMGUI_SLIDER_FLOAT
     std::map<wchar_t, int> m_custom_glyph_rects_ids;
     std::string m_clipboard_text;
+public:
+    struct GlassWindow {
+        ImGuiID id;
+        ImVec4 tint;
+    };
+
+private:
+    std::vector<GlassWindow> m_glass_windows;
 
 public:
     struct LastSliderStatus {
@@ -88,12 +100,13 @@ public:
 
     ImGuiWrapper();
     ~ImGuiWrapper();
+    bool is_korean() const { return m_is_korean; }
 
     void read_glsl_version();
 
     void set_language(const std::string &language);
     void set_display_size(float w, float h);
-    void set_scaling(float font_size, float scale_style, float scale_both);
+    void set_scaling(float font_size, float scale_style, float scale_both, float tool_popup_scale);
     bool update_mouse_data(wxMouseEvent &evt);
     bool update_key_data(wxKeyEvent &evt);
     void reset_imgui_input_state();
@@ -104,6 +117,9 @@ public:
     const ImWchar *get_glyph_ranges() const { return m_glyph_ranges; } // language specific
 
     void new_frame();
+    bool prepare_glass_window(const char* name);
+    bool begin_glass_child(const char* name, const ImVec2& size, bool border, ImGuiWindowFlags flags, const ImVec4& tint);
+    const std::vector<GlassWindow>& glass_windows() const { return m_glass_windows; }
     void render();
 
     float scaled(float x) const { return x * m_font_size; }
@@ -126,7 +142,7 @@ public:
 	void set_next_window_size(float x, float y, ImGuiCond cond);
 
     /* BBL style widgets */
-    bool bbl_combo_with_filter(const char* label, const std::string& preview_value, const std::vector<std::string>& all_items, std::vector<int>* filtered_items_idx, bool* is_filtered, float item_height = 0.0f);
+    bool bbl_combo_with_filter(const char* label, const std::string& preview_value, const std::vector<std::string>& all_items, std::vector<int>* filtered_items_idx, bool* is_filtered, float item_height = 0.0f, float popup_width = 0.0f);
     bool bbl_input_double(const wxString &label, const double &value, const std::string &format = "%0.2f");
     bool bbl_slider_float(const std::string &label, float* v, float v_min, float v_max, const char* format = "%.3f", float power = 1.0f, bool clamp = true, const wxString& tooltip = {});
     bool bbl_slider_float_style(const std::string &label, float* v, float v_min, float v_max, const char* format = "%.3f", float power = 1.0f, bool clamp = true, const wxString& tooltip = {});
@@ -138,8 +154,13 @@ public:
 
     /* dragable window */
     void set_draggable_window_pos(float x, float y, int flag, float pivot_x, float pivot_y, bool force = false);
-    bool begin_with_drag(const std::string& name, int flags = 0);
-    bool begin_with_drag(const wxString& name, int flags = 0);
+    void clamp_draggable_window_on_release(float min_x, float min_y);
+    // drag_region_height: height in pixels, measured from the top of the window,
+    // in which a press starts dragging the window. Zero keeps the default
+    // title bar strip. Windows that draw their own header can pass their
+    // header height so the header becomes the drag handle.
+    bool begin_with_drag(const std::string& name, int flags = 0, float drag_region_height = 0.f);
+    bool begin_with_drag(const wxString& name, int flags = 0, float drag_region_height = 0.f);
 
     bool begin(const std::string &name, int flags = 0);
     bool begin(const wxString &name, int flags = 0);
@@ -203,6 +224,8 @@ public:
                      int &                         mouse_wheel,
                      bool                          is_localized);
     void bold_text(const std::string &str);
+    static constexpr float preview_heading_scale = 16.0f / 15.0f;
+    void draw_preview_heading(const std::string& text, ImVec2 left_center, float width, ImU32 color, bool centered = false);
     void title(const std::string& str);
     void title(const std::string &str, bool suppress_seperator);
 
@@ -365,6 +388,52 @@ public:
     //BBS
     static void on_change_color_mode(bool is_dark);
     static void push_toolbar_style(const float scale);
+    static float tool_popup_button_gap(float fallback);
+    float clipping_slider_offset(const wxString& label, const wxString& reset) const;
+    static bool paint_tool_button(const char* icon, const ImVec2& size, bool selected);
+    ImFont* tool_popup_body_font(float scale) const;
+    static void draw_scope_switch_capsule(ImDrawList& draw, const ImVec2& lo, const ImVec2& hi, ImU32 color);
+    void draw_scope_switch_gradient(ImDrawList& draw, const ImVec2& lo, const ImVec2& hi,
+                                    ScopeSwitchThumbLayer layer) const;
+
+    static void draw_panel_button_feedback(float scale, bool dark);
+    static void draw_panel_input(ImDrawList* draw, ImVec2 lo, ImVec2 hi, float scale, bool is_dark,
+                                 bool focused, bool pressed, bool disabled);
+    struct PanelSelectorState {
+        bool hovered;
+        bool pressed;
+        bool popup_open;
+        bool disabled;
+    };
+
+    static void draw_panel_selector(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi, float scale,
+                                    bool is_dark, const char* preview, const PanelSelectorState& state);
+    static bool begin_panel_combo(const char* id, const char* preview, float width, float scale,
+                                  bool is_dark, bool enabled, ImGuiComboFlags height_flags);
+    static bool begin_combo_list_popup(const char* id);
+
+    class ComboListStyle
+    {
+    public:
+        ComboListStyle(float scale, bool dark);
+        ~ComboListStyle();
+        ComboListStyle(const ComboListStyle&) = delete;
+        ComboListStyle& operator=(const ComboListStyle&) = delete;
+    };
+
+    class ToolPopupStyle
+    {
+    public:
+        explicit ToolPopupStyle(float scale, bool dark);
+        ~ToolPopupStyle();
+        ToolPopupStyle(const ToolPopupStyle&) = delete;
+        ToolPopupStyle& operator=(const ToolPopupStyle&) = delete;
+
+    private:
+        ImFont* m_previous_title_font;
+        ImFont* m_previous_body_font;
+        bool m_font_pushed = false;
+    };
     static void pop_toolbar_style();
     static void push_menu_style(const float scale);
     static void pop_menu_style();
@@ -385,7 +454,9 @@ public:
     static int TOOLBAR_WINDOW_FLAGS;
 
 private:
-    void init_font(bool compress);
+    void init_font(bool compress, bool use_tool_popup_fonts = true);
+    ImFont* m_tool_popup_font = nullptr;
+    ImFont* m_tool_popup_bold_font = nullptr;
     void init_font_all(bool compress);
     void init_input();
     void init_style();

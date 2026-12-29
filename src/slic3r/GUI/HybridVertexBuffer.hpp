@@ -10,13 +10,14 @@ struct HybridVertexVector {
 	HybridVertexVector(bool use_short_type = true);
     ~HybridVertexVector();
 
-    HybridVertexVector(HybridVertexVector&& other);
+    // Allow outer vectors to relocate vertex buffers without copying their data.
+    HybridVertexVector(HybridVertexVector&& other) noexcept;
     HybridVertexVector(const HybridVertexVector& other);
 
     HybridVertexVector(unsigned int count);
 
     HybridVertexVector& operator=(const HybridVertexVector& other);
-    HybridVertexVector& operator=(HybridVertexVector&& other);
+    HybridVertexVector& operator=(HybridVertexVector&& other) noexcept;
 
     size_t          size() const;
     size_t          capacity() const;
@@ -31,9 +32,11 @@ struct HybridVertexVector {
 
 	//void   push_back(const short& _Val);
     void   push_back(const float& _Val);
+    // 一次追加 count 个分量；源数据不得与容器内部存储重叠。
+    void   append(const float* values, size_t count);
     void                  emplace_back(const unsigned short& _Val);
     void                  shrink_to_fit();
-    //void                  reserve(size_t count);
+    void                  reserve(size_t count);
     const void* data() const;
     
  #if 0

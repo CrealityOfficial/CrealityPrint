@@ -2,6 +2,7 @@
 #define slic3r_ExtrusionEntity_hpp_
 
 #include "Polygon.hpp"
+#include "BoundingBox.hpp"
 #include <memory>
 #include <optional>
 #include <assert.h>
@@ -209,6 +210,13 @@ protected:
     int m_cooling_node{-1};
     CustomizeFlag m_customize_flag{CustomizeFlag::cfNone};
 };
+
+// Perimeter collections are split by this predicate when inner and outer walls
+// use different filaments. inset_idx is authoritative for overhang segments.
+inline bool is_inner_wall_extrusion(const ExtrusionEntity &entity)
+{
+    return entity.inset_idx > 0 || (entity.inset_idx < 0 && entity.role() != erExternalPerimeter);
+}
 
 typedef std::vector<ExtrusionEntity*> ExtrusionEntitiesPtr;
 
@@ -596,6 +604,9 @@ class ExtrusionLoop : public ExtrusionEntity
 {
 public:
     ExtrusionPaths paths;
+    // Original Classic external-wall flow, retained when overhang detection
+    // changes every path role and width. Other loops leave this unset.
+    std::optional<float> external_perimeter_reference_width;
 
     ExtrusionLoop(ExtrusionLoopRole role = elrDefault) : m_loop_role(role) {}
     ExtrusionLoop(const ExtrusionPaths &paths, ExtrusionLoopRole role = elrDefault) : paths(paths), m_loop_role(role) {}

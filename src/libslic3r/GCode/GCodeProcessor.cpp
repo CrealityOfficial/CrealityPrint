@@ -1,3 +1,6 @@
+#include "GCodeExportBuffer.hpp"
+#include <boost/iostreams/device/array.hpp>
+#include <boost/iostreams/stream.hpp>
 #include "ExtrusionEntity.hpp"
 #include "PrintConfig.hpp"
 #include "libslic3r/libslic3r.h"
@@ -9,6 +12,8 @@
 #include "libslic3r/FDM/MachineVender.hpp"
 
 #include "GCodeProcessor.hpp"
+#include "FloatingShellCooling.hpp"
+#include "CustomFanControl.hpp"
 
 #include <boost/log/trivial.hpp>
 #include <boost/algorithm/string/predicate.hpp>
@@ -21,10 +26,13 @@
 
 #include <float.h>
 #include <algorithm>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <assert.h>
 #include <regex>
 #include <charconv>
 #include <system_error>
+#include <stdexcept>
 #include <cctype>
 #include <cstdlib>
 #include <limits>
@@ -254,9 +262,20 @@ void GCodeProcessor::TimeBlock::set_junction(float s_v2, float c_v2, float e_v2)
     solution.cruise_v2 = c_v2;
     solution.end_v2    = e_v2;
 
-    feedrate_profile.entry = sqrt(solution.start_v2);
     feedrate_profile.cruise = sqrt(solution.cruise_v2);
-    feedrate_profile.exit   = sqrt(solution.end_v2);
+    // Only the solved profile can establish constant speed. Do not infer
+    // this from a repeated command or nominal rate across a junction.
+    if (s_v2 == c_v2 && e_v2 == c_v2 && c_v2 > 0.f && std::isfinite(c_v2) &&
+        common.distance > 0.f && common.acceleration > 0.f) {
+        feedrate_profile.entry = feedrate_profile.exit = feedrate_profile.cruise;
+        trapezoid.accelerate_until = 0.f;
+        trapezoid.decelerate_after = common.distance;
+        trapezoid.cruise_feedrate = feedrate_profile.cruise;
+        trapezoid.elapsed_time = common.distance / feedrate_profile.cruise;
+        return;
+    }
+    feedrate_profile.entry = sqrt(solution.start_v2);
+    feedrate_profile.exit  = sqrt(solution.end_v2);
 
     calculate_trapezoid();
 }
@@ -436,6 +455,9 @@ void GCodeProcessor::TimeMachine::initialize_klipper_toolhead_defaults(float bas
     klipper_toolhead.max_accel_to_decel       = std::min(klipper_toolhead.requested_accel_to_decel, clamped_acceleration);
     klipper_toolhead.square_corner_velocity   = square_corner_velocity;
     klipper_toolhead.junction_deviation       = square_corner_v2 * (std::sqrt(2.0f) - 1.0f) / clamped_acceleration;
+    klipper_toolhead.velocity_overridden = false;
+    klipper_toolhead.acceleration_overridden = false;
+    klipper_toolhead.accel_to_decel_overridden = false;
 }
 
 void GCodeProcessor::TimeMachine::initialize_klipper_special_motion_limits(float base_z_velocity,
@@ -453,6 +475,10 @@ void GCodeProcessor::TimeMachine::initialize_klipper_special_motion_limits(float
 void GCodeProcessor::TimeMachine::reset()
 {
     runtime.enabled = false;
+    marlin.acceleration_overridden = false;
+    marlin.deceleration_overridden = false;
+    marlin.retract_acceleration_overridden = false;
+    marlin.travel_acceleration_overridden = false;
     marlin.acceleration             = DEFAULT_ACCELERATION;
     marlin.deceleration             = DEFAULT_ACCELERATION;
     marlin.max_acceleration         = 0.0f;
@@ -485,6 +511,8 @@ void GCodeProcessor::TimeMachine::reset()
     runtime.additional_flush_time = 0.0f;
     runtime.print_start.reset();
     queue_.clear();
+    queue_begin_ = 0;
+    std::vector<JunctionInfo>().swap(m_delayed_junctions);
     junction_flush_time_ = default_flush_time_;
 }
 
@@ -533,9 +561,9 @@ void GCodeProcessor::TimeMachine::simulate_st_synchronize_klipper(unsigned int l
     assert(runtime.blocks.empty());
 
     // st_synchronize is a hard synchronization point: all queued Klipper moves finish before dwell time starts.
-    if (!queue_.empty()) {
+    if (!empty()) {
         flush_time_klipper(false);
-        assert(queue_.empty());
+        assert(empty());
     }
 
     runtime.additional_time += additional_time;
@@ -615,9 +643,35 @@ static void recalculate_trapezoids(std::vector<GCodeProcessor::TimeBlock>& block
     }
 }
 
+size_t GCodeProcessor::TimeMachine::pending_move_count() const
+{
+    assert(queue_begin_ <= queue_.size());
+    return queue_.size() - queue_begin_;
+}
+
+void GCodeProcessor::TimeMachine::consume_queue_prefix(size_t count)
+{
+    assert(count <= pending_move_count());
+    queue_begin_ += count;
+
+    if (queue_begin_ == queue_.size()) {
+        queue_.clear();
+        queue_begin_ = 0;
+        return;
+    }
+
+    const size_t remaining = pending_move_count();
+    if (queue_begin_ >= remaining) {
+        using Difference = std::vector<TimeBlock>::difference_type;
+        queue_.erase(queue_.begin(),
+                     queue_.begin() + static_cast<Difference>(queue_begin_));
+        queue_begin_ = 0;
+    }
+}
+
 bool GCodeProcessor::TimeMachine::add_move(TimeBlock&& move)
 {
-    if (!queue_.empty()) {
+    if (!empty()) {
         move.calc_junction(queue_.back());
         junction_flush_time_ -= move.common.min_move_t;
     }
@@ -632,29 +686,26 @@ bool GCodeProcessor::TimeMachine::should_flush() const
 
 
 // Solve the ACCEL_TO_DECEL lookahead in-place and return the prefix safe to account.
-size_t GCodeProcessor::TimeMachine::solve_accel_to_decel(std::vector<TimeBlock>& queue, bool lazy)
+size_t GCodeProcessor::TimeMachine::solve_accel_to_decel(
+    std::vector<TimeBlock>& queue, bool lazy, size_t begin, std::vector<JunctionInfo>& delayed)
 {
     // AccelToDecel solver: reproduce the i7 MoveQueue.flush() lookahead that
     // propagates max_accel_to_decel limits via the start-speed budget.
-    int flush_count = (int)queue.size();
+    assert(begin <= queue.size());
+    delayed.clear();
+
+    int flush_count = static_cast<int>(queue.size() - begin);
     if (flush_count == 0)
         return 0;
 
-    struct JunctionInfo
-    {
-        TimeBlock* move;
-        float      start_v2;
-        float      next_start_v2;
-    };
 
     bool update_flush_count = lazy;
-    std::vector<JunctionInfo> delayed;
     float next_end_v2                  = 0.0f;
     float next_accel_to_decel_start_v2 = 0.0f;
     float peak_cruise_v2               = 0.0f;
 
     for (int i = flush_count - 1; i >= 0; --i) {
-        TimeBlock& move = queue[i];
+        TimeBlock& move = queue[begin + static_cast<size_t>(i)];
         float reachable_start_v2 = next_end_v2 + move.common.delta_v2;
         float start_v2           = std::min(move.common.max_start_v2, reachable_start_v2);
         float reachable_accel_to_decel_start_v2 = next_accel_to_decel_start_v2 + move.accel_to_decel.delta_v2;
@@ -693,6 +744,7 @@ size_t GCodeProcessor::TimeMachine::solve_accel_to_decel(std::vector<TimeBlock>&
         next_accel_to_decel_start_v2 = accel_to_decel_start_v2;
     }
 
+    delayed.clear();
     if (update_flush_count || flush_count == 0)
         return 0;
 
@@ -793,16 +845,22 @@ void GCodeProcessor::TimeMachine::flush_minimum_cruise_ratio(std::vector<TimeBlo
 }
 #endif // end of flush_minimum_cruise_ratio
 
-bool GCodeProcessor::TimeMachine::empty() const { return queue_.empty(); }
+bool GCodeProcessor::TimeMachine::empty() const
+{
+    return pending_move_count() == 0;
+}
 
 double GCodeProcessor::TimeMachine::elapsed_time_klipper() const
 {
     // The published time only includes finalized moves. Price the pending
     // lookahead at this boundary without draining it or changing junction speeds.
     double elapsed = runtime.time + runtime.additional_time;
-    if (!queue_.empty()) {
-        auto pending = queue_;
-        solve_accel_to_decel(pending, false);
+    if (!empty()) {
+        // Observe only unconsumed moves; never mutate the live queue or scratch.
+        using Difference = std::vector<TimeBlock>::difference_type;
+        std::vector<TimeBlock> pending(queue_.begin() + static_cast<Difference>(queue_begin_), queue_.end());
+        std::vector<JunctionInfo> delayed;
+        solve_accel_to_decel(pending, false, 0, delayed);
         for (const auto& block : pending)
             elapsed += block.time();
     }
@@ -818,17 +876,15 @@ void GCodeProcessor::TimeMachine::flush_time_klipper(bool lazy)
 
     assert(runtime.blocks.empty());
     junction_flush_time_ = default_flush_time_;
-    const size_t flush_count = solve_accel_to_decel(queue_, lazy);
+    const size_t flush_count = solve_accel_to_decel(queue_, lazy, queue_begin_, m_delayed_junctions);
     if (flush_count == 0)
         return;
 
-    auto flush_end = queue_.begin() + static_cast<std::vector<TimeBlock>::difference_type>(flush_count);
-    account_klipper_blocks(queue_.begin(), flush_end);
-
-    if (flush_count == queue_.size())
-        queue_.clear();
-    else
-        queue_.erase(queue_.begin(), flush_end);
+    using Difference = std::vector<TimeBlock>::difference_type;
+    auto first = queue_.begin() + static_cast<Difference>(queue_begin_);
+    auto last = first + static_cast<Difference>(flush_count);
+    account_klipper_blocks(first, last);
+    consume_queue_prefix(flush_count);
 }
 
 // Account time that is not attached to a motion block, such as dwell after a queue drain.
@@ -869,6 +925,7 @@ void GCodeProcessor::TimeMachine::account_klipper_blocks(std::vector<TimeBlock>:
         const TimeBlock& block             = *it;
         const bool       flush_related     = block.flags.flush_stage || block.flags.flush_related_stage;
         const double     motion_block_time = block.time();
+
         double           block_time        = motion_block_time;
         double           category_time     = flush_related ? 0.0 : motion_block_time;
         if (flush_related)
@@ -894,7 +951,7 @@ void GCodeProcessor::TimeMachine::account_klipper_blocks(std::vector<TimeBlock>:
             runtime.moves_time[static_cast<size_t>(block.common.move_type)] += static_cast<float>(category_time);
         if (count_role_bucket)
             runtime.roles_time[static_cast<size_t>(block.common.role)] += static_cast<float>(category_time);
-        if (block.common.layer_id >= runtime.layers_time.size()) {
+        if (block.common.layer_id > runtime.layers_time.size()) {
             runtime.layers_time.resize(block.common.layer_id);
 #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
             runtime.layer_moves_time.resize(block.common.layer_id);
@@ -931,12 +988,12 @@ void GCodeProcessor::TimeMachine::finalize_time_klipper(unsigned int layer_id)
 
     assert(runtime.blocks.empty());
 
-    if (!queue_.empty())
+    if (!empty())
         flush_time_klipper(false);
 
     calculate_time_klipper_additional_time(layer_id);
 
-    assert(queue_.empty());
+    assert(empty());
 }
 void GCodeProcessor::TimeMachine::calculate_time(size_t keep_last_n_blocks)
 {
@@ -956,6 +1013,7 @@ void GCodeProcessor::TimeMachine::calculate_time(size_t keep_last_n_blocks)
         const TimeBlock& block         = runtime.blocks[i];
         const bool       flush_related = block.flags.flush_stage || block.flags.flush_related_stage;
         float            block_time    = block.time();
+
         float            category_time = flush_related ? 0.0f : block_time;
         if (flush_related)
             runtime.flushing_time += block_time;
@@ -979,7 +1037,7 @@ void GCodeProcessor::TimeMachine::calculate_time(size_t keep_last_n_blocks)
             runtime.moves_time[static_cast<size_t>(block.common.move_type)] += category_time;
         if (count_role_bucket)
             runtime.roles_time[static_cast<size_t>(block.common.role)] += category_time;
-        if (block.common.layer_id >= runtime.layers_time.size()) {
+        if (block.common.layer_id > runtime.layers_time.size()) {
             runtime.layers_time.resize(block.common.layer_id);
 #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
             runtime.layer_moves_time.resize(block.common.layer_id);
@@ -1026,10 +1084,10 @@ void GCodeProcessor::TimeProcessor::reset()
     machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)].runtime.enabled = true;
 }
 
-void GCodeProcessor::TimeProcessor::post_process(const std::string& filename, std::vector<GCodeProcessorResult::MoveVertex>& moves, std::vector<size_t>& lines_ends, size_t total_layer_num,float filament_used, float flush_times)
+void GCodeProcessor::TimeProcessor::post_process(const std::string& filename, std::vector<GCodeProcessorResult::MoveVertex>& moves, std::vector<size_t>& lines_ends, size_t total_layer_num,float filament_used, float flush_times, GCodeExportBuffer* export_buffer)
 {
-    FilePtr in{ boost::nowide::fopen(filename.c_str(), "rb") };
-    if (in.f == nullptr)
+    FilePtr in{ export_buffer ? nullptr : boost::nowide::fopen(filename.c_str(), "rb") };
+    if (!export_buffer && in.f == nullptr)
         throw Slic3r::RuntimeError(std::string("Time estimator post process export failed.\nCannot open file for reading.\n"));
 
     const bool disable_m73 = this->disable_m73;
@@ -1037,8 +1095,8 @@ void GCodeProcessor::TimeProcessor::post_process(const std::string& filename, st
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ <<  boost::format(":  before process %1%")%filename.c_str();
     // temporary file to contain modified gcode
     std::string out_path = filename + ".postprocess";
-    FilePtr out{ boost::nowide::fopen(out_path.c_str(), "wb") };
-    if (out.f == nullptr) {
+    FilePtr out{ export_buffer ? nullptr : boost::nowide::fopen(out_path.c_str(), "wb") };
+    if (!export_buffer && out.f == nullptr) {
         throw Slic3r::RuntimeError(std::string("Time estimator post process export failed.\nCannot open file for writing.\n"));
     }
 
@@ -1103,11 +1161,11 @@ void GCodeProcessor::TimeProcessor::post_process(const std::string& filename, st
 
     // replace placeholder lines with the proper final value
     // gcode_line is in/out parameter, to reduce expensive memory allocation
-    auto process_placeholders = [&](std::string& gcode_line) {
+    auto process_placeholders = [&](std::string_view source, std::string& gcode_line) {
         int extra_lines_count = 0;
 
         // remove trailing '\n'
-        auto line = std::string_view(gcode_line).substr(0, gcode_line.length() - 1);
+        auto line = source.substr(0, source.length() - 1);
 
         std::string ret;
         if (line.length() > 1) {
@@ -1304,7 +1362,54 @@ void GCodeProcessor::TimeProcessor::post_process(const std::string& filename, st
     unsigned int igcode_lines = 0;
     std::vector<std::pair<unsigned int, unsigned int>> offsets;
 
-    {
+    std::vector<GCodeExportBuffer::Edit> text_edits;
+    if (export_buffer) {
+        const size_t records = export_buffer->generated_line_count();
+        igcode_lines = static_cast<unsigned int>(records);
+        std::string scratch;
+        for (const GCodeExportBuffer::GenerationEvent& event : export_buffer->generation_events()) {
+            if (event.kind == GCodeExportBuffer::GenerationEventKind::ExistingM73 && !disable_m73)
+                continue;
+            line_id = event.line_id;
+            gcode_line.clear();
+            if (event.kind == GCodeExportBuffer::GenerationEventKind::Motion) {
+                // Classification already excluded placeholders and checked G1/G2/G3.
+                // is_temporary_decoration currently accepts every line.
+                if (!disable_m73) {
+                    // Preserve the decoration guard's debug preconditions without
+                    // reconstructing the complete motion line in release builds.
+                    assert(event.size != 0);
+                    assert(export_buffer->generation_span(event.offset + event.size - 1, 1, scratch).back() == '\n');
+                    const unsigned int extra = process_line_move(g1_lines_counter++);
+                    if (extra > 0) {
+                        offsets.push_back({line_id, extra});
+                        text_edits.push_back({event.offset, 0, std::move(export_line), 0});
+                        export_line.clear();
+                    }
+                }
+                continue;
+            }
+            if (event.kind == GCodeExportBuffer::GenerationEventKind::ExistingM73) {
+                if (disable_m73) {
+                    offsets.push_back({line_id, static_cast<unsigned int>(-1)});
+                    text_edits.push_back({event.offset, event.size, std::string{}, 1});
+                }
+                continue;
+            }
+            const std::string_view raw = export_buffer->generation_span(event.offset, event.size, scratch);
+            gcode_line.clear();
+            auto [processed, added] = process_placeholders(raw, gcode_line);
+            if (processed && added != 0)
+                offsets.push_back({line_id, static_cast<unsigned int>(added)});
+            if (!processed)
+                continue;
+            const int old_lf = static_cast<int>(std::count(raw.begin(), raw.end(), '\n'));
+            const int new_lf = static_cast<int>(std::count(gcode_line.begin(), gcode_line.end(), '\n'));
+            igcode_lines += static_cast<unsigned int>(std::max(0, new_lf - old_lf));
+            if (gcode_line != raw)
+                text_edits.push_back({event.offset, event.size, std::move(gcode_line), 1});
+        }
+    } else {
         // Read the input stream 64kB at a time, extract lines and process them.
         std::vector<char> buffer(65536 * 10, 0);
         // Line buffer.
@@ -1333,7 +1438,7 @@ void GCodeProcessor::TimeProcessor::post_process(const std::string& filename, st
                         gcode_line += '\n';
                     int igcode_line_1 = std::count(gcode_line.begin(), gcode_line.end(), '\n');
                     // replace placeholder lines
-                    auto [processed, lines_added_count] = process_placeholders(gcode_line);
+                    auto [processed, lines_added_count] = process_placeholders(gcode_line, gcode_line);
                     if (processed && lines_added_count != 0)
                         offsets.push_back({ line_id, lines_added_count });
 
@@ -1377,9 +1482,14 @@ void GCodeProcessor::TimeProcessor::post_process(const std::string& filename, st
     }
     std::string _gcode_lines = "; gcode_lines = ";
     _gcode_lines += std::to_string(++igcode_lines);
-    export_line += _gcode_lines;
-    if (!export_line.empty())
-        write_string(export_line);
+    if (export_buffer) {
+        text_edits.push_back({export_buffer->size(), 0, std::move(_gcode_lines), 2});
+        export_buffer->apply_edits(export_buffer->revision(), std::move(text_edits));
+    } else {
+        export_line += _gcode_lines;
+        if (!export_line.empty())
+            write_string(export_line);
+    }
 
     out.close();
     in.close();
@@ -1396,7 +1506,7 @@ void GCodeProcessor::TimeProcessor::post_process(const std::string& filename, st
         move.gcode_id += total_offset;
     }
 
-    if (rename_file(out_path, filename)) {
+    if (!export_buffer && rename_file(out_path, filename)) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ <<  boost::format(":  Failed to rename the output G-code file from %1% to %2%")%out_path.c_str() % filename.c_str();
         throw Slic3r::RuntimeError(std::string("Failed to rename the output G-code file from ") + out_path + " to " + filename + '\n' +
             "Is " + out_path + " locked?" + '\n');
@@ -1424,6 +1534,18 @@ void GCodeProcessor::UsedFilaments::reset()
 
     total_volume_cache = 0.0f;
     total_volumes_per_extruder.clear();
+}
+
+// Receiver tags classify real path extrusion by purpose. Ordinary role caches
+// remain the only owner of its material: these are subsets, never extra purge.
+void GCodeProcessor::record_flush_receiver_volume(double extruded_volume)
+{
+    if (!(extruded_volume > 0.0) || !std::isfinite(extruded_volume))
+        return;
+    if (m_flush_receiver_kind == 1 && m_extrusion_role == erSupportMaterial)
+        m_result.print_statistics.support_receiver_volumes_per_extruder[m_extruder_id] += extruded_volume;
+    else if (m_flush_receiver_kind == 2 && m_extrusion_role == erInternalInfill)
+        m_result.print_statistics.skeleton_receiver_volumes_per_extruder[m_extruder_id] += extruded_volume;
 }
 
 void GCodeProcessor::UsedFilaments::increase_support_caches(double extruded_volume)
@@ -1568,6 +1690,9 @@ void GCodeProcessorResult::reset() {
     // Assign empty vectors so capacity is released, not only size (clear() keeps capacity).
     moves = std::vector<GCodeProcessorResult::MoveVertex>();
     layer_grouping_mode = ELayerGroupingMode::PhysicalZ;
+    mixed_color_sublayer = false;
+    has_mixed_filament_definitions = false;
+    uses_gradient_mixed_filament = false;
 
     // Creality:for appearance shortage,used in GUI highlight
     custom_interest_by_move_id = std::vector<unsigned char>();
@@ -1610,6 +1735,8 @@ void GCodeProcessorResult::reset() {
     nozzle_diameters.clear();
     filament_nozzle_diameters.clear();
     flush_into_solid_skeleton = false;
+    flush_receiver_mode = false;
+    flush_receiver_diagnostics.clear();
     custom_gcode_per_print_z = std::vector<CustomGCode::Item>();
     spiral_vase_layers = std::vector<std::pair<float, std::pair<size_t, size_t>>>();
     zaa_layers = std::vector<std::pair<float, std::pair<size_t, size_t>>>();
@@ -1638,6 +1765,9 @@ void GCodeProcessorResult::reset() {
     // clear() only drops size and would keep the previous peak allocation.
     moves = std::vector<MoveVertex>();
     layer_grouping_mode = ELayerGroupingMode::PhysicalZ;
+    mixed_color_sublayer = false;
+    has_mixed_filament_definitions = false;
+    uses_gradient_mixed_filament = false;
     custom_interest_by_move_id = std::vector<unsigned char>();
     object_id_by_move_id = std::vector<int>();
     lines_ends = std::vector<size_t>();
@@ -1680,6 +1810,8 @@ void GCodeProcessorResult::reset() {
     nozzle_diameters.clear();
     filament_nozzle_diameters.clear();
     flush_into_solid_skeleton = false;
+    flush_receiver_mode = false;
+    flush_receiver_diagnostics.clear();
     custom_gcode_per_print_z = std::vector<CustomGCode::Item>();
     spiral_vase_layers = std::vector<std::pair<float, std::pair<size_t, size_t>>>();
     zaa_layers = std::vector<std::pair<float, std::pair<size_t, size_t>>>();
@@ -1849,58 +1981,53 @@ void GCodeProcessor::apply_gcode_import_profile_overlay_for_test(const std::stri
 }
 #endif // SLIC3R_ENABLE_GCODE_IMPORT_PROFILE_OVERLAY_FOR_TEST
 
+static std::string_view reserved_comment(std::string_view line, const std::vector<std::string>& prefix_tags)
+{
+    if (line.size() <= 2 || line.front() != ';')
+        return {};
+    const std::string_view comment = line.substr(1);
+    // GCodeReader has already removed CR/LF. Only a complete private cooling line is consumed.
+    if (line == FloatingShellCooling::start || line == FloatingShellCooling::end)
+        return comment;
+    for (const std::string& prefix : prefix_tags)
+        if (comment.compare(0, prefix.size(), prefix) == 0)
+            return comment;
+    return {};
+}
+
 bool GCodeProcessor::contains_reserved_tag(const std::string& gcode, std::string& found_tag)
 {
-    bool ret = false;
-
+    bool found = false;
     GCodeReader parser;
-    auto& _tags = s_IsBBLPrinter ? Reserved_Tags : Reserved_Tags_compatible;
-    parser.parse_buffer(gcode, [&ret, &found_tag, _tags](GCodeReader& parser, const GCodeReader::GCodeLine& line) {
-        std::string comment = line.raw();
-        if (comment.length() > 2 && comment.front() == ';') {
-            comment = comment.substr(1);
-            for (const std::string& s : _tags) {
-                if (boost::starts_with(comment, s)) {
-                    ret = true;
-                    found_tag = comment;
-                    parser.quit_parsing();
-                    return;
-                }
-            }
+    const auto& tags = s_IsBBLPrinter ? Reserved_Tags : Reserved_Tags_compatible;
+    parser.parse_buffer(gcode, [&](GCodeReader& reader, const GCodeReader::GCodeLine& line) {
+        const auto comment = reserved_comment(line.raw(), tags);
+        if (!comment.empty()) {
+            found_tag.assign(comment.data(), comment.size());
+            found = true;
+            reader.quit_parsing();
         }
-        });
-
-    return ret;
+    });
+    return found;
 }
 
 bool GCodeProcessor::contains_reserved_tags(const std::string& gcode, unsigned int max_count, std::vector<std::string>& found_tag)
 {
     max_count = std::max(max_count, 1U);
-
-    bool ret = false;
-
+    bool found = false;
     CNumericLocalesSetter locales_setter;
-
     GCodeReader parser;
-    auto& _tags = s_IsBBLPrinter ? Reserved_Tags : Reserved_Tags_compatible;
-    parser.parse_buffer(gcode, [&ret, &found_tag, max_count, _tags](GCodeReader& parser, const GCodeReader::GCodeLine& line) {
-        std::string comment = line.raw();
-        if (comment.length() > 2 && comment.front() == ';') {
-            comment = comment.substr(1);
-            for (const std::string& s : _tags) {
-                if (boost::starts_with(comment, s)) {
-                    ret = true;
-                    found_tag.push_back(comment);
-                    if (found_tag.size() == max_count) {
-                        parser.quit_parsing();
-                        return;
-                    }
-                }
-            }
+    const auto& tags = s_IsBBLPrinter ? Reserved_Tags : Reserved_Tags_compatible;
+    parser.parse_buffer(gcode, [&](GCodeReader& reader, const GCodeReader::GCodeLine& line) {
+        const auto comment = reserved_comment(line.raw(), tags);
+        if (!comment.empty()) {
+            found_tag.emplace_back(comment);
+            found = true;
+            if (found_tag.size() == max_count)
+                reader.quit_parsing();
         }
-        });
-
-    return ret;
+    });
+    return found;
 }
 
 GCodeProcessor::GCodeProcessor()
@@ -1917,6 +2044,10 @@ GCodeProcessor::GCodeProcessor()
 void GCodeProcessor::apply_config(const PrintConfig& config)
 {
     m_parser.apply_config(config);
+    // This dynamic-only key is supplied from full_print_config() during export.
+    m_result.mixed_color_sublayer = false;
+    m_machine_hourly_cost = config.time_cost.value > 0.0 ? config.time_cost.value : 0.0;
+    m_shared_nozzle_parameters = has_nozzle_type_parameters(config);
 
     m_result.generated_filament_map         = config.filament_map.values;
     m_result.generated_filament_map_mode    = config.filament_map_mode.serialize();
@@ -1951,6 +2082,7 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
 
     // Orca:
     m_is_XL_printer = is_XL_printer(config);
+    m_preheat_by_filament = has_independent_nozzle_mapping(config);
     m_preheat_time = config.preheat_time;
     m_preheat_temperature_delta = config.preheat_temperature_delta;
     m_preheat_steps = config.preheat_steps;
@@ -2050,6 +2182,10 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
         // the existing machine envelope configuration.
         const float klipper_max_velocity = positive_min_or_zero(max_speed_x, max_speed_y);
         TimeMachine &machine = m_time_processor.machines[i];
+        machine.marlin.acceleration_overridden = false;
+        machine.marlin.deceleration_overridden = false;
+        machine.marlin.retract_acceleration_overridden = false;
+        machine.marlin.travel_acceleration_overridden = false;
         machine.marlin.max_acceleration = max_acceleration;
         machine.marlin.acceleration     = clamped_acceleration;
         machine.initialize_klipper_toolhead_defaults(klipper_max_velocity, clamped_acceleration);
@@ -2096,6 +2232,11 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
 void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
 {
     m_parser.apply_config(config);
+    const auto* mixed_sublayer = config.option<ConfigOptionBool>("enable_mixed_color_sublayer");
+    m_result.mixed_color_sublayer = mixed_sublayer != nullptr && mixed_sublayer->value;
+    if (const auto* opt = config.option<ConfigOptionFloat>("time_cost"))
+        m_machine_hourly_cost = opt->value > 0.0 ? opt->value : 0.0;
+    m_shared_nozzle_parameters = has_nozzle_type_parameters(config);
     m_pathological_protection_enabled = config.has("pathological_segment_protection_enable") ? config.opt_bool("pathological_segment_protection_enable") : false;
     m_pathological_probe_config = KlipperSim::SimConfig{};
     m_pathological_probe_config.xy_step_dist = 0.0;
@@ -2478,6 +2619,10 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
         // the existing machine envelope configuration.
         const float klipper_max_velocity = positive_min_or_zero(max_speed_x, max_speed_y);
         TimeMachine &machine = m_time_processor.machines[i];
+        machine.marlin.acceleration_overridden = false;
+        machine.marlin.deceleration_overridden = false;
+        machine.marlin.retract_acceleration_overridden = false;
+        machine.marlin.travel_acceleration_overridden = false;
         machine.marlin.max_acceleration = max_acceleration;
         machine.marlin.acceleration     = clamped_acceleration;
         machine.initialize_klipper_toolhead_defaults(klipper_max_velocity, clamped_acceleration);
@@ -2562,6 +2707,7 @@ void GCodeProcessor::start_pathological_protection_analysis(bool protection_requ
 
 void GCodeProcessor::reset()
 {
+    std::vector<Vec3f>().swap(m_klipper_arc_segments);
     m_exclude_object_end_infos.clear();
     m_exclude_object_id_to_index.clear();
     m_exclude_object_name_to_index.clear();
@@ -2614,7 +2760,9 @@ void GCodeProcessor::reset()
     m_last_extruder_id = 0;
     m_machine_limit_variant_stride = 2;
     m_machine_limits_per_nozzle = false;
+    m_shared_nozzle_parameters = false;
     m_skeleton_flush_preview_extruder_id = -1;
+    m_flush_receiver_kind = 0;
     m_extruder_colors.resize(MIN_EXTRUDERS_COUNT);
     for (size_t i = 0; i < MIN_EXTRUDERS_COUNT; ++i) {
         m_extruder_colors[i] = static_cast<unsigned char>(i);
@@ -2656,6 +2804,7 @@ void GCodeProcessor::reset()
 
     m_seams_count = 0;
     m_single_extruder_multi_material = false;
+    m_preheat_by_filament = false;
     m_preheat_time = 0.f;
     m_preheat_temperature_delta = -30;
     m_preheat_steps = 1;
@@ -2683,6 +2832,18 @@ void GCodeProcessor::process_file(const std::string& filename,
                                   std::function<void()> cancel_callback,
                                   bool allow_pathological_probe)
 {
+    process_source(filename, nullptr, std::move(cancel_callback), allow_pathological_probe);
+}
+
+void GCodeProcessor::process_export_text(const std::string &text, const std::string &filename,
+                                        std::function<void()> cancel_callback, bool allow_pathological_probe)
+{
+    process_source(filename, &text, std::move(cancel_callback), allow_pathological_probe);
+}
+
+void GCodeProcessor::process_source(const std::string &filename, const std::string *export_text,
+                                   std::function<void()> cancel_callback, bool allow_pathological_probe)
+{
     CNumericLocalesSetter locales_setter;
     m_is_own_generated_gcode = false;
     m_zaa_layer_candidates.clear();
@@ -2696,7 +2857,7 @@ void GCodeProcessor::process_file(const std::string& filename,
     // pre-processing
     // parse the gcode file to detect its producer
     {
-        m_parser.parse_file_raw(filename, [this](GCodeReader& reader, const char *begin, const char *end) {
+        auto detect_header = [this](GCodeReader& reader, const char *begin, const char *end) {
             begin = skip_whitespaces(begin, end);
             if (begin != end && *begin == ';') {
                 // Comment.
@@ -2712,7 +2873,11 @@ void GCodeProcessor::process_file(const std::string& filename,
                     }
                 }
             }
-        });
+        };
+        if (export_text)
+            m_parser.parse_export_text_raw(*export_text, detect_header);
+        else
+            m_parser.parse_file_raw(filename, detect_header);
         m_parser.reset();
 
         // if the gcode was produced by CrealityPrint,
@@ -2723,19 +2888,22 @@ void GCodeProcessor::process_file(const std::string& filename,
             // Silently substitute unknown values by new ones for loading configurations from CrealityPrint's own G-code.
             // Showing substitution log or errors may make sense, but we are not really reading many values from the G-code config,
             // thus a probability of incorrect substitution is low and the G-code viewer is a consumer-only anyways.
-            config.load_from_gcode_file(filename, ForwardCompatibilitySubstitutionRule::EnableSilent);
+            if (export_text)
+                config.load_from_gcode_text(*export_text, ForwardCompatibilitySubstitutionRule::EnableSilent);
+            else
+                config.load_from_gcode_file(filename, ForwardCompatibilitySubstitutionRule::EnableSilent);
 #ifdef SLIC3R_ENABLE_GCODE_IMPORT_PROFILE_OVERLAY_FOR_TEST
             apply_gcode_import_profile_overlay_for_test(filename, config);
 #endif // SLIC3R_ENABLE_GCODE_IMPORT_PROFILE_OVERLAY_FOR_TEST
             apply_config(config);
         }
         else if (m_producer == EProducer::Simplify3D)
-            apply_config_simplify3d(filename);
+            apply_config_simplify3d(filename, export_text);
         else if (m_producer == EProducer::SuperSlicer)
-            apply_config_superslicer(filename);
+            apply_config_superslicer(filename, export_text);
         else if (m_producer == EProducer::Cura)
         {
-            apply_config_cura(filename);
+            apply_config_cura(filename, export_text);
         }
     }
 
@@ -2746,7 +2914,7 @@ void GCodeProcessor::process_file(const std::string& filename,
     m_result.moves.emplace_back(GCodeProcessorResult::MoveVertex());
     m_result.object_id_by_move_id.emplace_back(-1);
     size_t parse_line_callback_cntr = 10000;
-    m_parser.parse_file(filename, [this, cancel_callback, allow_pathological_probe,
+    auto process_line = [this, cancel_callback, allow_pathological_probe,
                                    &parse_line_callback_cntr](GCodeReader& reader,
                                                                const GCodeReader::GCodeLine& line) {
         if (-- parse_line_callback_cntr == 0) {
@@ -2756,7 +2924,11 @@ void GCodeProcessor::process_file(const std::string& filename,
                 cancel_callback();
         }
         this->process_gcode_line(line, true, allow_pathological_probe);
-    }, m_result.lines_ends);
+    };
+    if (export_text)
+        m_parser.parse_export_text(*export_text, process_line, m_result.lines_ends);
+    else
+        m_parser.parse_file(filename, process_line, m_result.lines_ends);
 
 
         //没有解析出来耗材
@@ -2813,13 +2985,90 @@ GCodeProcessor::TimeFlushSnapshot GCodeProcessor::time_flush_snapshot() const
                 !m_flush_related_stage && !m_wipe_tower};
 }
 
+namespace {
+// The legacy line parser scans to a newline or NUL. Borrowed ranges must
+// therefore contain complete lines; validate before touching processor state.
+void validate_generated_gcode_range(const std::string& source, size_t begin, size_t end)
+{
+    if (begin > end || end > source.size())
+        throw std::out_of_range("Generated G-code range is outside the source");
+    if (begin == end)
+        return;
+    if ((begin != 0 && source[begin - 1] != '\n') ||
+        (end != source.size() && source[end - 1] != '\n'))
+        throw std::invalid_argument("Generated G-code range must contain complete lines");
+}
+} // namespace
+
 void GCodeProcessor::process_buffer(const std::string &buffer)
 {
+    process_buffer(buffer, 0, buffer.size());
+}
+
+void GCodeProcessor::process_buffer(const std::string& buffer, size_t begin, size_t end)
+{
+    validate_generated_gcode_range(buffer, begin, end);
+    if (begin == end) return;
     // process_buffer() is the streaming path for G-code generated by this slicer.
     m_is_own_generated_gcode = true;
 
     //FIXME maybe cache GCodeLine gline to be over multiple parse_buffer() invocations.
-    m_parser.parse_buffer(buffer, [this](GCodeReader&, const GCodeReader::GCodeLine& line) {
+    m_parser.parse_buffer(buffer.c_str() + begin, buffer.c_str() + end, [this](GCodeReader&, const GCodeReader::GCodeLine& line) {
+        this->process_gcode_line(line, false, true);
+    });
+}
+
+void GCodeProcessor::process_time_flush_moves(const std::string& source, size_t begin, size_t end,
+                                             double& feedrate, CustomFanControlTracker* fan, GCodeFlavor flavor)
+{
+    validate_generated_gcode_range(source, begin, end);
+    if (begin == end) return;
+    m_is_own_generated_gcode = true;
+    GCodeReader::GCodeLine line;
+    auto consume = [this, &feedrate, fan, flavor](GCodeReader&, const GCodeReader::GCodeLine& parsed) {
+        if (parsed.has_f() && (parsed.cmd_is("G0") || parsed.cmd_is("G1") || parsed.cmd_is("G2") || parsed.cmd_is("G3")))
+            feedrate = parsed.f();
+        if (fan) {
+            const auto cmd = parsed.cmd();
+            if (!cmd.empty() && cmd.front() == 'M')
+                fan->track(parsed, flavor, true);
+        }
+        this->process_gcode_line(parsed, false, true);
+    };
+    const size_t initial_commands = m_g1_line_id_deltas.size();
+    const char* cursor = source.c_str() + begin;
+    const char* limit = source.c_str() + end;
+    while (cursor < limit && *cursor != '\0') {
+        line.reset();
+        cursor = m_parser.parse_line(cursor, limit, line, consume);
+    }
+
+    // A later timing pass may already know the approximate move count.
+    // Follow that reservation once, after a real stream of motion commands,
+    // without carrying any time, line ID or planner state between candidates.
+    constexpr size_t sample = 4096;
+    if (initial_commands < sample && m_g1_line_id_deltas.size() >= sample) {
+        constexpr size_t max_records = 8u * 1024u * 1024u;
+        const size_t target = std::min(m_result.moves.capacity(), max_records);
+        auto& normal = m_time_processor.machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)];
+        try {
+            m_g1_line_id_deltas.reserve(target);
+            normal.runtime.g1_times_cache.reserve(target);
+        } catch (const std::bad_alloc&) {
+            // Both vectors can still grow independently on demand.
+        }
+    }
+}
+
+void GCodeProcessor::process_buffer_with_fan_tracking(const std::string& buffer,
+                                                     CustomFanControlTracker& fan, GCodeFlavor flavor)
+{
+    m_is_own_generated_gcode = true;
+    m_parser.parse_buffer(buffer, [this, &fan, flavor](GCodeReader&, const GCodeReader::GCodeLine& line) {
+        // No second text traversal, parser or type-erased callback for tracking.
+        const auto command = line.cmd();
+        if (!command.empty() && command.front() == 'M')
+            fan.track(line, flavor, true);
         this->process_gcode_line(line, false, true);
     });
 }
@@ -2916,7 +3165,7 @@ void GCodeProcessor::calculateVolume()
     }
 };
 
-void GCodeProcessor::finalize(bool post_process, float filament_used, float flush_time, bool is_multicolor_method)
+void GCodeProcessor::finalize(bool post_process, float filament_used, float flush_time, bool is_multicolor_method, GCodeExportBuffer* export_buffer)
 {
     m_result.layer_grouping_mode = m_has_trusted_layer_boundary ?
         GCodeProcessorResult::ELayerGroupingMode::LogicalLayerId :
@@ -2926,9 +3175,13 @@ void GCodeProcessor::finalize(bool post_process, float filament_used, float flus
         m_pathological_protection_analysis->finish_input();
     if (m_result.pathological_line_probe)
         m_result.pathological_line_probe->finish_input();
+    // Receiver mode executes physical purge in the full template. A profile's
+    // legacy flag must not cause fallback matrix volume to be added a second
+    // time, including transitions whose external remainder is exactly zero.
+    const bool physical_flush_protocol = is_multicolor_method || m_result.flush_receiver_mode;
     // For Creality CFS printers, add an extra fixed time per filament change.
     // For the legacy multicolor method (multicolor_method == 0), the value comes from `creality_flush_time`.
-    if (!is_multicolor_method) {
+    if (!physical_flush_protocol) {
         if (flush_time > 0.0f)
             s_creality_flush_time = flush_time;
         else if (m_result.creality_flush_time > 0.0f)
@@ -2936,11 +3189,22 @@ void GCodeProcessor::finalize(bool post_process, float filament_used, float flus
     }
 
     // update width/height of wipe moves
-    for (GCodeProcessorResult::MoveVertex& move : m_result.moves) {
+    const auto update_wipe_dimensions = [this](size_t i) {
+        auto& move = m_result.moves[i];
         if (move.type == EMoveType::Wipe) {
             move.width = Wipe_Width;
             move.height = Wipe_Height;
         }
+    };
+    if (m_result.moves.size() < 65536) {
+        for (size_t i = 0; i < m_result.moves.size(); ++i)
+            update_wipe_dimensions(i);
+    } else {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, m_result.moves.size(), 16384),
+            [&](const tbb::blocked_range<size_t>& range) {
+                for (size_t i = range.begin(); i != range.end(); ++i)
+                    update_wipe_dimensions(i);
+            });
     }
 
     // process the time blocks
@@ -2960,21 +3224,31 @@ void GCodeProcessor::finalize(bool post_process, float filament_used, float flus
     m_used_filaments.process_caches(this);
 
     update_estimated_times_stats();
-    auto time_mode = m_result.print_statistics.modes[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)];
+    const auto& time_mode = m_result.print_statistics.modes[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)];
     std::vector<double> display_layer_times = time_mode.model_layers_times();
 
-    if (!is_multicolor_method && !m_result.flush_into_solid_skeleton) {
+    if (!physical_flush_protocol && !m_result.flush_into_solid_skeleton) {
         calculateVolume();
     }
 
     //update times for results
-    for (size_t i = 0; i < m_result.moves.size(); i++) {
-        //field layer_duration contains the layer id for the move in which the layer_duration has to be set.
+    const auto update_layer_duration = [this, &display_layer_times](size_t i) {
+        // Preserve the original layer-id conversion and lookup expression.
         size_t layer_id = size_t(m_result.moves[i].layer_duration);
         if (display_layer_times.size() > layer_id - 1 && layer_id > 0)
             m_result.moves[i].layer_duration = display_layer_times[layer_id - 1];
         else
             m_result.moves[i].layer_duration = 0;
+    };
+    if (m_result.moves.size() < 65536) {
+        for (size_t i = 0; i < m_result.moves.size(); ++i)
+            update_layer_duration(i);
+    } else {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, m_result.moves.size(), 16384),
+            [&](const tbb::blocked_range<size_t>& range) {
+                for (size_t i = range.begin(); i != range.end(); ++i)
+                    update_layer_duration(i);
+            });
     }
 
     m_result.spiral_vase_layers.erase(std::remove_if(m_result.spiral_vase_layers.begin(), m_result.spiral_vase_layers.end(),
@@ -2997,7 +3271,7 @@ void GCodeProcessor::finalize(bool post_process, float filament_used, float flus
 
     if (post_process){
         float flush_times = s_creality_flush_time * m_result.print_statistics.total_filamentchanges;
-        m_time_processor.post_process(m_result.filename, m_result.moves, m_result.lines_ends, m_layer_id, filament_used, flush_times);
+        m_time_processor.post_process(m_result.filename, m_result.moves, m_result.lines_ends, m_layer_id, filament_used, flush_times, export_buffer);
     }
 #if ENABLE_GCODE_VIEWER_STATISTICS
     m_result.time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - m_start_time).count();
@@ -3028,7 +3302,7 @@ void GCodeProcessor::finalize(bool post_process, float filament_used, float flus
     update_slice_warnings();
 
     if (post_process)
-        run_post_process_full_optimized();
+        run_post_process_full_optimized(export_buffer);
 
 }
 
@@ -3133,11 +3407,19 @@ std::vector<std::vector<std::pair<ExtrusionRole, float>>> GCodeProcessor::get_la
 }
 #endif // SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
 
-ConfigSubstitutions load_from_superslicer_gcode_file(const std::string& filename, DynamicPrintConfig& config, ForwardCompatibilitySubstitutionRule compatibility_rule)
+ConfigSubstitutions load_from_superslicer_gcode_file(const std::string& filename, DynamicPrintConfig& config, ForwardCompatibilitySubstitutionRule compatibility_rule,
+    const std::string* export_text = nullptr)
 {
     // for reference, see: ConfigBase::load_from_gcode_file()
 
-    boost::nowide::ifstream ifs(filename);
+    boost::nowide::ifstream file_input;
+    boost::iostreams::stream<boost::iostreams::array_source> text_input;
+    if (export_text)
+        text_input.open(export_text->data(), export_text->size());
+    else
+        file_input.open(filename);
+    std::istream& ifs = export_text ? static_cast<std::istream&>(text_input) :
+                                     static_cast<std::istream&>(file_input);
 
     auto                      header_end_pos = ifs.tellg();
     ConfigSubstitutionContext substitutions_ctxt(compatibility_rule);
@@ -3149,7 +3431,8 @@ ConfigSubstitutions load_from_superslicer_gcode_file(const std::string& filename
     ifs.seekg(file_length - data_length, ifs.beg);
     std::vector<char> data(size_t(data_length) + 1, 0);
     ifs.read(data.data(), data_length);
-    ifs.close();
+    if (!export_text)
+        file_input.close();
     key_value_pairs = ConfigBase::load_from_gcode_string_legacy(config, data.data(), substitutions_ctxt);
 
     if (key_value_pairs < 80)
@@ -3161,9 +3444,17 @@ ConfigSubstitutions load_from_superslicer_gcode_file(const std::string& filename
 
 ConfigSubstitutions load_from_cura_gcode_file(const std::string&                   filename,
                                               DynamicPrintConfig&                  config,
-                                              ForwardCompatibilitySubstitutionRule compatibility_rule)
+                                              ForwardCompatibilitySubstitutionRule compatibility_rule,
+    const std::string* export_text = nullptr)
 {
-    boost::nowide::ifstream   ifs(filename);
+    boost::nowide::ifstream file_input;
+    boost::iostreams::stream<boost::iostreams::array_source> text_input;
+    if (export_text)
+        text_input.open(export_text->data(), export_text->size());
+    else
+        file_input.open(filename);
+    std::istream& ifs = export_text ? static_cast<std::istream&>(text_input) :
+                                     static_cast<std::istream&>(file_input);
     ConfigSubstitutionContext substitutions_ctxt(compatibility_rule);
 
     std::string key, value, line;
@@ -3224,19 +3515,19 @@ ConfigSubstitutions load_from_cura_gcode_file(const std::string&                
     return std::move(substitutions_ctxt.substitutions);
 }
 
-void GCodeProcessor::apply_config_cura(const std::string& filename)
+void GCodeProcessor::apply_config_cura(const std::string& filename, const std::string* export_text)
 {
     DynamicPrintConfig config;
     config.apply(FullPrintConfig::defaults());
-    load_from_cura_gcode_file(filename, config, ForwardCompatibilitySubstitutionRule::EnableSilent);
+    load_from_cura_gcode_file(filename, config, ForwardCompatibilitySubstitutionRule::EnableSilent, export_text);
     apply_config(config);
 }
 
-void GCodeProcessor::apply_config_superslicer(const std::string& filename)
+void GCodeProcessor::apply_config_superslicer(const std::string& filename, const std::string* export_text)
 {
     DynamicPrintConfig config;
     config.apply(FullPrintConfig::defaults());
-    load_from_superslicer_gcode_file(filename, config, ForwardCompatibilitySubstitutionRule::EnableSilent);
+    load_from_superslicer_gcode_file(filename, config, ForwardCompatibilitySubstitutionRule::EnableSilent, export_text);
     apply_config(config);
 }
 
@@ -3247,7 +3538,7 @@ std::vector<double> GCodeProcessor::get_layers_time(PrintEstimatedStatistics::ET
         std::vector<double>();
 }
 
-void GCodeProcessor::apply_config_simplify3d(const std::string& filename)
+void GCodeProcessor::apply_config_simplify3d(const std::string& filename, const std::string* export_text)
 {
     struct BedSize
     {
@@ -3260,7 +3551,7 @@ void GCodeProcessor::apply_config_simplify3d(const std::string& filename)
     BedSize bed_size;
     bool    producer_detected = false;
 
-    m_parser.parse_file_raw(filename, [this, &bed_size, &producer_detected](GCodeReader& reader, const char* begin, const char* end) {
+    auto parse_config_line = [this, &bed_size, &producer_detected](GCodeReader& reader, const char* begin, const char* end) {
 
         auto extract_double = [](const std::string_view cmt, const std::string& key, double& out) {
             size_t pos = cmt.find(key);
@@ -3323,7 +3614,11 @@ void GCodeProcessor::apply_config_simplify3d(const std::string& filename)
                 reader.quit_parsing();
             }
         }
-    });
+    };
+    if (export_text)
+        m_parser.parse_export_text_raw(*export_text, parse_config_line);
+    else
+        m_parser.parse_file_raw(filename, parse_config_line);
 
     if (m_result.extruders_count == 0)
         m_result.extruders_count = std::max<size_t>(1, std::min(m_result.filament_diameters.size(), m_result.filament_densities.size()));
@@ -3620,6 +3915,10 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line,
                     break;
                 }
                 break;
+            case 5:
+                if (cmd.substr(1) == "8109")
+                    process_M109(line); // K3 toolchange temperature wait.
+                break;
             default:
                 break;
             }
@@ -3644,6 +3943,14 @@ void GCodeProcessor::process_gcode_line(const GCodeReader::GCodeLine& line,
                 constexpr std::string_view prefix = "OBJECT_ID:";
                 if (static_cast<size_t>(end - begin) >= prefix.size() && std::string_view(begin, prefix.size()) == prefix) {
                     begin = skip_whitespaces(begin + prefix.size(), end);
+                    // Prepared execution explicitly leaves object ownership for
+                    // shared skirt, tower and device events. Other negative or
+                    // malformed IDs retain their previous behavior.
+                    if (end - begin >= 2 && begin[0] == '-' && begin[1] == '1' &&
+                        skip_whitespaces(begin + 2, end) == end) {
+                        m_object_id = -1;
+                        m_exclude_object_current_index = InvalidExcludeObjectIndex;
+                    }
                     int  v = 0;
                     bool has_digit = false;
                     while (begin != end && *begin >= '0' && *begin <= '9') {
@@ -3731,7 +4038,7 @@ int GCodeProcessor::get_gcode_last_filament(const std::string& gcode_str)
         if (end_index > start_index) {
             std::string line_str = gcode_str.substr(start_index, end_index - start_index);
             line_str.erase(0, line_str.find_first_not_of(" "));
-            line_str.erase(line_str.find_last_not_of(" ") + 1);
+            line_str.erase(line_str.find_last_not_of(" \r") + 1);
             if (line_str.empty() || line_str[0] != 'T') {
                 start_index = end_index + 1;
                 end_index = start_index;
@@ -3748,6 +4055,15 @@ int GCodeProcessor::get_gcode_last_filament(const std::string& gcode_str)
     }
 
     return out_filament;
+}
+
+enum class PositionSource { Legacy, InTowerPrefix };
+
+// Older callers only examined a pointer-sized prefix of each numeric field.
+// Preserve that limit without ever passing a range beyond the actual string.
+static size_t position_field_length(const std::string& field, PositionSource source)
+{
+    return source == PositionSource::InTowerPrefix ? field.size() : std::min(field.size(), sizeof(const char*));
 }
 
 //BBS: get last z position from gcode
@@ -3783,14 +4099,14 @@ bool GCodeProcessor::get_last_z_from_gcode(const std::string& gcode_str, double&
                     // Try to parse the numeric value.
                     std::string z_sub = line_str.substr(z_pos + 2);
                     char* c = &z_sub[0];
-                    char* end = c + sizeof(z_sub.c_str());
+                    char* end = c + position_field_length(z_sub, PositionSource::Legacy);
 
                     auto is_end_of_word = [](char c) {
                         return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0 || c == ';';
                     };
 
                     auto [pend, ec] = fast_float::from_chars(c, end, temp_z);
-                    if (pend != c && is_end_of_word(*pend)) {
+                    if (pend != c && (pend == c + z_sub.size() || is_end_of_word(*pend))) {
                         // The axis value has been parsed correctly.
                         z = temp_z;
                         is_z_changed = true;
@@ -3805,7 +4121,7 @@ bool GCodeProcessor::get_last_z_from_gcode(const std::string& gcode_str, double&
     return is_z_changed;
 }
 
-bool GCodeProcessor::get_last_position_from_gcode(const std::string& gcode_str, Vec3f& pos)
+static bool read_last_position(const std::string& gcode_str, Vec3f& pos, PositionSource source)
 {
     int  str_size     = gcode_str.size();
     int  start_index  = 0;
@@ -3821,11 +4137,16 @@ bool GCodeProcessor::get_last_position_from_gcode(const std::string& gcode_str, 
         if (end_index > start_index) {
             std::string line_str = gcode_str.substr(start_index, end_index - start_index);
             line_str.erase(0, line_str.find_first_not_of(" "));
-            line_str.erase(line_str.find_last_not_of(";") + 1);
+            if (source == PositionSource::InTowerPrefix) {
+                if (const auto comment = line_str.find(';'); comment != std::string::npos)
+                    line_str.erase(comment);
+            } else {
+                line_str.erase(line_str.find_last_not_of(";") + 1);
+            }
             line_str.erase(line_str.find_last_not_of(" ") + 1);
 
-            // command which may have z movement
-            if (line_str.size() > 5 &&
+            const size_t min_length = source == PositionSource::InTowerPrefix ? 5 : 6;
+            if (line_str.size() >= min_length &&
                 (line_str.find("G0 ") == 0 || line_str.find("G1 ") == 0 || line_str.find("G2 ") == 0 || line_str.find("G3 ") == 0)) {
                 {
                     float& x      = pos.x();
@@ -3835,12 +4156,12 @@ bool GCodeProcessor::get_last_position_from_gcode(const std::string& gcode_str, 
                         // Try to parse the numeric value.
                         std::string z_sub = line_str.substr(z_pos + 2);
                         char*       c     = &z_sub[0];
-                        char*       end   = c + sizeof(z_sub.c_str());
+                        char*       end   = c + position_field_length(z_sub, source);
 
                         auto is_end_of_word = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0 || c == ';'; };
 
                         auto [pend, ec] = fast_float::from_chars(c, end, temp_z);
-                        if (pend != c && is_end_of_word(*pend)) {
+                        if (pend != c && (pend == c + z_sub.size() || is_end_of_word(*pend))) {
                             // The axis value has been parsed correctly.
                             x            = temp_z;
                             is_z_changed = true;
@@ -3856,12 +4177,12 @@ bool GCodeProcessor::get_last_position_from_gcode(const std::string& gcode_str, 
                         // Try to parse the numeric value.
                         std::string z_sub = line_str.substr(z_pos + 2);
                         char*       c     = &z_sub[0];
-                        char*       end   = c + sizeof(z_sub.c_str());
+                        char*       end   = c + position_field_length(z_sub, source);
 
                         auto is_end_of_word = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0 || c == ';'; };
 
                         auto [pend, ec] = fast_float::from_chars(c, end, temp_z);
-                        if (pend != c && is_end_of_word(*pend)) {
+                        if (pend != c && (pend == c + z_sub.size() || is_end_of_word(*pend))) {
                             // The axis value has been parsed correctly.
                             y            = temp_z;
                             is_z_changed = true;
@@ -3877,12 +4198,12 @@ bool GCodeProcessor::get_last_position_from_gcode(const std::string& gcode_str, 
                         // Try to parse the numeric value.
                         std::string z_sub = line_str.substr(z_pos + 2);
                         char*       c     = &z_sub[0];
-                        char*       end   = c + sizeof(z_sub.c_str());
+                        char*       end   = c + position_field_length(z_sub, source);
 
                         auto is_end_of_word = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0 || c == ';'; };
 
                         auto [pend, ec] = fast_float::from_chars(c, end, temp_z);
-                        if (pend != c && is_end_of_word(*pend)) {
+                        if (pend != c && (pend == c + z_sub.size() || is_end_of_word(*pend))) {
                             // The axis value has been parsed correctly.
                             z            = temp_z;
                             is_z_changed = true;
@@ -3898,6 +4219,15 @@ bool GCodeProcessor::get_last_position_from_gcode(const std::string& gcode_str, 
     return is_z_changed;
 }
 
+bool GCodeProcessor::get_last_position_from_gcode(const std::string& gcode_str, Vec3f& pos)
+{
+    return read_last_position(gcode_str, pos, PositionSource::Legacy);
+}
+
+bool GCodeProcessor::get_in_tower_lift_start(const std::string& gcode_str, Vec3f& pos)
+{
+    return read_last_position(gcode_str, pos, PositionSource::InTowerPrefix);
+}
 
 void GCodeProcessor::begin_logical_layer()
 {
@@ -4002,7 +4332,7 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
 
     if (boost::starts_with(comment, reserved_tag(ETags::Wipe_Tower_Start))) {
         m_wipe_tower = true;
-        if (m_result.multicolor_method)
+        if (m_result.multicolor_method || m_result.flush_receiver_mode)
             m_flush_related_stage = true;
         return;
     }
@@ -4020,6 +4350,40 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     if (boost::starts_with(comment, " CP TOOLCHANGE WIPE")) {
         m_flush_related_stage = false;
         m_cfs_change_stage = false;
+        return;
+    }
+
+    if (boost::starts_with(comment, " flush_receiver_mode = ")) {
+        int enabled = 0;
+        if (parse_number(comment.substr(strlen(" flush_receiver_mode = ")), enabled))
+            m_result.flush_receiver_mode = enabled != 0;
+        return;
+    }
+
+    if (boost::starts_with(comment, " flush_receiver_diagnostic = ")) {
+        std::string message(comment.substr(strlen(" flush_receiver_diagnostic = ")));
+        boost::trim(message);
+        // Repeated metadata must not grow the legend on import. Metadata is
+        // informational: it never changes a tool, budget or purpose scope.
+        if (!message.empty() && m_result.flush_receiver_diagnostics.size() < 32 &&
+            std::find(m_result.flush_receiver_diagnostics.begin(),
+            m_result.flush_receiver_diagnostics.end(), message) == m_result.flush_receiver_diagnostics.end())
+            m_result.flush_receiver_diagnostics.push_back(message);
+        return;
+    }
+
+    // Receiver purpose never substitutes an old material ID for the incoming
+    // tool. Preserve the true role/tool for preview and normal material caches.
+    if (boost::starts_with(comment, " FLUSH_RECEIVER_START SUPPORT_BODY")) {
+        m_flush_receiver_kind = 1;
+        return;
+    }
+    if (boost::starts_with(comment, " FLUSH_RECEIVER_START SKELETON")) {
+        m_flush_receiver_kind = 2;
+        return;
+    }
+    if (boost::starts_with(comment, " FLUSH_RECEIVER_END")) {
+        m_flush_receiver_kind = 0;
         return;
     }
 
@@ -4047,7 +4411,7 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     if (boost::starts_with(comment, GCodeProcessor::Flush_End_Tag)) {
         commit_klipper_flush_volume();
         m_flushing = false;
-        if (!m_cfs_change_stage && (!m_wipe_tower || !m_result.multicolor_method))
+        if (!m_cfs_change_stage && (!m_wipe_tower || !(m_result.multicolor_method || m_result.flush_receiver_mode)))
             m_flush_related_stage = false;
         return;
     }
@@ -4442,6 +4806,16 @@ bool GCodeProcessor::process_creality_tags(const std::string_view comment)
             boost::starts_with(comment, " jpg begin") || boost::starts_with(comment, " bmp begin") ||
             boost::starts_with(comment, " thumbnail_JPG begin") || boost::starts_with(comment, " thumbnail_QOI begin")) {
             begin_process_creality_image(comment.data());
+            return true;
+        }
+    }
+
+    constexpr std::string_view mixed_key = "mixed_filament_definitions";
+    const size_t key_start = comment.find_first_not_of(" \t");
+    if (key_start != std::string_view::npos && comment.compare(key_start, mixed_key.size(), mixed_key) == 0) {
+        const size_t equals = comment.find_first_not_of(" \t", key_start + mixed_key.size());
+        if (equals != std::string_view::npos && comment[equals] == '=') {
+            m_result.has_mixed_filament_definitions = comment.find_first_not_of(" \t\r\n", equals + 1) != std::string_view::npos;
             return true;
         }
     }
@@ -5237,8 +5611,13 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line)
     float area_filament_cross_section = static_cast<float>(M_PI) * sqr(filament_radius);
     auto absolute_position = [this, area_filament_cross_section](Axis axis, const GCodeReader::GCodeLine& lineG1) {
         bool is_relative = (m_global_positioning_type == EPositioningType::Relative);
-        if (axis == E)
-            is_relative |= (m_e_local_positioning_type == EPositioningType::Relative);
+        if (axis == E) {
+            // These firmware modes track the effective E addressing separately:
+            // Marlin G90/G91 updates it, while Klipper only changes it via M82/83.
+            const bool local_relative = m_e_local_positioning_type == EPositioningType::Relative;
+            is_relative = (m_flavor == gcfKlipper || m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware) ?
+                local_relative : (is_relative || local_relative);
+        }
 
         if (lineG1.has(Slic3r::Axis(axis))) {
             float lengthsScaleFactor = (m_units == EUnits::Inches) ? INCHES_TO_MM : 1.0f;
@@ -5301,6 +5680,7 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line)
         float delta_xyz = std::sqrt(sq_xyz_length);
         float volume_extruded_filament = area_filament_cross_section * delta_pos[E];
         float area_toolpath_cross_section = volume_extruded_filament / delta_xyz;
+        record_flush_receiver_volume(volume_extruded_filament);
 
         if(m_extrusion_role == ExtrusionRole::erSupportMaterial || m_extrusion_role == ExtrusionRole::erSupportMaterialInterface || m_extrusion_role ==ExtrusionRole::erSupportTransition)
             m_used_filaments.increase_support_caches(volume_extruded_filament);
@@ -5592,10 +5972,8 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line)
         block.flags.recalculate = true;
         block.common.safe_feedrate = curr.safe_feedrate;
 
-        // calculates block trapezoid
-        block.calculate_trapezoid();
-
-        // updates previous
+        // The lookahead always resolves this dirty block before accounting.
+        // Its provisional exit speed may change at the next junction.
         prev = curr;
 
         blocks.push_back(block);
@@ -6017,15 +6395,41 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line)
 
 // Build one Klipper TimeBlock and precompute both flush budgets.
 GCodeProcessor::TimeBlock GCodeProcessor::build_klipper_time_block(const TimeMachine& machine,
+                                                                   PrintEstimatedStatistics::ETimeMode mode,
                                                                    EMoveType type,
                                                                    const AxisCoords& delta_pos,
                                                                    float distance,
                                                                    bool extrusion_only_move) const
 {
     TimeBlock   block;
-    const auto& toolhead = machine.klipper_toolhead;
-    const auto& z_limits = machine.klipper_z;
-    const auto& e_limits = machine.klipper_extruder;
+    auto toolhead = machine.klipper_toolhead;
+    auto z_limits = machine.klipper_z;
+    auto e_limits = machine.klipper_extruder;
+    if (m_shared_nozzle_parameters) {
+        // Defaults follow the active nozzle; explicit G-code requests remain
+        // global state and are capped only when this move consumes them.
+        const float velocity_limit = positive_min_or_zero(get_axis_max_feedrate(mode, X), get_axis_max_feedrate(mode, Y));
+        if (!toolhead.velocity_overridden)
+            toolhead.max_velocity = velocity_limit > 0.0f ? velocity_limit : std::numeric_limits<float>::max();
+        else if (velocity_limit > 0.0f)
+            toolhead.max_velocity = std::min(toolhead.max_velocity, velocity_limit);
+        const float acceleration_limit = get_option_value(m_time_processor.machine_limits.machine_max_acceleration_extruding,
+                                                          machine_limit_option_index(mode));
+        const float default_acceleration = acceleration_limit > 0.0f ? acceleration_limit : DEFAULT_ACCELERATION;
+        if (!toolhead.acceleration_overridden)
+            toolhead.max_accel = default_acceleration;
+        else if (acceleration_limit > 0.0f)
+            toolhead.max_accel = std::min(toolhead.max_accel, acceleration_limit);
+        if (!toolhead.accel_to_decel_overridden)
+            toolhead.requested_accel_to_decel = default_acceleration * 0.5f;
+        toolhead.max_accel_to_decel = std::min(toolhead.requested_accel_to_decel, toolhead.max_accel);
+        toolhead.junction_deviation = toolhead.square_corner_velocity * toolhead.square_corner_velocity *
+            (std::sqrt(2.0f) - 1.0f) / std::max(toolhead.max_accel, 1e-6f);
+        z_limits.max_velocity = positive_or_zero(get_axis_max_feedrate(mode, Z));
+        z_limits.max_accel = positive_or_zero(get_axis_max_acceleration(mode, Z));
+        e_limits.max_velocity = positive_or_zero(get_axis_max_feedrate(mode, E));
+        e_limits.max_accel = positive_or_zero(get_axis_max_acceleration(mode, E));
+    }
     const float inv_distance = 1.0f / distance;
     const bool  flush_stage  = m_flushing;
     const bool  flush_related_stage = m_flush_related_stage || flush_stage;
@@ -6110,8 +6514,13 @@ void GCodeProcessor::process_G1_klipper(const GCodeReader::GCodeLine& line)
     float area_filament_cross_section = static_cast<float>(M_PI) * sqr(filament_radius);
     auto absolute_position = [this, area_filament_cross_section](Axis axis, const GCodeReader::GCodeLine& lineG1) {
         bool is_relative = (m_global_positioning_type == EPositioningType::Relative);
-        if (axis == E)
-            is_relative |= (m_e_local_positioning_type == EPositioningType::Relative);
+        if (axis == E) {
+            // These firmware modes track the effective E addressing separately:
+            // Marlin G90/G91 updates it, while Klipper only changes it via M82/83.
+            const bool local_relative = m_e_local_positioning_type == EPositioningType::Relative;
+            is_relative = (m_flavor == gcfKlipper || m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware) ?
+                local_relative : (is_relative || local_relative);
+        }
 
         if (lineG1.has(Slic3r::Axis(axis))) {
             float lengthsScaleFactor = (m_units == EUnits::Inches) ? INCHES_TO_MM : 1.0f;
@@ -6170,10 +6579,11 @@ void GCodeProcessor::process_G1_klipper(const GCodeReader::GCodeLine& line)
         m_has_extruded = true;
 
     EMoveType type = move_type(delta_pos);
+    const float delta_xyz = sq_xyz_length == 0.f ? 0.f : std::sqrt(sq_xyz_length);
     if (type == EMoveType::Extrude) {
-        float delta_xyz = std::sqrt(sq_xyz_length);
         float volume_extruded_filament = area_filament_cross_section * delta_pos[E];
         float area_toolpath_cross_section = volume_extruded_filament / delta_xyz;
+        record_flush_receiver_volume(volume_extruded_filament);
 
         if(m_extrusion_role == ExtrusionRole::erSupportMaterial || m_extrusion_role == ExtrusionRole::erSupportMaterialInterface || m_extrusion_role ==ExtrusionRole::erSupportTransition)
             m_used_filaments.increase_support_caches(volume_extruded_filament);
@@ -6242,7 +6652,7 @@ void GCodeProcessor::process_G1_klipper(const GCodeReader::GCodeLine& line)
 
     // time estimate section
     const bool  extrusion_only_move = sq_xyz_length == 0.0f && delta_pos[E] != 0.0f;
-    const float distance            = (sq_xyz_length > 0.0f) ? std::sqrt(sq_xyz_length) : std::abs(delta_pos[E]);
+    const float distance            = (sq_xyz_length > 0.0f) ? delta_xyz : std::abs(delta_pos[E]);
     assert(distance != 0.0f);
 
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
@@ -6251,7 +6661,7 @@ void GCodeProcessor::process_G1_klipper(const GCodeReader::GCodeLine& line)
             continue;
 
         const auto mode = static_cast<PrintEstimatedStatistics::ETimeMode>(i);
-        TimeBlock  block = build_klipper_time_block(machine, type, delta_pos, distance, extrusion_only_move);
+        TimeBlock  block = build_klipper_time_block(machine, mode, type, delta_pos, distance, extrusion_only_move);
         const bool want_flush = machine.add_move(std::move(block));
         if (want_flush)
             machine.flush_time_klipper(true);
@@ -6338,8 +6748,13 @@ void  GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line)
     float area_filament_cross_section = static_cast<float>(M_PI) * sqr(filament_radius);
     auto absolute_position = [this, area_filament_cross_section](Axis axis, const GCodeReader::GCodeLine& lineG2_3) {
         bool is_relative = (m_global_positioning_type == EPositioningType::Relative);
-        if (axis == E)
-            is_relative |= (m_e_local_positioning_type == EPositioningType::Relative);
+        if (axis == E) {
+            // These firmware modes track the effective E addressing separately:
+            // Marlin G90/G91 updates it, while Klipper only changes it via M82/83.
+            const bool local_relative = m_e_local_positioning_type == EPositioningType::Relative;
+            is_relative = (m_flavor == gcfKlipper || m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware) ?
+                local_relative : (is_relative || local_relative);
+        }
 
         if (lineG2_3.has(Slic3r::Axis(axis))) {
             float lengthsScaleFactor = (m_units == EUnits::Inches) ? INCHES_TO_MM : 1.0f;
@@ -6450,6 +6865,7 @@ void  GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line)
     if (type == EMoveType::Extrude) {
         float volume_extruded_filament = area_filament_cross_section * delta_pos[E];
         float area_toolpath_cross_section = volume_extruded_filament / delta_xyz;
+        record_flush_receiver_volume(volume_extruded_filament);
 
         if(m_extrusion_role == ExtrusionRole::erSupportMaterial || m_extrusion_role == ExtrusionRole::erSupportMaterialInterface || m_extrusion_role ==ExtrusionRole::erSupportTransition)
             m_used_filaments.increase_support_caches(volume_extruded_filament);
@@ -6698,10 +7114,8 @@ void  GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line)
         block.flags.recalculate = true;
         block.common.safe_feedrate = curr.safe_feedrate;
 
-        //BBS: calculates block trapezoid
-        block.calculate_trapezoid();
-
-        //BBS: updates previous
+        // The lookahead always resolves this dirty block before accounting.
+        // Its provisional exit speed may change at the next junction.
         prev = curr;
 
         blocks.push_back(block);
@@ -7343,8 +7757,13 @@ void GCodeProcessor::process_G2_G3_new_klipper(const GCodeReader::GCodeLine& lin
     float area_filament_cross_section = static_cast<float>(M_PI) * sqr(filament_radius);
     auto  absolute_position           = [this, area_filament_cross_section](Axis axis, const GCodeReader::GCodeLine& lineG2_3) {
         bool is_relative = (m_global_positioning_type == EPositioningType::Relative);
-        if (axis == E)
-            is_relative |= (m_e_local_positioning_type == EPositioningType::Relative);
+        if (axis == E) {
+            // These firmware modes track the effective E addressing separately:
+            // Marlin G90/G91 updates it, while Klipper only changes it via M82/83.
+            const bool local_relative = m_e_local_positioning_type == EPositioningType::Relative;
+            is_relative = (m_flavor == gcfKlipper || m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware) ?
+                local_relative : (is_relative || local_relative);
+        }
 
         if (lineG2_3.has(Slic3r::Axis(axis))) {
             float lengthsScaleFactor = (m_units == EUnits::Inches) ? INCHES_TO_MM : 1.0f;
@@ -7386,7 +7805,8 @@ void GCodeProcessor::process_G2_G3_new_klipper(const GCodeReader::GCodeLine& lin
     Vec3f end_point = Vec3f(m_end_position[X], m_end_position[Y], m_end_position[Z]);
     float arc_length = 0.0f;
     float arc_linear_travel = m_end_position[Z] - m_start_position[Z];
-    std::vector<Vec3f> out_segments;
+    auto& out_segments = m_klipper_arc_segments;
+    out_segments.clear();
     if (!line.has(I) && !line.has(J))
         return;
     if (line.has(P) && (m_start_position[X] != m_end_position[X] || m_start_position[Y] != m_end_position[Y] || ((int) line.p()) != 1))
@@ -7420,6 +7840,7 @@ void GCodeProcessor::process_G2_G3_new_klipper(const GCodeReader::GCodeLine& lin
     if (type == EMoveType::Extrude) {
         float volume_extruded_filament    = area_filament_cross_section * g_delta_pos[E];
         float area_toolpath_cross_section = volume_extruded_filament / delta_xyz;
+        record_flush_receiver_volume(volume_extruded_filament);
 
         if (m_extrusion_role == ExtrusionRole::erSupportMaterial || m_extrusion_role == ExtrusionRole::erSupportMaterialInterface ||
             m_extrusion_role == ExtrusionRole::erSupportTransition)
@@ -7556,7 +7977,7 @@ void GCodeProcessor::process_G2_G3_new_klipper(const GCodeReader::GCodeLine& lin
                 continue;
 
             const auto mode = static_cast<PrintEstimatedStatistics::ETimeMode>(i);
-            TimeBlock  block = build_klipper_time_block(machine, type, temp_delta_pos, distance, extrusion_only_move);
+            TimeBlock  block = build_klipper_time_block(machine, mode, type, temp_delta_pos, distance, extrusion_only_move);
             const bool want_flush = machine.add_move(std::move(block));
             if (want_flush)
                 machine.flush_time_klipper(true);
@@ -7623,6 +8044,7 @@ void GCodeProcessor::process_G2_G3_new_klipper(const GCodeReader::GCodeLine& lin
 
     // BBS: store move
     store_move_vertex(type, m_move_path_type);
+    out_segments.clear();
 
 }
 
@@ -7643,8 +8065,13 @@ void GCodeProcessor::process_G2_G3_klipper(const GCodeReader::GCodeLine& line)
     float area_filament_cross_section = static_cast<float>(M_PI) * sqr(filament_radius);
     auto  absolute_position           = [this, area_filament_cross_section](Axis axis, const GCodeReader::GCodeLine& lineG2_3) {
         bool is_relative = (m_global_positioning_type == EPositioningType::Relative);
-        if (axis == E)
-            is_relative |= (m_e_local_positioning_type == EPositioningType::Relative);
+        if (axis == E) {
+            // These firmware modes track the effective E addressing separately:
+            // Marlin G90/G91 updates it, while Klipper only changes it via M82/83.
+            const bool local_relative = m_e_local_positioning_type == EPositioningType::Relative;
+            is_relative = (m_flavor == gcfKlipper || m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware) ?
+                local_relative : (is_relative || local_relative);
+        }
 
         if (lineG2_3.has(Slic3r::Axis(axis))) {
             float lengthsScaleFactor = (m_units == EUnits::Inches) ? INCHES_TO_MM : 1.0f;
@@ -7754,6 +8181,7 @@ void GCodeProcessor::process_G2_G3_klipper(const GCodeReader::GCodeLine& line)
     if (type == EMoveType::Extrude) {
         float volume_extruded_filament    = area_filament_cross_section * g_delta_pos[E];
         float area_toolpath_cross_section = volume_extruded_filament / delta_xyz;
+        record_flush_receiver_volume(volume_extruded_filament);
 
         if (m_extrusion_role == ExtrusionRole::erSupportMaterial || m_extrusion_role == ExtrusionRole::erSupportMaterialInterface ||
             m_extrusion_role == ExtrusionRole::erSupportTransition)
@@ -8194,11 +8622,19 @@ void GCodeProcessor::process_G28(const GCodeReader::GCodeLine& line)
 void GCodeProcessor::process_G90(const GCodeReader::GCodeLine& line)
 {
     m_global_positioning_type = EPositioningType::Absolute;
+    // Marlin G90/G91 clears the independent M82/M83 extrusion override.
+    // Klipper retains its separate E mode, so its accounting stays independent.
+    if (m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware)
+        m_e_local_positioning_type = EPositioningType::Absolute;
 }
 
 void GCodeProcessor::process_G91(const GCodeReader::GCodeLine& line)
 {
     m_global_positioning_type = EPositioningType::Relative;
+    // Marlin G90/G91 clears the independent M82/M83 extrusion override.
+    // Klipper retains its separate E mode, so its accounting stays independent.
+    if (m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware)
+        m_e_local_positioning_type = EPositioningType::Relative;
 }
 
 void GCodeProcessor::process_G92(const GCodeReader::GCodeLine& line)
@@ -8383,29 +8819,37 @@ void GCodeProcessor::process_M191(const GCodeReader::GCodeLine& line)
 
 void GCodeProcessor::process_M201(const GCodeReader::GCodeLine& line)
 {
+    const auto generated_index = generated_machine_limit_option_index(line);
+
     // see http://reprap.org/wiki/G-code#M201:_Set_max_printing_acceleration
     float factor = ((m_flavor != gcfRepRapSprinter && m_flavor != gcfRepRapFirmware) && m_units == EUnits::Inches) ? INCHES_TO_MM : 1.0f;
 
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
+        if (generated_index && i != static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal))
+            continue;
+        const size_t config_index = generated_index ? *generated_index : m_shared_nozzle_parameters
+            ? machine_limit_option_index(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) : i;
         if (static_cast<PrintEstimatedStatistics::ETimeMode>(i) == PrintEstimatedStatistics::ETimeMode::Normal ||
             m_time_processor.machine_envelope_processing_enabled) {
             if (line.has_x())
-                set_option_value(m_time_processor.machine_limits.machine_max_acceleration_x, i, line.x() * factor);
+                set_option_value(m_time_processor.machine_limits.machine_max_acceleration_x, config_index, line.x() * factor);
 
             if (line.has_y())
-                set_option_value(m_time_processor.machine_limits.machine_max_acceleration_y, i, line.y() * factor);
+                set_option_value(m_time_processor.machine_limits.machine_max_acceleration_y, config_index, line.y() * factor);
 
             if (line.has_z())
-                set_option_value(m_time_processor.machine_limits.machine_max_acceleration_z, i, line.z() * factor);
+                set_option_value(m_time_processor.machine_limits.machine_max_acceleration_z, config_index, line.z() * factor);
 
             if (line.has_e())
-                set_option_value(m_time_processor.machine_limits.machine_max_acceleration_e, i, line.e() * factor);
+                set_option_value(m_time_processor.machine_limits.machine_max_acceleration_e, config_index, line.e() * factor);
         }
     }
 }
 
 void GCodeProcessor::process_M203(const GCodeReader::GCodeLine& line)
 {
+    const auto generated_index = generated_machine_limit_option_index(line);
+
     // see http://reprap.org/wiki/G-code#M203:_Set_maximum_feedrate
     if (m_flavor == gcfRepetier)
         return;
@@ -8415,25 +8859,30 @@ void GCodeProcessor::process_M203(const GCodeReader::GCodeLine& line)
     float factor = (m_flavor == gcfMarlinLegacy || m_flavor == gcfMarlinFirmware || m_flavor == gcfSmoothie || m_flavor == gcfKlipper) ? 1.0f : MMMIN_TO_MMSEC;
 
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
+        if (generated_index && i != static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal))
+            continue;
+        const size_t config_index = generated_index ? *generated_index : m_shared_nozzle_parameters
+            ? machine_limit_option_index(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) : i;
         if (static_cast<PrintEstimatedStatistics::ETimeMode>(i) == PrintEstimatedStatistics::ETimeMode::Normal ||
             m_time_processor.machine_envelope_processing_enabled) {
             if (line.has_x())
-                set_option_value(m_time_processor.machine_limits.machine_max_speed_x, i, line.x() * factor);
+                set_option_value(m_time_processor.machine_limits.machine_max_speed_x, config_index, line.x() * factor);
 
             if (line.has_y())
-                set_option_value(m_time_processor.machine_limits.machine_max_speed_y, i, line.y() * factor);
+                set_option_value(m_time_processor.machine_limits.machine_max_speed_y, config_index, line.y() * factor);
 
             if (line.has_z())
-                set_option_value(m_time_processor.machine_limits.machine_max_speed_z, i, line.z() * factor);
+                set_option_value(m_time_processor.machine_limits.machine_max_speed_z, config_index, line.z() * factor);
 
             if (line.has_e())
-                set_option_value(m_time_processor.machine_limits.machine_max_speed_e, i, line.e() * factor);
+                set_option_value(m_time_processor.machine_limits.machine_max_speed_e, config_index, line.e() * factor);
         }
     }
 }
 
 void GCodeProcessor::process_M204(const GCodeReader::GCodeLine& line)
 {
+    const bool generated_envelope = generated_machine_limit_option_index(line).has_value();
     // Marlin M204 variants:
     // - Legacy format (PrusaSlicer "Marlin (legacy)" flavor): M204 S<accel> [T<retract_accel>]
     // - Upstream Marlin format: M204 [P<print_accel>] [T<travel_accel>] [R<retract_accel>]
@@ -8456,7 +8905,7 @@ void GCodeProcessor::process_M204(const GCodeReader::GCodeLine& line)
 
         for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
             if (static_cast<PrintEstimatedStatistics::ETimeMode>(i) == PrintEstimatedStatistics::ETimeMode::Normal ||
-                m_time_processor.machine_envelope_processing_enabled) {
+                (!generated_envelope && m_time_processor.machine_envelope_processing_enabled)) {
                 set_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), accel);
             }
         }
@@ -8470,7 +8919,7 @@ void GCodeProcessor::process_M204(const GCodeReader::GCodeLine& line)
 
         for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
             if (static_cast<PrintEstimatedStatistics::ETimeMode>(i) == PrintEstimatedStatistics::ETimeMode::Normal ||
-                m_time_processor.machine_envelope_processing_enabled) {
+                (!generated_envelope && m_time_processor.machine_envelope_processing_enabled)) {
                 set_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), value_s);
                 set_deceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), value_s);
                 set_travel_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), value_s);
@@ -8490,7 +8939,7 @@ void GCodeProcessor::process_M204(const GCodeReader::GCodeLine& line)
 
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
         if (static_cast<PrintEstimatedStatistics::ETimeMode>(i) == PrintEstimatedStatistics::ETimeMode::Normal ||
-            m_time_processor.machine_envelope_processing_enabled) {
+            (!generated_envelope && m_time_processor.machine_envelope_processing_enabled)) {
             if (has_p) {
                 set_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), value_p);
                 set_deceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i), value_p);
@@ -8505,27 +8954,33 @@ void GCodeProcessor::process_M204(const GCodeReader::GCodeLine& line)
 
 void GCodeProcessor::process_M205(const GCodeReader::GCodeLine& line)
 {
+    const auto generated_index = generated_machine_limit_option_index(line);
+
     // Old Klipper gcode may still contain Marlin-style M205; accept it but keep Klipper state unchanged.
     if (m_flavor == gcfKlipper)
         return;
 
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
+        if (generated_index && i != static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal))
+            continue;
+        const size_t config_index = generated_index ? *generated_index : m_shared_nozzle_parameters
+            ? machine_limit_option_index(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) : i;
         if (static_cast<PrintEstimatedStatistics::ETimeMode>(i) == PrintEstimatedStatistics::ETimeMode::Normal ||
             m_time_processor.machine_envelope_processing_enabled) {
             if (line.has_x()) {
                 float max_jerk = line.x();
-                set_option_value(m_time_processor.machine_limits.machine_max_jerk_x, i, max_jerk);
-                set_option_value(m_time_processor.machine_limits.machine_max_jerk_y, i, max_jerk);
+                set_option_value(m_time_processor.machine_limits.machine_max_jerk_x, config_index, max_jerk);
+                set_option_value(m_time_processor.machine_limits.machine_max_jerk_y, config_index, max_jerk);
             }
 
             if (line.has_y())
-                set_option_value(m_time_processor.machine_limits.machine_max_jerk_y, i, line.y());
+                set_option_value(m_time_processor.machine_limits.machine_max_jerk_y, config_index, line.y());
 
             if (line.has_z())
-                set_option_value(m_time_processor.machine_limits.machine_max_jerk_z, i, line.z());
+                set_option_value(m_time_processor.machine_limits.machine_max_jerk_z, config_index, line.z());
 
             if (line.has_e())
-                set_option_value(m_time_processor.machine_limits.machine_max_jerk_e, i, line.e());
+                set_option_value(m_time_processor.machine_limits.machine_max_jerk_e, config_index, line.e());
 
             float value;
             if (line.has_value('S', value))
@@ -8721,22 +9176,28 @@ void GCodeProcessor::process_M402(const GCodeReader::GCodeLine& line)
 
 void GCodeProcessor::process_M566(const GCodeReader::GCodeLine& line)
 {
+    const auto generated_index = generated_machine_limit_option_index(line);
+
     // Old Klipper gcode may still contain RRF-style M566; accept it but keep Klipper state unchanged.
     if (m_flavor == gcfKlipper)
         return;
 
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
+        if (generated_index && i != static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal))
+            continue;
+        const size_t config_index = generated_index ? *generated_index : m_shared_nozzle_parameters
+            ? machine_limit_option_index(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) : i;
         if (line.has_x())
-            set_option_value(m_time_processor.machine_limits.machine_max_jerk_x, i, line.x() * MMMIN_TO_MMSEC);
+            set_option_value(m_time_processor.machine_limits.machine_max_jerk_x, config_index, line.x() * MMMIN_TO_MMSEC);
 
         if (line.has_y())
-            set_option_value(m_time_processor.machine_limits.machine_max_jerk_y, i, line.y() * MMMIN_TO_MMSEC);
+            set_option_value(m_time_processor.machine_limits.machine_max_jerk_y, config_index, line.y() * MMMIN_TO_MMSEC);
 
         if (line.has_z())
-            set_option_value(m_time_processor.machine_limits.machine_max_jerk_z, i, line.z() * MMMIN_TO_MMSEC);
+            set_option_value(m_time_processor.machine_limits.machine_max_jerk_z, config_index, line.z() * MMMIN_TO_MMSEC);
 
         if (line.has_e())
-            set_option_value(m_time_processor.machine_limits.machine_max_jerk_e, i, line.e() * MMMIN_TO_MMSEC);
+            set_option_value(m_time_processor.machine_limits.machine_max_jerk_e, config_index, line.e() * MMMIN_TO_MMSEC);
     }
 }
 
@@ -8851,14 +9312,14 @@ void GCodeProcessor::process_M8200(const GCodeReader::GCodeLine& line)
 }
 void GCodeProcessor::process_M8200P(const GCodeReader::GCodeLine& line)
 {
-    if (m_result.multicolor_method) {
+    if (m_result.multicolor_method || m_result.flush_receiver_mode) {
         m_cfs_change_stage = true;
         m_flush_related_stage = true;
     }
 }
 void GCodeProcessor::process_M8200R(const GCodeReader::GCodeLine& line)
 {
-    if (m_result.multicolor_method) {
+    if (m_result.multicolor_method || m_result.flush_receiver_mode) {
         m_cfs_change_stage = true;
         m_flush_related_stage = true;
     }
@@ -8870,21 +9331,21 @@ void GCodeProcessor::process_M8200R(const GCodeReader::GCodeLine& line)
 }
 void GCodeProcessor::process_M8200C(const GCodeReader::GCodeLine& line)
 {
-    if (m_result.multicolor_method) {
+    if (m_result.multicolor_method || m_result.flush_receiver_mode) {
         m_cfs_change_stage = true;
         m_flush_related_stage = true;
     }
 }
 void GCodeProcessor::process_M8200L(const GCodeReader::GCodeLine& line)
 {
-    if (m_result.multicolor_method) {
+    if (m_result.multicolor_method || m_result.flush_receiver_mode) {
         m_cfs_change_stage = true;
         m_flush_related_stage = true;
     }
 }
 void GCodeProcessor::process_M8200O(const GCodeReader::GCodeLine& line)
 {
-    if (m_result.multicolor_method) {
+    if (m_result.multicolor_method || m_result.flush_receiver_mode) {
         m_cfs_change_stage = false;
         if (!m_wipe_tower)
             m_flush_related_stage = false;
@@ -9028,7 +9489,24 @@ std::string GCodeProcessor::build_exclude_object_id_block() const
         "\n; EXCLUDE_OBJECT_ID_BLOCK_START\n" + entries + "; EXCLUDE_OBJECT_ID_BLOCK_END\n";
 }
 
-void GCodeProcessor::run_post_process_full_optimized()
+// A printer with independent filament mapping can reassign logical tools after slicing.
+bool GCodeProcessor::same_preheat_target(size_t first_tool, size_t second_tool) const
+{
+    return m_preheat_by_filament ? first_tool == second_tool :
+        physical_nozzle_index(first_tool) == physical_nozzle_index(second_tool);
+}
+
+static int preheat_tool_id(const std::string& cmd, size_t extruder_count)
+{
+    if (cmd.size() < 2 || (cmd.front() != 'T' && cmd.front() != 't'))
+        return -1;
+    int tool = -1;
+    const auto parsed = std::from_chars(cmd.data() + 1, cmd.data() + cmd.size(), tool);
+    return parsed.ec == std::errc{} && parsed.ptr == cmd.data() + cmd.size() &&
+           tool >= 0 && size_t(tool) < extruder_count ? tool : -1;
+}
+
+void GCodeProcessor::run_post_process_full_optimized(GCodeExportBuffer* export_buffer)
 {
     // TimeProcessor has already emitted M73 and replaced placeholders. This final pass
     // updates filament metadata and performs optional M104 backtracing in one sequential
@@ -9037,14 +9515,18 @@ void GCodeProcessor::run_post_process_full_optimized()
     const auto& table = m_result.post_process_offset_table;
     const TimeMachine& normal_machine = m_time_processor.machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)];
 
-    FilePtr in{boost::nowide::fopen(m_result.filename.c_str(), "rb")};
-    if (in.f == nullptr)
+    FilePtr in{export_buffer ? nullptr : boost::nowide::fopen(m_result.filename.c_str(), "rb")};
+    if (!export_buffer && in.f == nullptr)
         throw Slic3r::RuntimeError(std::string("GCode processor full optimized post process failed.\nCannot open file for reading.\n"));
 
     std::string out_path = m_result.filename + ".postprocess";
-    FilePtr out{boost::nowide::fopen(out_path.c_str(), "wb")};
-    if (out.f == nullptr)
+    FilePtr out{export_buffer ? nullptr : boost::nowide::fopen(out_path.c_str(), "wb")};
+    if (!export_buffer && out.f == nullptr)
         throw Slic3r::RuntimeError(std::string("GCode processor full optimized post process failed.\nCannot open file for writing.\n"));
+
+    GCodeExportBuffer::FragmentCursor text_cursor;
+    if (export_buffer)
+        text_cursor.revision = export_buffer->revision();
 
     auto strip_eol = [](std::string_view line) {
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
@@ -9177,30 +9659,69 @@ void GCodeProcessor::run_post_process_full_optimized()
         }
     }
 
+    // #630: machine cost = printer hourly rate * normal-mode model time.
+    const TimeMachine& machine_cost_machine = m_time_processor.machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)];
+    const double machine_cost_flush = (!s_IsBBLPrinter && s_IsCFSPrinter)
+        ? s_creality_flush_time * m_result.print_statistics.total_filamentchanges : 0.0;
+    const double machine_cost_estimated = machine_cost_machine.runtime.time + machine_cost_flush;
+    const double machine_cost_model_time = PrintEstimatedStatistics::Mode::time_excluding_init_duration(
+        machine_cost_estimated, machine_cost_machine.runtime.print_start.init_duration);
+    const double machine_cost = m_machine_hourly_cost > 0.0
+        ? std::round(m_machine_hourly_cost * machine_cost_model_time / 3600.0 * 100.0) / 100.0
+        : 0.0;
+
     const bool run_backtrace_scan = m_result.backtrace_enabled && !normal_machine.runtime.g1_times_cache.empty();
-    auto format_filament_values = [](const std::string_view tag, const std::vector<double>& values) {
+    auto format_filament_values = [](std::string_view tag, const std::vector<double>& values,
+                                     std::string_view indexed_tag = {}) {
         std::string result(tag);
+        std::string indexed_values;
         char buf[64];
-        for (size_t i = 0; i < values.size(); ++i) {
-            sprintf(buf, i == values.size() - 1 ? " %.2lf\n" : " %.2lf,", values[i]);
-            result += buf;
+        for (size_t slot = 0; slot < values.size(); ++slot) {
+            std::snprintf(buf, sizeof(buf), "%.2lf", values[slot]);
+            const std::string_view value(buf);
+            result += ' ';
+            result += value;
+            result += (slot + 1 == values.size()) ? '\n' : ',';
+
+            if (indexed_tag.empty() || value == "0.00" || value == "-0.00")
+                continue;
+
+            if (!indexed_values.empty())
+                indexed_values += ';';
+            indexed_values += std::to_string(slot);
+            indexed_values += ':';
+            indexed_values += value;
+        }
+        if (!indexed_tag.empty() && !values.empty()) {
+            result += indexed_tag;
+            result += ' ';
+            result += indexed_values;
+            result += '\n';
         }
         return result;
     };
     auto collect_filament_replacement = [&](std::string_view orig_line, uint64_t file_offset) {
         std::string replacement;
         if (boost::algorithm::starts_with(orig_line, "; filament used [mm]"))
-            replacement = format_filament_values("; filament used [mm] =", pad_filament_values_to_line_count(filament_stats.filament_mm, orig_line));
+            replacement = format_filament_values(
+                "; filament used [mm] =", pad_filament_values_to_line_count(filament_stats.filament_mm, orig_line),
+                "; filament_used_mm_idx =");
         else if (boost::algorithm::starts_with(orig_line, "; total filament used [g]"))
             replacement = format_filament_values("; total filament used [g] =", {filament_stats.total_g});
         else if (boost::algorithm::starts_with(orig_line, "; filament used [g]"))
-            replacement = format_filament_values("; filament used [g] =", pad_filament_values_to_line_count(filament_stats.filament_g, orig_line));
+            replacement = format_filament_values(
+                "; filament used [g] =", pad_filament_values_to_line_count(filament_stats.filament_g, orig_line),
+                "; filament_used_g_idx =");
         else if (boost::algorithm::starts_with(orig_line, "; filament used [cm3]"))
             replacement = format_filament_values("; filament used [cm3] =", pad_filament_values_to_line_count(filament_stats.filament_cm3, orig_line));
         else if (boost::algorithm::starts_with(orig_line, "; total filament cost"))
             replacement = format_filament_values("; total filament cost =", {filament_stats.total_cost});
         else if (boost::algorithm::starts_with(orig_line, "; filament cost"))
             replacement = format_filament_values("; filament cost =", pad_filament_values_to_line_count(filament_stats.filament_cost, orig_line));
+        else if (boost::algorithm::starts_with(orig_line, "; machine cost"))
+            replacement = format_filament_values("; machine cost =", {machine_cost});
+        else if (boost::algorithm::starts_with(orig_line, "; total cost"))
+            replacement = format_filament_values("; total cost =", {filament_stats.total_cost + machine_cost});
 
         if (!replacement.empty())
             ops.push_back({FileOp::Replace, file_offset, orig_line.size(), std::move(replacement)});
@@ -9209,13 +9730,26 @@ void GCodeProcessor::run_post_process_full_optimized()
     // Without preheat backtracing this is the only full scan in the final pass.
     // With backtracing enabled, metadata is collected by that same scan below.
     if (!run_backtrace_scan) {
-        seek_gcode_file(in.f, 0, SEEK_SET);
-        char filament_line_buf[4096];
-        uint64_t filament_line_offset = 0;
-        while (fgets(filament_line_buf, sizeof(filament_line_buf), in.f) != nullptr) {
-            const std::string_view line(filament_line_buf);
-            collect_filament_replacement(line, filament_line_offset);
-            filament_line_offset += line.size();
+        if (export_buffer && export_buffer->filament_index_usable()) {
+            const GCodeExportBuffer::Revision revision = export_buffer->revision();
+            for (const GCodeExportBuffer::FilamentCandidate& candidate : export_buffer->filament_candidates()) {
+                const std::string line = export_buffer->copy_range(revision, candidate.offset, candidate.size);
+                collect_filament_replacement(line, candidate.offset);
+            }
+        } else if (export_buffer) {
+            export_buffer->visit_fragments(export_buffer->revision(), 4095,
+                [&collect_filament_replacement](size_t offset, std::string_view line) {
+                    collect_filament_replacement(line, offset);
+                });
+        } else {
+            seek_gcode_file(in.f, 0, SEEK_SET);
+            char filament_line_buf[4096];
+            uint64_t filament_line_offset = 0;
+            while (fgets(filament_line_buf, sizeof(filament_line_buf), in.f) != nullptr) {
+                const std::string_view line(filament_line_buf);
+                collect_filament_replacement(line, filament_line_offset);
+                filament_line_offset += line.size();
+            }
         }
     }
     // 3. M73 stop_time insertions (replicates process_line_G1 logic from run_post_process)
@@ -9312,6 +9846,7 @@ void GCodeProcessor::run_post_process_full_optimized()
             uint64_t end_offset;
             std::string line;
             std::array<float, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)> times{ 0.0f, 0.0f };
+            int active_tool{ -1 };
         };
 
         enum ETimeMode {
@@ -9345,7 +9880,9 @@ void GCodeProcessor::run_post_process_full_optimized()
         size_t times_cache_id = 0;
         size_t g1_line_id_deltas_id = 0;
         size_t toolchange_times_cache_id = 0;
-        bool tool_selection_seen = false;
+        int active_tool = -1;
+        int transaction_tool = -1;
+        int transaction_print_temperature = 0;
         const float retained_backtrace_time = 1.1f * std::max(120.0f, m_preheat_time);
 
         auto update_times = [&](const std::string& line) {
@@ -9426,14 +9963,17 @@ void GCodeProcessor::run_post_process_full_optimized()
             GCodeReader reader;
             reader.parse_line(line.line, [&parsed](GCodeReader&, const GCodeReader::GCodeLine& gline) { parsed = gline; });
             float tool_value;
-            if (parsed.has_value('T', tool_value) && static_cast<int>(tool_value) == tool_number &&
+            if (parsed.has_value('T', tool_value) && tool_value >= 0.f &&
+                tool_value < m_extruder_temps_config.size() && std::floor(tool_value) == tool_value &&
+                same_preheat_target(size_t(tool_value), size_t(tool_number)) &&
                 boost::icontains(parsed.raw(), "cooldown"))
                 cooldown_replacements.emplace_back(line.offset, line.end_offset);
         };
 
         auto add_preheat_for_toolchange = [&]
             (const std::string& toolchange_line,
-             const std::array<float, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)>& time_offsets) {
+             const std::array<float, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)>& time_offsets,
+             const std::optional<int>& preheat_override) {
             const std::string cmd = GCodeReader::GCodeLine::extract_cmd(toolchange_line);
             if (!is_toolchange_cmd(cmd) || cmd.size() < 2 || lines.empty())
                 return;
@@ -9448,7 +9988,7 @@ void GCodeProcessor::run_post_process_full_optimized()
 
             const int print_temperature = int(m_layer_id != 1 ? m_extruder_temps_config[tool_number] :
                                                                  m_extruder_temps_first_layer_config[tool_number]);
-            const int temperature = std::max(0, print_temperature + m_preheat_temperature_delta);
+            const int temperature = preheat_override.value_or(std::max(0, print_temperature + m_preheat_temperature_delta));
             const float time_step = m_preheat_time / float(m_preheat_steps);
             size_t rev_it_dist = 0;
             float last_time_insertion = -FLT_MAX;
@@ -9499,7 +10039,9 @@ void GCodeProcessor::run_post_process_full_optimized()
                 for (;;) {
                     const BacktraceLine& candidate = lines[cursor];
                     const std::string candidate_cmd = GCodeReader::GCodeLine::extract_cmd(candidate.line);
-                    if (is_start_pos_cmd(candidate_cmd)) {
+                    // Do not backtrace past the previous use of the target.
+                    if (is_start_pos_cmd(candidate_cmd) || candidate.active_tool < 0 ||
+                        same_preheat_target(size_t(candidate.active_tool), size_t(tool_number))) {
                         hit_boundary = true;
                         break;
                     }
@@ -9583,12 +10125,19 @@ void GCodeProcessor::run_post_process_full_optimized()
             }
         };
 
-        seek_gcode_file(in.f, 0, SEEK_SET);
+        if (!export_buffer)
+            seek_gcode_file(in.f, 0, SEEK_SET);
         char scan_line_buf[4096];
         uint64_t scan_line_offset = 0;
-        while (fgets(scan_line_buf, sizeof(scan_line_buf), in.f) != nullptr) {
+        auto read_scan_line = [&]() {
+            return export_buffer ? export_buffer->next_fragment(text_cursor, scan_line_buf, sizeof(scan_line_buf)) :
+                                   fgets(scan_line_buf, sizeof(scan_line_buf), in.f) != nullptr;
+        };
+        bool has_next_line = false;
+        while (has_next_line || read_scan_line()) {
             ++line_id;
             std::string line(scan_line_buf);
+            has_next_line = false;
             const uint64_t line_end_offset = scan_line_offset + line.size();
             collect_filament_replacement(line, scan_line_offset);
             update_times(line);
@@ -9596,14 +10145,53 @@ void GCodeProcessor::run_post_process_full_optimized()
             const std::string cmd = GCodeReader::GCodeLine::extract_cmd(line);
             while (!lines.empty() && lines.front().times[Normal] < current_times[Normal] - retained_backtrace_time)
                 lines.pop_front();
+            // A mixed-diameter transaction carries the target of its first actual
+            // deposition. It is valid only up to the tool selection or first path.
+            if (m_preheat_by_filament && boost::starts_with(line, ";K3_EXECUTION_TRANSACTION ")) {
+                const auto field = [&](std::string_view key) {
+                    std::string_view text = strip_eol(line);
+                    const size_t pos = text.find(key);
+                    if (pos == std::string_view::npos)
+                        return -1;
+                    text.remove_prefix(pos + key.size());
+                    int value = -1;
+                    return parse_number(text.substr(0, text.find(' ')), value) ? value : -1;
+                };
+                transaction_tool = field(" material=");
+                transaction_print_temperature = field(" print_temp=");
+            } else if (transaction_tool >= 0 && boost::starts_with(line, ";K3_EXECUTION_PATH ")) {
+                transaction_tool = -1;
+            }
             if (is_toolchange_cmd(cmd)) {
-                if (tool_selection_seen)
-                    add_preheat_for_toolchange(line, toolchange_time_offsets(line_id, g1_lines_counter));
+                const int next_tool = preheat_tool_id(cmd, m_extruder_temps_config.size());
+                // Skip initial selection and repeated selection of the same preheat target.
+                if (active_tool >= 0 && next_tool >= 0 && !same_preheat_target(size_t(active_tool), size_t(next_tool))) {
+                    std::optional<int> preheat_override;
+                    if (next_tool == transaction_tool && transaction_print_temperature > 0 &&
+                        (transaction_print_temperature == m_extruder_temps_first_layer_config[next_tool] ||
+                         transaction_print_temperature == m_extruder_temps_config[next_tool]))
+                        preheat_override = std::max(0, transaction_print_temperature + m_preheat_temperature_delta);
+
+                    // A generated wait is authoritative and already includes the preheat delta.
+                    has_next_line = read_scan_line();
+                    if (has_next_line && boost::ends_with(strip_eol(scan_line_buf),
+                                                          std::string_view(ToolchangePreheatWaitComment))) {
+                        GCodeReader reader;
+                        reader.parse_line(std::string(scan_line_buf), [&](GCodeReader&, const GCodeReader::GCodeLine& wait) {
+                            float temperature = 0.f, wait_tool = -1.f;
+                            if (wait.cmd_is("M8109") && wait.has_value('S', temperature) && wait.has_value('T', wait_tool) &&
+                                wait_tool == float(next_tool) && temperature > 0.f && double(temperature) <= std::numeric_limits<int>::max())
+                                preheat_override = int(temperature);
+                        });
+                    }
+                    add_preheat_for_toolchange(line, toolchange_time_offsets(line_id, g1_lines_counter), preheat_override);
+                }
+                transaction_tool = -1;
                 sync_toolchange_time(line_id, g1_lines_counter);
-                tool_selection_seen = true;
+                active_tool = next_tool;
             }
 
-            lines.push_back({scan_line_offset, line_end_offset, std::move(line), current_times});
+            lines.push_back({scan_line_offset, line_end_offset, std::move(line), current_times, active_tool});
             if (is_toolchange_cmd(cmd) || is_start_pos_cmd(cmd))
                 segment_start_times = current_times;
             scan_line_offset = line_end_offset;
@@ -9624,14 +10212,17 @@ void GCodeProcessor::run_post_process_full_optimized()
     });
 
     // 6. Write output file: copy segments between ops, applying replacements and insertions
-    seek_gcode_file(in.f, 0, SEEK_END);
-    const uint64_t file_size = tell_gcode_file(in.f);
+    if (!export_buffer)
+        seek_gcode_file(in.f, 0, SEEK_END);
+    const uint64_t file_size = export_buffer ? export_buffer->size() : tell_gcode_file(in.f);
 
     m_result.lines_ends.clear();
     uint64_t current_pos = 0;
     uint64_t out_pos = 0;
     size_t original_line_num = 0;
-    std::vector<char> copy_buf(256 * 1024);
+    std::vector<char> copy_buf(export_buffer ? 0 : 256 * 1024);
+    std::vector<GCodeExportBuffer::Edit> exclude_object_edits;
+    uint64_t exclude_inserted_bytes = 0;
 
     // Protection rewrites the file later; collect its offsets in that final writer.
     const bool collect_exclude_objects = !m_pathological_protection_active && !m_exclude_object_end_infos.empty();
@@ -9675,8 +10266,15 @@ void GCodeProcessor::run_post_process_full_optimized()
                 exclude_object_id_block_written = true;
                 const std::string block = build_exclude_object_id_block();
                 if (!block.empty()) {
-                    fwrite(content.data() + write_pos, 1, i + 1 - write_pos, out.f);
-                    fwrite(block.data(), 1, block.size(), out.f);
+                    if (export_buffer) {
+                        // Coordinates refer to the output of the metadata rewrite,
+                        // before exclude-object blocks are inserted.
+                        exclude_object_edits.push_back({static_cast<size_t>(lf_offset + 1 - exclude_inserted_bytes), 0, block, 0});
+                        exclude_inserted_bytes += block.size();
+                    } else {
+                        fwrite(content.data() + write_pos, 1, i + 1 - write_pos, out.f);
+                        fwrite(block.data(), 1, block.size(), out.f);
+                    }
                     write_pos = i + 1;
                     for (size_t j = 0; j < block.size(); ++j)
                         if (block[j] == '\n')
@@ -9687,13 +10285,28 @@ void GCodeProcessor::run_post_process_full_optimized()
         }
         if (line_begin < content.size())
             process_output_line(content.substr(line_begin), false, 0);
-        if (write_pos < content.size())
+        if (!export_buffer && write_pos < content.size())
             fwrite(content.data() + write_pos, 1, content.size() - write_pos, out.f);
         out_pos = start_pos + content.size() + inserted_bytes;
     };
 
     auto copy_segment = [&](uint64_t from, uint64_t to) {
         if (to <= from) return;
+        if (export_buffer) {
+            if (!collect_exclude_objects) {
+                original_line_num += export_buffer->count_lf(export_buffer->revision(),
+                    static_cast<size_t>(from), static_cast<size_t>(to - from));
+                out_pos += to - from;
+            } else {
+                while (from < to) {
+                    const size_t count = static_cast<size_t>(std::min<uint64_t>(to - from, 256 * 1024));
+                    const std::string chunk = export_buffer->copy_range(export_buffer->revision(), static_cast<size_t>(from), count);
+                    write_output(chunk, true);
+                    from += count;
+                }
+            }
+            return;
+        }
         seek_gcode_file(in.f, from, SEEK_SET);
         uint64_t remaining = to - from;
         while (remaining > 0) {
@@ -9706,6 +10319,10 @@ void GCodeProcessor::run_post_process_full_optimized()
     };
 
     auto write_content = [&](const std::string& content) {
+        if (export_buffer && !collect_exclude_objects) {
+            out_pos += content.size();
+            return;
+        }
         write_output(content, false);
     };
 
@@ -9719,7 +10336,10 @@ void GCodeProcessor::run_post_process_full_optimized()
         if (op.type == FileOp::Replace) {
             // Count original lines being replaced
             size_t orig_lines = 0;
-            {
+            if (export_buffer) {
+                orig_lines = export_buffer->count_lf(export_buffer->revision(),
+                                                      static_cast<size_t>(op.offset), static_cast<size_t>(op.orig_length));
+            } else {
                 seek_gcode_file(in.f, op.offset, SEEK_SET);
                 uint64_t rem = op.orig_length;
                 while (rem > 0) {
@@ -9763,7 +10383,10 @@ void GCodeProcessor::run_post_process_full_optimized()
         if (!marker)
             BOOST_LOG_TRIVIAL(warning) << "GCodeProcessor::run_post_process_full_optimized: EXECUTABLE_BLOCK_END tag not found, append the block at file end";
         exclude_object_id_block_written = true;
-        write_content(build_exclude_object_id_block());
+        const std::string block = build_exclude_object_id_block();
+        if (export_buffer && !block.empty())
+            exclude_object_edits.push_back({static_cast<size_t>(out_pos - exclude_inserted_bytes), 0, block, 0});
+        write_content(block);
     }
 
     out.close();
@@ -9781,6 +10404,19 @@ void GCodeProcessor::run_post_process_full_optimized()
             }
             move.gcode_id += total_offset;
         }
+    }
+
+    if (export_buffer) {
+        std::vector<GCodeExportBuffer::Edit> edits;
+        edits.reserve(ops.size());
+        for (auto& op : ops)
+            edits.push_back({static_cast<size_t>(op.offset),
+                             op.type == FileOp::Replace ? static_cast<size_t>(op.orig_length) : size_t(0),
+                             std::move(op.content), 0});
+        export_buffer->apply_ordered_rewrite(export_buffer->revision(), std::move(edits));
+        if (!exclude_object_edits.empty())
+            export_buffer->apply_ordered_rewrite(export_buffer->revision(), std::move(exclude_object_edits));
+        return;
     }
 
     // Replace original file with processed output
@@ -9807,6 +10443,7 @@ void GCodeProcessor::run_post_process()
 
     double filament_total_g = 0.0;
     double filament_total_cost = 0.0;
+    double machine_cost = 0.0;
 
     std::vector<double> total_volumes(m_result.extruders_count, 0.0);
     for (const auto& [id, volume] : m_result.print_statistics.total_volumes_per_extruder) {
@@ -9822,6 +10459,16 @@ void GCodeProcessor::run_post_process()
         filament_cost[id] = filament_g[id] * double(m_result.filament_costs[id]) * 0.001;
         filament_total_g += filament_g[id];
         filament_total_cost += filament_cost[id];
+    }
+
+    // #630: machine cost = printer hourly rate * normal-mode model time.
+    {
+        const auto& normal_machine_cost = m_time_processor.machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)];
+        const double legacy_model_time = PrintEstimatedStatistics::Mode::time_excluding_init_duration(
+            normal_machine_cost.runtime.time, normal_machine_cost.runtime.print_start.init_duration);
+        machine_cost = m_machine_hourly_cost > 0.0
+            ? std::round(m_machine_hourly_cost * legacy_model_time / 3600.0 * 100.0) / 100.0
+            : 0.0;
     }
 
     //double total_g_wipe_tower = m_print->print_statistics().total_wipe_tower_filament;
@@ -9984,6 +10631,7 @@ void GCodeProcessor::run_post_process()
             // Position among non-backtrace output lines. Backtrace insertions use
             // this stable coordinate as their anchor for deferred move-id updates.
             size_t base_line_id{ 0 };
+            int active_tool{ -1 };
         };
 
         enum ETimeMode
@@ -10050,6 +10698,7 @@ void GCodeProcessor::run_post_process()
         // Applied once in synchronize_moves() instead of rewriting the map per insert.
         std::vector<size_t> m_backtrace_insertion_anchors;
         std::array<float, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)> m_segment_start_times{ 0.0f, 0.0f };
+        int m_active_tool{ -1 };
         // map of input gcode line ids to base output line ids
         // used to update m_result.moves[].gcode_id
         std::vector<std::pair<size_t, size_t>> m_gcode_lines_map;
@@ -10161,6 +10810,14 @@ void GCodeProcessor::run_post_process()
             return ret;
         }
 
+        bool needs_preheat(const std::string& line) const
+        {
+            const int next_tool = preheat_tool_id(GCodeReader::GCodeLine::extract_cmd(line),
+                                                  m_processor.m_extruder_temps_config.size());
+            return m_active_tool >= 0 && next_tool >= 0 &&
+                !m_processor.same_preheat_target(size_t(m_active_tool), size_t(next_tool));
+        }
+
         // add the given gcode line to the cache
         void append_line(const std::string& line)
         {
@@ -10172,7 +10829,10 @@ void GCodeProcessor::run_post_process()
             const bool search_boundary = command_type == ECommandType::Home ||
                                          command_type == ECommandType::SearchBoundary;
             const size_t base_line_id = ++m_base_output_lines_counter;
-            m_lines.push_back({ line, m_times, toolchange, search_boundary, base_line_id });
+            if (toolchange)
+                m_active_tool = preheat_tool_id(GCodeReader::GCodeLine::extract_cmd(line),
+                                                m_processor.m_extruder_temps_config.size());
+            m_lines.push_back({ line, m_times, toolchange, search_boundary, base_line_id, m_active_tool });
 #ifndef NDEBUG
             m_statistics.add_line(line.length());
 #endif // NDEBUG
@@ -10189,6 +10849,13 @@ void GCodeProcessor::run_post_process()
             std::function<std::string(unsigned int, const InsertionTiming&)> line_inserter,
             std::function<std::string(const std::string&)> line_replacer) {
             assert(!m_lines.empty());
+            const int target_tool = preheat_tool_id(cmd, m_processor.m_extruder_temps_config.size());
+            if (target_tool < 0)
+                return;
+            const auto is_preheat_boundary = [&](const LineData& line) {
+                return line.is_search_boundary || line.active_tool < 0 ||
+                    m_processor.same_preheat_target(size_t(line.active_tool), size_t(target_tool));
+            };
             size_t rev_it_dist = 0; // distance from the end of the cache of the starting point of the backtrace
             float last_time_insertion = -FLT_MAX; // used to avoid inserting two lines at the same time
             bool inserted_at_target_time = false;
@@ -10215,7 +10882,7 @@ void GCodeProcessor::run_post_process()
 
                         const std::string out_line = line_inserter(i + 1, timing);
                         const size_t insertion_anchor = m_base_output_lines_counter;
-                        m_lines.push_back({ out_line, m_times, false, false, insertion_anchor });
+                        m_lines.push_back({ out_line, m_times, false, false, insertion_anchor, m_active_tool });
                         m_backtrace_insertion_anchors.push_back(insertion_anchor);
 #ifndef NDEBUG
                         m_statistics.add_line(out_line.length());
@@ -10242,10 +10909,10 @@ void GCodeProcessor::run_post_process()
                     }
                 };
 
-                // Search back to the nearest safe boundary and allow crossing earlier Tx
-                // so the configured preheat_time remains the primary target.
+                // Cross other nozzles' segments, but stop before this target nozzle's
+                // previous active segment even if the requested preheat time is longer.
                 while (rev_it != m_lines.rend()) {
-                    if (rev_it->is_search_boundary)
+                    if (is_preheat_boundary(*rev_it))
                         break;
                     if (rev_it->is_toolchange) {
                         ++rev_it;
@@ -10255,9 +10922,8 @@ void GCodeProcessor::run_post_process()
                     ++rev_it;
                 }
 
-                // If we hit a safe start boundary, keep the current step in this search window,
-                // but do not continue with deeper backtrace steps.
-                const bool hit_boundary = rev_it != m_lines.rend() && rev_it->is_search_boundary;
+                // Keep every backtrace step inside the target nozzle's idle interval.
+                const bool hit_boundary = rev_it != m_lines.rend() && is_preheat_boundary(*rev_it);
                 if (hit_boundary && i > 0)
                     break;
 
@@ -10285,7 +10951,7 @@ void GCodeProcessor::run_post_process()
 
                     const std::string out_line = line_inserter(i + 1, timing);
                     const size_t insertion_anchor = m_base_output_lines_counter;
-                    m_lines.push_back({ out_line, m_times, false, false, insertion_anchor });
+                    m_lines.push_back({ out_line, m_times, false, false, insertion_anchor, m_active_tool });
                     m_backtrace_insertion_anchors.push_back(insertion_anchor);
 #ifndef NDEBUG
                     m_statistics.add_line(out_line.length());
@@ -10317,7 +10983,7 @@ void GCodeProcessor::run_post_process()
                     const size_t insertion_anchor = chosen_rev_it->base_line_id;
                     auto insert_pos = chosen_rev_it.base();
                     rev_it_dist = std::distance(m_lines.rbegin(), chosen_rev_it) + 1;
-                    m_lines.insert(insert_pos, { out_line, chosen_rev_it->times, false, false, insertion_anchor });
+                    m_lines.insert(insert_pos, { out_line, chosen_rev_it->times, false, false, insertion_anchor, chosen_rev_it->active_tool });
                     m_backtrace_insertion_anchors.push_back(insertion_anchor);
 #ifndef NDEBUG
                     m_statistics.add_line(out_line.length());
@@ -10555,6 +11221,8 @@ void GCodeProcessor::run_post_process()
         ret |= process_tag(gcode_line, PrintStatistics::FilamentUsedCm3Mask, filament_cm3);
         ret |= process_tag(gcode_line, PrintStatistics::FilamentCostMask, filament_cost);
         ret |= process_tag(gcode_line, PrintStatistics::TotalFilamentCostMask, { filament_total_cost });
+        ret |= process_tag(gcode_line, "; machine cost =", { machine_cost });
+        ret |= process_tag(gcode_line, "; total cost =", { filament_total_cost + machine_cost });
         return ret;
     };
 
@@ -10665,7 +11333,7 @@ void GCodeProcessor::run_post_process()
                     BOOST_LOG_TRIVIAL(error) << warning;
                     // Orca todo
                     if (m_print != nullptr)
-                        m_print->active_step_add_warning(PrintStateBase::WarningLevel::CRITICAL, warning);
+                        m_print->step_add_warning(psGCodeExport, PrintStateBase::WarningLevel::CRITICAL, warning);
                 }
             }
             ExportLines::Backtrace adjusted_backtrace = backtrace;
@@ -10719,8 +11387,10 @@ void GCodeProcessor::run_post_process()
                         reader.parse_line(line, [&gline](GCodeReader& reader, const GCodeReader::GCodeLine& l) { gline = l; });
 
                         float val;
-                        if (gline.has_value('T', val) && boost::icontains(gline.raw(), "cooldown")) {
-                            if (static_cast<int>(val) == tool_number)
+                        if (gline.has_value('T', val) && val >= 0.f &&
+                            val < m_extruder_temps_config.size() && std::floor(val) == val &&
+                            boost::icontains(gline.raw(), "cooldown")) {
+                            if (same_preheat_target(size_t(val), size_t(tool_number)))
                                 return std::string("; removed M104\n");
                         }
                     }
@@ -10733,7 +11403,6 @@ void GCodeProcessor::run_post_process()
     // m_result.lines_ends.emplace_back(std::vector<size_t>());
 
     unsigned int line_id = 0;
-    bool tool_selection_seen = false;
     // Backtrace data for Tx gcode lines
     const ExportLines::Backtrace backtrace_T = { m_preheat_time, m_preheat_steps };
     // In case there are multiple sources of backtracing, keeps track of the longest backtrack time needed
@@ -10792,13 +11461,11 @@ void GCodeProcessor::run_post_process()
                             g1_lines_counter += g1_line_ids_count;
                         }
                         else if (m_result.backtrace_enabled && command_type == ExportLines::ECommandType::Toolchange) {
-                            // The first T only selects the initial tool. Add M104 before subsequent T commands.
-                            // The current target T toolchange time is
-                            // counted as usable preheat time before syncing it for later crossed backtraces.
-                            if (tool_selection_seen)
+                            // Preheat only an idle physical nozzle. Same-nozzle reselection
+                            // still keeps its toolchange timing and device commands intact.
+                            if (export_lines.needs_preheat(gcode_line))
                                 process_line_T(gcode_line, line_id, g1_lines_counter, backtrace_T);
                             export_lines.sync_toolchange_time(line_id, g1_lines_counter);
-                            tool_selection_seen = true;
                             max_backtrace_time = std::max(max_backtrace_time, backtrace_T.time);
                         }
                     }
@@ -10843,8 +11510,9 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type)
 
     // Keep instruction Z coordinates in the preview, including the synthetic start layer.
     //BBS: apply plate's and extruder's offset to arc interpolation points
-    if (path_type == EMovePathType::Arc_move_cw ||
-        path_type == EMovePathType::Arc_move_ccw) {
+    const bool is_arc_move = path_type == EMovePathType::Arc_move_cw ||
+        path_type == EMovePathType::Arc_move_ccw;
+    if (is_arc_move) {
         for (size_t i = 0; i < m_interpolation_points.size(); i++)
             m_interpolation_points[i] =
                 Vec3f(m_interpolation_points[i].x() + m_x_offset,
@@ -10885,8 +11553,12 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type)
         //BBS: add arc move related data
         path_type,
         Vec3f(m_arc_center(0, 0) + m_x_offset, m_arc_center(1, 0) + m_y_offset, m_arc_center(2, 0)) + m_extruder_offsets[m_extruder_id],
-        m_interpolation_points,
+        // Non-arc moves must not retain the previous arc scratch buffer.
+        // Do not clear it here: a seam marker may precede a pending arc.
+        is_arc_move ? m_interpolation_points : std::vector<Vec3f>{},
     });
+    if (type == EMoveType::Extrude || type == EMoveType::Extrude_Alter)
+        m_result.moves.back().flush_receiver_kind = m_flush_receiver_kind;
     m_result.object_id_by_move_id.push_back(m_object_id);
 
     // Creality: track the current object's last valid forward-extrusion endpoint for the EXCLUDE_OBJECT_ID_BLOCK END_POS field.
@@ -10984,6 +11656,36 @@ size_t GCodeProcessor::machine_limit_option_index(PrintEstimatedStatistics::ETim
            (m_machine_limit_variant_stride == 2 ? static_cast<size_t>(mode) : 0);
 }
 
+std::optional<size_t> GCodeProcessor::generated_machine_limit_option_index(const GCodeReader::GCodeLine& line) const
+{
+    if (!m_shared_nozzle_parameters)
+        return std::nullopt;
+    const std::string_view comment = line.comment();
+    const size_t tag_position = comment.find(NozzleMachineEnvelopeTag);
+    if (tag_position == std::string_view::npos)
+        return std::nullopt;
+    const size_t separator = tag_position + std::string_view(NozzleMachineEnvelopeTag).size();
+    if (separator >= comment.size() || comment[separator] != ':')
+        throw ConfigurationError("Invalid nozzle parameter schema: malformed generated machine envelope tag");
+    std::string_view nozzle_text = comment.substr(separator + 1);
+    while (!nozzle_text.empty() && (nozzle_text.back() == ' ' || nozzle_text.back() == '\t' || nozzle_text.back() == '\r' || nozzle_text.back() == '\n'))
+        nozzle_text.remove_suffix(1);
+    size_t physical_nozzle = 0;
+    for (const char digit : nozzle_text) {
+        if (digit < '0' || digit > '9' ||
+            physical_nozzle > (std::numeric_limits<size_t>::max() - size_t(digit - '0')) / 10)
+            throw ConfigurationError("Invalid nozzle parameter schema: invalid generated machine envelope nozzle");
+        physical_nozzle = physical_nozzle * 10 + size_t(digit - '0');
+    }
+    const size_t rows = m_time_processor.machine_limits.machine_max_speed_x.size();
+    if (nozzle_text.empty() || !m_machine_limits_per_nozzle || m_machine_limit_variant_stride == 0 ||
+        rows % m_machine_limit_variant_stride != 0 || physical_nozzle >= rows / m_machine_limit_variant_stride)
+        throw ConfigurationError("Invalid nozzle parameter schema: invalid generated machine envelope nozzle");
+    // The tag identifies the physical nozzle even before the first T command.
+    // Generated commands restore its Normal limits without replacing Silent rows.
+    return physical_nozzle * m_machine_limit_variant_stride;
+}
+
 float GCodeProcessor::get_axis_max_feedrate(PrintEstimatedStatistics::ETimeMode mode, Axis axis) const
 {
     const size_t index = machine_limit_option_index(mode);
@@ -11038,6 +11740,9 @@ float GCodeProcessor::get_retract_acceleration(PrintEstimatedStatistics::ETimeMo
         m_time_processor.machines[id].marlin.retract_acceleration : DEFAULT_RETRACT_ACCELERATION;
     const float limit = get_option_value(m_time_processor.machine_limits.machine_max_acceleration_retracting,
                                          machine_limit_option_index(mode));
+    if (m_shared_nozzle_parameters && id < m_time_processor.machines.size() &&
+        !m_time_processor.machines[id].marlin.retract_acceleration_overridden)
+        return limit > 0.0f ? limit : DEFAULT_RETRACT_ACCELERATION;
     return limit > 0.0f ? std::min(value, limit) : value;
 }
 
@@ -11048,7 +11753,8 @@ void GCodeProcessor::set_retract_acceleration(PrintEstimatedStatistics::ETimeMod
         TimeMachine &machine = m_time_processor.machines[id];
         const float limit = get_option_value(m_time_processor.machine_limits.machine_max_acceleration_retracting,
                                              machine_limit_option_index(mode));
-        machine.marlin.retract_acceleration = limit == 0.0f ? value : std::min(value, limit);
+        machine.marlin.retract_acceleration = m_shared_nozzle_parameters || limit == 0.0f ? value : std::min(value, limit);
+        machine.marlin.retract_acceleration_overridden = true;
     }
 }
 
@@ -11062,6 +11768,9 @@ float GCodeProcessor::get_acceleration(PrintEstimatedStatistics::ETimeMode mode)
     const float value = (m_flavor == gcfKlipper) ? machine.klipper_toolhead.max_accel : machine.marlin.acceleration;
     const float limit = get_option_value(m_time_processor.machine_limits.machine_max_acceleration_extruding,
                                          machine_limit_option_index(mode));
+    if (m_shared_nozzle_parameters && m_flavor != gcfKlipper && id < m_time_processor.machines.size() &&
+        !m_time_processor.machines[id].marlin.acceleration_overridden)
+        return limit > 0.0f ? limit : DEFAULT_ACCELERATION;
     return limit > 0.0f ? std::min(value, limit) : value;
 }
 
@@ -11072,11 +11781,13 @@ void GCodeProcessor::set_acceleration(PrintEstimatedStatistics::ETimeMode mode, 
         TimeMachine &machine = m_time_processor.machines[id];
         if (m_flavor == gcfKlipper) {
             machine.klipper_toolhead.max_accel = std::max(value, 0.0f);
+            machine.klipper_toolhead.acceleration_overridden = true;
             sync_max_accel_to_decel(mode);
             sync_klipper_junction_deviation(mode);
         } else {
-            machine.marlin.acceleration = (machine.marlin.max_acceleration == 0.0f) ? value :
+            machine.marlin.acceleration = (m_shared_nozzle_parameters || machine.marlin.max_acceleration == 0.0f) ? value :
                 std::min(value, machine.marlin.max_acceleration);
+            machine.marlin.acceleration_overridden = true;
         }
     }
 }
@@ -11118,8 +11829,10 @@ float GCodeProcessor::get_klipper_max_velocity(PrintEstimatedStatistics::ETimeMo
 void GCodeProcessor::set_klipper_max_velocity(PrintEstimatedStatistics::ETimeMode mode, float value)
 {
     size_t id = static_cast<size_t>(mode);
-    if (id < m_time_processor.machines.size())
+    if (id < m_time_processor.machines.size()) {
         m_time_processor.machines[id].klipper_toolhead.max_velocity = (value > 0.0f) ? value : std::numeric_limits<float>::max();
+        m_time_processor.machines[id].klipper_toolhead.velocity_overridden = true;
+    }
 }
 
 float GCodeProcessor::get_klipper_max_z_velocity(PrintEstimatedStatistics::ETimeMode mode) const
@@ -11203,6 +11916,7 @@ void GCodeProcessor::set_requested_accel_to_decel(PrintEstimatedStatistics::ETim
     size_t id = static_cast<size_t>(mode);
     if (id < m_time_processor.machines.size()) {
         m_time_processor.machines[id].klipper_toolhead.requested_accel_to_decel = std::max(value, 0.0f);
+        m_time_processor.machines[id].klipper_toolhead.accel_to_decel_overridden = true;
         sync_max_accel_to_decel(mode);
     }
 }
@@ -11231,15 +11945,24 @@ void GCodeProcessor::set_deceleration(PrintEstimatedStatistics::ETimeMode mode, 
     size_t id = static_cast<size_t>(mode);
     if (id < m_time_processor.machines.size()) {
         TimeMachine &machine = m_time_processor.machines[id];
-        machine.marlin.deceleration = (machine.marlin.max_acceleration == 0.0f) ? value :
+        machine.marlin.deceleration = (m_shared_nozzle_parameters || machine.marlin.max_acceleration == 0.0f) ? value :
                                       std::min(value, machine.marlin.max_acceleration);
+        machine.marlin.deceleration_overridden = true;
     }
 }
 
 float GCodeProcessor::get_deceleration(PrintEstimatedStatistics::ETimeMode mode) const
 {
     size_t id = static_cast<size_t>(mode);
-    return (id < m_time_processor.machines.size()) ? m_time_processor.machines[id].marlin.deceleration : DEFAULT_ACCELERATION;
+    const float value = (id < m_time_processor.machines.size()) ? m_time_processor.machines[id].marlin.deceleration : DEFAULT_ACCELERATION;
+    if (!m_shared_nozzle_parameters)
+        return value;
+    const float limit = get_option_value(m_time_processor.machine_limits.machine_max_acceleration_extruding,
+                                         machine_limit_option_index(mode));
+    if (m_shared_nozzle_parameters && id < m_time_processor.machines.size() &&
+        !m_time_processor.machines[id].marlin.deceleration_overridden)
+        return limit > 0.0f ? limit : DEFAULT_ACCELERATION;
+    return limit > 0.0f ? std::min(value, limit) : value;
 }
 
 float GCodeProcessor::get_travel_acceleration(PrintEstimatedStatistics::ETimeMode mode) const
@@ -11249,6 +11972,9 @@ float GCodeProcessor::get_travel_acceleration(PrintEstimatedStatistics::ETimeMod
         m_time_processor.machines[id].marlin.travel_acceleration : DEFAULT_TRAVEL_ACCELERATION;
     const float limit = get_option_value(m_time_processor.machine_limits.machine_max_acceleration_travel,
                                          machine_limit_option_index(mode));
+    if (m_shared_nozzle_parameters && id < m_time_processor.machines.size() &&
+        !m_time_processor.machines[id].marlin.travel_acceleration_overridden)
+        return limit > 0.0f ? limit : DEFAULT_TRAVEL_ACCELERATION;
     return limit > 0.0f ? std::min(value, limit) : value;
 }
 
@@ -11259,7 +11985,8 @@ void GCodeProcessor::set_travel_acceleration(PrintEstimatedStatistics::ETimeMode
         TimeMachine &machine = m_time_processor.machines[id];
         const float limit = get_option_value(m_time_processor.machine_limits.machine_max_acceleration_travel,
                                              machine_limit_option_index(mode));
-        machine.marlin.travel_acceleration = limit == 0.0f ? value : std::min(value, limit);
+        machine.marlin.travel_acceleration = m_shared_nozzle_parameters || limit == 0.0f ? value : std::min(value, limit);
+        machine.marlin.travel_acceleration_overridden = true;
     }
 }
 
@@ -11272,7 +11999,7 @@ float GCodeProcessor::get_filament_load_time(size_t extruder_id)
     } else {
         // non-BBL printers
       //  return 25.629;//21.263+4.366;
-      if (!m_result.multicolor_method)
+      if (!(m_result.multicolor_method || m_result.flush_receiver_mode))
         return 0.0f;
       return (m_time_processor.filament_load_times.empty() || m_time_processor.extruder_unloaded) ?
                    0.0f :
@@ -11295,7 +12022,7 @@ float GCodeProcessor::get_filament_unload_time(size_t extruder_id)
     } else {
         // non-BBL printers
         // Creality legacy multicolor method does not account unload time here.
-        if (!m_result.multicolor_method)
+        if (!(m_result.multicolor_method || m_result.flush_receiver_mode))
             return 0.0f;
        // return 35.928;
         return (m_time_processor.filament_unload_times.empty() || m_time_processor.extruder_unloaded) ?
@@ -11390,7 +12117,7 @@ void GCodeProcessor::simulate_st_synchronize(float additional_time, bool force_f
 void GCodeProcessor::update_estimated_times_stats()
 {
     float creality_flush_time = s_creality_flush_time;
-    if (!m_result.multicolor_method && m_result.creality_flush_time > 0.0f)
+    if (!(m_result.multicolor_method || m_result.flush_receiver_mode) && m_result.creality_flush_time > 0.0f)
         creality_flush_time = m_result.creality_flush_time;
 
     float extra_time  = m_result.print_statistics.total_filamentchanges * creality_flush_time;
@@ -11407,6 +12134,7 @@ void GCodeProcessor::update_estimated_times_stats()
         data.roles_times = get_roles_time(mode);
         data.layers_times = get_layers_time(mode);
         data.init_duration = (m_flavor == gcfKlipper) ? machine.runtime.print_start.init_duration : 0.0;
+
         #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
         data.layer_moves_times = get_layer_moves_time(mode);
         data.layer_roles_times = get_layer_roles_time(mode);

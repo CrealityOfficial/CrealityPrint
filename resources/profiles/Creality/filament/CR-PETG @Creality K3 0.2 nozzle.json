@@ -1,0 +1,76 @@
+{
+    "alias": "CR-PETG",
+    "compatible_printers": [
+        "Creality K3 0.2 nozzle"
+    ],
+    "complete_print_exhaust_fan_speed": [
+        "0"
+    ],
+    "during_print_exhaust_fan_speed": [
+        "0"
+    ],
+    "fan_cooling_layer_time": [
+        "30"
+    ],
+    "fan_max_speed": [
+        "60"
+    ],
+    "filament_cost": [
+        "20"
+    ],
+    "filament_density": [
+        "1.24"
+    ],
+    "filament_deretraction_speed": [
+        "nil"
+    ],
+    "filament_flow_ratio": [
+        "0.95"
+    ],
+    "filament_id": "06001",
+    "filament_max_volumetric_speed": [
+        "1"
+    ],
+    "filament_retract_before_wipe": [
+        "100%"
+    ],
+    "filament_retraction_length": [
+        "0.8"
+    ],
+    "filament_retraction_minimum_travel": [
+        "nil"
+    ],
+    "filament_retraction_speed": [
+        "nil"
+    ],
+    "filament_vendor": [
+        "Creality"
+    ],
+    "filament_z_hop_types": [
+        "nil"
+    ],
+    "from": "system",
+    "inherits": "fdm_filament_petg_k3",
+    "instantiation": "true",
+    "name": "CR-PETG @Creality K3 0.2 nozzle",
+    "nozzle_temperature": [
+        "250"
+    ],
+    "nozzle_temperature_initial_layer": [
+        "250"
+    ],
+    "overhang_fan_threshold": [
+        "10%"
+    ],
+    "pressure_advance": [
+        "0.07"
+    ],
+    "setting_id": "CPF-124d1951bc12a740b29b3c710275a3cf",
+    "slow_down_layer_time": [
+        "12"
+    ],
+    "temperature_vitrification": [
+        "60"
+    ],
+    "type": "filament"
+}

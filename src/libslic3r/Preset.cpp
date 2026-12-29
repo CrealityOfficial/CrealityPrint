@@ -1,4 +1,5 @@
 #include "DataDirectoryMigration.hpp"
+#include "NozzlePreset.hpp"
 #include <cassert>
 
 #include "Config.hpp"
@@ -56,6 +57,125 @@
 using boost::property_tree::ptree;
 
 namespace Slic3r {
+
+static bool is_nozzle_parameter_schema_error(const std::string &message)
+{
+    return message.find("Invalid nozzle parameter schema:") != std::string::npos;
+}
+
+static void validate_preset_nozzle_parameter_table(DynamicPrintConfig &config, Preset::Type type)
+{
+    const auto *printer_types = config.option<ConfigOptionStrings>("printer_nozzle_types");
+    const auto *filament_types = config.option<ConfigOptionStrings>("filament_nozzle_types");
+    if (type == Preset::TYPE_PRINT && has_nozzle_type_parameters(config) &&
+        (printer_types == nullptr || printer_types->empty()) &&
+        (filament_types == nullptr || filament_types->empty())) {
+        // A process preset must not keep shadows of material or machine values.
+        config.erase("material_flow_dependent_temperature");
+        config.erase("material_flow_temp_graph");
+        config.erase("purge_in_prime_tower");
+    }
+    switch (type) {
+    case Preset::TYPE_PRINTER:
+        validate_nozzle_parameter_table(config, NozzleParameterTable::Printer);
+        break;
+    case Preset::TYPE_PRINT:
+        validate_nozzle_parameter_table(config, NozzleParameterTable::Process);
+        break;
+    case Preset::TYPE_FILAMENT:
+        validate_nozzle_parameter_table(config, NozzleParameterTable::Filament);
+        break;
+    default:
+        break;
+    }
+}
+
+// Relationship management copies a process to a single printer. Older copies
+// still inherit the legacy process, so adapt both new copies and loaded ones.
+// Keep the original preset untouched and take missing nozzle rows from K3.
+static void adapt_related_k3_process(const PresetBundle *bundle, DynamicPrintConfig &config, std::string &base_id)
+{
+    if (!bundle || has_nozzle_type_parameters(config))
+        return;
+    const auto *machines = config.option<ConfigOptionStrings>("compatible_printers");
+    if (!machines || machines->size() != 1)
+        return;
+    const Preset *printer = bundle->printers.find_preset_baseline(machines->values.front());
+    if (!printer || !has_nozzle_type_parameters(printer->config))
+        return;
+    const auto *model = printer->config.option<ConfigOptionString>("printer_model");
+    const auto *profile = printer->config.option<ConfigOptionString>("default_print_profile");
+    if (!model || model->value != "Creality K3" || !profile)
+        return;
+
+    const auto *types = config.option<ConfigOptionStrings>("print_extruder_variant");
+    const auto *ids = config.option<ConfigOptionInts>("print_extruder_id");
+    const auto *indices = config.option<ConfigOptionInts>("print_nozzle_variant");
+    if (!types || types->size() != 1 || !ids || ids->size() != 1 || ids->values.front() != 1 ||
+        !indices || indices->size() != 1 || indices->values.front() != 0)
+        return;
+
+    const Preset *parent = bundle->prints.find_preset_baseline(profile->value);
+    if (!parent || !parent->is_system)
+        return;
+    const auto *rows = parent->config.option<ConfigOptionStrings>("print_nozzle_types");
+    if (!rows || rows->empty() || types->values.front() != rows->values.front())
+        return;
+
+    try {
+        DynamicPrintConfig result(config);
+        result.set_key_value("print_nozzle_types", types->clone());
+        result.erase("print_extruder_variant");
+        result.erase("print_extruder_id");
+        result.erase("print_nozzle_variant");
+        validate_preset_nozzle_parameter_table(result, Preset::TYPE_PRINT);
+        result.opt_string("inherits", true) = parent->name;
+        const auto table = NozzleParameterTable::Process;
+        append_missing_nozzle_type_rows(result, parent->config, table, rows->values);
+        validate_nozzle_type_parameter_table(result, table, &printer->config);
+        config = std::move(result);
+        base_id = parent->setting_id;
+    } catch (const ConfigurationError &error) {
+        // A malformed copy remains incompatible and cannot block unrelated profiles.
+        BOOST_LOG_TRIVIAL(warning) << "Cannot adapt linked K3 process: " << error.what();
+    }
+}
+
+// Called on a single preset whose owner is known, never on a combined project config.
+static void normalize_loaded_preset(DynamicPrintConfig &config, Preset::Type type)
+{
+    if (type == Preset::TYPE_PRINTER)
+        config.erase("wait_for_temperature_after_toolchange");
+    validate_preset_nozzle_parameter_table(config, type);
+}
+
+// Only a known application default may have its legacy selector defaults removed.
+// Explicit source fields and real parent presets are validated without repair.
+static void prepare_type_nozzle_preset_defaults(DynamicPrintConfig &defaults,
+    const DynamicPrintConfig &source, Preset::Type type)
+{
+    if (!has_nozzle_type_parameters(source))
+        return;
+    switch (type) {
+    case Preset::TYPE_PRINTER:
+        prepare_nozzle_type_parameter_defaults(defaults, NozzleParameterTable::Printer, &source);
+        break;
+    case Preset::TYPE_PRINT:
+        prepare_nozzle_type_parameter_defaults(defaults, NozzleParameterTable::Process, &source);
+        break;
+    case Preset::TYPE_FILAMENT:
+        prepare_nozzle_type_parameter_defaults(defaults, NozzleParameterTable::Filament, &source);
+        break;
+    default:
+        break;
+    }
+}
+
+static void require_same_nozzle_parameter_schema(const DynamicPrintConfig &project, const DynamicPrintConfig &source)
+{
+    if (has_nozzle_type_parameters(project) != has_nozzle_type_parameters(source))
+        throw ConfigurationError("Invalid nozzle parameter schema: project and source parameter layouts differ");
+}
 
 // A Windows filename can retain its original case after another preset has
 // overwritten it. The embedded name identifies the actual owner of that file.
@@ -450,6 +570,18 @@ std::string Preset::remove_suffix_modified(const std::string &name)
 // Update new extruder fields at the printer profile.
 void Preset::normalize(DynamicPrintConfig& config)
 {
+    if (has_nozzle_type_parameters(config)) {
+        // Type rows and public values are authored data, not physical nozzle slots.
+        // Keep them intact while the new editing/runtime paths are introduced.
+        if (const auto* types = config.option<ConfigOptionStrings>("printer_nozzle_types"); types != nullptr && !types->empty())
+            validate_preset_nozzle_parameter_table(config, Preset::TYPE_PRINTER);
+        if (const auto* types = config.option<ConfigOptionStrings>("print_nozzle_types"); types != nullptr && !types->empty())
+            validate_preset_nozzle_parameter_table(config, Preset::TYPE_PRINT);
+        if (const auto* types = config.option<ConfigOptionStrings>("filament_nozzle_types"); types != nullptr && !types->empty())
+            validate_preset_nozzle_parameter_table(config, Preset::TYPE_FILAMENT);
+        handle_legacy_sla(config);
+        return;
+    }
     const auto *filament_diameter = dynamic_cast<const ConfigOptionVector<double> *>(config.option("filament_diameter"));
     const auto *nozzle_diameter = dynamic_cast<const ConfigOptionVector<double> *>(config.option("nozzle_diameter"));
     // A combined project config may contain more filament slots than physical nozzles.
@@ -463,9 +595,12 @@ void Preset::normalize(DynamicPrintConfig& config)
         // Ensure that the filament preset vector options contain the correct number of values.
         const auto& defaults = FullPrintConfig::defaults();
         for (const std::string& key : Preset::filament_options()) {
-            if (key == "compatible_prints" || key == "compatible_printers")
+            if (key == "compatible_prints" || key == "compatible_printers" || key == "filament_nozzle_types")
                 continue;
             if (filament_options_with_variant.count(key) != 0)
+                continue;
+            // Import validates these against real filament slots, not parameter rows.
+            if (std::find(filament_constraint_keys().begin(), filament_constraint_keys().end(), key) != filament_constraint_keys().end())
                 continue;
             auto* opt = config.option(key, false);
             /*assert(opt != nullptr);
@@ -707,8 +842,15 @@ void Preset::reload(Preset const &parent)
     ForwardCompatibilitySubstitutionRule substitution_rule    = ForwardCompatibilitySubstitutionRule::Disable;
     try {
         ConfigSubstitutions                config_substitutions = config.load_from_json(file, substitution_rule, key_values, reason);
-        this->config = parent.config;
-        this->config.apply(std::move(config));
+        if (!reason.empty())
+            throw ConfigurationError(reason);
+        if (type == Preset::TYPE_FILAMENT)
+            validate_filament_constraint_cardinality(config, 1);
+        validate_nozzle_parameter_inheritance(parent.config, config);
+        DynamicPrintConfig loaded_config(parent.config);
+        loaded_config.apply(std::move(config));
+        normalize_loaded_preset(loaded_config, type);
+        this->config = std::move(loaded_config);
     } catch (const std::exception &err) {
         BOOST_LOG_TRIVIAL(error) << boost::format("Failed loading the user-config file: %1%. Reason: %2%") % file % err.what();
     }
@@ -721,98 +863,105 @@ std::string Preset::label(bool no_alias) const
         + ((no_alias || this->alias.empty()) ? this->name : this->alias);
 }
 
-bool is_compatible_with_print(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_print, const PresetWithVendorProfile &active_printer)
+namespace {
+
+PresetCompatibilityResult evaluate_preset_compatibility_rule(const DynamicPrintConfig &source, const Preset &target,
+    const char *list_key, const char *condition_key, bool source_is_default,
+    const std::vector<std::string> &additional_names, bool allow_parent, const DynamicPrintConfig *extra_config)
 {
-    // Creality: diff vendor machine and filament need to be freely associated
-	// if (preset.vendor != nullptr && preset.vendor != active_printer.vendor)
-	// 	// The current profile has a vendor assigned and it is different from the active print's vendor.
-	// 	return false;
-    auto &condition             = preset.preset.compatible_prints_condition();
-    auto *compatible_prints     = dynamic_cast<const ConfigOptionStrings*>(preset.preset.config.option("compatible_prints"));
-    bool  has_compatible_prints = compatible_prints != nullptr && ! compatible_prints->values.empty();
-    if (! has_compatible_prints && ! condition.empty()) {
+    const ConfigOption *list_option = source.option(list_key);
+    const auto *names = dynamic_cast<const ConfigOptionStrings *>(list_option);
+    if (list_option != nullptr && names == nullptr)
+        return {PresetCompatibilityStatus::InvalidConfiguration, std::string(list_key) + ": expected a list of preset names"};
+
+    if (names != nullptr && !names->empty()) {
+        const auto matches = [&](const std::string &name) {
+            return std::find(names->values.begin(), names->values.end(), name) != names->values.end();
+        };
+        if (source_is_default || target.name.empty() || matches(target.name) ||
+            std::any_of(additional_names.begin(), additional_names.end(), matches))
+            return {};
+        if (allow_parent && !target.is_system) {
+            const ConfigOption *parent_option = target.config.option("inherits");
+            const auto *parent = dynamic_cast<const ConfigOptionString *>(parent_option);
+            if (parent_option != nullptr && parent == nullptr)
+                return {PresetCompatibilityStatus::InvalidConfiguration, "inherits: expected a parent preset name"};
+            if (parent != nullptr && matches(parent->value))
+                return {};
+        }
+        return {PresetCompatibilityStatus::Incompatible, {}};
+    }
+    const ConfigOption *condition_option = source.option(condition_key);
+    const auto *condition = dynamic_cast<const ConfigOptionString *>(condition_option);
+    if (condition_option != nullptr && condition == nullptr)
+        return {PresetCompatibilityStatus::InvalidConfiguration, std::string(condition_key) + ": expected an expression string"};
+    if (condition != nullptr && !condition->value.empty()) {
         try {
-            return PlaceholderParser::evaluate_boolean_expression(condition, active_print.preset.config);
-        } catch (const std::runtime_error &err) {
-            //FIXME in case of an error, return "compatible with everything".
-            printf("Preset::is_compatible_with_print - parsing error of compatible_prints_condition %s:\n%s\n", active_print.preset.name.c_str(), err.what());
-            return true;
+            return {PlaceholderParser::evaluate_boolean_expression(condition->value, target.config, extra_config)
+                ? PresetCompatibilityStatus::Compatible : PresetCompatibilityStatus::Incompatible, {}};
+        } catch (const std::runtime_error &error) {
+            return {PresetCompatibilityStatus::InvalidConfiguration,
+                std::string(condition_key) + " for " + target.name + ": " + error.what()};
         }
     }
-    return preset.preset.is_default || active_print.preset.name.empty() || ! has_compatible_prints ||
-        std::find(compatible_prints->values.begin(), compatible_prints->values.end(), active_print.preset.name) !=
-            compatible_prints->values.end();
+    return {};
 }
 
-//BBS: If one filament or process preset is compatible with one system printer preset,
-// then we think this filament or process preset should be compatible with all
-// user printer preset which is inherited from this system printer preset.
-// Because printer_model and nozzle_diameter in BBL system machine preset
-// can't be changed by user.
-bool is_compatible_with_parent_printer(const PresetWithVendorProfile& preset, const PresetWithVendorProfile& active_printer)
+bool legacy_compatibility_value(const PresetCompatibilityResult &result, const Preset &source)
 {
-    auto *compatible_printers     = dynamic_cast<const ConfigOptionStrings*>(preset.preset.config.option("compatible_printers"));
-    bool  has_compatible_printers = compatible_printers != nullptr && ! compatible_printers->values.empty();
-    //BBS: FIXME only check the parent now, but should check grand-parent as well.
-    return has_compatible_printers &&
-           std::find(compatible_printers->values.begin(), compatible_printers->values.end(), active_printer.preset.inherits()) !=
-               compatible_printers->values.end();
+    if (result.status != PresetCompatibilityStatus::InvalidConfiguration)
+        return result.is_compatible();
+    BOOST_LOG_TRIVIAL(warning) << "Invalid preset compatibility for " << source.name << ": " << result.diagnostic;
+    // Ordinary presets retain their historical fail-open behavior.
+    return !has_nozzle_type_parameters(source.config);
 }
 
-bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer, const DynamicPrintConfig *extra_config)
+} // namespace
+
+PresetCompatibilityResult evaluate_compatibility_with_printer(const DynamicPrintConfig &source, const Preset &printer,
+    bool source_is_default, const std::vector<std::string> &additional_printer_names, const DynamicPrintConfig *extra_config)
 {
-    // Creality: diff vendor machine and filament need to be freely associated
-	//if (preset.vendor != nullptr && preset.vendor != active_printer.vendor)
-	//	// The current profile has a vendor assigned and it is different from the active print's vendor.
-	//	return false;
-    auto &condition               = preset.preset.compatible_printers_condition();
-    auto *compatible_printers     = dynamic_cast<const ConfigOptionStrings*>(preset.preset.config.option("compatible_printers"));
-    bool  has_compatible_printers = compatible_printers != nullptr && ! compatible_printers->values.empty();
-    if (! has_compatible_printers && ! condition.empty()) {
-        try {
-            return PlaceholderParser::evaluate_boolean_expression(condition, active_printer.preset.config, extra_config);
-        } catch (const std::runtime_error &err) {
-            //FIXME in case of an error, return "compatible with everything".
-            printf("Preset::is_compatible_with_printer - parsing error of compatible_printers_condition %s:\n%s\n", active_printer.preset.name.c_str(), err.what());
-            return true;
+    DynamicPrintConfig context;
+    if (extra_config == nullptr) {
+        // Only materialize expression context when a condition expression can actually be evaluated.
+        const auto *names = dynamic_cast<const ConfigOptionStrings *>(source.option("compatible_printers"));
+        const auto *condition = dynamic_cast<const ConfigOptionString *>(source.option("compatible_printers_condition"));
+        if ((names == nullptr || names->empty()) && condition != nullptr && !condition->value.empty()) {
+            context.set_key_value("printer_preset", new ConfigOptionString(printer.name));
+            const auto *diameters = dynamic_cast<const ConfigOptionFloats *>(printer.config.option("nozzle_diameter"));
+            context.set_key_value("num_extruders", new ConfigOptionInt(
+                diameters != nullptr && !diameters->empty() ? int(diameters->size()) : 1));
+            extra_config = &context;
         }
     }
-    return preset.preset.is_default || active_printer.preset.name.empty() || !has_compatible_printers ||
-        std::find(compatible_printers->values.begin(), compatible_printers->values.end(), active_printer.preset.name) !=
-        compatible_printers->values.end()
-        //BBS
-        || (!active_printer.preset.is_system && is_compatible_with_parent_printer(preset, active_printer));
+    return evaluate_preset_compatibility_rule(source, printer, "compatible_printers", "compatible_printers_condition",
+        source_is_default, additional_printer_names, true, extra_config);
+}
+
+PresetCompatibilityResult evaluate_compatibility_with_print(const DynamicPrintConfig &source, const Preset &print,
+    bool source_is_default)
+{
+    return evaluate_preset_compatibility_rule(source, print, "compatible_prints", "compatible_prints_condition",
+        source_is_default, {}, false, nullptr);
+}
+
+bool is_compatible_with_print(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_print,
+    const PresetWithVendorProfile & /* active_printer */)
+{
+    return legacy_compatibility_value(evaluate_compatibility_with_print(
+        preset.preset.config, active_print.preset, preset.preset.is_default), preset.preset);
+}
+
+bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer,
+    const DynamicPrintConfig *extra_config)
+{
+    return legacy_compatibility_value(evaluate_compatibility_with_printer(
+        preset.preset.config, active_printer.preset, preset.preset.is_default, {}, extra_config), preset.preset);
 }
 
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer)
 {
-    DynamicPrintConfig config;
-    config.set_key_value("printer_preset", new ConfigOptionString(active_printer.preset.name));
-    
-    try {
-        const ConfigOption *opt = active_printer.preset.config.option("nozzle_diameter");
-        if (opt) {
-            const ConfigOptionFloats* floats = dynamic_cast<const ConfigOptionFloats*>(opt);
-            if (floats && !floats->values.empty()) {
-                config.set_key_value("num_extruders", new ConfigOptionInt((int)floats->values.size()));
-            } else {
-                BOOST_LOG_TRIVIAL(warning) << "Invalid nozzle_diameter option type or empty values";
-                config.set_key_value("num_extruders", new ConfigOptionInt(1)); // 默认单喷头
-            }
-        } else {
-            BOOST_LOG_TRIVIAL(warning) << "Failed to get nozzle_diameter option";
-            config.set_key_value("num_extruders", new ConfigOptionInt(1)); // 默认单喷头
-        }
-    } catch (const std::exception& e) {
-        BOOST_LOG_TRIVIAL(error) << "Exception in config access: " << e.what();
-        config.set_key_value("num_extruders", new ConfigOptionInt(1)); // 默认单喷头
-    } catch (...) {
-        BOOST_LOG_TRIVIAL(error) << "Unknown exception in config access";
-        config.set_key_value("num_extruders", new ConfigOptionInt(1)); // 默认单喷头
-    }
-    boost::log::core::get()->flush();
-
-    return is_compatible_with_printer(preset, active_printer, &config);
+    return is_compatible_with_printer(preset, active_printer, nullptr);
 }
 
 void Preset::set_visible_from_appconfig(const AppConfig &app_config)
@@ -966,7 +1115,8 @@ bool Preset::has_cali_lines(PresetBundle* preset_bundle)
 
 static std::vector<std::string> s_Preset_print_options {
     "layer_height", "initial_layer_print_height", "enable_mixed_color_sublayer", "mixed_color_min_sublayer_height", "zaa_enabled", "zaa_wall_lowering_min_slope", "zaa_slice_plane_offset", "zaa_lock_top_surface_fill_direction", "wall_loops", "alternate_extra_wall", "slice_closing_radius", "ignore_inner_color","spiral_mode", "spiral_mode_smooth", "spiral_mode_max_xy_smoothing", "slicing_mode",
-    "top_shell_layers", "top_shell_thickness", "bottom_shell_layers", "bottom_shell_thickness",
+    "top_shell_layers", "top_shell_thickness", "top_color_penetration_layers",
+    "bottom_shell_layers", "bottom_shell_thickness", "bottom_color_penetration_layers",
     "extra_perimeters_on_overhangs", "ensure_vertical_shell_thickness", "reduce_crossing_wall", "detect_thin_wall", "detect_overhang_wall", "overhang_reverse", "overhang_reverse_threshold","overhang_reverse_internal_only", "wall_direction","smooth_speed_discontinuity_area","smooth_coefficient",
     "seam_position",
     "staggered_inner_seams",
@@ -1014,6 +1164,7 @@ static std::vector<std::string> s_Preset_print_options {
     "fuzzy_skin_first_layer",
     "max_volumetric_extrusion_rate_slope", "max_volumetric_extrusion_rate_slope_segment_length",
     "extrusion_rate_smoothing_external_perimeter_only",
+    "enable_island_detection", "island_acceleration_multiplier",
     "msao_recovery_enable", "msao_safe_accel", "msao_safe_velocity",
     "acceleration_limit_mess_enable", "acceleration_limit_mess", "speed_limit_to_height_enable", "speed_limit_to_height",
     "inner_wall_speed", "outer_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed", "vertical_shell_speed",
@@ -1036,7 +1187,7 @@ static std::vector<std::string> s_Preset_print_options {
     "elefant_foot_compensation", "elefant_foot_compensation_layers", "xy_contour_compensation", "xy_hole_compensation", "resolution", "enable_prime_tower",
     "prime_tower_enhance_type","prime_tower_width","prime_tower_rib_wall","prime_tower_corner_rib_length","prime_tower_fillet_wall","prime_tower_skip_points","prime_tower_enable_framework", "prime_tower_brim_width","prime_volume","skeleton_flush_slowdown_speed",
     "bottom_fill_flush_layers", "top_fill_flush_layers",
-    "wipe_tower_no_sparse_layers", "compatible_printers", "compatible_printers_condition", "inherits",
+    "wipe_tower_no_sparse_layers", "single_color_time_flush_tower", "compatible_printers", "compatible_printers_condition", "inherits",
     "flush_into_infill", "flush_into_objects", "flush_into_support", "flush_into_skeleton", "flush_into_solid_skeleton",
      "tree_support_branch_angle", "tree_support_angle_slow", "tree_support_wall_count", "tree_support_wall_count_tree", "tree_support_top_rate", "tree_support_branch_distance", "tree_support_tip_diameter",
      "tree_support_branch_diameter", "tree_support_branch_diameter_angle", "tree_support_branch_diameter_double_wall",
@@ -1052,12 +1203,12 @@ static std::vector<std::string> s_Preset_print_options {
      "default_jerk", "outer_wall_jerk", "inner_wall_jerk", "infill_jerk", "top_surface_jerk", "initial_layer_jerk","travel_jerk",
      "top_solid_infill_flow_ratio","bottom_solid_infill_flow_ratio","only_one_wall_first_layer", "print_flow_ratio", "seam_gap",
      "role_based_wipe_speed", "wipe_speed", "accel_to_decel_enable","travel_short_distance_acceleration", "travel_short_distance_threshold","accel_to_decel_factor", "wipe_on_loops", "wipe_before_external_loop",
-     "bridge_density", "precise_outer_wall", "overhang_speed_classic", "bridge_acceleration",
+     "bridge_density", "precise_outer_wall", "wall_wall_overlap", "overhang_speed_classic", "bridge_acceleration",
      "sparse_infill_acceleration", "internal_solid_infill_acceleration", "tree_support_adaptive_layer_height", "tree_support_auto_brim", 
      "tree_support_brim_width", "gcode_comments", "gcode_label_objects",
      "initial_layer_travel_speed", "exclude_object", "slow_down_layers", "infill_anchor", "infill_anchor_max","initial_layer_min_bead_width",
      "make_overhang_printable", "make_overhang_printable_angle", "make_overhang_printable_hole_size" ,"notes",
-     "wipe_tower_cone_angle", "wipe_tower_extra_spacing", "prime_tower_start_ironing", "prime_tower_start_offset", "wipe_tower_max_purge_speed", "wipe_tower_filament", "wiping_volumes_extruders","wipe_tower_bridging","wipe_tower_extra_flow", "wipe_tower_extra_interlayer_wipe_layers", "single_extruder_multi_material_priming","purge_in_prime_tower",
+     "wipe_tower_cone_angle", "wipe_tower_extra_spacing", "prime_tower_start_ironing", "prime_tower_start_offset", "wipe_tower_wipe_before_nozzle_change", "wipe_tower_max_purge_speed", "wipe_tower_filament", "wiping_volumes_extruders","wipe_tower_bridging","wipe_tower_extra_flow", "wipe_tower_extra_interlayer_wipe_layers", "single_extruder_multi_material_priming","purge_in_prime_tower",
      "bottom_fill_flush_layers", "top_fill_flush_layers",
      "wipe_tower_rotation_angle", "tree_support_branch_distance_organic", "tree_support_branch_diameter_organic", "tree_support_branch_angle_organic",
      "tree_support_organic_validate_repair",
@@ -1071,21 +1222,24 @@ static std::vector<std::string> s_Preset_print_options {
      "mixed_filament_advanced_dithering", "mixed_filament_pointillism_pixel_size", "mixed_filament_pointillism_line_gap",
      "mixed_filament_surface_indentation", "mixed_filament_definitions",
      "dithering_z_step_size", "dithering_local_z_mode", "dithering_step_painted_zones_only",
-     "print_extruder_id", "print_extruder_variant", "print_nozzle_variant",
+     "print_extruder_id", "print_extruder_variant", "print_nozzle_variant", "print_nozzle_types",
 #ifdef SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
      "enable_retraction_distance_when_cut_override", "retraction_distance_when_cut_override",
 #endif // SLIC3R_ENABLE_TIME_ANALYTICS_EXPORT
 };
 
 static std::vector<std::string> s_Preset_filament_options {
+    "filament_extruder_compatibility", "filament_allowed_nozzle_variants",
     /*"filament_colour", */ "default_filament_colour","required_nozzle_HRC","filament_diameter", "pellet_flow_coefficient", "filament_type", "filament_soluble", "filament_is_support", "filament_max_volumetric_speed", "filament_adhesiveness_category",
     "filament_flow_ratio", "filament_density", "filament_cost", "filament_minimal_purge_on_wipe_tower", "filament_pre_flush_volume", "filament_pre_flush_speed_ratio", "filament_pre_flush_tower_time", "filament_pre_flush_tower_volume",
+    wipe_tower_bridge_span_keys[0], wipe_tower_bridge_span_keys[1],
+    wipe_tower_bridge_span_keys[2], wipe_tower_bridge_span_keys[3],
     "nozzle_temperature", "nozzle_temperature_initial_layer","material_flow_dependent_temperature","material_flow_temp_graph",
     // BBS
     "cool_plate_temp", "eng_plate_temp", "hot_plate_temp", "textured_plate_temp", "cool_plate_temp_initial_layer", "eng_plate_temp_initial_layer", "hot_plate_temp_initial_layer","textured_plate_temp_initial_layer", "epoxy_resin_plate_temp","epoxy_resin_plate_temp_initial_layer", "customized_plate_temp","customized_plate_temp_initial_layer",
     // "bed_type",
     //BBS:temperature_vitrification
-    "temperature_vitrification", "reduce_fan_stop_start_freq", "slow_down_for_layer_cooling", "fan_min_speed",
+    "temperature_vitrification", "reduce_fan_stop_start_freq", "slow_down_for_layer_cooling", "dont_slow_down_outer_wall", "fan_min_speed",
     "cooling_slowdown_logic", "cooling_perimeter_transition_distance",
     "fan_max_speed", "enable_overhang_bridge_fan", "overhang_fan_speed", "overhang_fan_threshold", "close_fan_the_first_x_layers", "full_fan_speed_layer", "fan_cooling_layer_time", "slow_down_layer_time", "slow_down_min_speed",
     "filament_start_gcode", "filament_end_gcode",
@@ -1107,7 +1261,7 @@ static std::vector<std::string> s_Preset_filament_options {
     "filament_cooling_initial_speed","filament_cooling_final_speed", "filament_ramming_parameters",
     "filament_multitool_ramming", "filament_multitool_ramming_volume", "filament_multitool_ramming_flow", "activate_chamber_temp_control","activate_chamber_layer",
     "filament_long_retractions_when_cut", "filament_retraction_distances_when_cut", "idle_temperature",
-    "filament_extruder_variant", "filament_nozzle_variant"
+    "filament_extruder_variant", "filament_nozzle_variant", "filament_nozzle_types"
     };
 
 static std::vector<std::string> s_Preset_machine_limits_options {
@@ -1120,11 +1274,12 @@ static std::vector<std::string> s_Preset_machine_limits_options {
 
 static std::vector<std::string> s_Preset_printer_options {
     "printer_technology",
-    "printable_area", "bed_exclude_area","bed_custom_texture", "bed_custom_model", "gcode_flavor","prime_tower_position_type",
+    "printable_area", "extruder_printable_area", "extruder_printable_height", "bed_exclude_area","bed_custom_texture", "bed_custom_model", "gcode_flavor","prime_tower_position_type",
     "fan_kickstart", "fan_speedup_time", "fan_speedup_overhangs",
     "time_flush_interval", "time_flush_gcode",
     "single_extruder_multi_material", "manual_filament_change", "machine_start_gcode", "machine_end_gcode", "before_layer_change_gcode", "printing_by_object_gcode", "layer_change_gcode", "time_lapse_gcode", "change_filament_gcode", "change_extrusion_role_gcode",
-    "printer_model", "printer_variant", "printer_extruder_id", "printer_extruder_variant",
+    "printer_model", "printer_variant", "multi_diameter_base_variant", "printer_nozzle_diameter_mode",
+    "printer_extruder_id", "printer_extruder_variant", "printer_nozzle_types",
     "extruder_variant_list", "extruder_type", "default_nozzle_volume_type",
     "support_filament_nozzle_mapping", "printable_height", "extruder_clearance_radius", "extruder_clearance_height_to_lid", "extruder_clearance_height_to_rod",
     "nozzle_height",
@@ -1402,6 +1557,16 @@ void PresetCollection::load_presets(
                     if (! config_substitutions.empty())
                         substitutions.push_back({ preset.name, m_type, PresetConfigSubstitutions::Source::UserFile, preset.file, std::move(config_substitutions) });
                     if (!reason.empty()) {
+                        if (is_nozzle_parameter_schema_error(reason)) {
+                            ++m_errors;
+                            BOOST_LOG_TRIVIAL(error) << "Invalid nozzle parameter schema in " << preset.file << ": " << reason;
+                            continue;
+                        }
+                        if (reason.find("Invalid filament constraint: ") != std::string::npos) {
+                            ++m_errors;
+                            BOOST_LOG_TRIVIAL(error) << "Invalid filament constraint in " << preset.file << ": " << reason;
+                            continue;
+                        }
                         if (DataMigration::preserves_user_presets(std::filesystem::u8path(data_dir()))) continue;
                     fs::path file_path(preset.file);
                         if (fs::exists(file_path))
@@ -1428,6 +1593,15 @@ void PresetCollection::load_presets(
                     if (key_values.find("instantiation") != key_values.end())
                         preset.is_visible = key_values["instantiation"] != "false";
 
+                    if (m_type == Preset::TYPE_FILAMENT) {
+                        try {
+                            validate_filament_constraint_cardinality(config, 1);
+                        } catch (const ConfigurationError &err) {
+                            ++m_errors;
+                            BOOST_LOG_TRIVIAL(error) << "Invalid filament constraint in " << preset.file << ": " << err.what();
+                            continue;
+                        }
+                    }
                     migrate_user_preset_config(config);
                     //BBS: use inherit config as the base
                     Preset* inherit_preset = nullptr;
@@ -1443,6 +1617,7 @@ void PresetCollection::load_presets(
                     }
                     const Preset& default_preset = this->default_preset_for(config);
                     if (inherit_preset) {
+                        validate_nozzle_parameter_inheritance(inherit_preset->config, config);
                         preset.config = inherit_preset->config;
                         preset.filament_id = inherit_preset->filament_id;
                     }
@@ -1456,6 +1631,7 @@ void PresetCollection::load_presets(
                         }
                         // Find a default preset for the config. The PrintPresetCollection provides different default preset based on the "printer_technology" field.
                         preset.config = default_preset.config;
+                        prepare_type_nozzle_preset_defaults(preset.config, config, m_type);
                     }
                     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " load preset: " << name << " and filament_id: " << preset.filament_id
                                             << " and base_id: " << preset.base_id;
@@ -1467,6 +1643,9 @@ void PresetCollection::load_presets(
                         }
                     }
                     preset.config.apply(std::move(config));
+                    if (m_type == Preset::TYPE_PRINT)
+                        adapt_related_k3_process(m_owner, preset.config, preset.base_id);
+                    normalize_loaded_preset(preset.config, m_type);
                     Preset::normalize(preset.config);
                     // Report configuration fields, which are misplaced into a wrong group.
                     std::string incorrect_keys = Preset::remove_invalid_keys(preset.config, default_preset.config);
@@ -1499,6 +1678,7 @@ void PresetCollection::load_presets(
                     ++m_errors;
                     BOOST_LOG_TRIVIAL(error) << boost::format("Failed loading the user-config file: %1%. Reason: %2%")%preset.file %err.what();
                     //throw Slic3r::RuntimeError(std::string("Failed loading the preset file: ") + preset.file + "\n\tReason: " + err.what());
+                    if (is_nozzle_parameter_schema_error(err.what())) continue;
                     if (DataMigration::preserves_user_presets(std::filesystem::u8path(data_dir()))) continue;
 #ifdef _WIN32
                     std::string path = fs::path(preset.file).parent_path().string();
@@ -1643,6 +1823,8 @@ void PresetCollection::load_project_embedded_presets(std::vector<Preset*>& proje
         }
         try {
             DynamicPrintConfig config = preset->config;
+            if (m_type == Preset::TYPE_FILAMENT)
+                validate_filament_constraint_cardinality(config, 1);
             if (preset->loading_substitutions && ! preset->loading_substitutions->empty()) {
                 substitutions.push_back({ preset->name, m_type, PresetConfigSubstitutions::Source::ProjectFile, preset->name, std::move(*(preset->loading_substitutions))});
                 free(preset->loading_substitutions);
@@ -1666,12 +1848,14 @@ void PresetCollection::load_project_embedded_presets(std::vector<Preset*>& proje
             }
             const Preset& default_preset = this->default_preset_for(config);
             if (inherit_preset) {
+                validate_nozzle_parameter_inheritance(inherit_preset->config, config);
                 preset->config = inherit_preset->config;
                 preset->filament_id = inherit_preset->filament_id;
             }
             else {
                 // Find a default preset for the config. The PrintPresetCollection provides different default preset based on the "printer_technology" field.
                 preset->config = default_preset.config;
+                prepare_type_nozzle_preset_defaults(preset->config, config, m_type);
                 BOOST_LOG_TRIVIAL(warning) << boost::format("can not find parent for config %1%!")%preset->file;
                 //continue;
             }
@@ -1681,6 +1865,7 @@ void PresetCollection::load_project_embedded_presets(std::vector<Preset*>& proje
                 restore_legacy_k3_overrides(m_type, preset->config, config, inherit_preset->config,
                                             std::set<std::string>(keys.begin(), keys.end()));
             }
+            normalize_loaded_preset(preset->config, m_type);
             Preset::normalize(preset->config);
             // Report configuration fields, which are misplaced into a wrong group.
             std::string incorrect_keys = Preset::remove_invalid_keys(preset->config, default_preset.config);
@@ -2061,6 +2246,8 @@ bool PresetCollection::load_user_preset(std::string name, std::map<std::string, 
     DynamicPrintConfig new_config, cloud_config;
     try {
         ConfigSubstitutions config_substitutions = cloud_config.load_string_map(preset_values, rule);
+        if (m_type == Preset::TYPE_FILAMENT)
+            validate_filament_constraint_cardinality(cloud_config, 1);
         migrate_user_preset_config(cloud_config);
         if (! config_substitutions.empty())
             substitutions.push_back({ name, m_type, PresetConfigSubstitutions::Source::UserCloud, name, std::move(config_substitutions) });
@@ -2080,6 +2267,7 @@ bool PresetCollection::load_user_preset(std::string name, std::map<std::string, 
         }
         const Preset& default_preset = this->default_preset_for(cloud_config);
         if (inherit_preset) {
+            validate_nozzle_parameter_inheritance(inherit_preset->config, cloud_config);
             new_config = inherit_preset->config;
             if (cloud_filament_id == "null") {
                 cloud_filament_id = inherit_preset->filament_id;
@@ -2096,8 +2284,12 @@ bool PresetCollection::load_user_preset(std::string name, std::map<std::string, 
             }
             // Find a default preset for the config. The PrintPresetCollection provides different default preset based on the "printer_technology" field.
             new_config = default_preset.config;
+            prepare_type_nozzle_preset_defaults(new_config, cloud_config, m_type);
         }
         new_config.apply(std::move(cloud_config));
+        if (m_type == Preset::TYPE_PRINT)
+            adapt_related_k3_process(m_owner, new_config, cloud_base_id);
+        normalize_loaded_preset(new_config, m_type);
         Preset::normalize(new_config);
         if (check_gcode_repair) {
             // Old cloud array serialization turned leading G-code comments into an
@@ -2132,6 +2324,7 @@ bool PresetCollection::load_user_preset(std::string name, std::map<std::string, 
             if (iter->name == m_edited_preset.name && iter->is_dirty) {
                 // Keep modifies when update from remote
                 new_config.apply_only(m_edited_preset.config, m_edited_preset.config.diff(iter->config));
+                normalize_loaded_preset(new_config, m_type);
             }
             iter->config = new_config;
             iter->updated_time = cloud_update_time;
@@ -2237,6 +2430,7 @@ void PresetCollection::migrate_user_preset_config(DynamicPrintConfig &config) co
         inherits->value = canonical_preset_name(old_name);
         const Preset *parent = find_preset(inherits->value, false);
         if (parent && is_legacy_k3_rename(old_name, *parent)) {
+            validate_nozzle_parameter_inheritance(parent->config, config);
             DynamicPrintConfig merged(parent->config);
             merged.apply(config);
             const auto keys = config.keys();
@@ -2254,13 +2448,28 @@ void PresetCollection::migrate_user_preset_config(DynamicPrintConfig &config) co
 Preset& PresetCollection::load_preset(const std::string &path, const std::string &name, const DynamicPrintConfig &config, bool select, Semver file_version, bool is_custom_defined)
 {
     DynamicPrintConfig cfg(this->default_preset().config);
-    cfg.apply_only(config, cfg.keys(), true);
+    auto keys = cfg.keys();
+    prepare_type_nozzle_preset_defaults(cfg, config, m_type);
+    if (has_nozzle_type_parameters(config))
+        keys.erase(std::remove_if(keys.begin(), keys.end(),
+            [&config](const std::string &key) { return !config.has(key); }), keys.end());
+    cfg.apply_only(config, keys, true);
     return this->load_preset(path, name, std::move(cfg), select, file_version, is_custom_defined);
+}
+
+// Project presets must neither overwrite local connection settings nor
+// create a duplicate printer solely because these settings differ.
+static bool is_project_connection_key(const std::string &key)
+{
+    return key == "print_host" || key == "print_host_webui" || key == "printhost_apikey" ||
+           key == "printhost_cafile" || key == "printhost_user" || key == "printhost_password" ||
+           key == "printhost_port" || key == "printhost_authorization_type" || key == "printhost_ssl_ignore_revoke";
 }
 
 static bool profile_print_params_same(const DynamicPrintConfig &cfg_old, const DynamicPrintConfig &cfg_new)
 {
     t_config_option_keys diff = cfg_old.diff(cfg_new);
+    diff.erase(std::remove_if(diff.begin(), diff.end(), is_project_connection_key), diff.end());
     // Following keys are used by the UI, not by the slicing core, therefore they are not important
     // when comparing profiles for equality. Ignore them.
     for (const char *key : { "compatible_prints", "compatible_prints_condition",
@@ -2269,12 +2478,7 @@ static bool profile_print_params_same(const DynamicPrintConfig &cfg_old, const D
                              "printer_model", "printer_variant", "default_print_profile", "default_filament_profile", "default_sla_print_profile", "default_sla_material_profile",
                              "mixed_filament_definitions", "mixed_filament_gradient_mode",
                              "mixed_filament_height_lower_bound", "mixed_filament_height_upper_bound",
-                             "mixed_filament_advanced_dithering", "mixed_color_layer_height_a", "mixed_color_layer_height_b",
-                             // Connection settings. load_external_preset() never takes them from a project (they stay at
-                             // the default there), so a printer whose profile has a host - the system "Creality Hi 0.4
-                             // nozzle" ships one - never matched the project and was loaded as a "(project.3mf)" copy.
-                             "print_host", "print_host_webui", "printhost_apikey", "printhost_cafile", "printhost_user",
-                             "printhost_password", "printhost_port", "printhost_authorization_type", "printhost_ssl_ignore_revoke"
+                             "mixed_filament_advanced_dithering", "mixed_color_layer_height_a", "mixed_color_layer_height_b"
                              })
         diff.erase(std::remove(diff.begin(), diff.end(), key), diff.end());
     // Preset with the same name as stored inside the config exists.
@@ -2638,16 +2842,15 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
     const Semver                file_version,
     const std::string           filament_id)
 {
+    if (has_nozzle_type_parameters(combined_config))
+        throw ConfigurationError("Invalid nozzle parameter schema: type-based project preset restoration is not enabled yet");
+    if (m_type == Preset::TYPE_FILAMENT)
+        validate_filament_constraint_cardinality(combined_config, 1);
     // Load the preset over a default preset, so that the missing fields are filled in from the default preset.
     DynamicPrintConfig cfg(this->default_preset_for(combined_config).config);
     // SoftFever: ignore print connection info from project
     auto        keys = cfg.keys();
-    keys.erase(std::remove_if(keys.begin(), keys.end(),
-                              [](std::string &val) {
-                                return val == "print_host" || val == "print_host_webui" || val == "printhost_apikey" ||
-                                       val == "printhost_cafile" || val == "printhost_user" || val == "printhost_password" || val == "printhost_port";
-                              }),
-               keys.end());
+    keys.erase(std::remove_if(keys.begin(), keys.end(), is_project_connection_key), keys.end());
     cfg.apply_only(combined_config, keys, true);
     std::string                 &inherits = Preset::inherits(cfg);
     const std::string original_inherits = inherits;
@@ -2691,9 +2894,16 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
     project_variant_config.apply_only(*project_printer_config,
                                      {"nozzle_diameter", "nozzle_variant_ids"}, true);
 
-    if (!inherits.empty() && (different_settings_list.size() > 0)) {
+    // New projects store complete tables in the main configuration. Keep every
+    // saved row, including inactive specifications; compact restoration below is
+    // only for the existing older project reader.
+    const bool complete_project_table = from_project && PresetBundle::has_project_filament_table(combined_config);
+    if (complete_project_table && m_type == Preset::TYPE_FILAMENT)
+        validate_filament_variant_table(cfg);
+    if (!complete_project_table && !inherits.empty() && (different_settings_list.size() > 0)) {
         auto iter = this->find_preset_internal(inherits);
         if (iter != m_presets.end() && iter->name == inherits) {
+            require_same_nozzle_parameter_schema(project_variant_config, iter->config);
             if (is_legacy_k3_rename(original_inherits, *iter))
                 restore_legacy_k3_overrides(m_type, cfg, project_variant_config, iter->config, different_settings_list);
             else
@@ -2713,7 +2923,8 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
             }
         }
     }
-    else if (found && it->is_system && (different_settings_list.size() > 0)) {
+    else if (!complete_project_table && found && it->is_system && (different_settings_list.size() > 0)) {
+        require_same_nozzle_parameter_schema(project_variant_config, it->config);
         if (is_legacy_k3_rename(original_name, *it))
             restore_legacy_k3_overrides(m_type, cfg, project_variant_config, it->config, different_settings_list);
         else
@@ -2732,13 +2943,50 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         }
     }
 
+    if (m_type == Preset::TYPE_FILAMENT) {
+        // These fields describe the saved filament itself. Explicit zero/empty
+        // values must survive the refresh of non-dirty system settings above.
+        // Missing fields inherit only from a resolved preset, then use defaults.
+        const Preset *source = inherits.empty() ? nullptr : this->find_preset(inherits, false, true);
+        if (source == nullptr && found)
+            source = &*it;
+        for (const std::string &key : filament_constraint_keys()) {
+            const ConfigOption *value = combined_config.option(key);
+            if (value == nullptr && source != nullptr)
+                value = source->config.option(key);
+            if (value == nullptr)
+                value = this->default_preset_for(combined_config).config.option(key);
+            if (value != nullptr)
+                cfg.set_key_value(key, value->clone());
+        }
+        validate_filament_constraint_cardinality(cfg, 1);
+    }
+
+    normalize_loaded_preset(cfg, m_type);
+
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" enter, type %1% , path %2%, name %3%, original_name %4%, inherits %5%")%Preset::get_type_string(m_type) %path %name %original_name %inherits;
+    // Slots load back to front. A slot which inherited its original preset
+    // must not acquire a different slot's edits when the latter is selected.
+    const Preset *rule_source = found ? &*it :
+        (inherits.empty() ? nullptr : this->find_preset(inherits, false, true));
+    const bool referenced = from_project && m_type == Preset::TYPE_FILAMENT && rule_source && m_owner &&
+        m_owner->filament_presets.size() > 1 && std::find(m_owner->filament_presets.begin(),
+            m_owner->filament_presets.end(), rule_source->name) != m_owner->filament_presets.end();
+    const bool preserve_filament_source = referenced || (m_type == Preset::TYPE_FILAMENT && rule_source != nullptr &&
+        std::any_of(filament_constraint_keys().begin(), filament_constraint_keys().end(),
+            [&cfg, rule_source](const std::string &key) {
+                const ConfigOption *source = rule_source->config.option(key);
+                const ConfigOption *target = cfg.option(key);
+                if (source == nullptr)
+                    source = FullPrintConfig::defaults().option(key);
+                return source != nullptr && target != nullptr && *source != *target;
+            }));
     if (select == LoadAndSelect::Never) {
         // Some filament profile has been selected and modified already.
         // Check whether this profile is equal to the modified edited profile.
         const Preset &edited = this->get_edited_preset();
-        if ((edited.name == original_name || edited.name == inherits) && profile_print_params_same(edited.config, cfg)) {
+        if (!preserve_filament_source && (edited.name == original_name || edited.name == inherits) && profile_print_params_same(edited.config, cfg)) {
             // Just point to that already selected and edited profile.
             //BBS: add config related logs
             BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" Just point to that already selected and edited profile %1%")%edited.name;
@@ -2768,10 +3016,15 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" The preset exists and it matches the values stored inside config. using original_name %1%")%original_name;
         return std::make_pair(&(*it), false);
     }
-    // A local printer preset with the project's name but other values is selected below, with the project's
-    // values applied as unsaved changes, like print and filament presets. It used to become a separate
-    // "<name> (<project>.3mf)" preset, which left the user's own printer unselected on every reopen.
-    if (!found && !preserve_printer_name && select != LoadAndSelect::Never && !inherits.empty()) {
+    // For a selected local printer, apply project differences to the edited
+    // copy below. Never overwrite a stored preset or a referenced filament.
+    if (found && (preserve_filament_source || (preserve_printer_name && select != LoadAndSelect::Always))) {
+        if (referenced && inherits.empty() && it->is_system)
+            inherits = it->name;
+        found = false;
+        it = m_presets.end();
+    }
+    if (!found && !preserve_printer_name && !preserve_filament_source && select != LoadAndSelect::Never && !inherits.empty()) {
         // Try to use a system profile as a base to select the system profile
         // and override its settings with the loaded ones.
         assert(it == m_presets.end());
@@ -2926,6 +3179,9 @@ std::pair<Preset*, bool> PresetCollection::load_external_preset(
 
 Preset& PresetCollection::load_preset(const std::string &path, const std::string &name, DynamicPrintConfig &&config, bool select, Semver file_version, bool is_custom_defined)
 {
+    normalize_loaded_preset(config, m_type);
+    if (m_type == Preset::TYPE_FILAMENT)
+        validate_filament_constraint_cardinality(config, 1);
     lock();
     auto it = this->find_preset_internal(name);
     if (it == m_presets.end() || it->name != name) {
@@ -3113,6 +3369,15 @@ std::string PresetCollection::getVendor(const Preset& preset)
 void PresetCollection::save_current_preset(const std::string &new_name, bool detach, bool save_to_project, Preset* _curr_preset)
 {
     Preset curr_preset = _curr_preset ? *_curr_preset : m_edited_preset;
+    if (_curr_preset && m_type == Preset::TYPE_PRINT && !detach && !save_to_project && curr_preset.is_user() &&
+        new_name != curr_preset.name)
+        adapt_related_k3_process(m_owner, curr_preset.config, curr_preset.base_id);
+    // Stamp only a copy saved from the printer editor. A mode toggle must never dirty the system preset.
+    if (!_curr_preset && m_owner && m_type == Preset::TYPE_PRINTER && new_name != curr_preset.name &&
+        nozzle_preset_capabilities(curr_preset.config).supports_multi_diameter()) {
+        const bool multi = multi_nozzle_diameter_mode_enabled(m_owner->project_config);
+        curr_preset.config.option<ConfigOptionString>("printer_nozzle_diameter_mode", true)->value = multi ? "multi" : "single";
+    }
     //BBS: add lock logic for sync preset in background
     std::string final_inherits;
     Preset*    target_preset = nullptr;
@@ -3485,30 +3750,76 @@ void PresetCollection::set_default_suppressed(bool default_suppressed)
     }
 }
 
-size_t PresetCollection::update_compatible_internal(const PresetWithVendorProfile &active_printer, const PresetWithVendorProfile *active_print, PresetSelectCompatibleType unselect_if_incompatible)
+size_t PresetCollection::update_compatible_internal(const PresetWithVendorProfile &active_printer, const PresetWithVendorProfile *active_print, PresetSelectCompatibleType unselect_if_incompatible,
+                                                  const std::vector<std::string> &extra_compatible_printers)
 {
     DynamicPrintConfig config;
     config.set_key_value("printer_preset", new ConfigOptionString(active_printer.preset.name));
-    const ConfigOption *opt = active_printer.preset.config.option("nozzle_diameter");
-    if (opt)
-        config.set_key_value("num_extruders", new ConfigOptionInt((int)static_cast<const ConfigOptionFloats*>(opt)->values.size()));
+    const auto *diameters = dynamic_cast<const ConfigOptionFloats *>(active_printer.preset.config.option("nozzle_diameter"));
+    if (diameters != nullptr)
+        config.set_key_value("num_extruders", new ConfigOptionInt(int(diameters->size())));
+    const bool active_printer_typed = has_nozzle_type_parameters(active_printer.preset.config);
+    struct ResolvedExtraPrinter {
+        std::string name;
+        const Preset *preset = nullptr;
+    };
+    std::vector<ResolvedExtraPrinter> resolved_extra_printers;
+    bool all_extra_valid_and_typed = true;
+    if (active_printer_typed && m_owner != nullptr && m_type == Preset::TYPE_FILAMENT && !extra_compatible_printers.empty()) {
+        resolved_extra_printers.reserve(extra_compatible_printers.size());
+        for (const std::string &name : extra_compatible_printers) {
+            const Preset *candidate = m_owner->printers.find_preset(name, false);
+            if (candidate == nullptr || !has_nozzle_type_parameters(candidate->config))
+                all_extra_valid_and_typed = false;
+            resolved_extra_printers.push_back({name, candidate});
+        }
+    }
     bool some_compatible = false;
     for (size_t idx_preset = m_num_default_presets; idx_preset < m_presets.size(); ++ idx_preset) {
         bool    selected        = idx_preset == m_idx_selected;
         Preset &preset_selected = m_presets[idx_preset];
         Preset &preset_edited   = selected ? m_edited_preset : preset_selected;
 
-        const PresetWithVendorProfile this_preset_with_vendor_profile = this->get_preset_with_vendor_profile(preset_edited);
         bool    was_compatible  = preset_edited.is_compatible;
-        preset_edited.is_compatible = is_compatible_with_printer(this_preset_with_vendor_profile, active_printer, &config);
+        preset_edited.compatibility_error.clear();
+        if (active_printer_typed) {
+            PresetCompatibilityResult result = m_owner == nullptr
+                ? PresetCompatibilityResult{PresetCompatibilityStatus::InvalidConfiguration, "Missing preset bundle for type-based compatibility"}
+                : m_owner->evaluate_preset_compatibility(preset_edited, active_printer.preset,
+                    active_print == nullptr ? nullptr : &active_print->preset);
+            // A user filament may be explicitly linked to another installed K3 diameter.
+            const bool can_skip_extra = all_extra_valid_and_typed && !preset_edited.is_user() &&
+                !has_nozzle_type_parameters(preset_edited.config);
+            if (result.status == PresetCompatibilityStatus::Incompatible && m_type == Preset::TYPE_FILAMENT &&
+                !resolved_extra_printers.empty() && !can_skip_extra) {
+                for (const ResolvedExtraPrinter &extra : resolved_extra_printers) {
+                    if (extra.preset == nullptr) {
+                        result = {PresetCompatibilityStatus::InvalidConfiguration, "Missing compatible printer preset: " + extra.name};
+                        break;
+                    }
+                    result = m_owner->evaluate_preset_compatibility(preset_edited, *extra.preset,
+                        active_print == nullptr ? nullptr : &active_print->preset);
+                    if (result.status != PresetCompatibilityStatus::Incompatible)
+                        break;
+                }
+            }
+            preset_edited.is_compatible = result.is_compatible();
+            if (result.status == PresetCompatibilityStatus::InvalidConfiguration)
+                preset_edited.compatibility_error = std::move(result.diagnostic);
+        } else {
+            const PresetWithVendorProfile this_preset_with_vendor_profile = this->get_preset_with_vendor_profile(preset_edited);
+            preset_edited.is_compatible = is_compatible_with_printer(this_preset_with_vendor_profile, active_printer, &config);
+            if (active_print != nullptr)
+                preset_edited.is_compatible &= is_compatible_with_print(this_preset_with_vendor_profile, *active_print, active_printer);
+        }
         some_compatible |= preset_edited.is_compatible;
-	    if (active_print != nullptr)
-	        preset_edited.is_compatible &= is_compatible_with_print(this_preset_with_vendor_profile, *active_print, active_printer);
-        if (! preset_edited.is_compatible && selected &&
+        if (!preset_edited.is_compatible && preset_edited.compatibility_error.empty() && selected &&
         	(unselect_if_incompatible == PresetSelectCompatibleType::Always || (unselect_if_incompatible == PresetSelectCompatibleType::OnlyIfWasCompatible && was_compatible)))
             m_idx_selected = size_t(-1);
-        if (selected)
+        if (selected) {
             preset_selected.is_compatible = preset_edited.is_compatible;
+            preset_selected.compatibility_error = preset_edited.compatibility_error;
+        }
     }
     // Update visibility of the default profiles here if the defaults are suppressed, the current profile is not compatible and we don't want to select another compatible profile.
     if (m_idx_selected >= m_num_default_presets && m_default_suppressed)
@@ -3601,11 +3912,65 @@ static std::set<std::string> skipped_in_dirty = {"printer_settings_id", "print_s
     "mixed_filament_advanced_dithering", "mixed_color_layer_height_a", "mixed_color_layer_height_b"};
 
 
+static void normalize_shared_nozzle_dirty_options(
+    std::vector<std::string> &changed, const Preset &edited, const Preset &reference,
+    const DynamicPrintConfig *printer_config, bool deep_compare)
+{
+    const NozzleParameterTable table = edited.type == Preset::TYPE_PRINTER ? NozzleParameterTable::Printer :
+        edited.type == Preset::TYPE_PRINT ? NozzleParameterTable::Process : NozzleParameterTable::Filament;
+    const DynamicPrintConfig *reference_printer = edited.type == Preset::TYPE_PRINTER ? &reference.config : printer_config;
+    const DynamicPrintConfig *edited_printer = edited.type == Preset::TYPE_PRINTER ? &edited.config : printer_config;
+    if (reference_printer == nullptr || edited_printer == nullptr)
+        return;
+    const NozzleParameterComparison comparison(reference.config, *reference_printer, edited.config, *edited_printer, table);
+    if (!comparison.valid())
+        return; // Keep raw differences for invalid tables.
+    const auto base_key = [](const std::string &key) { return key.substr(0, key.find('#')); };
+    const auto is_selector = [&](const std::string &key) {
+        const std::string base = base_key(key);
+        return table == NozzleParameterTable::Printer ?
+            base == "printer_nozzle_types" :
+            table == NozzleParameterTable::Process ? is_process_variant_selector(base) : is_filament_variant_selector(base);
+    };
+    const bool selectors_changed = std::any_of(changed.begin(), changed.end(), is_selector);
+    changed.erase(std::remove_if(changed.begin(), changed.end(), is_selector), changed.end());
+    for (const std::string &key : edited.config.keys()) {
+        if (nozzle_parameter_option_stride(edited.config, table, key) == 0)
+            continue;
+        std::vector<PresetVariantOptionDiff> differences;
+        const bool compared = comparison.compare(key, differences);
+        const auto matches = [&](const std::string &candidate) { return base_key(candidate) == key; };
+        if (!compared) {
+            if (selectors_changed && std::none_of(changed.begin(), changed.end(), matches))
+                changed.push_back(key);
+            continue;
+        }
+        changed.erase(std::remove_if(changed.begin(), changed.end(), matches), changed.end());
+        if (!differences.empty()) {
+            if (deep_compare)
+                for (const auto &difference : differences)
+                    changed.push_back(key + "#" + std::to_string(difference.edited_index));
+            else
+                changed.push_back(key);
+        }
+    }
+}
+
 static void normalize_preset_variant_dirty_options(
     std::vector<std::string> &changed,
     const Preset *edited,
-    const Preset *reference)
+    const Preset *reference,
+    const DynamicPrintConfig *printer_config,
+    bool deep_compare)
 {
+    if (edited != nullptr && reference != nullptr && edited->type == reference->type &&
+        (edited->type == Preset::TYPE_PRINTER || edited->type == Preset::TYPE_PRINT || edited->type == Preset::TYPE_FILAMENT) &&
+        (has_nozzle_type_parameters(edited->config) || has_nozzle_type_parameters(reference->config))) {
+        if (has_nozzle_type_parameters(edited->config) &&
+            has_nozzle_type_parameters(reference->config) == has_nozzle_type_parameters(edited->config))
+            normalize_shared_nozzle_dirty_options(changed, *edited, *reference, printer_config, deep_compare);
+        return;
+    }
     if (edited == nullptr || reference == nullptr || edited->type != reference->type ||
         (edited->type != Preset::TYPE_PRINT && edited->type != Preset::TYPE_FILAMENT))
         return;
@@ -3671,13 +4036,70 @@ static void remove_skipped_dirty_options(std::vector<std::string> &changed)
         return skipped_in_dirty.count(key) != 0;
     }), changed.end());
 }
-bool PresetCollection::is_dirty(const Preset *edited, const Preset *reference)
+const Preset &PresetCollection::current_dirty_reference(std::optional<Preset> &storage) const
+{
+    const Preset &selected = get_selected_preset();
+    const auto &edited = get_edited_preset().config;
+    if (m_owner == nullptr || type() != Preset::TYPE_PRINTER || !has_nozzle_type_parameters(edited))
+        return selected;
+
+    const auto *installed = edited.option<ConfigOptionFloats>("nozzle_diameter");
+    const auto *original = selected.config.option<ConfigOptionFloats>("nozzle_diameter");
+    const auto flows = [](const DynamicPrintConfig &config) {
+        const auto *value = config.option("nozzle_volume_type");
+        return dynamic_cast<const ConfigOptionVector<int> *>(value ? value : config.option("default_nozzle_volume_type"));
+    };
+    const auto *installed_flows = flows(edited);
+    const auto *original_flows = flows(selected.config);
+    if (!installed || !original || installed->size() != original->size() || !installed_flows || !original_flows ||
+        installed_flows->empty() || original_flows->empty() ||
+        (*installed == *original && *installed_flows == *original_flows))
+        return selected;
+
+    // Project the saved preset onto this installation. Retain its custom limits
+    // at unchanged positions and use the shipped limits for each replaced nozzle.
+    const auto *min = selected.config.option<ConfigOptionFloats>("min_layer_height");
+    const auto *max = selected.config.option<ConfigOptionFloats>("max_layer_height");
+    if (!min || min->empty() || !max || max->empty())
+        return selected;
+    std::vector<double> minimums, maximums;
+    for (size_t i = 0; i < installed->size(); ++i) {
+        double minimum = min->get_at(i), maximum = max->get_at(i);
+        if (installed->get_at(i) != original->get_at(i) || installed_flows->get_at(i) != original_flows->get_at(i)) {
+            try {
+                const auto choices = m_owner->get_nozzle_variants(i);
+                const auto nozzle = std::find_if(choices.begin(), choices.end(), [&](const NozzleVariantInfo &item) {
+                    return item.is_default;
+                });
+                if (nozzle == choices.end())
+                    return selected;
+                minimum = nozzle->min_layer_height;
+                maximum = nozzle->max_layer_height;
+            } catch (const ConfigurationError &) {
+                return selected;
+            }
+        }
+        minimums.push_back(minimum);
+        maximums.push_back(maximum);
+    }
+
+    auto &reference = storage.emplace(selected).config;
+    reference.set_key_value("nozzle_diameter", installed->clone());
+    if (const auto *flow = edited.option("nozzle_volume_type"))
+        reference.set_key_value("nozzle_volume_type", flow->clone());
+    reference.option<ConfigOptionFloats>("min_layer_height")->values = std::move(minimums);
+    reference.option<ConfigOptionFloats>("max_layer_height")->values = std::move(maximums);
+    return *storage;
+}
+
+bool PresetCollection::is_dirty(const Preset *edited, const Preset *reference) const
 {
     if (edited != nullptr && reference != nullptr) {
         if (!reference->config.equals(edited->config, &skipped_in_dirty)) {
             std::vector<std::string> changed = reference->config.diff(edited->config);
             remove_skipped_dirty_options(changed);
-            normalize_preset_variant_dirty_options(changed, edited, reference);
+            normalize_preset_variant_dirty_options(changed, edited, reference,
+                m_owner == nullptr ? nullptr : &m_owner->printers.get_edited_preset().config, false);
             if (!changed.empty())
                 return true;
         }
@@ -3691,7 +4113,7 @@ bool PresetCollection::is_dirty(const Preset *edited, const Preset *reference)
     return false;
 }
 
-std::vector<std::string> PresetCollection::dirty_options(const Preset *edited, const Preset *reference, const bool deep_compare /*= false*/)
+std::vector<std::string> PresetCollection::dirty_options(const Preset *edited, const Preset *reference, const bool deep_compare /*= false*/) const
 {
     std::vector<std::string> changed;
     if (edited != nullptr && reference != nullptr) {
@@ -3699,7 +4121,8 @@ std::vector<std::string> PresetCollection::dirty_options(const Preset *edited, c
         changed = deep_compare ?
                 deep_diff(edited->config, reference->config) :
                 reference->config.diff(edited->config);
-        normalize_preset_variant_dirty_options(changed, edited, reference);
+        normalize_preset_variant_dirty_options(changed, edited, reference,
+                m_owner == nullptr ? nullptr : &m_owner->printers.get_edited_preset().config, deep_compare);
         // The "compatible_printers" option key is handled differently from the others:
         // It is not mandatory. If the key is missing, it means it is compatible with any printer.
         // If the key exists and it is empty, it means it is compatible with no printer.
@@ -3711,7 +4134,7 @@ std::vector<std::string> PresetCollection::dirty_options(const Preset *edited, c
 }
 
 //BBS: add function for dirty_options_without_option_list
-std::vector<std::string> PresetCollection::dirty_options_without_option_list(const Preset *edited, const Preset *reference, const std::set<std::string>& option_ignore_list, const bool deep_compare)
+std::vector<std::string> PresetCollection::dirty_options_without_option_list(const Preset *edited, const Preset *reference, const std::set<std::string>& option_ignore_list, const bool deep_compare) const
 {
     std::vector<std::string> changed;
     if (edited != nullptr && reference != nullptr) {
@@ -3719,7 +4142,8 @@ std::vector<std::string> PresetCollection::dirty_options_without_option_list(con
         changed = deep_compare ?
                 deep_diff(edited->config, reference->config) :
                 reference->config.diff(edited->config);
-        normalize_preset_variant_dirty_options(changed, edited, reference);
+        normalize_preset_variant_dirty_options(changed, edited, reference,
+                m_owner == nullptr ? nullptr : &m_owner->printers.get_edited_preset().config, deep_compare);
         // The "compatible_printers" option key is handled differently from the others:
         // It is not mandatory. If the key is missing, it means it is compatible with any printer.
         // If the key exists and it is empty, it means it is compatible with no printer.
@@ -3846,7 +4270,7 @@ std::vector<std::string> PresetCollection::merge_presets(PresetCollection &&othe
 
 void PresetCollection::update_vendor_ptrs_after_copy(const VendorMap &new_vendors)
 {
-    auto rebind = [&new_vendors](Preset &preset) {
+    const auto update_vendor_ptr = [&new_vendors](Preset &preset) {
         if (preset.vendor != nullptr) {
             assert(!preset.is_default && !preset.is_external);
             auto it = new_vendors.find(preset.vendor->id);
@@ -3855,10 +4279,10 @@ void PresetCollection::update_vendor_ptrs_after_copy(const VendorMap &new_vendor
         }
     };
     for (Preset &preset : m_presets)
-        rebind(preset);
-    // Edited/saved copies also outlive the source bundle during a live reload.
-    rebind(m_edited_preset);
-    rebind(m_saved_preset);
+        update_vendor_ptr(preset);
+    // Both snapshots own a Preset copy and must not retain the source bundle's vendor.
+    update_vendor_ptr(m_edited_preset);
+    update_vendor_ptr(m_saved_preset);
 }
 
 void PresetCollection::update_map_alias_to_profile_name()
@@ -3871,13 +4295,35 @@ void PresetCollection::update_map_alias_to_profile_name()
 	//std::sort(m_map_alias_to_profile_name.begin(), m_map_alias_to_profile_name.end(), [](auto &l, auto &r) { return l.first < r.first; });
 }
 
+// Cloud packages carry the current process names. Keep historical UI names usable
+// for saved selections and user presets regardless of where the catalog was loaded.
+static std::vector<std::string> system_preset_previous_names(const Preset &preset)
+{
+    auto names = legacy_k3_preset_names(preset);
+    if (preset.is_system && preset.type == Preset::TYPE_PRINT && preset.vendor && preset.vendor->id == "Creality") {
+        static const std::map<std::string, std::string> previous_process_names = {
+            {"0.08mm Standard @Creality K3 0.4 nozzle", "0.08mm High Quality @Creality K3 0.4 nozzle"},
+            {"0.12mm Standard @Creality K3 0.4 nozzle", "0.12mm High Quality @Creality K3 0.4 nozzle"},
+            {"0.16mm Standard @Creality K3 0.4 nozzle", "0.16mm High Quality @Creality K3 0.4 nozzle"},
+            {"0.18mm Standard @Creality K3 0.6 nozzle", "0.18mm Balanced Quality @Creality K3 0.6 nozzle"},
+            {"0.20mm Standard @Creality K3 0.4 nozzle", "0.20mm High Quality @Creality K3 0.4 nozzle"},
+            {"0.24mm Standard @Creality K3 0.6 nozzle", "0.24mm Balanced Quality @Creality K3 0.6 nozzle"},
+            {"0.24mm Standard @Creality K3 0.8 nozzle", "0.24mm Balanced Quality @Creality K3 0.8 nozzle"},
+            {"0.32mm Standard @Creality K3 0.8 nozzle", "0.32mm Balanced Quality @Creality K3 0.8 nozzle"},
+        };
+        if (const auto it = previous_process_names.find(preset.name); it != previous_process_names.end())
+            names.push_back(it->second);
+    }
+    return names;
+}
+
 void PresetCollection::update_map_system_profile_renamed()
 {
 	m_map_system_profile_renamed.clear();
 	for (Preset &preset : m_presets) {
         // Runtime aliases also serve callers that inspect Preset::renamed_from directly.
         // Preserve existing aliases and make repeated lookup rebuilds idempotent.
-        for (const std::string &name : legacy_k3_preset_names(preset))
+        for (const std::string &name : system_preset_previous_names(preset))
             if (std::find(preset.renamed_from.begin(), preset.renamed_from.end(), name) == preset.renamed_from.end())
                 preset.renamed_from.push_back(name);
 		for (const std::string &renamed_from : preset.renamed_from) {

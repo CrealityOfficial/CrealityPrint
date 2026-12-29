@@ -1,8 +1,12 @@
 #include <catch2/catch.hpp>
+#include <boost/nowide/cstdio.hpp>
 
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/Layer.hpp"
+#include "libslic3r/MixedFilament.hpp"
+#include "libslic3r/ModelVolume.hpp"
 
 #include "test_data.hpp"
 
@@ -124,5 +128,129 @@ SCENARIO("Print: Brim generation", "[Print]") {
                 //REQUIRE(print.brim().items_count() == 14);
             }
         }
+    }
+}
+
+TEST_CASE("Print: automatic filament mapping stays unchanged after G-code export", "[Print][FilamentMap]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_num_extruders(2);
+    config.set_num_filaments(2);
+    // These counts must also be explicit when preset option metadata is not initialized.
+    config.option<ConfigOptionFloats>("nozzle_diameter")->values.assign(2, 0.4);
+    config.option<ConfigOptionFloats>("filament_diameter")->values.assign(2, 1.75);
+    config.option<ConfigOptionStrings>("filament_colour")->values = {"#ff0000", "#00ff00"};
+    config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode")->value = fmmAutoForSaving;
+    config.option<ConfigOptionInts>("filament_map")->values.assign(2, 1);
+    config.option<ConfigOptionInts>("filament_map_2")->values.assign(2, 0);
+    config.option<ConfigOptionInts>("filament_volume_map")->values.assign(2, 0);
+    // Runtime IDs must resolve even without flush-volume optimization data.
+    config.option<ConfigOptionFloats>("flush_volumes_matrix")->values.clear();
+
+    MixedFilamentManager mixed;
+    mixed.add_custom_filament(1, 2, 50, {"#ff0000", "#00ff00"});
+    config.set_key_value("mixed_filament_definitions", new ConfigOptionString(mixed.serialize_custom_entries()));
+
+    Print print;
+    Model model;
+    Test::init_print({TestMesh::cube_20x20x20}, print, model, config);
+    model.objects.front()->volumes.front()->config.set_key_value("extruder", new ConfigOptionInt(3));
+    print.apply(model, config);
+
+    REQUIRE(print.mixed_filament_manager().mixed_filaments().size() == 1);
+    REQUIRE(print.mixed_filament_manager().expand_filament_usage({3}, 2).valid());
+
+    const boost::filesystem::path output = boost::filesystem::absolute(boost::filesystem::unique_path("filament-map-%%%%-%%%%.gcode"));
+    print.process();
+    REQUIRE_FALSE(print.tool_ordering().empty());
+    REQUIRE_FALSE(print.tool_ordering().all_extruders().empty());
+    for (const LayerTools& layer_tools : print.tool_ordering())
+        for (const unsigned int physical_tool : layer_tools.extruders) {
+            CAPTURE(layer_tools.layer_index, physical_tool);
+            CHECK(physical_tool < 2);
+        }
+    for (const unsigned int physical_tool : print.tool_ordering().all_extruders())
+        CHECK(physical_tool < 2);
+    GCodeProcessorResult result;
+    print.export_gcode(output.string(), &result, nullptr);
+    print.wait_for_gcode_write();
+    REQUIRE(print.finished());
+
+    CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
+    CHECK(print.finished());
+    boost::nowide::remove(output.string().c_str());
+}
+
+TEST_CASE("Print: prepared automatic nozzle mappings retain physical filament slots", "[Print][FilamentMap]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_num_extruders(4);
+    config.set_num_filaments(4);
+    // These counts must also be explicit when preset option metadata is not initialized.
+    config.option<ConfigOptionFloats>("nozzle_diameter")->values.assign(4, 0.4);
+    config.option<ConfigOptionFloats>("filament_diameter")->values.assign(4, 1.75);
+    config.option<ConfigOptionStrings>("filament_colour")->values = {"#ff0000", "#00ff00", "#0000ff", "#ffffff"};
+    config.option<ConfigOptionBool>("support_filament_nozzle_mapping")->value = true;
+    config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode")->value = fmmAutoForSaving;
+    const std::vector<int> prepared_map = {2, 2, 4, 4};
+    const std::vector<int> prepared_map_2 = {1, 1, 3, 3};
+    config.option<ConfigOptionInts>("filament_map")->values = prepared_map;
+    config.option<ConfigOptionInts>("filament_map_2")->values = prepared_map_2;
+    config.option<ConfigOptionInts>("filament_volume_map")->values.assign(4, 0);
+
+    MixedFilamentManager mixed;
+    mixed.add_custom_filament(1, 2, 50, {"#ff0000", "#00ff00", "#0000ff", "#ffffff"});
+    config.set_key_value("mixed_filament_definitions", new ConfigOptionString(mixed.serialize_custom_entries()));
+
+    Print print;
+    Model model;
+    Test::init_print({make_cube(2, 2, 0.6)}, print, model, config);
+    model.objects.front()->volumes.front()->config.set_key_value("extruder", new ConfigOptionInt(5));
+    print.apply(model, config);
+
+    REQUIRE(print.mixed_filament_manager().mixed_filaments().size() == 1);
+    REQUIRE(print.mixed_filament_manager().expand_filament_usage({5}, 4).valid());
+
+    // F5 is a recipe using F1/F2, not a fifth physical filament. Preserve the
+    // prepared nozzle choices as well as the physical-only mapping length.
+    REQUIRE(print.config().filament_map.values == prepared_map);
+    REQUIRE(print.config().filament_map_2.values == prepared_map_2);
+    REQUIRE(print.full_print_config().option<ConfigOptionInts>("filament_map")->values == prepared_map);
+    CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
+
+    SECTION("Mixed filament slicing restores the prepared physical mapping") {
+        REQUIRE_NOTHROW(print.process());
+        REQUIRE_FALSE(print.objects().front()->layers().empty());
+        CHECK(print.config().filament_map.values == prepared_map);
+        CHECK(print.config().filament_map_2.values == prepared_map_2);
+        CHECK(print.full_print_config().option<ConfigOptionInts>("filament_map")->values == prepared_map);
+        CHECK(print.apply(model, config) == PrintBase::APPLY_STATUS_UNCHANGED);
+    }
+
+    SECTION("A real prepared mapping change is still applied") {
+        config.option<ConfigOptionInts>("filament_map")->values = {4, 4, 2, 2};
+        config.option<ConfigOptionInts>("filament_map_2")->values = {3, 3, 1, 1};
+        CHECK(print.apply(model, config) != PrintBase::APPLY_STATUS_UNCHANGED);
+        CHECK(print.config().filament_map.values == std::vector<int>{4, 4, 2, 2});
+    }
+
+    SECTION("An incomplete prepared mapping is rejected before slicing") {
+        config.option<ConfigOptionInts>("filament_map")->values = {2, 2, 4};
+        print.apply(model, config);
+        REQUIRE_THROWS_WITH(print.process(),
+            "Filament nozzle mapping count (3) does not match project filament count (4).");
+    }
+
+    SECTION("A virtual entry in the prepared mapping is rejected before slicing") {
+        config.option<ConfigOptionInts>("filament_map")->values = {2, 2, 4, 4, 2};
+        print.apply(model, config);
+        REQUIRE_THROWS_WITH(print.process(),
+            "Filament nozzle mapping count (5) does not match project filament count (4).");
+    }
+
+    SECTION("An unavailable mapped nozzle is rejected before slicing") {
+        config.option<ConfigOptionInts>("filament_map")->values = {5, 2, 4, 4};
+        REQUIRE_THROWS_WITH(print.apply(model, config),
+            "Filament mapping references an unavailable physical nozzle.");
     }
 }

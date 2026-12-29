@@ -2,7 +2,7 @@
 
 #include <glad/gl.h>
 
-#include "GUI_Utils.hpp"
+#include "Widgets/StyledDialog.hpp"
 #include "Widgets/ProgressDialog.hpp"
 #include "libslic3r/TexturePainting.hpp"
 
@@ -22,6 +22,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -48,7 +49,15 @@ enum class TextureImportState {
 
 enum class TextureAutoMixMode {
     CMYW,
-    RYBW
+    RYBW,
+    // 双墙 CMYW：外墙使用单一 CMYW 物理基色，内墙使用 CMYW K-M 混色配方；
+    // 显示色由外墙 TD 与线宽通过 Beer-Lambert 公式合成。
+    DoubleWallCMYW,
+    // 双墙 RYBW：外墙使用单一 RYBW 物理基色，内墙使用 RYBW K-M 混色配方。
+    DoubleWallRYBW,
+    // Independent measured translucent CMYW bases; C/M TD = 6, yellow TD = 9, white TD = 14.
+    DoubleWallTranslucentCMYW,
+    TranslucentCMYW
 };
 
 enum class TextureFilamentKind {
@@ -63,11 +72,18 @@ struct TextureFilamentEntry {
     int                 dialog_index{-1};
     size_t              project_config_index{size_t(-1)};
     std::string         color_hex;
+    // Runtime-only score color; pure helpers use their physical source's own color.
+    std::string         matching_color_hex;
     std::string         name;
     std::string         type;
     std::string         preset_name;
     std::vector<unsigned int> mixed_components;
     std::vector<int>          mixed_ratios;
+    // 双墙模式的内墙引用（dialog_index）；空 = 无内墙覆盖。
+    // 与 mixed_components 一样需要参与 compact_used_virtual_filaments 的依赖收集。
+    std::vector<int>          inner_wall_dialog_indices;
+    // A decomposition-generated inner recipe belongs only to its dual-wall owner.
+    bool                     private_inner_mix{false};
 };
 
 struct TextureNewMixedFilament {
@@ -75,6 +91,9 @@ struct TextureNewMixedFilament {
     std::string               color_hex;
     std::vector<int>          component_dialog_indices;
     std::vector<int>          ratios;
+    // 内墙耗材（dialog_index，空 = 无）。双墙配方固定只有一层内墙。
+    std::vector<int>          inner_wall_dialog_indices;
+    bool                      private_inner_mix{false};
 };
 
 struct FilamentMappingRow {
@@ -93,6 +112,15 @@ class TexturePreviewCanvas : public wxGLCanvas
 {
 public:
     enum class RenderMode { Original, MultiColor, FilamentMap };
+
+    struct ViewState {
+        float zoom;
+        float rotation_x;
+        float rotation_y;
+        float pan_x;
+        float pan_y;
+    };
+    using ViewChangedCallback = std::function<void(const ViewState&)>;
 
     TexturePreviewCanvas(wxWindow* parent, const wxGLAttributes& attrs);
     ~TexturePreviewCanvas();
@@ -123,12 +151,31 @@ public:
     RenderMode get_render_mode() const { return m_mode; }
     void set_computing_overlay(bool show);
     void reset_view();
+    ViewState get_view_state() const;
+    void set_view_state(const ViewState& state);
+    void set_view_changed_callback(const ViewChangedCallback& callback) { m_view_changed_callback = callback; }
+    void set_background_colour(const wxColour& colour)
+    {
+        m_background_colour = colour;
+        m_has_custom_background = colour.IsOk();
+        Refresh();
+    }
+    void set_reset_overlay_visible(bool visible) { m_reset_overlay_visible = visible; Refresh(); }
+    void set_default_view(float rotation_x, float rotation_y);
+    void set_prepare_page_rendering(bool enabled) { m_prepare_page_rendering = enabled; Refresh(); }
+    void set_prepare_page_projection(bool orthographic, float camera_distance)
+    {
+        m_orthographic_projection = orthographic;
+        m_prepare_camera_distance = camera_distance;
+        Refresh();
+    }
 
 private:
     void on_paint(wxPaintEvent& evt);
     void on_size(wxSizeEvent& evt);
     void on_mouse(wxMouseEvent& evt);
     void ensure_gl_ready();
+    void apply_lighting();
     void render();
     void render_mesh();
     void render_textured_original();
@@ -137,6 +184,7 @@ private:
     unsigned int upload_reset_icon_texture(const std::string& icon_name);
     wxRect reset_overlay_rect() const;
     bool handle_reset_overlay_mouse(wxMouseEvent& evt);
+    bool notify_view_changed(bool force = false);
     void upload_textures();
     void compute_smooth_normals();
     void update_bounding_box();
@@ -144,8 +192,15 @@ private:
     wxGLContext*  m_context        = nullptr;
     bool          m_gl_initialized = false;
     RenderMode    m_mode           = RenderMode::Original;
+    wxColour      m_background_colour;
+    bool          m_has_custom_background = false;
+    bool          m_prepare_page_rendering = false;
+    bool          m_orthographic_projection = false;
+    float         m_prepare_camera_distance = 0.0f;
 
     float   m_zoom     = 1.0f;
+    float   m_default_rot_x = -30.0f;
+    float   m_default_rot_y = 30.0f;
     float   m_rot_x    = -30.0f;
     float   m_rot_y    = 30.0f;
     float   m_pan_x    = 0.0f;
@@ -153,6 +208,8 @@ private:
     wxPoint m_last_mouse_pos;
     enum class DragMode { None, Rotate, Pan };
     DragMode m_drag_mode = DragMode::None;
+    ViewChangedCallback m_view_changed_callback;
+    std::chrono::steady_clock::time_point m_last_view_notification;
 
     std::vector<std::array<float, 3>> m_vertices;
     std::vector<std::array<int, 3>>   m_indices;
@@ -188,19 +245,21 @@ private:
     unsigned int m_reset_icon_hover_tex  = 0;
     unsigned int m_reset_icon_dark_tex   = 0;
     unsigned int m_reset_icon_dark_hover_tex = 0;
+    bool         m_reset_overlay_visible = true;
     bool         m_reset_overlay_hovered = false;
     bool         m_reset_overlay_pressed = false;
 };
 
 
-class TextureImportDialog : public DPIDialog
+class TextureImportDialog : public StyledDialog
 {
 public:
     TextureImportDialog(wxWindow*                        parent,
                         const Slic3r::TexturedMesh&      textured_mesh,
                         const std::vector<TextureFilamentEntry>& filament_entries,
                         std::function<bool()>            initial_cancel_callback = {},
-                        std::function<bool(int)>         initial_progress_callback = {});
+                        std::function<bool(int)>         initial_progress_callback = {},
+                        bool                             allow_double_wall = true);
     ~TextureImportDialog();
 
     int ShowModal() override;
@@ -217,9 +276,12 @@ public:
     const std::vector<TextureNewMixedFilament>& get_new_mixed_filaments() const { return m_new_mixed_filaments; }
     const std::vector<TextureFilamentEntry>& get_filament_entries() const { return m_filament_entries; }
     size_t get_existing_filament_count() const { return m_existing_filament_count; }
+    bool double_wall_mapping_applied() const { return m_double_wall_mapping_applied; }
 
 private:
     void build_ui();
+    void update_layout_metrics();
+    void position_preview_buttons();
     void build_preview_panel(wxWindow* parent, wxSizer* sizer);
     void build_params_panel(wxWindow* parent, wxSizer* sizer);
     void build_mapping_panel(wxWindow* parent, wxSizer* sizer);
@@ -256,16 +318,21 @@ private:
     void dismiss_filament_popup();
     void dismiss_filament_popup_on_wheel(wxMouseEvent& evt);
     void set_auto_mix_mode(TextureAutoMixMode mode);
-    void apply_auto_standard_mix(TextureAutoMixMode mode);
+    bool apply_auto_standard_mix(TextureAutoMixMode mode);
+    void apply_double_wall_mix(TextureAutoMixMode mode);
     void reset_auto_mix();
     void update_auto_mix_reset_visibility();
     bool add_decomposed_mixed_filament(size_t row_index);
     int  add_virtual_filament(const std::array<float, 4>& rgba, const std::string& hex,
-                              const std::string& preset_name = std::string());
+                              const std::string& preset_name = std::string(),
+                              const std::string& material_type = std::string());
     int  add_virtual_mixed_filament(const std::string& color_hex,
                                     const std::vector<int>& component_dialog_indices,
-                                    const std::vector<int>& ratios);
+                                    const std::vector<int>& ratios,
+                                    const std::vector<int>& inner_wall_dialog_indices = {},
+                                    bool private_inner_mix = false);
     size_t max_filament_count() const;
+    size_t physical_filament_count() const;
     bool can_add_virtual_filament() const;
     // Recomputes m_drop_warning_label visibility from m_filaments_dropped and
     // m_state. Safe to call whether or not the label has been created yet.
@@ -330,8 +397,10 @@ private:
     // bottom buttons; never affects the mapping itself.
     bool                               m_filaments_dropped = false;
     bool                               m_auto_merge_enabled = true;
+    bool                               m_double_wall_mapping_applied = false;
+    bool                               m_allow_double_wall = true;
+    std::vector<TextureAutoMixMode>     m_available_auto_mix_modes;
     TextureAutoMixMode                 m_auto_mix_mode = TextureAutoMixMode::CMYW;
-    int                                m_auto_mix_font_point_size = 10;
 
     Slic3r::PaintedMesh               m_painted;
     Slic3r::TexturePaintingCache      m_painting_cache;
@@ -366,6 +435,10 @@ private:
     ComboBox*             m_combo_auto_mix  = nullptr;
     Button*               m_btn_mix_reset = nullptr;
     bool                  m_auto_mix_applied = false;
+    // Only synchronous auto-mix staging may exceed the cap before compaction.
+    bool                  m_auto_mix_staging = false;
+    int                   m_layout_dpi     = 0;
+    wxBoxSizer*           m_right_sizer    = nullptr;
     wxScrolledWindow*     m_mapping_scroll = nullptr;
     wxBoxSizer*           m_mapping_sizer  = nullptr;
     std::vector<FilamentMappingRow> m_mapping_rows;

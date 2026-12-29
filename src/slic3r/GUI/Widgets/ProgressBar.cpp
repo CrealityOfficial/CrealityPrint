@@ -1,5 +1,6 @@
 #include "ProgressBar.hpp"
 #include "../I18N.hpp"
+#include <wx/dcbuffer.h>
 #include <wx/dcclient.h>
 #include <wx/dcgraph.h>
 #include "Label.hpp"
@@ -37,6 +38,7 @@ ProgressBar::~ProgressBar() {}
 void ProgressBar::create(wxWindow *parent, wxWindowID id, const wxPoint &pos,  wxSize &size)
 {
     wxWindow::Create(parent, id, pos, size);
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
     // m_static_info = new wxStaticText(this, wxID_ANY,wxT(""),wxPoint(this->padding, 20), wxSize(GetSize().GetWidth() - this->padding * 3, -1), wxST_ELLIPSIZE_END);
     // m_static_info->Wrap(-1);
 
@@ -66,19 +68,19 @@ void ProgressBar::create(wxWindow *parent, wxWindowID id, const wxPoint &pos,  w
 
 void ProgressBar::SetRadius(double radius) { 
     m_radius = radius;
-    Refresh();
+    Refresh(false);
 }
 
 void ProgressBar::SetProgressForedColour(wxColour colour) 
 {
     m_progress_background_colour = colour;
-    Refresh();
+    Refresh(false);
 }
 
 void ProgressBar::SetProgressBackgroundColour(wxColour colour) 
 { 
     m_progress_colour = colour; 
-     Refresh();
+    Refresh(false);
 }
 
 void ProgressBar::Rescale()
@@ -89,7 +91,7 @@ void ProgressBar::Rescale()
 void ProgressBar::ShowNumber(bool shown) 
 {
     m_shownumber = shown;
-    Refresh();
+    Refresh(false);
 }
 
 void ProgressBar::Disable(wxString text) 
@@ -97,30 +99,29 @@ void ProgressBar::Disable(wxString text)
     if (m_disable) return;
     m_disable_text = text;
     m_disable = true;
-    Refresh();
+    Refresh(false);
 }
 
-void ProgressBar::SetValue(int step) 
-{ 
-    m_disable = false;
+void ProgressBar::SetValue(int step)
+{
     SetProgress(step);
 }
 
-void ProgressBar::Reset() 
-{ 
-    m_step = 0; 
+void ProgressBar::Reset()
+{
     SetValue(0);
 }
 
 void ProgressBar::SetProgress(int step)
-{ 
-    m_disable = false;
-    if (step < 0) return;
-    //if (step == m_step) return;
-    m_step = step;
-    Refresh();
-}
+{
+    // Import polls for cancellation even when the displayed percentage is unchanged.
+    if (step < 0 || (!m_disable && step == m_step))
+        return;
 
+    m_disable = false;
+    m_step = step;
+    Refresh(false);
+}
 
 void ProgressBar::SetMinSize(const wxSize &size) 
 { 
@@ -139,29 +140,25 @@ void ProgressBar::SetMinSize(const wxSize &size)
 
 void ProgressBar::paintEvent(wxPaintEvent &evt)
 {
-
     wxPaintDC dc(this);
     render(dc);
 }
 
 void ProgressBar::render(wxDC &dc)
 {
+    const wxSize size = GetClientSize();
+    if (size.x <= 0 || size.y <= 0)
+        return;
+
+    // Paint the entire frame, including the corners outside the rounded track.
+    wxBufferedDC buffer(&dc, size);
+    buffer.SetBackground(wxBrush(GetBackgroundColour()));
+    buffer.Clear();
 #ifdef __WXMSW__
-    wxSize     size = GetSize();
-    wxMemoryDC memdc;
-    wxBitmap   bmp(size.x, size.y);
-    memdc.SelectObject(bmp);
-    memdc.Blit({0, 0}, size, &dc, {0, 0});
-
-    {
-        wxGCDC dc2(memdc);
-        doRender(dc2);
-    }
-
-    memdc.SelectObject(wxNullBitmap);
-    dc.DrawBitmap(bmp, 0, 0);
+    wxGCDC graphics(buffer);
+    doRender(graphics);
 #else
-    doRender(dc);
+    doRender(buffer);
 #endif
 }
 

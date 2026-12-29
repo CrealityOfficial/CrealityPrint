@@ -32,6 +32,9 @@ public:
         return path;
     }
 
+    const Polygon &unclipped_ring() const noexcept { return m_ring; }
+    double clip_length() const noexcept { return m_clip_length; }
+
 private:
     Polygon m_ring;
     double m_clip_length;

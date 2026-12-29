@@ -1,4 +1,5 @@
 #include "wxMediaCtrl2.h"
+#include "Widgets/DialogWindow.hpp"
 #include "libslic3r/Time.hpp"
 #include "I18N.hpp"
 #include "GUI_App.hpp"
@@ -50,7 +51,7 @@ void wxMediaCtrl2::Load(wxURI url)
     if (m_imp == nullptr) {
         static bool notified = false;
         if (!notified) CallAfter([] {
-            auto res = wxMessageBox(_L("Windows Media Player is required for this task! Do you want to enable 'Windows Media Player' for your operation system?"), _L("Error"), wxOK | wxCANCEL);
+            auto res = Slic3r::GUI::show_dialog_message(_L("Windows Media Player is required for this task! Do you want to enable 'Windows Media Player' for your operation system?"), _L("Error"), wxOK | wxCANCEL);
             if (res == wxOK) {
                 wxString url = IsWindows10OrGreater() 
                         ? "ms-settings:optionalfeatures?activationSource=SMC-Article-14209" 
@@ -83,7 +84,7 @@ void wxMediaCtrl2::Load(wxURI url)
             if (boost::filesystem::exists(dll_path)) {
                 CallAfter(
                     [dll_path] {
-                    int res = wxMessageBox(_L("has not correctly been registered for media playing! Press Yes to re-register it. You will be promoted twice"), _L("Error"), wxYES_NO);
+                    int res = Slic3r::GUI::show_dialog_message(_L("has not correctly been registered for media playing! Press Yes to re-register it. You will be promoted twice"), _L("Error"), wxYES_NO);
                     if (res == wxYES) {
                         std::string regContent = R"(Windows Registry Editor Version 5.00
                                                     [HKEY_CLASSES_ROOT\bambu]
@@ -111,7 +112,7 @@ void wxMediaCtrl2::Load(wxURI url)
                 });
             } else {
                 CallAfter([] {
-                    wxMessageBox(_L("Missing component registered for media playing! Please re-install or seek after-sales help."), _L("Error"), wxOK);
+                    Slic3r::GUI::show_dialog_message(_L("Missing component registered for media playing! Please re-install or seek after-sales help."), _L("Error"), wxOK);
                 });
             }
             m_error = clsid != CLSID_BAMBU_SOURCE ? 101 : path.empty() ? 102 : 103;
@@ -124,7 +125,7 @@ void wxMediaCtrl2::Load(wxURI url)
         if (path != dll_path) {
             static bool notified = false;
             if (!notified) CallAfter([dll_path] {
-                int res = wxMessageBox(_L("Using a from a different install, video play may not work correctly! Press Yes to fix it."), _L("Warning"), wxYES_NO | wxICON_WARNING);
+                int res = Slic3r::GUI::show_dialog_message(_L("Using a from a different install, video play may not work correctly! Press Yes to fix it."), _L("Warning"), wxYES_NO | wxICON_WARNING);
                 if (res == wxYES) {
                     auto path = dll_path.wstring();
                     if (path.find(L' ') != std::wstring::npos)
@@ -174,7 +175,7 @@ void wxMediaCtrl2::Load(wxURI url)
     
     if (!hasplugins) {
         CallAfter([] {
-            wxMessageBox(_L("Your system is missing H.264 codecs for GStreamer, which are required to play video.  (Try installing the gstreamer1.0-plugins-bad or gstreamer1.0-libav packages, then restart Creality Print?)"), _L("Error"), wxOK);
+            Slic3r::GUI::show_dialog_message(_L("Your system is missing H.264 codecs for GStreamer, which are required to play video.  (Try installing the gstreamer1.0-plugins-bad or gstreamer1.0-libav packages, then restart Creality Print?)"), _L("Error"), wxOK);
         });
         m_error = 101;
         wxMediaEvent event(wxEVT_MEDIA_STATECHANGED);

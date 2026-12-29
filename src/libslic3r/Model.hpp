@@ -13,6 +13,8 @@
 #include "Format/OBJ.hpp"
 #include "Format/AssimpModel.hpp"
 #include "TexturePainting.hpp"
+#include "Format/AssemblyStepsJson.hpp"
+#include "Format/AssemblyTreeJson.hpp"
 
 #include "ModelCommon.hpp"
 #include "ModelWipeTower.hpp"
@@ -50,6 +52,9 @@ public:
     ModelMaterialMap    materials;
     // Objects are owned by a model. Each model may have multiple instances, each instance having its own transformation (shift, scale, rotation).
     ModelObjectPtrs     objects;
+    // Transient hierarchy produced by STEP/XCAF import before objects are merged into the active project.
+    std::string                     step_import_path;
+    std::vector<StepImportTreeNode> step_import_tree_nodes;
     // Wipe tower object.
     ModelWipeTower	wipe_tower;
     // BBS static members store extruder parameters and speed map of all models
@@ -81,6 +86,34 @@ public:
         design_info->DesignerUserId = designer_user_id;
     }
 
+    const AssemblyTreeData& get_assembly_tree_data() const { return m_assembly_tree_data; }
+    AssemblyTreeData& get_assembly_tree_data() { return m_assembly_tree_data; }
+    void set_assembly_tree_data(AssemblyTreeData data) { m_assembly_tree_data = std::move(data); }
+
+    const std::string& get_assembly_tree_json_str() const { return m_assembly_tree_json_str; }
+    std::string& get_assembly_tree_json_str() { return m_assembly_tree_json_str; }
+    void set_assembly_tree_json_str(std::string json_str) { m_assembly_tree_json_str = std::move(json_str); }
+
+    const AssemblyStepsTreeData& get_assembly_steps_tree_data() const { return m_assembly_steps_tree_data; }
+    AssemblyStepsTreeData& get_assembly_steps_tree_data() { return m_assembly_steps_tree_data; }
+    void set_assembly_steps_tree_data(AssemblyStepsTreeData data) { m_assembly_steps_tree_data = std::move(data); }
+
+    const std::string& get_assembly_steps_json_str() const { return m_assembly_steps_json_str; }
+    std::string& get_assembly_steps_json_str() { return m_assembly_steps_json_str; }
+    void set_assembly_steps_json_str(std::string json_str) { m_assembly_steps_json_str = std::move(json_str); }
+
+    const std::string& get_assembly_model_json_str() const { return m_assembly_model_json_str; }
+    std::string& get_assembly_model_json_str() { return m_assembly_model_json_str; }
+    void set_assembly_model_json_str(std::string json_str) { m_assembly_model_json_str = std::move(json_str); }
+
+    void clear_assembly_artifacts()
+    {
+        m_assembly_tree_data.clear();
+        m_assembly_tree_json_str.clear();
+        m_assembly_steps_tree_data.clear();
+        m_assembly_steps_json_str.clear();
+        m_assembly_model_json_str.clear();
+    }
     // Extensions for color print
     // CustomGCode::Info custom_gcode_per_print_z;
     //BBS: replace model custom gcode with current plate custom gcode
@@ -159,11 +192,14 @@ public:
                                 StepIsUtf8Fn               stepIsUtf8Fn         = nullptr,
                                 BBLProject *               project              = nullptr,
                                 int                        plate_id             = 0,
-                                ObjImportColorFn           objFn                = nullptr
+                                ObjImportColorFn           objFn                = nullptr,
+                                ObjSiblingGrantFn          grant_fn             = nullptr
                                 );
     // BBS
     static bool    obj_import_vertex_color_deal(const std::vector<unsigned char> &vertex_filament_ids, const unsigned char &first_extruder_id, Model *model);
     static bool    obj_import_face_color_deal(const std::vector<unsigned char> &face_filament_ids, const unsigned char &first_extruder_id, Model *model);
+    static bool    apply_3mf_color_mapping(Model *model, const VolumeColorBindings &volume_colors,
+                                           const std::map<std::pair<int, int>, unsigned char> &filament_by_color);
     static double findMaxSpeed(const ModelObject* object);
     static double getThermalLength(const ModelVolume* modelVolumePtr);
     static double getThermalLength(const std::vector<ModelVolume*> modelVolumePtrs);
@@ -176,13 +212,18 @@ public:
     static Model read_from_archive(
         const std::string& input_file,
         DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, En3mfType& out_file_type,
-        LoadStrategy options = LoadStrategy::AddDefaultInstances, PlateDataPtrs* plate_data = nullptr, std::vector<Preset*>* project_presets = nullptr, Semver* file_version = nullptr, Import3mfProgressFn proFn = nullptr, BBLProject* project = nullptr);
+        LoadStrategy options = LoadStrategy::AddDefaultInstances, PlateDataPtrs* plate_data = nullptr, std::vector<Preset*>* project_presets = nullptr, Semver* file_version = nullptr, Import3mfProgressFn proFn = nullptr, BBLProject* project = nullptr,
+        ColorGroupMap* color_groups = nullptr, VolumeColorBindings* volume_colors = nullptr,
+        struct LegacyProjectRecovery *recovery = nullptr, ModelOnlyFilamentMap *model_filaments = nullptr);
 
     // Add a new ModelObject to this Model, generate a new ID for this ModelObject.
     ModelObject* add_object();
     ModelObject* add_object(const char *name, const char *path, const TriangleMesh &mesh);
     ModelObject* add_object(const char *name, const char *path, TriangleMesh &&mesh);
     ModelObject* add_object(const ModelObject &other);
+    // Initialize an assembly-only pose independently of prepare-side plate coordinates.
+    // Different objects are placed next to each other in one row.
+    void         set_assembly_pos(ModelObject* model_object);
     void         delete_object(size_t idx);
     bool         delete_object(ObjectID id);
     bool         delete_object(ModelObject* object);
@@ -273,10 +314,12 @@ private:
     template<class Archive> void load(Archive& ar) {
         Internal::StaticSerializationWrapper<ModelWipeTower> wipe_tower_wrapper(wipe_tower);
         ar(materials, objects, wipe_tower_wrapper);
+        ar(m_assembly_tree_json_str, m_assembly_steps_json_str, m_assembly_model_json_str);
     }
     template<class Archive> void save(Archive& ar) const {
         Internal::StaticSerializationWrapper<ModelWipeTower const> wipe_tower_wrapper(wipe_tower);
         ar(materials, objects, wipe_tower_wrapper);
+        ar(m_assembly_tree_json_str, m_assembly_steps_json_str, m_assembly_model_json_str);
     }
 
     //BBS: add aux temp directory
@@ -285,6 +328,11 @@ private:
     bool need_backup = false;
     std::map<int, int> object_backup_id_map; // ObjectId -> backup id;
     int next_object_backup_id = 1;
+    AssemblyTreeData      m_assembly_tree_data;
+    std::string           m_assembly_tree_json_str;
+    AssemblyStepsTreeData m_assembly_steps_tree_data;
+    std::string           m_assembly_steps_json_str;
+    std::string           m_assembly_model_json_str;
 };
 
 // Test whether the two models contain the same number of ModelObjects with the same set of IDs
@@ -311,6 +359,9 @@ bool model_custom_seam_data_changed(const ModelObject& mo, const ModelObject& mo
 // Test whether the now ModelObject has newer MMU segmentation data than the old one.
 // The function assumes that volumes list is synchronized.
 extern bool model_mmu_segmentation_data_changed(const ModelObject& mo, const ModelObject& mo_new);
+
+// Test whether the active sidewall surface-color payload changed.
+extern bool model_surface_color_data_changed(const ModelObject &mo, const ModelObject &mo_new);
 
 // Test whether the now ModelObject has newer fuzzy skin data than the old one.
 // The function assumes that volumes list is synchronized.

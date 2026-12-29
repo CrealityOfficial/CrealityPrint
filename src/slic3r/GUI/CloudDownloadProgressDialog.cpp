@@ -1,109 +1,115 @@
 #include "CloudDownloadProgressDialog.hpp"
 #include "MainFrame.hpp"
-
-#include <wx/sizer.h>
-#include <wx/stattext.h>
-#include <wx/hyperlink.h>
+#include "Widgets/Button.hpp"
+#include <algorithm>
 
 #include "GUI_App.hpp"
 #include "I18N.hpp"
-#include "libslic3r/Utils.hpp"
 
 namespace Slic3r { namespace GUI {
 
 CloudDownloadProgressDialog::CloudDownloadProgressDialog(wxString title,
                                                          const std::string &user_id,
-                                                         const std::string &file_id)
-    : DPIDialog(static_cast<wxWindow *>(wxGetApp().mainframe), wxID_ANY, title, wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX, wxDialogNameStr)
+                                                         const std::string &file_id,
+                                                         const wxString& project_name)
+    : DownloadStatusDialog(static_cast<wxWindow*>(wxGetApp().mainframe), title, wxDEFAULT_DIALOG_STYLE)
     , m_user_id(user_id)
     , m_file_id(file_id)
+    , m_target(project_name)
     , m_timer(this)
 {
-    SetBackgroundColour(*wxWHITE);
-    wxBoxSizer *m_sizer_main = new wxBoxSizer(wxVERTICAL);
-
-    auto m_line_top = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 1));
-    m_line_top->SetBackgroundColour(wxColour(166, 169, 170));
-    m_sizer_main->Add(m_line_top, 0, wxEXPAND, 0);
-
-    m_simplebook_status = new wxSimplebook(this);
-    m_simplebook_status->SetSize(wxSize(FromDIP(400), FromDIP(70)));
-    m_simplebook_status->SetMinSize(wxSize(FromDIP(400), FromDIP(70)));
-    m_simplebook_status->SetMaxSize(wxSize(FromDIP(400), FromDIP(70)));
-
-    m_status_bar = std::make_shared<BBLStatusBarSend>(m_simplebook_status);
-    m_panel_download = m_status_bar->get_panel();
-    m_panel_download->SetSize(wxSize(FromDIP(400), FromDIP(70)));
-    m_panel_download->SetMinSize(wxSize(FromDIP(400), FromDIP(70)));
-    m_panel_download->SetMaxSize(wxSize(FromDIP(400), FromDIP(70)));
-
-    m_sizer_main->Add(m_simplebook_status, 0, wxALL, FromDIP(20));
-    m_sizer_main->Add(0, 0, 1, wxBOTTOM, 10);
-
-    m_simplebook_status->AddPage(m_status_bar->get_panel(), wxEmptyString, true);
-
-    SetSizer(m_sizer_main);
-    Layout();
-    Fit();
-    CentreOnParent();
-
+    Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { cancel_download(); }, wxID_CANCEL);
     Bind(wxEVT_CLOSE_WINDOW, &CloudDownloadProgressDialog::on_close, this);
     Bind(wxEVT_TIMER, &CloudDownloadProgressDialog::on_timer, this);
-    wxGetApp().UpdateDlgDarkUI(this);
 }
 
-CloudDownloadProgressDialog::~CloudDownloadProgressDialog() {}
-
-void CloudDownloadProgressDialog::on_dpi_changed(const wxRect &)
+CloudDownloadProgressDialog::CloudDownloadProgressDialog(wxString title, std::function<Progress()> progress,
+                                                         std::function<void()> cancel)
+    : CloudDownloadProgressDialog(title, {}, {}, wxEmptyString)
 {
-    Layout();
-    Refresh();
+    m_progress = std::move(progress);
+    m_cancel_callback = std::move(cancel);
+}
+
+CloudDownloadProgressDialog::~CloudDownloadProgressDialog() { m_timer.Stop(); }
+
+void CloudDownloadProgressDialog::display_progress(int percent, const wxString& phase)
+{
+    m_percent = std::clamp(percent, 0, 100);
+    const wxString status = phase.empty() ? wxString(_L("Downloading...")) : phase;
+    SetDownloadStatus(m_target, wxString::Format("%s   %d%%", status, m_percent), m_percent);
+}
+
+void CloudDownloadProgressDialog::initialize_progress()
+{
+    if (m_timer.IsRunning())
+        return;
+    m_finished = false;
+    m_cancel_pending = false;
+    m_cancel->Enable();
+    if (m_progress) {
+        const auto progress = m_progress();
+        m_target = progress.filename;
+        display_progress(progress.percent, progress.text);
+    } else {
+        display_progress(0, _L("Downloading..."));
+    }
+    CentreOnParent();
+    m_timer.Start(200);
+}
+
+void CloudDownloadProgressDialog::cancel_download()
+{
+    if (m_progress) {
+        if (!m_cancel_pending) {
+            m_cancel_pending = true;
+            SetDownloadStatus(m_target, _L("Cancelling..."), m_percent);
+            m_cancel->Disable();
+            if (m_cancel_callback) m_cancel_callback();
+        }
+        return; // Keep the UI responsive until the worker acknowledges cancellation.
+    }
+    m_timer.Stop();
+    wxGetApp().cancel_3mf_download(m_user_id, m_file_id);
+    if (IsModal()) EndModal(wxID_CANCEL);
+    else Close();
 }
 
 bool CloudDownloadProgressDialog::Show(bool show)
 {
-    if (show) {
-        m_simplebook_status->SetSelection(0);
-        m_status_bar->set_status_text(_L("Downloading..."));
-        m_status_bar->set_progress(0);
-
-        // Cancel callback: cancel current download by fileId
-        m_status_bar->set_cancel_callback_fina([this]() {
-            wxGetApp().cancel_3mf_download(m_user_id, m_file_id);
-            if (this->IsModal()) this->EndModal(wxID_CANCEL);
-            else this->Close();
-        });
-
-        m_timer.Start(200);
-    }
+    if (show) initialize_progress();
+    else m_timer.Stop();
     return DPIDialog::Show(show);
 }
 
 int CloudDownloadProgressDialog::ShowModal()
 {
-    // Prepare UI state before entering modal loop
-    m_simplebook_status->SetSelection(0);
-    m_status_bar->set_status_text(_L("Downloading..."));
-    m_status_bar->set_progress(0);
-
-    // Cancel callback: cancel current download by fileId
-    m_status_bar->set_cancel_callback_fina([this]() {
-        wxGetApp().cancel_3mf_download(m_user_id, m_file_id);
-        if (this->IsModal()) this->EndModal(wxID_CANCEL);
-        else this->Close();
-    });
-
-    m_timer.Start(200);
+    initialize_progress();
     return DPIDialog::ShowModal();
 }
 
 void CloudDownloadProgressDialog::on_timer(wxTimerEvent &)
 {
     if (m_finished) return;
+    if (m_progress) {
+        const auto progress = m_progress();
+        if (!m_cancel_pending) {
+            m_target = progress.filename;
+            display_progress(progress.percent, progress.text);
+        }
+        if (progress.completed || progress.failed || progress.cancelled) {
+            m_finished = true;
+            m_timer.Stop();
+            const int result = m_cancel_pending || progress.cancelled ? wxID_CANCEL : progress.failed ? wxID_ABORT : wxID_OK;
+            if (IsModal()) EndModal(result);
+            else Close();
+        }
+        return;
+    }
     int percent = wxGetApp().get_3mf_download_progress(m_user_id, m_file_id);
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    m_status_bar->set_progress(percent);
+    display_progress(percent, _L("Downloading..."));
 
     if (percent >= 100) {
         m_finished = true;
@@ -129,6 +135,11 @@ void CloudDownloadProgressDialog::on_timer(wxTimerEvent &)
 
 void CloudDownloadProgressDialog::on_close(wxCloseEvent &event)
 {
+    if (m_progress && !m_finished) {
+        cancel_download();
+        if (event.CanVeto()) event.Veto();
+        return;
+    }
     if (m_timer.IsRunning()) m_timer.Stop();
     // If shown modally, ensure we exit the modal loop first so the parent
     // window is re-enabled correctly. Avoid destroying a stack-allocated

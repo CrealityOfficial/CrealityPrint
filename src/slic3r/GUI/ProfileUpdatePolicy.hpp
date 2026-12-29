@@ -2,6 +2,8 @@
 #define slic3r_ProfileUpdatePolicy_hpp_
 
 #include <map>
+#include <optional>
+#include <algorithm>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -12,6 +14,82 @@ namespace Slic3r::GUI::ProfileUpdatePolicy {
 
 using Versions = std::map<std::string, std::string>;
 using Packages = std::map<std::string, nlohmann::json>;
+
+// Old clients persist the model default as a selection too. A differing
+// saved choice or an active project's own bed takes precedence.
+inline bool should_follow_bed_default(int previous, int next, const std::string& saved,
+                                      std::optional<int> project_bed)
+{
+    return previous != next && (saved.empty() || saved == std::to_string(previous)) &&
+           (!project_bed || *project_bed == previous);
+}
+
+inline void filter_preset_packages(nlohmann::json& printers, const std::set<std::string>& require_multi)
+{
+    if (!printers.is_array()) return;
+    printers.erase(std::remove_if(printers.begin(), printers.end(), [&](const nlohmann::json& printer) {
+        const auto id = printer.find("printerIntName");
+        if (id == printer.end() || !id->is_string() || !require_multi.count(id->get<std::string>()))
+            return false;
+        const auto flag = printer.find("isMultiConfigInOne");
+        const auto url = printer.find("zipUrl");
+        return flag == printer.end() || !flag->is_boolean() || !flag->get<bool>() ||
+               url == printer.end() || !url->is_string() || url->get_ref<const std::string&>().empty();
+    }), printers.end());
+}
+
+// The machine picker also needs bundled models with no compatible cloud package.
+// Never turn a bundled catalog entry into an offer to download its old ZIP.
+inline void restore_bundled_printers(nlohmann::json& catalog, const nlohmann::json& bundled,
+                                     const std::set<std::string>& require_multi)
+{
+    auto& printers = catalog.at("printerList");
+    auto missing = require_multi;
+    for (const auto& printer : printers)
+        missing.erase(printer.value("printerIntName", std::string()));
+    if (missing.empty()) return;
+
+    std::set<int> needed_series;
+    for (const auto& printer : bundled.at("printerList")) {
+        if (!missing.count(printer.value("printerIntName", std::string()))) continue;
+        auto local = printer;
+        local["zipUrl"] = "";
+        local.erase("isMultiConfigInOne");
+        needed_series.insert(local.at("seriesId").get<int>());
+        printers.push_back(std::move(local));
+    }
+    if (needed_series.empty()) return;
+    auto& series = catalog["series"];
+    for (const auto& entry : series)
+        needed_series.erase(entry.at("id").get<int>());
+    for (const auto& entry : bundled.at("series"))
+        if (needed_series.erase(entry.at("id").get<int>())) series.push_back(entry);
+}
+
+inline std::string printer_model(const nlohmann::json& printer)
+{
+    std::string model = printer.value("name", std::string());
+    if (!model.empty() && model.find("Creality") == std::string::npos && model.find("SPARKX") == std::string::npos)
+        model = "Creality " + model;
+    return model;
+}
+
+inline bool belongs_to_model(const std::string& profile, const std::string& model)
+{
+    if (profile == model) return true;
+    if (profile.find(model + " ") != 0 || profile.size() <= model.size() + 8 ||
+        profile.substr(profile.size() - 7) != " nozzle") return false;
+    const auto diameter = profile.substr(model.size() + 1, profile.size() - model.size() - 8);
+    return std::all_of(diameter.begin(), diameter.end(), [](char c) { return (c >= '0' && c <= '9') || c == '.'; }) &&
+           std::count(diameter.begin(), diameter.end(), '.') <= 1 && diameter != ".";
+}
+
+// Native display versions may reset during migration; compare installed package identity.
+inline bool needs_native_update(bool file_exists, const std::string& installed_url,
+                                const std::string& available_url)
+{
+    return !available_url.empty() && (!file_exists || installed_url != available_url);
+}
 
 // Use the same installed filename for catalog entries and version records.
 // Multiple extruders share one profile, except for the legacy D3 Pro format.
@@ -67,11 +145,20 @@ inline Packages select_packages(const nlohmann::json& printers)
 // Added printers require confirmation even if their files or receipts are missing.
 // Filtering by profile name also protects all aliases of shared nozzle profiles.
 inline Packages select_automatic_packages(const nlohmann::json& printers,
-                                         const std::set<std::string>& added_printers)
+                                         const std::set<std::string>& added_printers,
+                                         const std::set<std::string>& whole_model_packages = {})
 {
     auto selected = select_packages(printers);
     for (const auto& name : added_printers)
         selected.erase(name);
+    for (auto it = selected.begin(); it != selected.end();) {
+        const auto model = printer_model(it->second);
+        bool added = false;
+        if (whole_model_packages.count(model))
+            for (const auto& name : added_printers) added |= belongs_to_model(name, model);
+        if (added) it = selected.erase(it);
+        else ++it;
+    }
     return selected;
 }
 
@@ -151,6 +238,31 @@ inline Packages select_added_updates(const nlohmann::json& printers,
             ++it;
     }
     return packages;
+}
+
+// Repeated nozzleDiameter values describe toolheads, not the supported sizes.
+inline std::string package_nozzle_sizes(const nlohmann::json& package)
+{
+    auto sizes = package.find("includedNozzleDiameters");
+    if (sizes == package.end() || !sizes->is_array() || sizes->empty()) {
+        if (!package.value("isMultiConfigInOne", false)) return {};
+        sizes = package.find("nozzleDiameter");
+    }
+    if (sizes == package.end() || !sizes->is_array()) return {};
+    std::set<std::string> unique;
+    for (const auto& size : *sizes) {
+        if (size.is_string() && !size.get_ref<const std::string&>().empty())
+            unique.insert(size.get<std::string>());
+        else if (size.is_number())
+            unique.insert(size.dump());
+    }
+    if (unique.size() < 2) return {};
+    std::string result;
+    for (const auto& size : unique) {
+        if (!result.empty()) result += " / ";
+        result += size;
+    }
+    return result;
 }
 
 // descriptionI18n is localized by the catalog API using __CXY_OS_LANG_. Keep

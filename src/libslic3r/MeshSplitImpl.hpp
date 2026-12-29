@@ -8,6 +8,7 @@
 #endif
 
 #include "TriangleMesh.hpp"
+#include "TriangleSelectorPreparation.hpp"
 #include "libnest2d/tools/benchmark.h"
 #include "Execution/ExecutionTBB.hpp"
 
@@ -308,6 +309,7 @@ std::vector<Vec3i32> create_face_neighbors_index(ExPolicy &&ex, const indexed_tr
     execution::for_each(ex, size_t(0), indices.size(),
         [&neighbors, &indices, &vertex_triangles] (size_t face_idx)
         {
+            TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
             Vec3i32& neighbor = neighbors[face_idx];
             const stl_triangle_vertex_indices & triangle_indices = indices[face_idx];
             for (int edge_index = 0; edge_index < 3; ++edge_index) {
@@ -319,6 +321,7 @@ std::vector<Vec3i32> create_face_neighbors_index(ExPolicy &&ex, const indexed_tr
                 Vec2i32 edge_indices = its_triangle_edge(triangle_indices, edge_index);
                 // IMPROVE: use same vector for 2 sides of triangle
                 for (const size_t other_face : vertex_triangles[edge_indices[0]]) {
+                    TriangleSelectorPreparationScope::checkpoint(TriangleSelectorPreparationScope::Phase::Geometry);
                     if (other_face <= face_idx) continue;
                     const stl_triangle_vertex_indices &face_indices = indices[other_face];
                     int vertex_index = its_triangle_vertex_index(face_indices, edge_indices[1]);

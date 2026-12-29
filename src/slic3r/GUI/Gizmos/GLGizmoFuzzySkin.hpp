@@ -20,7 +20,7 @@ protected:
 
     void render_triangles(const Selection& selection) const override;
 
-    void show_tooltip_information(float caption_max, float x, float y);
+    void show_tooltip_information();
 
     wxString handle_snapshot_action_name(bool shift_down, Button button_down) const override;
 

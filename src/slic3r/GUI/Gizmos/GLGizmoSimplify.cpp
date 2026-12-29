@@ -1,3 +1,4 @@
+#include "../GLCompatState.hpp"
 #include "GLGizmoSimplify.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
@@ -121,18 +122,24 @@ void GLGizmoSimplify::add_simplify_suggestion_notification(
                 auto plater = wxGetApp().plater();
                 if (object_id >= plater->model().objects.size()) return true;
 
-                Selection &selection = plater->canvas3D()->get_selection();
-                selection.clear();
-                selection.add_object((unsigned int) object_id);
+                // This callback runs inside the ImGui render frame that owns
+                // the notification. Selection and gizmo state must not change
+                // here (open_gizmo crashed in-frame); defer like Ask AI does.
+                wxGetApp().CallAfter([object_id] {
+                    auto *plater = wxGetApp().plater();
+                    if (! plater) return;
+                    if (object_id >= plater->model().objects.size()) return;
+                    Selection &selection = plater->canvas3D()->get_selection();
+                    selection.clear();
+                    selection.add_object((unsigned int) object_id);
 
-                auto &manager = plater->get_view3D_canvas3D()->get_gizmos_manager();
-                bool  close_notification = true;
-                if(!manager.open_gizmo(GLGizmosManager::Simplify))
-                    return close_notification;
-                GLGizmoSimplify* simplify = dynamic_cast<GLGizmoSimplify*>(manager.get_current());
-                if (simplify == nullptr) return close_notification;
-                simplify->set_center_position();
-                return close_notification;
+                    auto &manager = plater->get_view3D_canvas3D()->get_gizmos_manager();
+                    if (! manager.open_gizmo(GLGizmosManager::Simplify))
+                        return;
+                    if (GLGizmoSimplify* simplify = dynamic_cast<GLGizmoSimplify*>(manager.get_current()))
+                        simplify->set_center_position();
+                });
+                return true;
             };
         manager.push_simplify_suggestion_notification(
             t, objects[object_id]->id(), hypertext, open_simplify);
@@ -659,7 +666,7 @@ void GLGizmoSimplify::on_render()
     
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-    glsafe(::glPushAttrib(GL_DEPTH_TEST));
+    glsafe(gl_compat_push_attrib(GL_DEPTH_TEST));
 #endif 
 
     glsafe(::glEnable(GL_DEPTH_TEST));
@@ -695,7 +702,7 @@ void GLGizmoSimplify::on_render()
 
 #if ENABLE_RENDERDOC_CAPTURE
 #else
-    glsafe(::glPopAttrib());
+    glsafe(gl_compat_pop_attrib());
 #endif 
 }
 

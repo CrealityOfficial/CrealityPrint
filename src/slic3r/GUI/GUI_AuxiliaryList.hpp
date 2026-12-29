@@ -13,6 +13,8 @@
 
 #include "AuxiliaryDataViewModel.hpp"
 
+class Button;
+
 class AuxiliaryList : public wxDataViewCtrl
 {
 public:
@@ -42,10 +44,8 @@ private:
 	AuxiliaryModel* m_auxiliary_model;
 	wxSizer* m_sizer;
 
-	//wxButton* m_nf_btn;
-	wxButton* m_if_btn;
-	wxButton* m_of_btn;
-	wxButton* m_del_btn;
+	Button* m_of_btn;
+	Button* m_del_btn;
 };
 
 #endif //slic3r_GUI_AuxiliaryList_hpp_

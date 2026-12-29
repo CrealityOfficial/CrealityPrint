@@ -14,10 +14,15 @@
 #include "libslic3r_version.h"
 #include "3DBed.hpp"
 
+#include <algorithm>
 #include <string>
 #include <wx/sizer.h>
 #include <wx/toolbar.h>
 #include <wx/textdlg.h>
+#ifdef __WXMSW__
+#include <wx/bmpbuttn.h>
+#include <wx/statbmp.h>
+#endif
 
 #include <wx/wx.h>
 #include <wx/display.h>
@@ -39,6 +44,8 @@
 #include "CreatePresetsDialog.hpp"
 
 #include <slic3r/GUI/Tab.hpp>
+#include "MachineListDownloader.hpp"
+#include "SystemId/SystemId.hpp"
 #include "UpdateParams.hpp"
 #include "buildinfo.h"
 #include "libslic3r/common_header/common_header.h"
@@ -156,7 +163,7 @@ static wxString update_custom_filaments()
 }
 
 GuideFrame::GuideFrame(GUI_App *pGUI, long style)
-    : DPIDialog((wxWindow *) (pGUI->mainframe), wxID_ANY, "CrealityPrint", wxDefaultPosition, wxDefaultSize, style),
+    : DPIWebDialog((wxWindow *) (pGUI->mainframe), wxID_ANY, "CrealityPrint", wxDefaultPosition, wxDefaultSize, style),
 	m_appconfig_new()
 {
     SetBackgroundColour(*wxWHITE);
@@ -267,6 +274,73 @@ void GuideFrame::load_url(wxString &url)
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< " exit";
 }
 
+#ifdef __WXMSW__
+void GuideFrame::update_printer_title_bar(bool show)
+{
+    if (show == (m_printer_title_bar != nullptr) || GetSizer() == nullptr)
+        return;
+
+    if (show) {
+        const bool dark = wxGetApp().dark_mode();
+        const auto move_window = [this](wxMouseEvent &) {
+            const wxPoint screen = wxGetMousePosition();
+            ::ReleaseCapture();
+            ::SendMessageW(GetHWND(), WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(screen.x, screen.y));
+        };
+
+        auto *bar = new wxPanel(this);
+        bar->SetBackgroundColour(GetBackgroundColour());
+        bar->Bind(wxEVT_LEFT_DOWN, move_window);
+        auto *row = new wxBoxSizer(wxHORIZONTAL);
+
+        const std::string image_dir = resources_dir() + "/images/";
+        const std::string icon_path = image_dir + Slic3r::CxBuildInfo::getIconName() + ".ico";
+        const wxImage icon(encode_path(icon_path.c_str()), wxBITMAP_TYPE_ICO);
+        if (icon.IsOk()) {
+            const auto logo = wxBitmapBundle::FromBitmaps(wxBitmap(icon.Scale(16, 16, wxIMAGE_QUALITY_HIGH)),
+                                                          wxBitmap(icon.Scale(32, 32, wxIMAGE_QUALITY_HIGH)));
+            auto *logo_view = new wxStaticBitmap(bar, wxID_ANY, logo);
+            logo_view->Bind(wxEVT_LEFT_DOWN, move_window);
+            row->Add(logo_view, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(8));
+        }
+
+        auto *title = new wxStaticText(bar, wxID_ANY, GetTitle(), wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+        wxFont title_font = wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
+        title_font.SetPointSize(12);
+        title->SetFont(title_font);
+        title->SetForegroundColour(dark ? wxColour(0xF1, 0xF3, 0xF5) : wxColour(0x20, 0x24, 0x2F));
+        title->Bind(wxEVT_LEFT_DOWN, move_window);
+        row->Add(title, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxTOP | wxBOTTOM, FromDIP(5));
+
+        if (HasFlag(wxCLOSE_BOX)) {
+            const wxBitmap close_icon = create_scaled_bitmap(dark ? "topbar_close" : "topbar_close_light", bar, 16);
+            auto *close = new wxBitmapButton(bar, wxID_ANY, close_icon, wxDefaultPosition, FromDIP(wxSize(30, 26)), wxBORDER_NONE);
+            close->SetBackgroundColour(bar->GetBackgroundColour());
+            close->SetName(_L("Close"));
+            close->SetToolTip(_L("Close"));
+            close->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { Close(); });
+            row->Add(close, 0, wxALIGN_CENTER_VERTICAL);
+        }
+
+        bar->SetSizer(row);
+        GetSizer()->Prepend(bar, 0, wxEXPAND);
+        m_printer_title_bar = bar;
+    } else {
+        GetSizer()->Detach(m_printer_title_bar);
+        m_printer_title_bar->Destroy();
+        m_printer_title_bar = nullptr;
+    }
+
+    // WS_CAPTION is WS_BORDER | WS_DLGFRAME. Keep the border and resize styles.
+    const HWND hwnd = GetHWND();
+    const LONG_PTR style = ::GetWindowLongPtr(hwnd, GWL_STYLE);
+    ::SetWindowLongPtr(hwnd, GWL_STYLE, show ? style & ~WS_DLGFRAME : style | WS_DLGFRAME);
+    ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    Layout();
+}
+#endif
+
 wxString GuideFrame::SetStartPage(GuidePage startpage, bool load)
 {
     m_page = startpage;
@@ -297,13 +371,18 @@ wxString GuideFrame::SetStartPage(GuidePage startpage, bool load)
         SetTitle("");
         TargetUrl = from_u8((boost::filesystem::path(resources_dir()) / "web/guide/23/index.html").make_preferred().string());
     } else if (startpage == BBL_MODELS_ONLY) {
-        SetTitle("");
+        SetTitle(_L("Select Printer"));
+        WebView::ApplyDialogTheme(*this, wxGetApp().dark_mode());
         TargetUrl = from_u8((boost::filesystem::path(resources_dir()) / "web/guide/24/index.html").make_preferred().string());
     }
     else {
         SetTitle(_L("Setup Wizard"));
         TargetUrl = from_u8((boost::filesystem::path(resources_dir()) / "web/guide/21/index.html").make_preferred().string());
     }
+
+#ifdef __WXMSW__
+    update_printer_title_bar(startpage == BBL_MODELS_ONLY);
+#endif
 
     wxString strlang = wxGetApp().current_frontend_language_code();
     int     customized = 0;
@@ -331,9 +410,35 @@ wxString GuideFrame::SetStartPage(GuidePage startpage, bool load)
                 TargetUrl = wxString::Format(
                     "http://localhost:%d/homepage/index.html?lang=%s&isScale=false#/Guide/createFilament", port, strlang);
             } else {
-                TargetUrl = wxString::Format(
-                    "http://localhost:%d/homepage/index.html?lang=%s&isScale=false&customized=%d&customer_name=%s#/Guide/addPrinter", port, strlang,
-                    customized, customer_name);
+                std::string region = wxGetApp().app_config->get_region();
+                if (region.empty())
+                    region = wxGetApp().current_language_code_safe() == "zh_CN" ? "China" : "North America";
+                else if (region == "CHN")
+                    region = "China";
+
+                wxString engine_version;
+                if (!wxGetEnv("CREALITY_PRINTER_LIST_ENGINE_VERSION", &engine_version) || engine_version.Trim().Trim(false).empty())
+                    engine_version = from_u8(MachineListDownloader::official_engine_version);
+
+// #define _DEBUG1
+#ifdef _DEBUG1
+                const wxString page_url = "http://localhost:9090/";
+                const wxString debug_query = "&debug=true";
+#else
+                const wxString page_url = wxString::Format("http://localhost:%d/homepage/index.html", port);
+                const wxString debug_query;
+#endif
+                TargetUrl = page_url + "?lang=" + from_u8(Http::url_encode(into_u8(strlang))) + "&isScale=false&nativeTitle=true";
+                const auto append_query_parameter = [&TargetUrl](const wxString& name, const std::string& value) {
+                    TargetUrl += "&" + name + "=" + from_u8(Http::url_encode(value));
+                };
+                append_query_parameter("customized", std::to_string(customized));
+                append_query_parameter("customer_name", customer_name);
+                append_query_parameter("type", PROJECT_VERSION_EXTRA);
+                append_query_parameter("region", region);
+                append_query_parameter("version", CREALITYPRINT_VERSION);
+                append_query_parameter("engineVersion", into_u8(engine_version));
+                TargetUrl += debug_query + "#/Guide/addPrinter";
             }
         } else {
             TargetUrl = "file://" + encodedUrl;
@@ -485,6 +590,64 @@ void GuideFrame::OnScriptMessage(wxWebViewEvent &evt)
 
         wxString strCmd = j["command"];
         BOOST_LOG_TRIVIAL(trace) << "GuideFrame::OnScriptMessage;Command:" << strCmd;
+
+        if (strCmd == "get_system_id") {
+            if (m_page != BBL_MODELS_ONLY || !m_browser)
+                return;
+
+            const auto is_guide_page = [](const wxURI& uri) {
+                if (uri.GetScheme() != "http" || uri.GetServer() != "localhost")
+                    return false;
+#ifdef _DEBUG1
+                if (uri.GetPort() == "9090" && uri.GetPath() == "/")
+                    return true;
+#endif
+                return uri.GetPort() == wxString::Format("%d", wxGetApp().get_server_port()) &&
+                       uri.GetPath() == "/homepage/index.html";
+            };
+            const wxURI page_uri(m_browser->GetCurrentURL());
+            if (!is_guide_page(page_uri) || page_uri.GetFragment() != "/Guide/addPrinter" ||
+                (!evt.GetURL().empty() && !is_guide_page(wxURI(evt.GetURL()))))
+                return;
+
+            const json response = {{"command", "get_system_id"}, {"data", SystemId::get_system_id()}};
+            m_browser->RunScriptAsync(wxString::Format(
+                "if (window.location.origin === 'http://localhost:%s' && window.location.pathname === '%s' && "
+                "window.location.hash === '#/Guide/addPrinter') window.handleStudioCmd(%s);",
+                page_uri.GetPort(), page_uri.GetPath(), response.dump(-1, ' ', true)));
+            return;
+        }
+
+#ifdef _DEBUG1
+        if (strCmd == "get_printer_list_request_headers") {
+            if (m_page != BBL_MODELS_ONLY || !m_browser)
+                return;
+
+            const auto is_dev_origin = [](const wxURI& uri) {
+                return uri.GetScheme() == "http" && uri.GetServer() == "localhost" && uri.GetPort() == "9090";
+            };
+            const wxURI page_uri(m_browser->GetCurrentURL());
+            if (!is_dev_origin(page_uri) || page_uri.GetFragment() != "/Guide/addPrinter" ||
+                (!evt.GetURL().empty() && !is_dev_origin(wxURI(evt.GetURL()))))
+                return;
+
+            const auto& user = wxGetApp().get_user();
+            const json response = {
+                {"command", "get_printer_list_request_headers"},
+                {"sequence_id", j.value("sequence_id", std::string())},
+                {"data", {
+                    {"__CXY_DUID_", SystemId::get_system_id()},
+                    {"__CXY_PID_", std::to_string(get_current_pid())},
+                    {"__CXY_UID_", user.bLogin ? user.userId : std::string()},
+                    {"__CXY_TOKEN_", user.bLogin ? user.token : std::string()}
+                }}
+            };
+            m_browser->RunScriptAsync(wxString::Format(
+                "if (window.location.origin === 'http://localhost:9090' && window.location.hash === '#/Guide/addPrinter') "
+                "window.handleStudioCmd(%s);", response.dump(-1, ' ', true)));
+            return;
+        }
+#endif
 
         if (strCmd == "close_page") {
             this->EndModal(wxID_CANCEL);
@@ -861,7 +1024,6 @@ void GuideFrame::OnScriptMessage(wxWebViewEvent &evt)
 
             json fSelected = j["data"]["filament"];
             int nF = fSelected.size();
-            wxString strJS = wxString::Format("handleStudioCmd(%s)", fSelected.dump(-1, ' ', true));
             for (int m = 0; m < nF; m++)
             {
                 std::string fName = fSelected[m];
@@ -925,8 +1087,6 @@ void GuideFrame::OnScriptMessage(wxWebViewEvent &evt)
         // wxMessageBox(e.what(), "json Exception", MB_OK);
         BOOST_LOG_TRIVIAL(trace) << "GuideFrame::OnScriptMessage;Error:" << e.what();
     }
-
-    wxString strAll = m_ProfileJson.dump(-1,' ',false, json::error_handler_t::ignore);
 }
 
 void GuideFrame::RunScript(const wxString &javascript)
@@ -1128,10 +1288,6 @@ int GuideFrame::SaveProfile()
         CopyDir(rsrc_vendor_dir,vendor_dir);
     }*/
 
-    std::string strAll = m_ProfileJson.dump(-1, ' ', false, json::error_handler_t::ignore);
-
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "before save to app_config: "<< std::endl<<strAll;
-
     //set filaments to app_config
     const std::string &section_name = AppConfig::SECTION_FILAMENTS;
     std::map<std::string, std::string> section_new;
@@ -1145,6 +1301,11 @@ int GuideFrame::SaveProfile()
     m_appconfig_new.set_section(section_name, section_new);
     
     m_MainPtr->save_user_default_filaments(&m_appconfig_new);
+    if (m_page == BBL_FILAMENT_ONLY) {
+        // LoadProfile already copied the installed printers. This page cannot edit them.
+        m_appconfig_new.set_userPresets(*m_MainPtr->app_config);
+        return 0;
+    }
     //set vendors to app_config
     Slic3r::AppConfig::VendorMap empty_vendor_map;
     m_appconfig_new.set_vendors(empty_vendor_map);
@@ -1208,13 +1369,54 @@ static std::string get_first_added_preset(const std::map<std::string, std::strin
     return *diff.begin();
 }
 
-bool GuideFrame::apply_config(AppConfig *app_config, PresetBundle *preset_bundle, const PresetUpdater *updater, bool& apply_keeped_changes)
+static bool removes_active_filament(const PresetBundle &bundle, const AppConfig &current, const AppConfig &selection)
 {
-    const auto enabled_vendors = m_appconfig_new.vendors();
+    // Check every slot, including presets installed under an earlier name.
+    const auto removed = [&](const std::string &name) {
+        const Preset *preset = bundle.filaments.find_preset(name);
+        if (!preset || !preset->is_system)
+            return false;
+        Preset probe = *preset;
+        probe.set_visible_from_appconfig(current);
+        if (!probe.is_visible)
+            return false;
+        probe.set_visible_from_appconfig(selection);
+        return !probe.is_visible;
+    };
+    return removed(bundle.filaments.get_selected_preset_name()) ||
+           std::any_of(bundle.filament_presets.begin(), bundle.filament_presets.end(), removed);
+}
+
+bool GuideFrame::apply_config(GuidePage page, const AppConfig &selection, AppConfig *app_config,
+                              PresetBundle *preset_bundle, const PresetUpdater *updater, bool& apply_keeped_changes,
+                              PresetRefresh* refresh)
+{
+    if (refresh)
+        *refresh = PresetRefresh::Full;
+    const auto enabled_vendors = selection.vendors();
     const auto old_enabled_vendors = app_config->vendors();
 
-    const auto enabled_filaments = m_appconfig_new.has_section(AppConfig::SECTION_FILAMENTS) ? m_appconfig_new.get_section(AppConfig::SECTION_FILAMENTS) : std::map<std::string, std::string>();
+    const auto enabled_filaments = selection.has_section(AppConfig::SECTION_FILAMENTS) ? selection.get_section(AppConfig::SECTION_FILAMENTS) : std::map<std::string, std::string>();
     const auto old_enabled_filaments = app_config->has_section(AppConfig::SECTION_FILAMENTS) ? app_config->get_section(AppConfig::SECTION_FILAMENTS) : std::map<std::string, std::string>();
+
+    // Changing the list of choices must not reload the project's edited presets.
+    if (page == BBL_FILAMENT_ONLY && enabled_vendors == old_enabled_vendors && !enabled_filaments.empty()) {
+        if (enabled_filaments == old_enabled_filaments) {
+            if (refresh)
+                *refresh = PresetRefresh::Unchanged;
+            return true;
+        }
+        if (!removes_active_filament(*preset_bundle, *app_config, selection)) {
+            app_config->set_section(AppConfig::SECTION_FILAMENTS, enabled_filaments);
+            app_config->set_dirty();
+            for (Preset &preset : preset_bundle->filaments)
+                preset.set_visible_from_appconfig(*app_config);
+            preset_bundle->filaments.get_edited_preset().set_visible_from_appconfig(*app_config);
+            if (refresh)
+                *refresh = PresetRefresh::FilamentList;
+            return true;
+        }
+    }
 
     bool check_unsaved_preset_changes = false;
     std::vector<std::string> install_bundles;
@@ -1322,11 +1524,11 @@ bool GuideFrame::apply_config(AppConfig *app_config, PresetBundle *preset_bundle
     }
 
     std::string first_added_filament;
-    auto get_first_added_material_preset = [this, app_config](const std::string& section_name, std::string& first_added_preset) {
-        if (m_appconfig_new.has_section(section_name)) {
+    auto get_first_added_material_preset = [&selection, app_config](const std::string& section_name, std::string& first_added_preset) {
+        if (selection.has_section(section_name)) {
             // get first of new added preset names
             const std::map<std::string, std::string>& old_presets = app_config->has_section(section_name) ? app_config->get_section(section_name) : std::map<std::string, std::string>();
-            first_added_preset = get_first_added_preset(old_presets, m_appconfig_new.get_section(section_name));
+            first_added_preset = get_first_added_preset(old_presets, selection.get_section(section_name));
         }
     };
     // Not switch filament
@@ -1334,8 +1536,8 @@ bool GuideFrame::apply_config(AppConfig *app_config, PresetBundle *preset_bundle
 
     //update the app_config
     app_config->set_section(AppConfig::SECTION_FILAMENTS, enabled_filaments);
-    app_config->set_vendors(m_appconfig_new);
-    app_config->set_userPresets(m_appconfig_new);
+    app_config->set_vendors(selection);
+    app_config->set_userPresets(selection);
 
     if (check_unsaved_preset_changes)
         preset_bundle->load_presets(*app_config, ForwardCompatibilitySubstitutionRule::EnableSilentDisableSystem,
@@ -1351,6 +1553,7 @@ bool GuideFrame::run()
 {
     //BOOST_LOG_TRIVIAL(info) << boost::format("Running ConfigWizard, reason: %1%, start_page: %2%") % reason % start_page;
 
+    m_preset_refresh = PresetRefresh::Full;
     GUI_App &app = wxGetApp();
 
     //p->set_run_reason(reason);
@@ -1394,14 +1597,20 @@ bool GuideFrame::run()
     if (result == wxID_OK) {
         bool apply_keeped_changes = false;
         BOOST_LOG_TRIVIAL(info) << "GuideFrame returned ok";
-        if (! this->apply_config(app.app_config, app.preset_bundle, app.preset_updater, apply_keeped_changes))
+        if (!apply_config(m_page, m_appconfig_new, app.app_config, app.preset_bundle, app.preset_updater, apply_keeped_changes, &m_preset_refresh))
             return false;
 
         if (apply_keeped_changes)
             app.apply_keeped_preset_modifications();
 
         app.app_config->set_legacy_datadir(false);
-        app.update_mode();
+        if (requires_preset_reload()) {
+            app.update_mode();
+        } else if (m_preset_refresh == PresetRefresh::FilamentList) {
+            // Card dropdowns rebuild on open. Only the editor keeps a live list.
+            if (auto* tab = app.get_tab(Preset::TYPE_FILAMENT))
+                tab->update_preset_choice();
+        }
         // BBS
         //app.obj_manipul()->update_ui_from_settings();
         BOOST_LOG_TRIVIAL(info) << "GuideFrame applied";
@@ -1562,10 +1771,7 @@ int GuideFrame::LoadProfile()
         BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ", error: "<< e.what() <<std::endl;
     }
 
-    std::string strAll = m_ProfileJson.dump(-1, ' ', false, json::error_handler_t::ignore);
-    //wxLogMessage("GUIDE: profile_json_s2  %s ", m_ProfileJson.dump(-1, ' ', false, json::error_handler_t::ignore));
-
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", finished, json contents: "<< std::endl<<strAll;
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", loaded " << m_ProfileJson["filament"].size() << " filaments";
     return 0;
 }
 

@@ -16,8 +16,10 @@
 #include "GLShader.hpp"
 #include "MeshUtils.hpp"
 #include "GLEnums.hpp"
+#include "GpuSurfacePaint/Rendering/RenderObservation.hpp"
 
 #include <functional>
+#include <limits>
 #include <optional>
 
 #ifndef NDEBUG
@@ -53,7 +55,15 @@ class ExtrusionEntity;
 class ExtrusionEntityCollection;
 class ModelObject;
 class ModelVolume;
+class Model;
 class GLShaderProgram;
+struct ImageTextureData;
+struct SurfaceColorPreviewBuildState;
+struct SurfaceTexturePreviewColorState;
+class TextureMappingTargetColorResolver;
+class TextureMappingRegionBaseSnapshot;
+struct SurfaceTexturePreviewLayoutState;
+namespace GUI { class GLTexture; }
 enum ModelInstanceEPrintVolumeState : unsigned char;
 
 using ModelObjectPtrs = std::vector<ModelObject*>;
@@ -71,6 +81,25 @@ enum LOD_LEVEL {
 void begin_lod_render_diagnostics(int canvas_type);
 void report_lod_render_diagnostics(int canvas_type);
 
+// Explicit synchronous test snapshot only; no geometry, Page or GL ownership.
+struct GpuPaintTestBodyRender {
+    const char* route = "unavailable";
+    const char* page_route = "none";
+    bool complete = false, full_range = false, initialized = false;
+    bool source_full = false, wireframe = false, pending = false;
+    bool compact_display = false, accepted_page = false;
+    bool sinking_before = false, sinking_after = false;
+    uint64_t model_identity = 0, submitted_indices = 0, draw_calls = 0;
+    uint64_t legacy_cache_timestamp = 0;
+    bool cold_legacy = false;
+    std::array<uint64_t, 8> cold{};
+    std::array<uint64_t, 16> page{};
+    GUI::GpuPaintRenderConsumer consumer = GUI::GpuPaintRenderConsumer::Scene;
+    GUI::GpuPaintRenderBinding n1_binding;
+    GUI::GpuPaintRenderObservation n1_render;
+};
+static_assert(sizeof(GpuPaintTestBodyRender)<=1536u);
+
 class GLVolume
 {
     static float          LOD_HIGH_ZOOM;
@@ -79,6 +108,7 @@ class GLVolume
     static float          LAST_CAMERA_ZOOM_VALUE;
     mutable LOD_LEVEL     m_cur_lod_level    = LOD_LEVEL::HIGH;
     mutable unsigned char m_lod_update_index = 0;
+    const Model*          m_source_model      = nullptr;
 
 public:
     std::string name;
@@ -269,6 +299,27 @@ public:
     // BBS
     mutable std::vector<GUI::GLModel> mmuseg_models;
     mutable ObjectBase::Timestamp       mmuseg_ts;
+    // Exact source mesh owner of the expanded annotation cache.
+    mutable std::weak_ptr<const TriangleMesh> mmuseg_geometry;
+
+    // Lazily built ImageMap overlay. Legacy RGBA-facet CPU geometry keeps its
+    // shared background job. ImageTexture uses independent P3N3T2/texture weak
+    // caches, and only the render thread creates or releases OpenGL resources.
+    // The immutable payload snapshot avoids copying a potentially large atlas.
+    mutable GUI::GLModel                                  surface_color_preview_model;
+    mutable std::shared_ptr<SurfaceColorPreviewBuildState> surface_color_preview_build;
+    mutable std::shared_ptr<const ImageTextureData>       surface_texture_preview_data;
+    mutable std::shared_ptr<GUI::GLTexture>               surface_texture_preview_texture;
+    // Retain one completed prediction across Preview off/on toggles.
+    mutable std::shared_ptr<GUI::GLTexture>               surface_texture_preview_last_result;
+    mutable uint64_t                                     surface_texture_preview_last_result_signature { 0 };
+    mutable std::shared_ptr<SurfaceTexturePreviewColorState> surface_texture_preview_color_build;
+    mutable std::shared_ptr<const TextureMappingTargetColorResolver> surface_color_preview_target_colors;
+    mutable ObjectBase::Timestamp                         surface_color_preview_ts{0};
+    mutable const TriangleMesh*                           surface_color_preview_mesh{nullptr};
+    mutable uint64_t                                      surface_color_preview_signature{0};
+    mutable bool                                          surface_color_preview_is_texture{false};
+    mutable bool                                          surface_texture_preview_failed{false};
 
     // Ranges of triangle and quad indices to be rendered.
     std::pair<size_t, size_t>   tverts_range;
@@ -384,6 +435,20 @@ public:
     void                set_range(double low, double high);
 
     virtual void        render();
+    bool                has_surface_color_preview() const;
+    bool                has_surface_texture_preview() const;
+
+    // Draws the active RGBA-facet or ImageTexture ImageMap as a second pass.
+    // The caller owns shader lifetime so the collection can batch switches.
+    void                render_surface_color_preview(
+                            GLShaderProgram* shader,
+                            const Transform3d& view_matrix,
+                            const Transform3d& projection_matrix,
+                            const std::array<float, 2>& z_range,
+                            const std::array<double, 4>& clipping_plane,
+                            int print_volume_type,
+                            const std::array<float, 4>& print_volume_xy,
+                            const std::array<float, 2>& print_volume_z);
 
     //BBS: add outline related logic and add virtual specifier
     virtual void        render_with_outline(const Transform3d &view_model_matrix);
@@ -396,7 +461,8 @@ public:
     void release_instance_data();
 
     //BBS: add simple render function for thumbnail
-    void simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_objects, std::vector<ColorRGBA>& extruder_colors, bool ban_light =false);
+    void set_source_model(const Model* model) { m_source_model = model; }
+    void simple_render(GLShaderProgram* shader, const ModelObjectPtrs& model_objects, std::vector<ColorRGBA>& extruder_colors, bool ban_light =false);
 
     void                set_bounding_boxes_as_dirty() {
         m_transformed_bounding_box.reset();
@@ -419,6 +485,11 @@ public:
     // Return an estimate of the memory held by GPU vertex buffers.
     size_t 				gpu_memory_used() const { return this->model.gpu_memory_used(); }
     size_t 				total_memory_used() const { return this->cpu_memory_used() + this->gpu_memory_used(); }
+
+    // Disposable prepare-page appearance snapshots; appended to preserve prior offsets.
+    mutable std::shared_ptr<const TextureMappingRegionBaseSnapshot> surface_color_preview_region_base;
+    mutable std::string surface_color_preview_region_key;
+    mutable std::shared_ptr<SurfaceTexturePreviewLayoutState> surface_texture_preview_region_layout;
 };
 
 // BBS
@@ -453,26 +524,29 @@ public:
     struct PrintVolume
     {
         // see: Bed3D::EShapeType
-        int type{ 0 };
+        int type{ -1 };
         // data contains:
         // Rectangle:
         //   [0] = min.x, [1] = min.y, [2] = max.x, [3] = max.y
         // Circle:
         //   [0] = center.x, [1] = center.y, [3] = radius
-        std::array<float, 4> data;
+        std::array<float, 4> data{};
         //   [0] = min z, [1] = max z
-        std::array<float, 2> zs;
+        std::array<float, 2> zs{};
     };
 
 private:
     PrintVolume m_print_volume;
     PrintVolume m_render_volume;
 
-    // z range for clipping in shaders
-    std::array<float, 2> m_z_range;
+    // z range for clipping in shaders. Preview-only renderers do not always
+    // configure these fields, so the safe default must mean "no clipping".
+    std::array<float, 2> m_z_range{
+        -std::numeric_limits<float>::max(), std::numeric_limits<float>::max()
+    };
 
     // plane coeffs for clipping in shaders
-    std::array<double, 4> m_clipping_plane;
+    std::array<double, 4> m_clipping_plane = GUI::ClippingPlane::ClipsNothing().get_data();
 
     // plane coeffs for render volumes with different colors in shaders
     // used by cut gizmo
@@ -490,6 +564,10 @@ private:
     };
     bool m_use_volume_color_override{false};
     std::unordered_map<unsigned int, VolumeColorOverrideState> m_volume_color_overrides;
+
+    // Prepare-only Image Projection hides the target's previously committed
+    // color overlay without touching live SurfaceColorData.
+    std::set<std::pair<size_t, size_t>> m_suppressed_surface_color_previews;
 
     struct Slope
     {
@@ -544,6 +622,9 @@ public:
     void clear_volume_color_override(unsigned int volume_idx);
     void clear_all_volume_color_overrides();
     void remap_volume_color_overrides(const std::vector<size_t>& old_to_new);
+    void set_suppressed_surface_color_previews(
+        std::set<std::pair<size_t, size_t>> identities);
+    void clear_suppressed_surface_color_previews();
 
     // Load SLA auxiliary GLVolumes (for support trees or pad).
     void load_object_auxiliary(
@@ -568,8 +649,14 @@ public:
     // Render the volumes by OpenGL.
     //BBS: add outline drawing logic
     void render(GUI::ERenderPipelineStage render_pipeline_stage, ERenderType type, bool disable_cullface, const Transform3d& view_matrix, const Transform3d& projection_matrix,
-                std::function<bool(const GLVolume &)> filter_func  = std::function<bool(const GLVolume &)>(), bool with_outline = true) const;
+                std::function<bool(const GLVolume &)> filter_func  = std::function<bool(const GLVolume &)>(), bool with_outline = true,
+                bool with_surface_color_previews = false) const;
 
+private:
+    void render_surface_color_previews(ERenderType type, const Transform3d& view_matrix, const Transform3d& projection_matrix,
+                                       std::function<bool(const GLVolume &)> filter_func = std::function<bool(const GLVolume &)>()) const;
+
+public:
     // Clear the geometry
     void clear();
 

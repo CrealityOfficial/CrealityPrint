@@ -39,6 +39,7 @@ Index of this file:
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #include "imgui_internal.h"
+#include "checkbox_style.h"
 
 #include <locale.h>
 #include <algorithm>
@@ -282,6 +283,12 @@ void ImGui::TextCentered(const char* text, ...)
     va_end(vaList);
 }
 
+ImVec4 ImGui::GetToolPopupZLabelColor()
+{
+    const ImU32 color = GetStyle().ToolPopupDark > 0.0f ? IM_COL32(0, 117, 172, 255) : IM_COL32(85, 191, 242, 255);
+    return ColorConvertU32ToFloat4(color);
+}
+
 void ImGui::TextAlignCenter(const char *label)
 {
     float item_width = ImGui::CalcItemWidth();
@@ -293,7 +300,7 @@ void ImGui::TextAlignCenter(const char *label)
     else if ('Y' == *label)
         ImGui::TextColored(ImVec4(0.0, 0.6, 0.2, 1.0), "%s", label);
     else if ('Z' == *label)
-        ImGui::TextColored(ImVec4(0.0, 0.0, 1.0, 1.0), "%s", label);
+        ImGui::TextColored(GetToolPopupZLabelColor(), "%s", label);
     else
         ImGui::Text("%s", label);
 }
@@ -702,6 +709,97 @@ bool ImGui::ButtonBehavior(const ImRect& bb, ImGuiID id, bool* out_hovered, bool
     return pressed;
 }
 
+static float ToolPopupButtonLabelWidth(const ImFont& font, float font_size, const char* text, const char* end)
+{
+    float width = 0.0f;
+    float line_width = 0.0f;
+    while (text < end)
+    {
+        unsigned int codepoint;
+        text += ImTextCharFromUtf8(&codepoint, text, end);
+        if (codepoint == '\n')
+        {
+            width = ImMax(width, line_width);
+            line_width = 0.0f;
+        }
+        else if (codepoint != '\r')
+        {
+            const float advance = font.GetCharAdvance((ImWchar)codepoint) * (font_size / font.FontSize);
+            const bool ideograph = (codepoint >= 0x3400 && codepoint <= 0x9FFF) || (codepoint >= 0xF900 && codepoint <= 0xFAFF);
+            line_width += ideograph ? ImMax(font_size, advance) : advance;
+        }
+    }
+    return ImMax(width, line_width);
+}
+
+ImVec2 ImGui::CalcToolPopupButtonSize(const char* label)
+{
+    ImGuiContext& g = *GImGui;
+    const ImFont* font = g.ToolPopupBodyFont ? g.ToolPopupBodyFont : GetDefaultFont();
+    const float scale = g.Style.ToolPopupScale;
+    const float width = ToolPopupButtonLabelWidth(*font, g.FontSize, label, FindRenderedTextEnd(label));
+    return ImVec2(ImCeil(width + 10.0f * scale), 24.0f * scale);
+}
+
+static const ImFontGlyph* FindToolPopupPaintIcon(const ImFont& font, const char* label, const char* end)
+{
+    unsigned int codepoint;
+    if (label + ImTextCharFromUtf8(&codepoint, label, end) != end)
+        return nullptr;
+
+    switch (codepoint)
+    {
+    case ImGui::CircleButtonIcon: case ImGui::CircleButtonDarkIcon:
+    case ImGui::SphereButtonIcon: case ImGui::SphereButtonDarkIcon:
+    case ImGui::TriangleButtonIcon: case ImGui::TriangleButtonDarkIcon:
+    case ImGui::HeightRangeIcon: case ImGui::HeightRangeDarkIcon:
+    case ImGui::FillButtonIcon: case ImGui::FillButtonDarkIcon:
+    case ImGui::GapFillIcon: case ImGui::GapFillDarkIcon:
+        return font.FindGlyphNoFallback(static_cast<ImWchar>(codepoint));
+    default:
+        return nullptr;
+    }
+}
+
+// Keep the popup action's hover/press fill independent of its inset rim.
+static void RenderPrimaryAction(ImDrawList* draw, const ImRect& bb, ImU32 fill, float radius, float scale)
+{
+    const float px = ImMax(1.0f, IM_FLOOR(scale + 0.5f));
+    if (bb.GetWidth() <= 4 * px || bb.GetHeight() <= 2 * px)
+    {
+        draw->AddRectFilled(bb.Min, bb.Max, fill, radius);
+        return;
+    }
+
+    // Split at the centre stop. Round only the two outside corners of
+    // each half and interpolate horizontally between pixel centres.
+    const float mid = IM_FLOOR(bb.GetCenter().x);
+    const ImU32 green = IM_COL32(31, 202, 99, 255);
+    const auto half = [&](float x0, float x1, ImU32 left, ImU32 right, ImDrawFlags corners) {
+        const int first = draw->VtxBuffer.Size;
+        draw->AddRectFilled(ImVec2(x0, bb.Min.y), ImVec2(x1, bb.Max.y), ImGui::GetColorU32(IM_COL32_WHITE), radius, corners);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(draw, first, draw->VtxBuffer.Size,
+            ImVec2(x0 + 0.5f, 0), ImVec2(x1 - 0.5f, 0), left, right);
+    };
+    half(bb.Min.x, mid + 1, IM_COL32(141, 245, 182, 255), green, ImDrawFlags_RoundCornersLeft);
+    half(mid, bb.Max.x, green, IM_COL32(86, 220, 238, 255), ImDrawFlags_RoundCornersRight);
+    const ImVec2 inset(px, px);
+    draw->AddRectFilled(bb.Min + inset, bb.Max - inset, fill, ImMax(0.0f, radius - px));
+}
+
+static void RenderButtonFrame(const ImRect& bb, ImU32 fill)
+{
+    const ImGuiStyle& style = ImGui::GetStyle();
+    // Match the flat confirm style only. Color swatches and ordinary
+    // framed buttons must not inherit popup decorations.
+    if (style.FrameBorderSize == 0.0f && !(GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) &&
+        ImGui::ColorConvertFloat4ToU32(style.Colors[ImGuiCol_Button]) == IM_COL32(31, 202, 99, 255) &&
+        ImGui::ColorConvertFloat4ToU32(style.Colors[ImGuiCol_Text]) == IM_COL32_WHITE)
+        RenderPrimaryAction(ImGui::GetWindowDrawList(), bb, fill, 4.0f, 1.0f);
+    else
+        ImGui::RenderFrame(bb.Min, bb.Max, fill, true, style.FrameRounding);
+}
+
 bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags flags)
 {
     ImGuiWindow* window = GetCurrentWindow();
@@ -711,12 +809,21 @@ bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
     const ImGuiID id = window->GetID(label);
-    const ImVec2 label_size = CalcTextSize(label, NULL, true);
+    const char* label_end = FindRenderedTextEnd(label);
+    const float scale = style.ToolPopupScale;
+    const bool tool_button = scale > 0.0f && label_end != label && style.Colors[ImGuiCol_Button].w > 0.0f &&
+        !(flags & ImGuiButtonFlags_AlignTextBaseLine);
+    const float font_size = g.FontSize;
+    ImFont* button_font = tool_button ? (g.ToolPopupBodyFont ? g.ToolPopupBodyFont : GetDefaultFont()) : g.Font;
+    const ImVec2 label_size = tool_button ? button_font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, label, label_end) :
+        CalcTextSize(label, NULL, true);
 
     ImVec2 pos = window->DC.CursorPos;
     if ((flags & ImGuiButtonFlags_AlignTextBaseLine) && style.FramePadding.y < window->DC.CurrLineTextBaseOffset) // Try to vertically align buttons that are smaller/have no padding so that text baseline matches (bit hacky, since it shouldn't be a flag)
         pos.y += window->DC.CurrLineTextBaseOffset - style.FramePadding.y;
-    ImVec2 size = CalcItemSize(size_arg, label_size.x + style.FramePadding.x * 2.0f, label_size.y + style.FramePadding.y * 2.0f);
+    const ImVec2 size = tool_button ?
+        CalcItemSize(size_arg, CalcToolPopupButtonSize(label).x, 24.0f * scale) :
+        CalcItemSize(size_arg, label_size.x + style.FramePadding.x * 2.0f, label_size.y + style.FramePadding.y * 2.0f);
 
     const ImRect bb(pos, pos + size);
     ItemSize(size, style.FramePadding.y);
@@ -731,11 +838,78 @@ bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags
     // Render
     const ImU32 col = GetColorU32((held && hovered) ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
     RenderNavHighlight(bb, id);
-    RenderFrame(bb.Min, bb.Max, col, true, style.FrameRounding);
-
-    if (g.LogEnabled)
-        LogSetNextTextDecoration("[", "]");
-    RenderTextClipped(bb.Min + style.FramePadding, bb.Max - style.FramePadding, label, NULL, &label_size, style.ButtonTextAlign, &bb);
+    if (tool_button)
+    {
+        const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+        const bool dark = style.ToolPopupDark > 0.0f;
+        const ImU32 base = ColorConvertFloat4ToU32(style.Colors[ImGuiCol_Button]);
+        const bool custom_fill = base != IM_COL32_WHITE && (!dark || base != TOOL_POPUP_LEGACY_DARK_BUTTON);
+        const ImVec2 inset(scale, scale);
+        ImDrawList* draw = window->DrawList;
+        const bool light_hover_overlay = !dark && !disabled && !custom_fill && hovered && !held;
+        if (flags & ImGuiButtonFlags_ToolPopupInputFrame)
+            RenderToolPopupInputFrame(bb, hovered, held && hovered, false);
+        else if (!disabled && base == IM_COL32(31, 202, 99, 255))
+            RenderPrimaryAction(draw, bb, col, 4.0f * scale, scale);
+        else if (dark || light_hover_overlay)
+        {
+            if (!disabled)
+            {
+                const ImU32 hover = dark ? IM_COL32(255, 255, 255, 10) : IM_COL32(0, 0, 0, 10);
+                const ImU32 overlay = held && hovered ? IM_COL32(0, 0, 0, 15) : hovered ? hover : 0;
+                const ImU32 color = custom_fill ? ColorConvertFloat4ToU32(style.Colors[
+                    (held && hovered) ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button]) : overlay;
+                RenderToolPopupGradient(draw, ImRect(bb.Min + inset, bb.Max - inset), color, color, 3.0f * scale);
+            }
+            // AddRect already insets its path by half a physical pixel.
+            const float path_inset = (scale - 1.0f) * 0.5f;
+            const ImVec2 adjustment(path_inset, path_inset);
+            const ImU32 border = dark ? TOOL_POPUP_DARK_BORDER_TOP : IM_COL32(197, 209, 220, 255);
+            draw->AddRect(bb.Min + adjustment, bb.Max - adjustment, GetColorU32(border), 3.5f * scale, 0, scale);
+        }
+        else
+        {
+            const ImU32 fill = disabled ? IM_COL32(236, 238, 243, 255) :
+                held && hovered ? IM_COL32(220, 226, 233, 255) : IM_COL32(236, 239, 244, 255);
+            const ImU32 border = disabled ? IM_COL32(212, 217, 226, 255) : IM_COL32(197, 209, 220, 255);
+            RenderToolPopupGradient(draw, bb, border, border, 4.0f * scale);
+            const ImU32 color = custom_fill && !disabled ? ColorConvertFloat4ToU32(style.Colors[
+                (held && hovered) ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button]) : fill;
+            RenderToolPopupGradient(draw, ImRect(bb.Min + inset, bb.Max - inset), color, color, 3.0f * scale);
+        }
+        const bool regular_font_needed = button_font != g.Font;
+        if (regular_font_needed)
+            PushFont(button_font);
+        if (disabled)
+            PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
+        else if (!custom_fill)
+            PushStyleColor(ImGuiCol_Text, dark ? TOOL_POPUP_DARK_TEXT : TOOL_POPUP_TEXT_COLOR);
+        if (const ImFontGlyph* icon = FindToolPopupPaintIcon(*button_font, label, label_end))
+        {
+            // Center the SVG image independently of the font's baseline and glyph advance.
+            const float icon_scale = font_size / button_font->FontSize;
+            const ImVec2 icon_size((icon->X1 - icon->X0) * icon_scale, (icon->Y1 - icon->Y0) * icon_scale);
+            const ImVec2 pos = ImFloor(bb.GetCenter() - icon_size * 0.5f + ImVec2(0.5f, 0.5f));
+            draw->AddImage(button_font->ContainerAtlas->TexID, pos, pos + icon_size,
+                           ImVec2(icon->U0, icon->V0), ImVec2(icon->U1, icon->V1), GetColorU32(ImGuiCol_Text));
+        }
+        else
+        {
+            const ImVec2 offset(0.0f, CalcToolPopupTextCenterOffset(label, label_end));
+            RenderTextClipped(bb.Min + offset, bb.Max + offset, label, label_end, &label_size, style.ButtonTextAlign, &bb);
+        }
+        if (disabled || !custom_fill)
+            PopStyleColor();
+        if (regular_font_needed)
+            PopFont();
+    }
+    else
+    {
+        RenderButtonFrame(bb, col);
+        if (g.LogEnabled)
+            LogSetNextTextDecoration("[", "]");
+        RenderTextClipped(bb.Min + style.FramePadding, bb.Max - style.FramePadding, label, NULL, &label_size, style.ButtonTextAlign, &bb);
+    }
 
     // Automatically close popups
     //if (pressed && !(flags & ImGuiButtonFlags_DontClosePopups) && (window->Flags & ImGuiWindowFlags_Popup))
@@ -748,6 +922,8 @@ bool ImGui::ButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags
 
 bool ImGui::BBLButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFlags flags)
 {
+    if (GetStyle().ToolPopupScale > 0.0f)
+        return ButtonEx(label, size_arg, flags);
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
@@ -781,7 +957,7 @@ bool ImGui::BBLButtonEx(const char* label, const ImVec2& size_arg, ImGuiButtonFl
     // Render
     const ImU32 col = GetColorU32((held && hovered) ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
     RenderNavHighlight(bb, id);
-    RenderFrame(bb.Min, bb.Max, col, true, style.FrameRounding);
+    RenderButtonFrame(bb, col);
 
     if (g.LogEnabled)
         LogSetNextTextDecoration("[", "]");
@@ -895,7 +1071,21 @@ bool ImGui::ArrowButtonEX_CP(const char* str_id, ImGuiDir dir, ImVec2 size, ImGu
     RenderNavHighlight(bb, id);
     RenderFrame(bb.Min, bb.Max, bg_col, true, g.Style.FrameRounding);
 
-    if (dir == ImGuiDir_Up || dir == ImGuiDir_Down) {
+    const float popup_scale = g.Style.ToolPopupScale;
+    if (popup_scale > 0.0f && (dir == ImGuiDir_Up || dir == ImGuiDir_Down)) {
+        const ImVec2 center = bb.GetCenter();
+        const float half_width = 3.0f * popup_scale;
+        const float slope = (dir == ImGuiDir_Up ? 1.0f : -1.0f) * 1.5f * popup_scale;
+        ImDrawList* draw = window->DrawList;
+        const ImDrawListFlags saved_flags = draw->Flags;
+        draw->Flags |= ImDrawListFlags_AntiAliasedLines;
+        draw->PathLineTo(ImVec2(center.x - half_width, center.y + slope));
+        draw->PathLineTo(ImVec2(center.x, center.y - slope));
+        draw->PathLineTo(ImVec2(center.x + half_width, center.y + slope));
+        const ImU32 step_color = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) ? GetToolPopupDisabledInputTextColor() : text_col;
+        draw->PathStroke(step_color, 0, 1.1f * popup_scale);
+        draw->Flags = saved_flags;
+    } else if (dir == ImGuiDir_Up || dir == ImGuiDir_Down) {
         float  width   = size.x * 0.7;
         float  height  = width * 0.5f;
         ImVec2 center  = bb.Min + size * 0.5;
@@ -1060,8 +1250,17 @@ bool ImGui::ScrollbarEx(const ImRect& bb_frame, ImGuiID id, ImGuiAxis axis, floa
     const ImGuiStyle& style = g.Style;
     const bool allow_interaction = (alpha >= 1.0f);
 
+    const float combo_scale = GetComboListScale(style);
+    const bool tool_combo = combo_scale > 0.0f && axis == ImGuiAxis_Y && IsToolComboList(window);
     ImRect bb = bb_frame;
-    bb.Expand(ImVec2(-ImClamp(IM_FLOOR((bb_frame_width - 2.0f) * 0.5f), 0.0f, 3.0f), -ImClamp(IM_FLOOR((bb_frame_height - 2.0f) * 0.5f), 0.0f, 3.0f)));
+    if (tool_combo)
+    {
+        const float inset = ImMin(8.0f * combo_scale, bb_frame_height * 0.25f);
+        bb.Min.y += inset;
+        bb.Max.y -= inset;
+    }
+    else
+        bb.Expand(ImVec2(-ImClamp(IM_FLOOR((bb_frame_width - 2.0f) * 0.5f), 0.0f, 3.0f), -ImClamp(IM_FLOOR((bb_frame_height - 2.0f) * 0.5f), 0.0f, 3.0f)));
 
     // V denote the main, longer axis of the scrollbar (= height for a vertical scrollbar)
     const float scrollbar_size_v = (axis == ImGuiAxis_X) ? bb.GetWidth() : bb.GetHeight();
@@ -1118,13 +1317,26 @@ bool ImGui::ScrollbarEx(const ImRect& bb_frame, ImGuiID id, ImGuiAxis axis, floa
     // Render
     const ImU32 bg_col = GetColorU32(ImGuiCol_ScrollbarBg);
     const ImU32 grab_col = GetColorU32(held ? ImGuiCol_ScrollbarGrabActive : hovered ? ImGuiCol_ScrollbarGrabHovered : ImGuiCol_ScrollbarGrab, alpha);
-    window->DrawList->AddRectFilled(bb_frame.Min, bb_frame.Max, bg_col, window->WindowRounding, flags);
+    if (!tool_combo)
+        window->DrawList->AddRectFilled(bb_frame.Min, bb_frame.Max, bg_col, window->WindowRounding, flags);
     ImRect grab_rect;
     if (axis == ImGuiAxis_X)
         grab_rect = ImRect(ImLerp(bb.Min.x, bb.Max.x, grab_v_norm), bb.Min.y, ImLerp(bb.Min.x, bb.Max.x, grab_v_norm) + grab_h_pixels, bb.Max.y);
     else
         grab_rect = ImRect(bb.Min.x, ImLerp(bb.Min.y, bb.Max.y, grab_v_norm), bb.Max.x, ImLerp(bb.Min.y, bb.Max.y, grab_v_norm) + grab_h_pixels);
-    window->DrawList->AddRectFilled(grab_rect.Min, grab_rect.Max, grab_col, style.ScrollbarRounding);
+    if (tool_combo)
+    {
+        const float width = 4.0f * combo_scale;
+        grab_rect.Max.x = bb_frame.Max.x - 6.0f * combo_scale;
+        grab_rect.Min.x = grab_rect.Max.x - width;
+        const bool dark = style.ToolPopupDark > 0.0f;
+        const int opacity = IM_F32_TO_INT8_SAT(alpha);
+        const ImU32 top = dark ? IM_COL32(178, 186, 198, opacity) : IM_COL32(225, 227, 234, opacity);
+        const ImU32 bottom = dark ? top : IM_COL32(212, 215, 225, opacity);
+        RenderToolPopupGradient(window->DrawList, grab_rect, GetColorU32(top), GetColorU32(bottom), width * 0.5f);
+    }
+    else
+        window->DrawList->AddRectFilled(grab_rect.Min, grab_rect.Max, grab_col, style.ScrollbarRounding);
 
     return held;
 }
@@ -1363,7 +1575,10 @@ bool ImGui::ImageTextButton(const ImVec2& button_size, const char* text, ImTextu
     const ImVec2 padding = (frame_padding >= 0) ? ImVec2((float)frame_padding, (float)frame_padding) : g.Style.FramePadding;
 
     const ImVec2 label_size = CalcTextSize(text, NULL, true);
-    ImVec2 calc_button_size = ImVec2(image_size.x + label_size.x + padding.x * 2 + margin.x * 2 + margin.y, button_size.y);
+    // As in Button(), a negative width fills the available space. Existing icon-sized calls keep their content width.
+    const ImVec2 calc_button_size = button_size.x < 0.0f
+        ? CalcItemSize(button_size, 0.0f, button_size.y)
+        : ImVec2(image_size.x + label_size.x + padding.x * 2 + margin.x * 2 + margin.y, button_size.y);
     ImVec2 calc_image_offset = ImVec2(margin.x, (button_size.y - image_size.y) / 2 - padding.y);
 
     const ImRect bb(window->DC.CursorPos, window->DC.CursorPos + calc_button_size);
@@ -1392,8 +1607,45 @@ bool ImGui::ImageTextButton(const ImVec2& button_size, const char* text, ImTextu
 
 }
 
+void CheckboxStyle::draw(ImDrawList& list, const ImVec2& pos, float side, bool dark, bool checked, bool mixed,
+                         bool enabled, bool hovered, bool pressed)
+{
+    const Face colors = face(dark, checked || mixed, enabled, hovered, pressed);
+    // BeginDisabled can already have attenuated the entire window.
+    const float opacity = dark && !enabled ? ImMin(0.4f, ImGui::GetStyle().Alpha) : ImGui::GetStyle().Alpha;
+    const auto color = [opacity](Color c) { return IM_COL32(c.r, c.g, c.b, IM_F32_TO_INT8_SAT(opacity)); };
+    const ImVec2 start(IM_ROUND(pos.x), IM_ROUND(pos.y));
+    side = ImMax(1.f, IM_ROUND(side));
+    const ImVec2 end = start + ImVec2(side, side);
+    const float scale = side / size;
+    if (!checked && !mixed) {
+        const float edge = ImMax(1.f, scale);
+        const ImVec2 inset(edge, edge);
+        if (dark && !enabled)
+            list.AddRect(start + inset * 0.5f, end - inset * 0.5f, color(colors.border), radius * scale - 0.5f * edge, 0, edge);
+        else
+            list.AddRectFilled(start, end, color(colors.border), radius * scale);
+        list.AddRectFilled(start + inset, end - inset, color(colors.fill), radius * scale - edge);
+        return;
+    }
+    list.AddRectFilled(start, end, color(colors.fill), radius * scale);
+    const ImU32 mark = color(colors.mark);
+    const float weight = stroke * scale;
+    const ImVec2 a = start + ImVec2(mixed ? 4.5f : 4.f, 8.f) * scale;
+    const ImVec2 b = start + (mixed ? ImVec2(11.5f, 8.f) : ImVec2(12.f, 5.f)) * scale;
+    list.PathLineTo(a);
+    if (!mixed)
+        list.PathLineTo(start + ImVec2(7.f, 11.f) * scale);
+    list.PathLineTo(b);
+    list.PathStroke(mark, 0, weight);
+    list.AddCircleFilled(a, weight * 0.5f, mark, 8);
+    list.AddCircleFilled(b, weight * 0.5f, mark, 8);
+}
+
 bool ImGui::BBLCheckbox(const char *label, bool *v)
 {
+    if (GetStyle().ToolPopupScale > 0.0f)
+        return Checkbox(label, v);
     ImGuiWindow *window = GetCurrentWindow();
     if (window->SkipItems) return false;
 
@@ -1418,31 +1670,12 @@ bool ImGui::BBLCheckbox(const char *label, bool *v)
         MarkItemEdited(id);
     }
 
-    bool push_color_count = 0;
-    if (hovered || g.ActiveId == id|| *v) {
-        ImGui::PushStyleColor(ImGuiCol_Border, GetColorU32(ImGuiCol_BorderActive));
-        push_color_count = 1;
-    }
-
-    const ImRect check_bb(ImVec2(pos.x, pos.y + style.ItemInnerSpacing.x * 0.5), pos + ImVec2(square_sz, square_sz + style.ItemInnerSpacing.x * 0.5));
+    const ImRect check_bb(ImVec2(pos.x, pos.y + style.ItemInnerSpacing.x * 0.5f),
+                          pos + ImVec2(square_sz, square_sz + style.ItemInnerSpacing.x * 0.5f));
     RenderNavHighlight(total_bb, id);
-    RenderFrame(check_bb.Min, check_bb.Max,
-                GetColorU32((held && hovered) ? ImGuiCol_FrameBgActive :
-                            hovered           ? ImGuiCol_FrameBgHovered :
-                                                ImGuiCol_FrameBg),
-                true, style.FrameRounding);
-    ImGui::PopStyleColor(push_color_count);
-    ImU32 check_col   = GetColorU32(ImGuiCol_CheckMark);
-    bool  mixed_value = (g.CurrentItemFlags & ImGuiItemFlags_MixedValue) != 0;
-    if (mixed_value) {
-        // Undocumented tristate/mixed/indeterminate checkbox (#2644)
-        // This may seem awkwardly designed because the aim is to make ImGuiItemFlags_MixedValue supported by all widgets (not just checkbox)
-        ImVec2 pad(ImMax(1.0f, IM_FLOOR(square_sz / 3.6f)), ImMax(1.0f, IM_FLOOR(square_sz / 3.6f)));
-        window->DrawList->AddRectFilled(check_bb.Min + pad, check_bb.Max - pad, check_col, style.FrameRounding);
-    } else if (*v) {
-        const float pad = ImMax(1.0f, IM_FLOOR(square_sz / 6.0f));
-        RenderCheckMark(window->DrawList, check_bb.Min + ImVec2(pad, pad), check_col, square_sz - pad * 2.0f);
-    }
+    const bool mixed_value = (g.CurrentItemFlags & ImGuiItemFlags_MixedValue) != 0;
+    CheckboxStyle::draw(*window->DrawList, check_bb.Min, square_sz, style.ToolPopupDark > 0.f,
+                        *v, mixed_value, !(g.CurrentItemFlags & ImGuiItemFlags_Disabled), hovered, hovered && held);
 
     ImVec2 label_pos = ImVec2(check_bb.Max.x + style.ItemInnerSpacing.x, check_bb.Min.y);
     if (g.LogEnabled) LogRenderedText(&label_pos, mixed_value ? "[~]" : *v ? "[x]" : "[ ]");
@@ -1463,9 +1696,12 @@ bool ImGui::Checkbox(const char* label, bool* v)
     const ImGuiID id = window->GetID(label);
     const ImVec2 label_size = CalcTextSize(label, NULL, true);
 
-    const float square_sz = GetFrameHeight();
+    const float scale = style.ToolPopupScale;
+    const float square_sz = scale > 0.0f ? 16.0f * scale : GetFrameHeight();
+    const float gap = scale > 0.0f ? 10.0f * scale : style.ItemInnerSpacing.x;
+    const float height = scale > 0.0f ? ImMax(square_sz, label_size.y) : label_size.y + style.FramePadding.y * 2.0f;
     const ImVec2 pos = window->DC.CursorPos;
-    const ImRect total_bb(pos, pos + ImVec2(square_sz + (label_size.x > 0.0f ? style.ItemInnerSpacing.x + label_size.x : 0.0f), label_size.y + style.FramePadding.y * 2.0f));
+    const ImRect total_bb(pos, pos + ImVec2(square_sz + (label_size.x > 0.0f ? gap + label_size.x : 0.0f), height));
     ItemSize(total_bb, style.FramePadding.y);
     if (!ItemAdd(total_bb, id))
     {
@@ -1481,29 +1717,31 @@ bool ImGui::Checkbox(const char* label, bool* v)
         MarkItemEdited(id);
     }
 
-    const ImRect check_bb(pos, pos + ImVec2(square_sz, square_sz));
+    const ImVec2 check_pos = pos + ImVec2(0.0f, scale > 0.0f ? (height - square_sz) * 0.5f : 0.0f);
+    const ImRect check_bb(check_pos, check_pos + ImVec2(square_sz, square_sz));
     RenderNavHighlight(total_bb, id);
-    RenderFrame(check_bb.Min, check_bb.Max, GetColorU32((held && hovered) ? ImGuiCol_FrameBgActive : hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg), true, style.FrameRounding);
-    ImU32 check_col = GetColorU32(ImGuiCol_CheckMark);
-    bool mixed_value = (g.CurrentItemFlags & ImGuiItemFlags_MixedValue) != 0;
-    if (mixed_value)
-    {
-        // Undocumented tristate/mixed/indeterminate checkbox (#2644)
-        // This may seem awkwardly designed because the aim is to make ImGuiItemFlags_MixedValue supported by all widgets (not just checkbox)
-        ImVec2 pad(ImMax(1.0f, IM_FLOOR(square_sz / 3.6f)), ImMax(1.0f, IM_FLOOR(square_sz / 3.6f)));
-        window->DrawList->AddRectFilled(check_bb.Min + pad, check_bb.Max - pad, check_col, style.FrameRounding);
-    }
-    else if (*v)
-    {
-        const float pad = ImMax(1.0f, IM_FLOOR(square_sz / 6.0f));
-        RenderCheckMark(window->DrawList, check_bb.Min + ImVec2(pad, pad), check_col, square_sz - pad * 2.0f);
-    }
+    const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+    const bool mixed_value = (g.CurrentItemFlags & ImGuiItemFlags_MixedValue) != 0;
+    CheckboxStyle::draw(*window->DrawList, check_bb.Min, square_sz, style.ToolPopupDark > 0.f,
+                        *v, mixed_value, !disabled, hovered, hovered && held);
 
-    ImVec2 label_pos = ImVec2(check_bb.Max.x + style.ItemInnerSpacing.x, check_bb.Min.y + style.FramePadding.y);
+    ImVec2 label_pos = ImVec2(check_bb.Max.x + gap, scale > 0.0f ? pos.y + (height - label_size.y) * 0.5f : check_bb.Min.y + style.FramePadding.y);
     if (g.LogEnabled)
         LogRenderedText(&label_pos, mixed_value ? "[~]" : *v ? "[x]" : "[ ]");
     if (label_size.x > 0.0f)
+    {
+        if (scale > 0.0f && disabled)
+        {
+            PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+            PushStyleColor(ImGuiCol_Text, GetToolPopupDisabledInputTextColor());
+        }
         RenderText(label_pos, label);
+        if (scale > 0.0f && disabled)
+        {
+            PopStyleColor();
+            PopStyleVar();
+        }
+    }
 
     IMGUI_TEST_ENGINE_ITEM_INFO(id, label, window->DC.LastItemStatusFlags | ImGuiItemStatusFlags_Checkable | (*v ? ImGuiItemStatusFlags_Checked : 0));
     return pressed;
@@ -1558,8 +1796,76 @@ bool ImGui::CheckboxFlags(const char* label, ImU64* flags, ImU64 flags_value)
     return CheckboxFlagsT(label, flags, flags_value);
 }
 
+bool ImGui::ToolPopupRadioButton(const char* label, bool active, bool full_row)
+{
+    ImGuiWindow* window = GetCurrentWindow();
+    if (window->SkipItems)
+        return false;
+
+    const ImGuiStyle& style = GetStyle();
+    const float scale = style.ToolPopupScale;
+    const bool dark = style.ToolPopupDark > 0.0f;
+    const float diameter = 18.0f * scale;
+    const ImVec2 label_size = CalcTextSize(label, NULL, true);
+    const float padding = full_row ? 8.0f * scale : 0.0f;
+    const float gap = full_row ? 10.0f * scale : style.ItemInnerSpacing.x;
+    const float height = full_row ? ImMax(32.0f * scale, label_size.y + 12.0f * scale) : ImMax(diameter, GetFrameHeight());
+    const float marker_width = full_row ? diameter : height;
+    const float width = 2.0f * padding + marker_width + (label_size.x > 0.0f ? gap + label_size.x : 0.0f);
+    const ImVec2 pos = window->DC.CursorPos;
+    ImRect bounds(pos, pos + ImVec2(width, height));
+    if (full_row)
+        bounds.Max.x = ImMax(bounds.Max.x, window->WorkRect.Max.x);
+
+    // Contribute only the content width to auto-fit, even when the hit target fills the row.
+    const ImGuiID id = window->GetID(label);
+    ItemSize(ImVec2(width, height), full_row ? (height - label_size.y) * 0.5f : style.FramePadding.y);
+    if (!ItemAdd(bounds, id))
+        return false;
+
+    bool hovered;
+    const bool pressed = ButtonBehavior(bounds, id, &hovered, NULL);
+    if (pressed)
+        MarkItemEdited(id);
+
+    ImDrawList* draw = window->DrawList;
+    const ImDrawListFlags saved_flags = draw->Flags;
+    draw->Flags |= ImDrawListFlags_AntiAliasedFill | ImDrawListFlags_AntiAliasedLines;
+    if (full_row && active)
+        draw->AddRectFilled(bounds.Min, bounds.Max, GetColorU32(IM_COL32(31, 202, 99, 20)), 6.0f * scale);
+    if (hovered)
+    {
+        const ImU32 overlay = dark ? IM_COL32(255, 255, 255, 15) : IM_COL32(0, 0, 0, 10);
+        draw->AddRectFilled(bounds.Min, bounds.Max, GetColorU32(overlay), 6.0f * scale);
+    }
+    RenderNavHighlight(bounds, id);
+
+    const ImVec2 center(pos.x + padding + marker_width * 0.5f, bounds.GetCenter().y);
+    const ImU32 green = IM_COL32(31, 202, 99, 255);
+    const ImU32 neutral = dark ? IM_COL32(163, 173, 187, 255) : IM_COL32(122, 125, 136, 255);
+    const float thickness = (active ? 2.0f : 1.5f) * scale;
+    // Compensate for the half-pixel inset in AddCircle so the stroke stays inside the 18 px circle.
+    draw->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+    draw->AddCircle(center, (diameter - thickness) * 0.5f + 0.5f, GetColorU32(active ? green : neutral), 48, thickness);
+    if (active)
+        draw->AddCircleFilled(center, 4.0f * scale, GetColorU32(green), 48);
+    draw->Flags = saved_flags;
+
+    const ImVec2 label_pos(pos.x + padding + marker_width + gap, center.y - label_size.y * 0.5f);
+    if (GImGui->LogEnabled)
+        LogRenderedText(&label_pos, active ? "(x)" : "( )");
+    if (label_size.x > 0.0f)
+        RenderText(label_pos, label);
+
+    IMGUI_TEST_ENGINE_ITEM_INFO(id, label, window->DC.LastItemStatusFlags);
+    return pressed;
+}
+
 bool ImGui::RadioButton(const char* label, bool active)
 {
+    if (GetStyle().ToolPopupScale > 0.0f)
+        return ToolPopupRadioButton(label, active, false);
+
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
@@ -1613,6 +1919,9 @@ bool ImGui::RadioButton(const char* label, bool active)
 
 bool ImGui::BBLRadioButton(const char *label, bool active)
 {
+    if (GetStyle().ToolPopupScale > 0.0f)
+        return ToolPopupRadioButton(label, active, false);
+
     ImGuiWindow *window = GetCurrentWindow();
     if (window->SkipItems) return false;
 
@@ -1883,6 +2192,22 @@ void ImGui::SeparatorEx(ImGuiSeparatorFlags flags)
         if (columns)
             PushColumnsBackground();
 
+        const float scale = g.Style.ToolPopupScale;
+        const bool footer = (flags & ImGuiSeparatorFlags_ToolPopupFooter) != 0;
+        if (scale > 0.0f)
+        {
+            if (footer)
+            {
+                x1 += scale;
+                x2 -= scale;
+            }
+            else
+            {
+                x1 = ImMax(x1, window->WorkRect.Min.x);
+                x2 = window->WorkRect.Max.x;
+            }
+            thickness_draw = scale;
+        }
         // We don't provide our width to the layout so that it doesn't get feed back into AutoFit
         const ImRect bb(ImVec2(x1, window->DC.CursorPos.y), ImVec2(x2, window->DC.CursorPos.y + thickness_draw));
         ItemSize(ImVec2(0.0f, thickness_layout));
@@ -1890,7 +2215,29 @@ void ImGui::SeparatorEx(ImGuiSeparatorFlags flags)
         if (item_visible)
         {
             // Draw
-            window->DrawList->AddLine(bb.Min, ImVec2(bb.Max.x, bb.Min.y), GetColorU32(ImGuiCol_Separator));
+            if (scale > 0.0f && bb.GetWidth() > 0.0f)
+            {
+                ImDrawList* draw = window->DrawList;
+                if (footer)
+                    draw->PushClipRect(ImVec2(window->OuterRectClipped.Min.x, window->ClipRect.Min.y),
+                                       ImVec2(window->OuterRectClipped.Max.x, window->ClipRect.Max.y));
+                if (g.Style.ToolPopupDark > 0.0f)
+                {
+                    const ImU32 top = GetColorU32(TOOL_POPUP_DARK_BORDER_TOP);
+                    const ImU32 bottom = GetColorU32(TOOL_POPUP_DARK_BORDER_BOTTOM);
+                    draw->AddRectFilledMultiColor(bb.Min, bb.Max, top, top, bottom, bottom);
+                }
+                else
+                {
+                    const ImU32 left = GetColorU32(footer ? IM_COL32(225, 227, 234, 255) : IM_COL32(197, 209, 220, 255));
+                    const ImU32 right = GetColorU32(footer ? IM_COL32(212, 215, 225, 255) : IM_COL32(228, 235, 242, 255));
+                    draw->AddRectFilledMultiColor(bb.Min, bb.Max, left, right, right, left);
+                }
+                if (footer)
+                    draw->PopClipRect();
+            }
+            else
+                window->DrawList->AddLine(bb.Min, ImVec2(bb.Max.x, bb.Min.y), GetColorU32(ImGuiCol_Separator));
             if (g.LogEnabled)
                 LogRenderedText(&bb.Min, "--------------------------------\n");
 
@@ -1901,6 +2248,17 @@ void ImGui::SeparatorEx(ImGuiSeparatorFlags flags)
             columns->LineMinY = window->DC.CursorPos.y;
         }
     }
+}
+
+void ImGui::ToolPopupFooterSeparator()
+{
+    const ImGuiStyle& style = GetStyle();
+    const float scale = style.ToolPopupScale;
+    if (scale > 0.0f)
+        PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, style.WindowPadding.y));
+    SeparatorEx(ImGuiSeparatorFlags_Horizontal | ImGuiSeparatorFlags_SpanAllColumns | ImGuiSeparatorFlags_ToolPopupFooter);
+    if (scale > 0.0f)
+        PopStyleVar();
 }
 
 void ImGui::Separator()
@@ -2031,12 +2389,85 @@ void ImGui::ShrinkWidths(ImGuiShrinkWidthItem* items, int count, float width_exc
 // - Combo()
 //-------------------------------------------------------------------------
 
-static float CalcMaxPopupHeightFromItemCount(int items_count)
+float ImGui::CalcComboListMaxHeight(int items_count)
 {
     ImGuiContext& g = *GImGui;
     if (items_count <= 0)
         return FLT_MAX;
+    const float scale = ImGui::GetComboListScale(g.Style);
+    if (scale > 0.0f)
+    {
+        return items_count * ImMax(32.0f * scale, g.FontSize + g.Style.ItemSpacing.y) + 18.0f * scale;
+    }
     return (g.FontSize + g.Style.ItemSpacing.y) * items_count - g.Style.ItemSpacing.y + (g.Style.WindowPadding.y * 2);
+}
+
+static void RenderToolPopupInputValue(const ImVec2& min, const ImVec2& max, const char* value, const char* end, const ImVec2& align)
+{
+    const bool disabled = (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+    if (disabled)
+    {
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetToolPopupDisabledInputTextColor());
+    }
+    ImGui::RenderTextClipped(min, max, value, end, NULL, align);
+    if (disabled)
+    {
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+    }
+}
+
+static void RenderToolPopupCombo(const ImRect& rect, ImGuiComboFlags flags, const char* preview, float arrow_width,
+                                 bool hovered, bool held, bool open)
+{
+    // A combo can regain keyboard focus when its popup closes. Only the
+    // popup state and the active press tint the field border.
+    ImGui::RenderToolPopupInputFrame(rect, hovered, held && hovered, open);
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float scale = style.ToolPopupScale;
+    const float value_right = ImMax(rect.Min.x, rect.Max.x - arrow_width);
+    if (!(flags & ImGuiComboFlags_NoArrowButton))
+    {
+        const bool disabled = (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+        const bool dark = style.ToolPopupDark > 0.0f;
+        const ImU32 color = disabled ? (dark ? IM_COL32(66, 76, 89, 255) : IM_COL32(197, 209, 220, 255)) : ImGui::GetColorU32(ImGuiCol_Text);
+        const ImVec2 center((value_right + rect.Max.x) * 0.5f, rect.GetCenter().y);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImDrawListFlags saved_flags = draw->Flags;
+        draw->Flags |= ImDrawListFlags_AntiAliasedLines;
+        draw->PathLineTo(center + ImVec2(-2.5f, -1.25f) * scale);
+        draw->PathLineTo(center + ImVec2(0.0f, 1.25f) * scale);
+        draw->PathLineTo(center + ImVec2(2.5f, -1.25f) * scale);
+        draw->PathStroke(color, 0, scale);
+        draw->Flags = saved_flags;
+    }
+    if (preview != NULL && !(flags & ImGuiComboFlags_NoPreview))
+    {
+        if (GImGui->LogEnabled)
+            ImGui::LogSetNextTextDecoration("{", "}");
+        RenderToolPopupInputValue(rect.Min + style.FramePadding, ImVec2(value_right, rect.Max.y),
+                                  preview, NULL, ImVec2(0, 0));
+    }
+}
+
+static bool BeginComboListWindow(const char* name, ImGuiWindowFlags flags, float combo_scale, const ImRect& frame)
+{
+    if (combo_scale > 0.0f)
+    {
+        if (!(GImGui->NextWindowData.Flags & ImGuiNextWindowDataFlags_HasPos))
+            ImGui::SetNextWindowPos(frame.GetBL() + ImVec2(0.0f, 8.0f * combo_scale));
+        ImGui::PushToolComboListStyle();
+        const bool opened = ImGui::Begin(name, NULL, flags | ImGuiWindowFlags_ToolComboList);
+        ImGui::PopToolComboListStyle();
+        return opened;
+    }
+
+    const ImGuiStyle& style = ImGui::GetStyle();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.FramePadding.x, style.WindowPadding.y));
+    const bool opened = ImGui::Begin(name, NULL, flags | ImGuiWindowFlags_ToolComboList);
+    ImGui::PopStyleVar();
+    return opened;
 }
 
 bool ImGui::BeginCombo(const char* label, const char* preview_value, ImGuiComboFlags flags)
@@ -2065,32 +2496,40 @@ bool ImGui::BeginCombo(const char* label, const char* preview_value, ImGuiComboF
     if (!ItemAdd(total_bb, id, &frame_bb))
         return false;
 
+    const bool tool_popup = style.ToolPopupScale > 0.0f;
+    const float combo_scale = GetComboListScale(style);
     bool hovered, held;
     bool pressed = ButtonBehavior(frame_bb, id, &hovered, &held);
 
     const ImGuiID popup_id = ImHashStr("##ComboPopup", 0, id);
     bool popup_open = IsPopupOpen(popup_id, ImGuiPopupFlags_None);
 
-    const ImU32 frame_col = GetColorU32(hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
-    const float value_x2 = ImMax(frame_bb.Min.x, frame_bb.Max.x - arrow_size);
     RenderNavHighlight(frame_bb, id);
-    if (!(flags & ImGuiComboFlags_NoPreview))
-        window->DrawList->AddRectFilled(frame_bb.Min, ImVec2(value_x2, frame_bb.Max.y), frame_col, style.FrameRounding, (flags & ImGuiComboFlags_NoArrowButton) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft);
-    if (!(flags & ImGuiComboFlags_NoArrowButton))
+    if (tool_popup)
+        RenderToolPopupCombo(frame_bb, flags, preview_value, arrow_size, hovered, held,
+                             popup_open || pressed || g.NavActivateId == id);
+    else
     {
-        ImU32 bg_col = GetColorU32((popup_open || hovered) ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
-        ImU32 text_col = GetColorU32(ImGuiCol_Text);
-        window->DrawList->AddRectFilled(ImVec2(value_x2, frame_bb.Min.y), frame_bb.Max, bg_col, style.FrameRounding, (w <= arrow_size) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersRight);
-        if (value_x2 + arrow_size - style.FramePadding.x <= frame_bb.Max.x)
-            RenderArrow(window->DrawList, ImVec2(value_x2 + style.FramePadding.y, frame_bb.Min.y + style.FramePadding.y), text_col, ImGuiDir_Down, 1.0f);
-    }
-    RenderFrameBorder(frame_bb.Min, frame_bb.Max, style.FrameRounding);
-    if (preview_value != NULL && !(flags & ImGuiComboFlags_NoPreview))
-    {
-        ImVec2 preview_pos = frame_bb.Min + style.FramePadding;
-        if (g.LogEnabled)
-            LogSetNextTextDecoration("{", "}");
-        RenderTextClipped(preview_pos, ImVec2(value_x2, frame_bb.Max.y), preview_value, NULL, NULL, ImVec2(0.0f, 0.0f));
+        const ImU32 frame_col = GetColorU32(hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
+        const float value_x2 = ImMax(frame_bb.Min.x, frame_bb.Max.x - arrow_size);
+        if (!(flags & ImGuiComboFlags_NoPreview))
+            window->DrawList->AddRectFilled(frame_bb.Min, ImVec2(value_x2, frame_bb.Max.y), frame_col, style.FrameRounding, (flags & ImGuiComboFlags_NoArrowButton) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft);
+        if (!(flags & ImGuiComboFlags_NoArrowButton))
+        {
+            ImU32 bg_col = GetColorU32((popup_open || hovered) ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
+            ImU32 text_col = GetColorU32(ImGuiCol_Text);
+            window->DrawList->AddRectFilled(ImVec2(value_x2, frame_bb.Min.y), frame_bb.Max, bg_col, style.FrameRounding, (w <= arrow_size) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersRight);
+            if (value_x2 + arrow_size - style.FramePadding.x <= frame_bb.Max.x)
+                RenderArrow(window->DrawList, ImVec2(value_x2 + style.FramePadding.y, frame_bb.Min.y + style.FramePadding.y), text_col, ImGuiDir_Down, 1.0f);
+        }
+        RenderFrameBorder(frame_bb.Min, frame_bb.Max, style.FrameRounding);
+        if (preview_value != NULL && !(flags & ImGuiComboFlags_NoPreview))
+        {
+            ImVec2 preview_pos = frame_bb.Min + style.FramePadding;
+            if (g.LogEnabled)
+                LogSetNextTextDecoration("{", "}");
+            RenderTextClipped(preview_pos, ImVec2(value_x2, frame_bb.Max.y), preview_value, NULL, NULL, ImVec2(0.0f, 0.0f));
+        }
     }
     if (label_size.x > 0)
         RenderText(ImVec2(frame_bb.Max.x + style.ItemInnerSpacing.x, frame_bb.Min.y + style.FramePadding.y), label);
@@ -2109,7 +2548,7 @@ bool ImGui::BeginCombo(const char* label, const char* preview_value, ImGuiComboF
     if (has_window_size_constraint)
     {
         g.NextWindowData.Flags |= ImGuiNextWindowDataFlags_HasSizeConstraint;
-        g.NextWindowData.SizeConstraintRect.Min.x = ImMax(g.NextWindowData.SizeConstraintRect.Min.x, w);
+        g.NextWindowData.SizeConstraintRect.Min.x = ImMax(g.NextWindowData.SizeConstraintRect.Min.x, combo_scale > 0.0f ? frame_bb.GetWidth() : w);
     }
     else
     {
@@ -2120,7 +2559,7 @@ bool ImGui::BeginCombo(const char* label, const char* preview_value, ImGuiComboF
         if (flags & ImGuiComboFlags_HeightRegular)     popup_max_height_in_items = 8;
         else if (flags & ImGuiComboFlags_HeightSmall)  popup_max_height_in_items = 4;
         else if (flags & ImGuiComboFlags_HeightLarge)  popup_max_height_in_items = 20;
-        SetNextWindowSizeConstraints(ImVec2(w, 0.0f), ImVec2(FLT_MAX, CalcMaxPopupHeightFromItemCount(popup_max_height_in_items)));
+        SetNextWindowSizeConstraints(ImVec2(w, 0.0f), ImVec2(FLT_MAX, CalcComboListMaxHeight(popup_max_height_in_items)));
     }
 
     char name[16];
@@ -2138,17 +2577,17 @@ bool ImGui::BeginCombo(const char* label, const char* preview_value, ImGuiComboF
             else
                 popup_window->AutoPosLastDirection = ImGuiDir_Down; // "Below, Toward Right (default)"
             ImRect r_outer = GetWindowAllowedExtentRect(popup_window);
-            ImVec2 pos = FindBestWindowPosForPopupEx(frame_bb.GetBL(), size_expected, &popup_window->AutoPosLastDirection, r_outer, frame_bb, ImGuiPopupPositionPolicy_ComboBox);
+            ImRect anchor = frame_bb;
+            if (combo_scale > 0.0f)
+                anchor.Expand(ImVec2(0.0f, 8.0f * combo_scale));
+            ImVec2 pos = FindBestWindowPosForPopupEx(anchor.GetBL(), size_expected, &popup_window->AutoPosLastDirection, r_outer, anchor, ImGuiPopupPositionPolicy_ComboBox);
             SetNextWindowPos(pos);
         }
 
     // We don't use BeginPopupEx() solely because we have a custom name string, which we could make an argument to BeginPopupEx()
     ImGuiWindowFlags window_flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_Popup | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
 
-    // Horizontally align ourselves with the framed text
-    PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.FramePadding.x, style.WindowPadding.y));
-    bool ret = Begin(name, NULL, window_flags);
-    PopStyleVar();
+    const bool ret = BeginComboListWindow(name, window_flags, combo_scale, frame_bb);
     if (!ret)
     {
         EndPopup();
@@ -2181,11 +2620,13 @@ bool ImGui::BBLBeginCombo(const char* label, const char* preview_value, ImGuiCom
     ItemSize(total_bb, style.FramePadding.y);
     if (!ItemAdd(total_bb, id, &frame_bb)) return false;
 
+    const bool tool_popup = style.ToolPopupScale > 0.0f;
+    const float combo_scale = GetComboListScale(style);
     bool hovered, held;
     bool pressed = ButtonBehavior(frame_bb, id, &hovered, &held);
 
     bool push_color_count = 0;
-    if (hovered || g.ActiveId == id) {
+    if (!tool_popup && (hovered || g.ActiveId == id)) {
         ImGui::PushStyleColor(ImGuiCol_Border, GetColorU32(ImGuiCol_BorderActive));
         push_color_count = 1;
     }
@@ -2193,27 +2634,33 @@ bool ImGui::BBLBeginCombo(const char* label, const char* preview_value, ImGuiCom
     const ImGuiID popup_id = ImHashStr("##ComboPopup", 0, id);
     bool popup_open = IsPopupOpen(popup_id, ImGuiPopupFlags_None);
 
-    const ImU32 frame_col = GetColorU32(ImGuiCol_FrameBg);
-    const float value_x2 = ImMax(frame_bb.Min.x, frame_bb.Max.x - arrow_size);
     RenderNavHighlight(frame_bb, id);
+    if (tool_popup)
+        RenderToolPopupCombo(ImRect(frame_bb.Min, frame_bb.Max + ImVec2(offset, 0.0f)), flags, preview_value, arrow_size, hovered, held,
+                             popup_open || pressed || g.NavActivateId == id);
+    else
+    {
+        const ImU32 frame_col = GetColorU32(ImGuiCol_FrameBg);
+        const float value_x2 = ImMax(frame_bb.Min.x, frame_bb.Max.x - arrow_size);
 
 
-    if (!(flags & ImGuiComboFlags_NoArrowButton)) {
-        ImU32 bg_col   = GetColorU32((popup_open || hovered) ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
-        ImU32 text_col = GetColorU32(ImGuiCol_Text);
-        window->DrawList->AddRectFilled(frame_bb.Min, ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Max.y), bg_col, style.FrameRounding,(w <= arrow_size) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft);
-        if (value_x2 + arrow_size - style.FramePadding.x <= frame_bb.Max.x)
-            BBLRenderArrow(window->DrawList, ImVec2(frame_bb.Min.x + style.FramePadding.y, frame_bb.Min.y + style.FramePadding.y), text_col, ImGuiDir_Down, 1.0f);
-    }
-    ImVec2 max_rec = ImVec2(frame_bb.Max.x + offset, frame_bb.Max.y);
-    if (!(flags & ImGuiComboFlags_NoPreview))
-        window->DrawList->AddRectFilled(ImVec2(frame_bb.Min.x, frame_bb.Min.y), max_rec, frame_col, style.FrameRounding,(flags & ImGuiComboFlags_NoArrowButton) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersRight);
-    RenderFrameBorder(frame_bb.Min, frame_bb.Max, style.FrameRounding);
-    if (preview_value != NULL && !(flags & ImGuiComboFlags_NoPreview)) {
-        ImVec2 preview_pos = ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Min.y) + style.FramePadding;
-        if (g.LogEnabled) LogSetNextTextDecoration("{", "}");
+        if (!(flags & ImGuiComboFlags_NoArrowButton)) {
+            ImU32 bg_col   = GetColorU32((popup_open || hovered) ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
+            ImU32 text_col = GetColorU32(ImGuiCol_Text);
+            window->DrawList->AddRectFilled(frame_bb.Min, ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Max.y), bg_col, style.FrameRounding,(w <= arrow_size) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft);
+            if (value_x2 + arrow_size - style.FramePadding.x <= frame_bb.Max.x)
+                BBLRenderArrow(window->DrawList, ImVec2(frame_bb.Min.x + style.FramePadding.y, frame_bb.Min.y + style.FramePadding.y), text_col, ImGuiDir_Down, 1.0f);
+        }
+        ImVec2 max_rec = ImVec2(frame_bb.Max.x + offset, frame_bb.Max.y);
+        if (!(flags & ImGuiComboFlags_NoPreview))
+            window->DrawList->AddRectFilled(ImVec2(frame_bb.Min.x, frame_bb.Min.y), max_rec, frame_col, style.FrameRounding,(flags & ImGuiComboFlags_NoArrowButton) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersRight);
+        RenderFrameBorder(frame_bb.Min, frame_bb.Max, style.FrameRounding);
+        if (preview_value != NULL && !(flags & ImGuiComboFlags_NoPreview)) {
+            ImVec2 preview_pos = ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Min.y) + style.FramePadding;
+            if (g.LogEnabled) LogSetNextTextDecoration("{", "}");
 
-        RenderTextClipped(preview_pos, max_rec, preview_value, NULL, NULL, ImVec2(0.0f, .0f));
+            RenderTextClipped(preview_pos, max_rec, preview_value, NULL, NULL, ImVec2(0.0f, .0f));
+        }
     }
     if (label_size.x > 0) 
         RenderText(ImVec2(frame_bb.Max.x + style.ItemInnerSpacing.x, frame_bb.Min.y + style.FramePadding.y), label);
@@ -2228,7 +2675,7 @@ bool ImGui::BBLBeginCombo(const char* label, const char* preview_value, ImGuiCom
 
     if (has_window_size_constraint) {
         g.NextWindowData.Flags |= ImGuiNextWindowDataFlags_HasSizeConstraint;
-        g.NextWindowData.SizeConstraintRect.Min.x = ImMax(g.NextWindowData.SizeConstraintRect.Min.x, w);
+        g.NextWindowData.SizeConstraintRect.Min.x = ImMax(g.NextWindowData.SizeConstraintRect.Min.x, combo_scale > 0.0f ? frame_bb.GetWidth() : w);
     } else {
         if ((flags & ImGuiComboFlags_HeightMask_) == 0) flags |= ImGuiComboFlags_HeightRegular;
         IM_ASSERT(ImIsPowerOfTwo(flags & ImGuiComboFlags_HeightMask_)); // Only one
@@ -2239,7 +2686,8 @@ bool ImGui::BBLBeginCombo(const char* label, const char* preview_value, ImGuiCom
             popup_max_height_in_items = 4;
         else if (flags & ImGuiComboFlags_HeightLarge)
             popup_max_height_in_items = 20;
-         SetNextWindowSizeConstraints(ImVec2(w - arrow_size * 2, 0.0f), ImVec2(FLT_MAX, CalcMaxPopupHeightFromItemCount(popup_max_height_in_items)));
+        const float popup_width = combo_scale > 0.0f ? frame_bb.GetWidth() + offset : w - arrow_size * 2;
+        SetNextWindowSizeConstraints(ImVec2(popup_width, 0.0f), ImVec2(FLT_MAX, CalcComboListMaxHeight(popup_max_height_in_items)));
     }
 
     char name[16];
@@ -2256,7 +2704,10 @@ bool ImGui::BBLBeginCombo(const char* label, const char* preview_value, ImGuiCom
             else
                 popup_window->AutoPosLastDirection = ImGuiDir_Down; // "Below, Toward Right (default)"
             ImRect r_outer = GetWindowAllowedExtentRect(popup_window);
-            ImVec2 pos = FindBestWindowPosForPopupEx(frame_bb.GetBL(), size_expected, &popup_window->AutoPosLastDirection, r_outer, frame_bb, ImGuiPopupPositionPolicy_ComboBox);
+            ImRect anchor = frame_bb;
+            if (combo_scale > 0.0f)
+                anchor.Expand(ImVec2(0.0f, 8.0f * combo_scale));
+            ImVec2 pos = FindBestWindowPosForPopupEx(anchor.GetBL(), size_expected, &popup_window->AutoPosLastDirection, r_outer, anchor, ImGuiPopupPositionPolicy_ComboBox);
             SetNextWindowPos(pos);
         }
 
@@ -2264,10 +2715,7 @@ bool ImGui::BBLBeginCombo(const char* label, const char* preview_value, ImGuiCom
     ImGuiWindowFlags window_flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_Popup | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
 
-    // Horizontally align ourselves with the framed text
-    PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.FramePadding.x, style.WindowPadding.y));
-    bool ret = Begin(name, NULL, window_flags);
-    PopStyleVar();
+    const bool ret = BeginComboListWindow(name, window_flags, combo_scale, frame_bb);
     if (!ret) {
         EndPopup();
         IM_ASSERT(0); // This should never happen as we tested for IsPopupOpen() above
@@ -2309,11 +2757,13 @@ bool ImGui::CPBBLBeginCombo(const char* label, const char* preview_value, ImGuiC
     if (!ItemAdd(total_bb, id, &frame_bb))
         return false;
 
+    const bool tool_popup = style.ToolPopupScale > 0.0f;
+    const float combo_scale = GetComboListScale(style);
     bool hovered, held;
     bool pressed = ButtonBehavior(frame_bb, id, &hovered, &held);
 
     bool push_color_count = 0;
-    if (hovered || g.ActiveId == id) {
+    if (!tool_popup && (hovered || g.ActiveId == id)) {
         ImGui::PushStyleColor(ImGuiCol_Border, GetColorU32(ImGuiCol_BorderActive));
         push_color_count = 1;
     }
@@ -2321,31 +2771,37 @@ bool ImGui::CPBBLBeginCombo(const char* label, const char* preview_value, ImGuiC
     const ImGuiID popup_id   = ImHashStr("##ComboPopup", 0, id);
     bool          popup_open = IsPopupOpen(popup_id, ImGuiPopupFlags_None);
 
-    const ImU32 frame_col = GetColorU32(ImGuiCol_FrameBg);
-    const float value_x2  = ImMax(frame_bb.Min.x, frame_bb.Max.x - arrow_size);
     RenderNavHighlight(frame_bb, id);
-    if (!(flags & ImGuiComboFlags_NoArrowButton)) {
-        ImU32 bg_col   = GetColorU32((popup_open || hovered) ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
-        ImU32 text_col = GetColorU32(ImGuiCol_Text);
-        window->DrawList->AddRectFilled(frame_bb.Min, ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Max.y), bg_col, style.FrameRounding,
-                                        (w <= arrow_size) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft);
-        if (value_x2 + arrow_size - style.FramePadding.x <= frame_bb.Max.x)
-            BBLRenderArrow(window->DrawList, ImVec2(frame_bb.Min.x + style.FramePadding.y, frame_bb.Min.y + style.FramePadding.y), text_col,
-                           ImGuiDir_Down, 1.0f);
-    }
-    ImVec2 max_rec = ImVec2(frame_bb.Max.x + offset, frame_bb.Max.y);
-    if (!(flags & ImGuiComboFlags_NoPreview))
-        window->DrawList->AddRectFilled(ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Min.y), max_rec, frame_col, style.FrameRounding,
-                                        (flags & ImGuiComboFlags_NoArrowButton) ? ImDrawFlags_RoundCornersAll :
-                                                                                  ImDrawFlags_RoundCornersRight);
-    RenderFrameBorder(frame_bb.Min, frame_bb.Max, style.FrameRounding);
-    if (preview_value != NULL && !(flags & ImGuiComboFlags_NoPreview)) {
-        ImVec2 preview_pos = ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Min.y) + style.FramePadding;
-        if (g.LogEnabled)
-            LogSetNextTextDecoration("{", "}");
-        // RenderTextClipped(preview_pos, frame_bb.Max, preview_value, NULL, NULL, ImVec2(0.0f, 0.0f));
-        RenderTextClippedEx(window->DrawList, preview_pos, max_rec, preview_value, preview_value + strlen(preview_value),
-                            NULL);
+    if (tool_popup)
+        RenderToolPopupCombo(ImRect(frame_bb.Min, frame_bb.Max + ImVec2(offset, 0.0f)), flags, preview_value, arrow_size, hovered, held,
+                             popup_open || pressed || g.NavActivateId == id);
+    else
+    {
+        const ImU32 frame_col = GetColorU32(ImGuiCol_FrameBg);
+        const float value_x2  = ImMax(frame_bb.Min.x, frame_bb.Max.x - arrow_size);
+        if (!(flags & ImGuiComboFlags_NoArrowButton)) {
+            ImU32 bg_col   = GetColorU32((popup_open || hovered) ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
+            ImU32 text_col = GetColorU32(ImGuiCol_Text);
+            window->DrawList->AddRectFilled(frame_bb.Min, ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Max.y), bg_col, style.FrameRounding,
+                                            (w <= arrow_size) ? ImDrawFlags_RoundCornersAll : ImDrawFlags_RoundCornersLeft);
+            if (value_x2 + arrow_size - style.FramePadding.x <= frame_bb.Max.x)
+                BBLRenderArrow(window->DrawList, ImVec2(frame_bb.Min.x + style.FramePadding.y, frame_bb.Min.y + style.FramePadding.y), text_col,
+                               ImGuiDir_Down, 1.0f);
+        }
+        ImVec2 max_rec = ImVec2(frame_bb.Max.x + offset, frame_bb.Max.y);
+        if (!(flags & ImGuiComboFlags_NoPreview))
+            window->DrawList->AddRectFilled(ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Min.y), max_rec, frame_col, style.FrameRounding,
+                                            (flags & ImGuiComboFlags_NoArrowButton) ? ImDrawFlags_RoundCornersAll :
+                                                                                      ImDrawFlags_RoundCornersRight);
+        RenderFrameBorder(frame_bb.Min, frame_bb.Max, style.FrameRounding);
+        if (preview_value != NULL && !(flags & ImGuiComboFlags_NoPreview)) {
+            ImVec2 preview_pos = ImVec2(frame_bb.Min.x + arrow_size, frame_bb.Min.y) + style.FramePadding;
+            if (g.LogEnabled)
+                LogSetNextTextDecoration("{", "}");
+            // RenderTextClipped(preview_pos, frame_bb.Max, preview_value, NULL, NULL, ImVec2(0.0f, 0.0f));
+            RenderTextClippedEx(window->DrawList, preview_pos, max_rec, preview_value, preview_value + strlen(preview_value),
+                                NULL);
+        }
     }
     if (label_size.x > 0)
         RenderText(ImVec2(frame_bb.Max.x + style.ItemInnerSpacing.x, frame_bb.Min.y + style.FramePadding.y), label);
@@ -2364,7 +2820,7 @@ bool ImGui::CPBBLBeginCombo(const char* label, const char* preview_value, ImGuiC
 
     if (has_window_size_constraint) {
         g.NextWindowData.Flags |= ImGuiNextWindowDataFlags_HasSizeConstraint;
-        g.NextWindowData.SizeConstraintRect.Min.x = ImMax(g.NextWindowData.SizeConstraintRect.Min.x, w);
+        g.NextWindowData.SizeConstraintRect.Min.x = ImMax(g.NextWindowData.SizeConstraintRect.Min.x, combo_scale > 0.0f ? frame_bb.GetWidth() : w);
     } else {
         if ((flags & ImGuiComboFlags_HeightMask_) == 0)
             flags |= ImGuiComboFlags_HeightRegular;
@@ -2376,8 +2832,8 @@ bool ImGui::CPBBLBeginCombo(const char* label, const char* preview_value, ImGuiC
             popup_max_height_in_items = 4;
         else if (flags & ImGuiComboFlags_HeightLarge)
             popup_max_height_in_items = 20;
-        SetNextWindowSizeConstraints(ImVec2(w - arrow_size * 2, 0.0f),
-                                     ImVec2(FLT_MAX, CalcMaxPopupHeightFromItemCount(popup_max_height_in_items)));
+        const float popup_width = combo_scale > 0.0f ? frame_bb.GetWidth() + offset : w - arrow_size * 2;
+        SetNextWindowSizeConstraints(ImVec2(popup_width, 0.0f), ImVec2(FLT_MAX, CalcComboListMaxHeight(popup_max_height_in_items)));
     }
 
     char name[16];
@@ -2394,8 +2850,11 @@ bool ImGui::CPBBLBeginCombo(const char* label, const char* preview_value, ImGuiC
             else
                 popup_window->AutoPosLastDirection = ImGuiDir_Down; // "Below, Toward Right (default)"
             ImRect r_outer = GetWindowAllowedExtentRect(popup_window);
-            ImVec2 pos     = FindBestWindowPosForPopupEx(frame_bb.GetBL(), size_expected, &popup_window->AutoPosLastDirection, r_outer,
-                                                         frame_bb, ImGuiPopupPositionPolicy_ComboBox);
+            ImRect anchor = frame_bb;
+            if (combo_scale > 0.0f)
+                anchor.Expand(ImVec2(0.0f, 8.0f * combo_scale));
+            ImVec2 pos     = FindBestWindowPosForPopupEx(anchor.GetBL(), size_expected, &popup_window->AutoPosLastDirection, r_outer,
+                                                         anchor, ImGuiPopupPositionPolicy_ComboBox);
             SetNextWindowPos(pos);
         }
 
@@ -2403,10 +2862,7 @@ bool ImGui::CPBBLBeginCombo(const char* label, const char* preview_value, ImGuiC
     ImGuiWindowFlags window_flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_Popup | ImGuiWindowFlags_NoTitleBar |
                                     ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
 
-    // Horizontally align ourselves with the framed text
-    PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.FramePadding.x, style.WindowPadding.y));
-    bool ret = Begin(name, NULL, window_flags);
-    PopStyleVar();
+    const bool ret = BeginComboListWindow(name, window_flags, combo_scale, frame_bb);
     if (!ret) {
         EndPopup();
         IM_ASSERT(0); // This should never happen as we tested for IsPopupOpen() above
@@ -2457,7 +2913,7 @@ bool ImGui::Combo(const char* label, int* current_item, bool (*items_getter)(voi
 
     // The old Combo() API exposed "popup_max_height_in_items". The new more general BeginCombo() API doesn't have/need it, but we emulate it here.
     if (popup_max_height_in_items != -1 && !(g.NextWindowData.Flags & ImGuiNextWindowDataFlags_HasSizeConstraint))
-        SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, CalcMaxPopupHeightFromItemCount(popup_max_height_in_items)));
+        SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, CalcComboListMaxHeight(popup_max_height_in_items)));
 
     if (!BeginCombo(label, preview_value, ImGuiComboFlags_None))
         return false;
@@ -3104,9 +3560,13 @@ bool ImGui::DragScalar(const char* label, ImGuiDataType data_type, void* p_data,
     }
 
     // Draw frame
+    const bool tool_popup = style.ToolPopupScale > 0.0f;
     const ImU32 frame_col = GetColorU32(g.ActiveId == id ? ImGuiCol_FrameBgActive : g.HoveredId == id ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
     RenderNavHighlight(frame_bb, id);
-    RenderFrame(frame_bb.Min, frame_bb.Max, frame_col, true, style.FrameRounding);
+    if (tool_popup)
+        RenderToolPopupInputFrame(frame_bb, hovered, g.ActiveId == id && g.IO.MouseDown[0], g.ActiveId == id);
+    else
+        RenderFrame(frame_bb.Min, frame_bb.Max, frame_col, true, style.FrameRounding);
 
     // Drag behavior
     const bool value_changed = DragBehavior(id, data_type, p_data, v_speed, p_min, p_max, format, flags);
@@ -3118,7 +3578,10 @@ bool ImGui::DragScalar(const char* label, ImGuiDataType data_type, void* p_data,
     const char* value_buf_end = value_buf + DataTypeFormatString(value_buf, IM_ARRAYSIZE(value_buf), data_type, p_data, format);
     if (g.LogEnabled)
         LogSetNextTextDecoration("{", "}");
-    RenderTextClipped(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
+    if (tool_popup)
+        RenderToolPopupInputValue(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, ImVec2(0.5f, 0.5f));
+    else
+        RenderTextClipped(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
 
     if (label_size.x > 0.0f)
         RenderText(ImVec2(frame_bb.Max.x + style.ItemInnerSpacing.x, frame_bb.Min.y + style.FramePadding.y), label);
@@ -3192,9 +3655,13 @@ bool ImGui::BBLDragScalar(const char *label, ImGuiDataType data_type, void *p_da
     }
 
     // Draw frame
+    const bool tool_popup = style.ToolPopupScale > 0.0f;
     const ImU32 frame_col = GetColorU32(g.ActiveId == id ? ImGuiCol_FrameBgActive : g.HoveredId == id ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
     RenderNavHighlight(frame_bb, id);
-    RenderFrame(frame_bb.Min, frame_bb.Max, frame_col, true, style.FrameRounding);
+    if (tool_popup)
+        RenderToolPopupInputFrame(frame_bb, hovered, g.ActiveId == id && g.IO.MouseDown[0], g.ActiveId == id);
+    else
+        RenderFrame(frame_bb.Min, frame_bb.Max, frame_col, true, style.FrameRounding);
 
     // Drag behavior
     const bool value_changed = DragBehavior(id, data_type, p_data, v_speed, p_min, p_max, format, flags);
@@ -3204,7 +3671,10 @@ bool ImGui::BBLDragScalar(const char *label, ImGuiDataType data_type, void *p_da
     char        value_buf[64];
     const char *value_buf_end = value_buf + DataTypeFormatString(value_buf, IM_ARRAYSIZE(value_buf), data_type, p_data, format);
     if (g.LogEnabled) LogSetNextTextDecoration("{", "}");
-    RenderTextClipped(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
+    if (tool_popup)
+        RenderToolPopupInputValue(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, ImVec2(0.5f, 0.5f));
+    else
+        RenderTextClipped(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, NULL, ImVec2(0.5f, 0.5f));
 
     if (label_size.x > 0.0f) RenderText(ImVec2(frame_bb.Max.x + style.ItemInnerSpacing.x, frame_bb.Min.y + style.FramePadding.y), label);
     if (push_color_count) { ImGui::PopStyleColor(1); }
@@ -4036,7 +4506,62 @@ bool ImGui::SliderScalarN(const char* label, ImGuiDataType data_type, void* v, i
     return value_changed;
 }
 
+void ImGui::ShadeProgressGradient(ImDrawList* draw_list, int first_vertex, const ImVec2& top_left, float bottom_y, ImU32 color)
+{
+    if (first_vertex == draw_list->VtxBuffer.Size || bottom_y <= top_left.y)
+        return;
+
+    const ImVec4 base = ColorConvertU32ToFloat4(color);
+    const ImU32 highlight = ColorConvertFloat4ToU32(ImLerp(base, ImVec4(1.0f, 1.0f, 1.0f, base.w), 0.22f));
+    const ImU32 shadow = ColorConvertFloat4ToU32(ImLerp(base, ImVec4(0.0f, 0.0f, 0.0f, base.w), 0.13f));
+    ShadeVertsLinearColorGradientKeepAlpha(draw_list, first_vertex, draw_list->VtxBuffer.Size,
+        top_left, ImVec2(top_left.x, bottom_y), highlight, shadow);
+}
+
 bool ImGui::BBLSliderScalar(const char *label, ImGuiDataType data_type, void *p_data, const void *p_min, const void *p_max, const char *format, ImGuiSliderFlags flags)
+{
+    return BBLSliderScalar(label, data_type, p_data, p_min, p_max, format, flags, false);
+}
+
+static void RenderToolPopupSlider(ImDrawList* draw, const ImRect& frame, float thumb_x, float scale, bool dark)
+{
+    const float center_y = frame.GetCenter().y;
+    const float rail_radius = 2.0f * scale;
+    const ImVec2 center(IM_ROUND(thumb_x * 2.0f) * 0.5f, center_y);
+    const ImU32 green = ImGui::GetColorU32(IM_COL32(31, 202, 99, 255));
+    const ImU32 rail = ImGui::GetColorU32(dark ? IM_COL32(83, 96, 110, 255) : IM_COL32(197, 203, 213, 255));
+
+    const ImDrawListFlags saved_flags = draw->Flags;
+    draw->Flags |= ImDrawListFlags_AntiAliasedFill;
+    const auto draw_rail = [&](float end_x, ImU32 color) {
+        const float radius = ImMin(rail_radius, (end_x - frame.Min.x) * 0.5f);
+        if (radius <= 0.0f)
+            return;
+        // Draw semicircular caps so the radius can equal half of the rail height.
+        draw->PathArcToFast(ImVec2(end_x - radius, center_y), radius, 9, 15);
+        draw->PathArcToFast(ImVec2(frame.Min.x + radius, center_y), radius, 3, 9);
+        draw->PathFillConvex(color);
+    };
+    draw_rail(frame.Max.x, rail);
+    draw_rail(thumb_x, green);
+
+    const float thumb_radius = 7.0f * scale;
+    constexpr int thumb_segments = 48;
+    const ImVec2 shadow_center = center + ImVec2(0.0f, scale);
+    const ImVec4 shadow = ImGui::ColorConvertU32ToFloat4(dark ? IM_COL32(0, 0, 0, 41) : IM_COL32(48, 54, 75, 31));
+    // Approximate the 2 px blur with three antialiased layers.
+    for (int ring = 2; ring >= 0; --ring)
+    {
+        const float opacity = ring == 0 ? 0.60f : ring == 1 ? 0.30f : 0.10f;
+        draw->AddCircleFilled(shadow_center, thumb_radius + ring * 0.5f * scale,
+                              ImGui::GetColorU32(ImVec4(shadow.x, shadow.y, shadow.z, shadow.w * opacity)), thumb_segments);
+    }
+    draw->AddCircleFilled(center, thumb_radius, green, thumb_segments);
+    draw->AddCircleFilled(center, thumb_radius - 2.0f * scale, ImGui::GetColorU32(IM_COL32_WHITE), thumb_segments);
+    draw->Flags = saved_flags;
+}
+
+bool ImGui::BBLSliderScalar(const char *label, ImGuiDataType data_type, void *p_data, const void *p_min, const void *p_max, const char *format, ImGuiSliderFlags flags, bool progress_gradient)
 {
     ImGuiWindow *window = GetCurrentWindow();
     if (window->SkipItems) return false;
@@ -4092,25 +4617,34 @@ bool ImGui::BBLSliderScalar(const char *label, ImGuiDataType data_type, void *p_
     if (value_changed) MarkItemEdited(id);
 
     // Render grab
-    if (grab_bb.Max.x > grab_bb.Min.x) {
-        float line_high = 4.0f;
-        const float offset = 2.0f;
+    if (grab_bb.Max.x > grab_bb.Min.x)
+    {
+        const float scale = style.ToolPopupScale;
+        if (scale > 0.0f)
+        {
+            RenderToolPopupSlider(window->DrawList, frame_bb, grab_bb.GetCenter().x, scale, style.ToolPopupDark > 0.0f);
+        }
+        else
+        {
+            const ImVec2 center = grab_bb.GetCenter();
+            const ImVec2 start_pos(frame_bb.Min.x, center.y - 2.0f);
+            const ImVec2 curr_pos(center.x, center.y + 2.0f);
+            const ImVec2 end_pos(frame_bb.Max.x, center.y + 2.0f);
+            ImDrawList* draw = window->DrawList;
+            draw->AddRectFilled(start_pos, end_pos, GetColorU32(ImGuiCol_SliderGrab), style.GrabRounding, ImDrawFlags_RoundCornersAll);
 
-        ImVec2 start_pos = ImVec2(frame_bb.Min.x, frame_bb.GetCenter().y - offset);
-        ImVec2 curr_pos  = ImVec2(grab_bb.GetCenter().x, frame_bb.GetCenter().y + line_high - offset);
-        ImVec2 end_pos   = ImVec2(frame_bb.Max.x, frame_bb.GetCenter().y + line_high - offset);
-        window->DrawList->AddRectFilled(start_pos, end_pos, GetColorU32(ImGuiCol_SliderGrab), style.GrabRounding,
-                                        ImDrawFlags_RoundCornersAll);
-        window->DrawList->AddRectFilled(start_pos, curr_pos, GetColorU32(ImGuiCol_SliderGrabActive), style.GrabRounding,
-                                        ImDrawFlags_RoundCornersAll);
+            const ImU32 active_color = GetColorU32(ImGuiCol_SliderGrabActive);
+            const int fill_start = draw->VtxBuffer.Size;
+            draw->AddRectFilled(start_pos, curr_pos, active_color, style.GrabRounding, ImDrawFlags_RoundCornersAll);
+            if (progress_gradient)
+                ShadeProgressGradient(draw, fill_start, start_pos, curr_pos.y, active_color);
 
-        ImVec2 p1 = ImVec2((grab_bb.Min.x + grab_bb.Max.x) / 2, (grab_bb.Min.y + grab_bb.Max.y) / 2 + offset);
-        //ImVec2 p2 = ImVec2(grab_bb.Min.x, grab_bb.Max.y + offset);
-        //ImVec2 p3 = ImVec2(grab_bb.Max.x, grab_bb.Max.y + offset);
-        //window->DrawList->AddTriangleFilled(p1, p2, p3, GetColorU32(ImGuiCol_SliderGrabActive));
-        //window->DrawList->AddCircleFilled(p1 - ImVec2(0.0f, 2.0f), 8.50f, GetColorU32(ImGuiCol_SliderGrabActive) * 0.7);
-        window->DrawList->AddCircleFilled(p1 - ImVec2(0.0f, 2.0f), 7.0f, GetColorU32(ImGuiCol_SliderGrabActive));
-        
+            const float radius = 7.0f;
+            const int thumb_start = draw->VtxBuffer.Size;
+            draw->AddCircleFilled(center, radius, active_color);
+            if (progress_gradient)
+                ShadeProgressGradient(draw, thumb_start, ImVec2(center.x, center.y - radius), center.y + radius, active_color);
+        }
     }
 
     if (label_size.x > 0.0f) RenderText(ImVec2(frame_bb.Max.x + style.ItemInnerSpacing.x, frame_bb.Min.y + style.FramePadding.y), label);
@@ -5622,12 +6156,29 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
         ClearActiveID();
 
     // Render frame
+    const bool tool_popup_input = !is_multiline && style.ToolPopupScale > 0.0f;
+    const bool disabled_input = tool_popup_input && (g.CurrentItemFlags & ImGuiItemFlags_Disabled);
     if (!is_multiline)
     {
         RenderNavHighlight(frame_bb, id);
-        RenderFrame(frame_bb.Min, frame_bb.Max, GetColorU32(ImGuiCol_FrameBg), true, style.FrameRounding);
+        if (tool_popup_input)
+        {
+            const ImRect bounds(frame_bb.Min - ImVec2(style.ToolPopupInputLeftInset, 0), frame_bb.Max);
+            const ImRect step_buttons(bounds.Min, ImVec2(frame_bb.Min.x, bounds.Max.y));
+            const bool over_steps = style.ToolPopupInputLeftInset > 0.0f &&
+                g.HoveredWindow == window && IsMouseHoveringRect(step_buttons.Min, step_buttons.Max);
+            const bool pressing_steps = style.ToolPopupInputLeftInset > 0.0f && g.ActiveIdWindow == window &&
+                step_buttons.Contains(io.MouseClickedPos[0]);
+            RenderToolPopupInputFrame(bounds, hovered || over_steps,
+                                      io.MouseDown[0] && ((hovered && g.ActiveId == id) || pressing_steps || (over_steps && io.MouseClicked[0])),
+                                      g.ActiveId == id);
+        }
+        else
+            RenderFrame(frame_bb.Min, frame_bb.Max, GetColorU32(ImGuiCol_FrameBg), true, style.FrameRounding);
     }
 
+    if (tool_popup_input)
+        inner_size.x = ImMax(1.0f, inner_size.x - style.ToolPopupInputSuffixWidth);
     const ImVec4 clip_rect(frame_bb.Min.x, frame_bb.Min.y, frame_bb.Min.x + inner_size.x, frame_bb.Min.y + inner_size.y); // Not using frame_bb.Max because we have adjusted size
     ImVec2 draw_pos = is_multiline ? draw_window->DC.CursorPos : frame_bb.Min + style.FramePadding;
     ImVec2 text_size(0.0f, 0.0f);
@@ -5787,7 +6338,7 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
         // We test for 'buf_display_max_length' as a way to avoid some pathological cases (e.g. single-line 1 MB string) which would make ImDrawList crash.
         if (is_multiline || (buf_display_end - buf_display) < buf_display_max_length)
         {
-            ImU32 col = GetColorU32(is_displaying_hint ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+            ImU32 col = disabled_input ? GetToolPopupDisabledInputTextColor() : GetColorU32(is_displaying_hint ? ImGuiCol_TextDisabled : ImGuiCol_Text);
             draw_window->DrawList->AddText(g.Font, g.FontSize, draw_pos - draw_scroll, col, buf_display, buf_display_end, 0.0f, is_multiline ? NULL : &clip_rect);
         }
 
@@ -5818,7 +6369,7 @@ bool ImGui::InputTextEx(const char* label, const char* hint, char* buf, int buf_
 
         if (is_multiline || (buf_display_end - buf_display) < buf_display_max_length)
         {
-            ImU32 col = GetColorU32(is_displaying_hint ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+            ImU32 col = disabled_input ? GetToolPopupDisabledInputTextColor() : GetColorU32(is_displaying_hint ? ImGuiCol_TextDisabled : ImGuiCol_Text);
             draw_window->DrawList->AddText(g.Font, g.FontSize, draw_pos, col, buf_display, buf_display_end, 0.0f, is_multiline ? NULL : &clip_rect);
         }
     }
@@ -7213,11 +7764,20 @@ bool ImGui::Selectable(const char* label, bool selected, ImGuiSelectableFlags fl
 
     ImGuiContext& g = *GImGui;
     const ImGuiStyle& style = g.Style;
+    const float combo_scale = GetComboListScale(style);
+    const bool tool_combo = combo_scale > 0.0f && IsToolComboList(window);
+    const float inset = tool_combo ? 8.0f * combo_scale : 0.0f;
 
     // Submit label or explicit size to ItemSize(), whereas ItemAdd() will submit a larger/spanning rectangle.
     ImGuiID id = window->GetID(label);
     ImVec2 label_size = CalcTextSize(label, NULL, true);
     ImVec2 size(size_arg.x != 0.0f ? size_arg.x : label_size.x, size_arg.y != 0.0f ? size_arg.y : label_size.y);
+    if (tool_combo)
+    {
+        size.y = ImMax(size.y, 32.0f * combo_scale - style.ItemSpacing.y);
+        if (size_arg.x == 0.0f)
+            size.x += 2.0f * inset;
+    }
     ImVec2 pos = window->DC.CursorPos;
     pos.y += window->DC.CurrLineTextBaseOffset;
     ItemSize(size, 0.0f);
@@ -7231,14 +7791,15 @@ bool ImGui::Selectable(const char* label, bool selected, ImGuiSelectableFlags fl
         size.x = ImMax(label_size.x, max_x - min_x);
 
     // Text stays at the submission position, but bounding box may be extended on both sides
-    const ImVec2 text_min = pos;
-    const ImVec2 text_max(min_x + size.x, pos.y + size.y);
+    const ImVec2 text_min = pos + ImVec2(inset, 0.0f);
+    const float row_end = tool_combo && size_arg.x == 0.0f ? ImMax(min_x, max_x) : min_x + size.x;
+    const ImVec2 text_max(tool_combo ? ImMax(text_min.x, row_end - inset) : row_end, pos.y + size.y);
 
     // Selectables are meant to be tightly packed together with no click-gap, so we extend their box to cover spacing between selectable.
-    ImRect bb(min_x, pos.y, text_max.x, text_max.y);
+    ImRect bb(min_x, pos.y, row_end, text_max.y);
     if ((flags & ImGuiSelectableFlags_NoPadWithHalfSpacing) == 0)
     {
-        const float spacing_x = span_all_columns ? 0.0f : style.ItemSpacing.x;
+        const float spacing_x = span_all_columns || tool_combo ? 0.0f : style.ItemSpacing.x;
         const float spacing_y = style.ItemSpacing.y;
         const float spacing_L = IM_FLOOR(spacing_x * 0.50f);
         const float spacing_U = IM_FLOOR(spacing_y * 0.50f);
@@ -7327,9 +7888,20 @@ bool ImGui::Selectable(const char* label, bool selected, ImGuiSelectableFlags fl
         hovered = true;
     if (hovered || selected)
     {
-        const ImU32 col = GetColorU32((held && hovered) ? ImGuiCol_HeaderActive : hovered ? ImGuiCol_HeaderHovered : ImGuiCol_Header);
-        RenderFrame(bb.Min, bb.Max, col, false, 0.0f);
-        RenderNavHighlight(bb, id, ImGuiNavHighlightFlags_TypeThin | ImGuiNavHighlightFlags_NoRounding);
+        if (tool_combo)
+        {
+            const bool dark = style.ToolPopupDark > 0.0f;
+            const ImU32 col = selected ? IM_COL32(31, 202, 99, 36)
+                : (held ? IM_COL32(0, 0, 0, 26) : dark ? IM_COL32(255, 255, 255, 15) : IM_COL32(0, 0, 0, 10));
+            RenderFrame(bb.Min, bb.Max, GetColorU32(col), false, 4.0f * combo_scale);
+            RenderNavHighlight(bb, id, ImGuiNavHighlightFlags_TypeThin);
+        }
+        else
+        {
+            const ImU32 col = GetColorU32((held && hovered) ? ImGuiCol_HeaderActive : hovered ? ImGuiCol_HeaderHovered : ImGuiCol_Header);
+            RenderFrame(bb.Min, bb.Max, col, false, 0.0f);
+            RenderNavHighlight(bb, id, ImGuiNavHighlightFlags_TypeThin | ImGuiNavHighlightFlags_NoRounding);
+        }
     }
 
     if (span_all_columns && window->DC.CurrentColumns)
@@ -7337,9 +7909,15 @@ bool ImGui::Selectable(const char* label, bool selected, ImGuiSelectableFlags fl
     else if (span_all_columns && g.CurrentTable)
         TablePopBackgroundChannel();
 
-    if (flags & ImGuiSelectableFlags_Disabled) PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
-    RenderTextClipped(text_min, text_max, label, NULL, &label_size, style.SelectableTextAlign, &bb);
-    if (flags & ImGuiSelectableFlags_Disabled) PopStyleColor();
+    if (flags & ImGuiSelectableFlags_Disabled)
+        PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
+    else if (tool_combo)
+        PushStyleColor(ImGuiCol_Text, style.ToolPopupDark > 0.0f ? IM_COL32(219, 219, 219, 255) : IM_COL32(32, 35, 45, 255));
+    const ImVec2 text_align = tool_combo ? ImVec2(style.SelectableTextAlign.x, 0.5f) : style.SelectableTextAlign;
+    const ImRect text_clip(text_min, text_max);
+    RenderTextClipped(text_min, text_max, label, NULL, &label_size, text_align, tool_combo ? &text_clip : &bb);
+    if ((flags & ImGuiSelectableFlags_Disabled) || tool_combo)
+        PopStyleColor();
 
     // Automatically close popups
     if (pressed && (window->Flags & ImGuiWindowFlags_Popup) && !(flags & ImGuiSelectableFlags_DontClosePopups) && !(g.CurrentItemFlags & ImGuiItemFlags_SelectableDontClosePopup))
@@ -7358,6 +7936,20 @@ bool ImGui::BBLImageSelectable(ImTextureID user_texture_id, const ImVec2& size_a
     const ImGuiStyle& style = g.Style;
 
     PushID((void*)(intptr_t)user_texture_id);
+    const float combo_scale = GetComboListScale(style);
+    if (combo_scale > 0.0f && IsToolComboList(window))
+    {
+        const bool pressed = Selectable("##font_preview", selected, ImGuiSelectableFlags_None, ImVec2(0.0f, ImMax(size_arg.y, font_size.y)));
+        if (IsItemVisible())
+        {
+            const ImVec2 min = GetItemRectMin();
+            const ImVec2 max = GetItemRectMax();
+            const ImVec2 pos(ImFloor(min.x + 8.0f * combo_scale + 0.5f), ImFloor((min.y + max.y - font_size.y) * 0.5f + 0.5f));
+            window->DrawList->AddImage(user_texture_id, pos, pos + font_size, uv0, uv1, GetColorU32(tint_col));
+        }
+        PopID();
+        return pressed;
+    }
     const ImGuiID id = window->GetID("#BBLImageSelectable");
     PopID();
 
@@ -7509,6 +8101,8 @@ bool ImGui::BBLImageSelectable(ImTextureID user_texture_id, const ImVec2& size_a
 bool ImGui::BBLSelectable(const char *label, bool selected, ImGuiSelectableFlags flags, const ImVec2 &size_arg)
 {
     ImGuiWindow *window = GetCurrentWindow();
+    if (GetComboListScale(GetStyle()) > 0.0f && IsToolComboList(window))
+        return Selectable(label, selected, flags, size_arg);
     if (window->SkipItems) return false;
 
     ImGuiContext &    g     = *GImGui;

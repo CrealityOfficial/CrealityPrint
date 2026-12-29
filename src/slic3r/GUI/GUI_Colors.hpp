@@ -4,6 +4,7 @@
 #include "imgui/imgui.h"
 #include "libslic3r/Color.hpp"
 #include <array>
+#include <wx/colour.h>
 
 enum RenderCol_ {
     RenderCol_3D_Background = 0,
@@ -40,6 +41,39 @@ public:
     static ImVec4      colors[RenderCol_Count];
 };
 const char* GetRenderColName(RenderCol idx);
+
+namespace GUI {
+// Semantic light-theme palette. Preserve dark-theme mappings in StateColor.
+// Web clients use the matching roles in shared/src/theme/light.js.
+struct LightTheme {
+    enum class Role {
+        WindowBackground, NavigationBackground, SidebarBackground, CanvasBackground,
+        PanelBackground, InputBackground, Border, BorderSubtle,
+        TextPrimary, TextSecondary, TextDisabled, Brand, ToolRailBackground, ProcessToolbarBackground, ProcessToolbarIcon,
+        ToolbarBackground, PopupBackground, ContentBackground,
+        HoverBackground, NavigationSelectedBackground, MenuSelectedBackground,
+        SegmentBackground, SegmentSelectedBackground
+    };
+
+    enum class ShadowRole { Popup, GCodePreview };
+    struct Shadow {
+        ImVec2 offset_dip;
+        float blur_dip;
+        float spread_dip;
+        ImVec4 color;
+    };
+    static Shadow shadow(ShadowRole role = ShadowRole::Popup);
+    static void draw_shadow(ImDrawList* draw_list, const ImVec2& min, const ImVec2& max,
+                            float rounding, float scale, ShadowRole role = ShadowRole::Popup);
+
+    static wxColour color(Role role);
+    // Native child windows do not reliably blend alpha. Resolve overlays once
+    // against the actual underlying surface instead of assigning an RGBA brush.
+    static wxColour opaque(Role foreground, Role background);
+    static ImVec4 imgui(Role role);
+};
+} // namespace GUI
+
 
 }
 

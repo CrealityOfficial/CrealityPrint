@@ -78,6 +78,8 @@ public:
 
     ArrangeJob();
 
+    std::function<void(int)> on_plate_arranged;
+
     int status_range() const
     {
         // ensure finalize() is called after all operations in process() is finished.

@@ -2,7 +2,7 @@
 #define slic3r_Config_Relate_Dialog_hpp_
 
 #include "GUI.hpp"
-#include "GUI_Utils.hpp"
+#include "Widgets/StyledDialog.hpp"
 
 #include <wx/window.h>
 #include <wx/simplebook.h>
@@ -20,10 +20,11 @@ namespace Slic3r { namespace GUI {
 
  class RelateBundle;
 
-class ConfigRelateDialog : public DPIDialog
+class ConfigRelateDialog : public StyledDialog
 {
 private:
     AppConfig *app_config;
+    void update_window_size(const wxSize& requested = wxDefaultSize);
 
 protected:
     wxBoxSizer *  m_sizer_body;

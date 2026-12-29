@@ -378,6 +378,8 @@ public:
     }
 
 protected:
+    int DoSetSelection(size_t n, int flags = 0) override;
+
     virtual void UpdateSelectedPage(size_t WXUNUSED(newsel)) override
     {
         // Nothing to do here, but must be overridden to avoid the assert in
@@ -417,6 +419,9 @@ protected:
 
     virtual void DoShowPage(wxWindow * page, bool show) override
     {
+        // Two logical tabs can share a window (Prepare and Preview).
+        if (page == m_selection_target && page->IsShown())
+            return;
         if (show)
             page->ShowWithEffect(m_showEffect, m_showTimeout);
         else
@@ -425,6 +430,7 @@ protected:
 
 private:
     void Init();
+    wxWindow* m_selection_target{nullptr};
 
     wxShowEffect m_showEffect,
                  m_hideEffect;

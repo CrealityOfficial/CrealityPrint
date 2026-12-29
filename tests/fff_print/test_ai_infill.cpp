@@ -37,7 +37,7 @@ Polylines ai_paths(const ExPolygon &polygon, InfillPattern pattern, bool enabled
                   ExtrusionRole role = erInternalInfill)
 {
     PrintRegionConfig config;
-    config.intelligent_infill.value = enabled;
+    config.ai_infill.value = enabled;
     std::unique_ptr<Fill> fill(Fill::new_from_type(pattern));
     fill->bounding_box = get_extents(polygon.contour);
     fill->angle = float(PI / 4.);

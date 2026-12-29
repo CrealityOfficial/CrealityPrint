@@ -26,6 +26,25 @@ private:
     float m_multiplier;
 };
 
+// A shared material-pair table can span both diameter modes. Physical nozzle IDs
+// still identify the resident material and the parameters used to calculate a column.
+bool uses_shared_flush_matrix(const PresetBundle& bundle);
+bool uses_shared_flush_matrix(const ConfigOptionResolver& config);
+
+// Without a map only identical blocks may be collapsed. On failure leave the input untouched.
+bool collapse_flush_matrix(std::vector<double>& matrix, size_t filaments, size_t nozzles,
+                           const std::vector<int>& filament_map = {});
+
+struct SharedFlushVolumes {
+    std::vector<double> matrix;
+    std::vector<int>    minimum;      // [from * F + to]
+    std::vector<int>    type_minimum; // [to], negative for unresolved columns
+};
+
+SharedFlushVolumes calculate_shared_flush_volumes(const DynamicPrintConfig& config, const PresetBundle* bundle);
+void update_shared_flush_volumes(PresetBundle& bundle, const DynamicPrintConfig& config, int changed_filament = -1);
+void refresh_remapped_flush_volumes(PresetBundle& bundle, DynamicPrintConfig& runtime, const std::vector<int>& old_map);
+
 void recalc_flushing_volumes(DynamicPrintConfig& config, PresetBundle& bundle);
 void recalc_flushing_volumes(PresetBundle& bundle);
 }

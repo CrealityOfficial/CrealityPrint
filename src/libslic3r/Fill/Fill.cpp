@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <memory>
+#include <mutex>
 #include <algorithm>
 
 #include "../ClipperUtils.hpp"
@@ -9,9 +10,12 @@
 #include "../Print.hpp"
 #include "../PrintConfig.hpp"
 #include "../Surface.hpp"
-
-
+#include "../TextureMapping.hpp"
+#include "../TextureMappingTargetColor.hpp"
+#include "../AABBTreeLines.hpp"
 #include "../FDM/NoWipeTowerMaterialChange.hpp"
+#include "../FDM/FlushReceiver/Plan.hpp"
+#include "../FDM/FlushReceiver/Motion.hpp"
 
 #include "ExtrusionEntity.hpp"
 #include "Fill.hpp"
@@ -31,18 +35,16 @@
 
 namespace Slic3r {
 
-static float lockedzag_skin_depth_for_layer_region(const LayerRegion& layerm, const Surface* surface = nullptr)
+static float lockedzag_skin_depth_for_layer_region(const LayerRegion& layerm, const Surface* surface, int host_filament)
 {
     const PrintRegionConfig& region_config = layerm.region().config();
     const Layer* layer = layerm.layer();
-    // Single-filament jobs do not enter multicolor packing. Native skin/skeleton
-    // infill must still release the unused protection band, so its skeleton is
-    // generated over the full fill area with the normal wall overlap.
+    // Without a purge allocation, native Locked Zag uses the user-selected skin depth.
     if (region_config.sparse_infill_pattern.value == ipLockedZag &&
         (surface == nullptr || surface->surface_type == stInternal) &&
         layer != nullptr && layer->object() != nullptr && layer->object()->print() != nullptr &&
-        no_wipe_tower_single_filament_skin_disabled(*layer->object()->print()))
-        return 0.f;
+        uses_native_single_filament_skin(*layer->object()->print()))
+        return static_cast<float>(region_config.skin_infill_depth);
 
     // A confirmed zero disables skin on regions that received no purge volume.
     // Read the plan before falling back to the provisional host-color depth.
@@ -54,11 +56,260 @@ static float lockedzag_skin_depth_for_layer_region(const LayerRegion& layerm, co
     }
 
     if (layer != nullptr && layer->object() != nullptr && layer->object()->print() != nullptr &&
-        no_wipe_tower_no_purge_mode_enabled(*layer->object()->print()) &&
-        (surface == nullptr || surface->surface_type == stInternal))
-        return no_wipe_tower_skin_infill_depth(layer->object()->print()->config(), region_config);
+        automatic_no_wipe_tower_model_receiving_enabled(*layer->object()->print(), *layer->object()) &&
+        (automatic_no_wipe_tower_mode_enabled(*layer->object()->print()) ||
+         surface == nullptr || surface->surface_type == stInternal))
+        return no_wipe_tower_skin_infill_depth(layer->object()->print()->config(), region_config, host_filament);
 
     return static_cast<float>(region_config.skin_infill_depth);
+}
+
+static bool texture_mapping_collection_has_paths(
+    const ExtrusionEntityCollection &collection)
+{
+    for (const ExtrusionEntity *entity : collection.entities) {
+        if (const auto *nested =
+                dynamic_cast<const ExtrusionEntityCollection *>(entity)) {
+            if (texture_mapping_collection_has_paths(*nested))
+                return true;
+        } else if (entity != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Skin geometry is needed before generated fills receive the final body tool.
+// Read immutable configuration/native geometry once per grouping operation:
+// floating-shell preparation can group a lower layer while it is being filled.
+// Never inspect metadata that the other layer's routing finalizer may write.
+static std::optional<int> provisional_texture_body_host(const Layer& layer)
+{
+    const auto& mapping = layer.object()->print()->texture_mapping_manager();
+    if (mapping.zones().empty())
+        return std::nullopt;
+    // Actual native walls/thin fills outrank a surface that may generate no
+    // path. Do not reject a print based on that provisional surface estimate.
+    for (const bool native_paths_only : {true, false}) {
+        std::optional<int> host;
+        for (const LayerRegion* region : layer.regions()) {
+            const auto& config = region->region().config();
+            const int runtime_id = config.wall_filament.value;
+            if (runtime_id <= 0 || mapping.zone_from_runtime_id(unsigned(runtime_id)) == nullptr)
+                continue;
+            const bool native_paths = texture_mapping_collection_has_paths(region->perimeters) ||
+                texture_mapping_collection_has_paths(region->thin_fills);
+            const bool active = native_paths || (!native_paths_only &&
+                std::any_of(region->fill_surfaces.surfaces.begin(), region->fill_surfaces.surfaces.end(),
+                    [&](const Surface& surface) {
+                        return surface.surface_type != stInternalVoid && !surface.expolygon.empty() &&
+                            (surface.is_solid() || config.sparse_infill_density.value > 0.);
+                    }));
+            if (!active)
+                continue;
+            const auto resolved = mapping.resolve_zone_component(unsigned(runtime_id), int(layer.id()));
+            if (!resolved || *resolved == 0 ||
+                *resolved > layer.object()->print()->config().filament_diameter.values.size() ||
+                (host && *host != int(*resolved)))
+                return std::nullopt; // Final emitted paths perform authoritative validation.
+            host = int(*resolved);
+        }
+        if (host)
+            return host;
+    }
+    return std::nullopt;
+}
+
+static int texture_mapping_full_spectrum_fill_runtime(
+    const ExtrusionEntityCollection &collection,
+    const PrintRegionConfig         &config,
+    const MixedFilamentManager      &mixed_filaments,
+    size_t                           num_physical)
+{
+    for (const ExtrusionEntity *entity : collection.entities) {
+        if (const auto *nested =
+                dynamic_cast<const ExtrusionEntityCollection *>(entity)) {
+            if (const int runtime_id = texture_mapping_full_spectrum_fill_runtime(
+                    *nested, config, mixed_filaments, num_physical);
+                runtime_id > 0)
+                return runtime_id;
+            continue;
+        }
+        if (entity == nullptr)
+            continue;
+
+        const ExtrusionRole role = entity->role();
+        const int runtime_id =
+            role == erInternalInfill || role == erSkinInfill ?
+                config.sparse_infill_filament.value :
+            is_solid_infill(role) ? config.solid_infill_filament.value :
+                config.wall_filament.value;
+        if (runtime_id > 0 && mixed_filaments.is_mixed(
+                static_cast<unsigned int>(runtime_id), num_physical))
+            return runtime_id;
+    }
+    return 0;
+}
+
+struct TextureMappingLayerBodyContext {
+    int                region_id { -1 };
+    int                wall_runtime_id { 0 };
+    int                full_spectrum_runtime_id { 0 };
+    uint64_t           zone_stable_id { 0 };
+    std::optional<int> texture_physical_tool_0based;
+};
+
+static const char *texture_mapping_routing_state_name(
+    TextureMappingObjectLayerToolRoutingState state) noexcept
+{
+    switch (state) {
+    case TextureMappingObjectLayerToolRoutingState::Unmapped:
+        return "unmapped";
+    case TextureMappingObjectLayerToolRoutingState::Applied:
+        return "applied";
+    case TextureMappingObjectLayerToolRoutingState::InvalidTarget:
+        return "invalid_target";
+    case TextureMappingObjectLayerToolRoutingState::InvalidPhysicalTool:
+        return "invalid_physical_tool";
+    case TextureMappingObjectLayerToolRoutingState::ConflictingPhysicalTools:
+        return "conflicting_physical_tools";
+    case TextureMappingObjectLayerToolRoutingState::ConflictingFullSpectrumBody:
+        return "conflicting_full_spectrum_body";
+    }
+    return "unknown";
+}
+
+static void finalize_texture_mapping_body_tool_routing(Layer &layer)
+{
+    // Texture consensus comes only from active Texture wall runtime IDs, while
+    // routing covers every active body region on the object layer. This keeps
+    // layers without Texture strictly unchanged and prevents a mixed-tool body
+    // once Texture is present. Support, skirt, and wipe tower remain separate.
+    PrintObject                  &object = *layer.object();
+    const Print                  &print = *object.print();
+    const TextureMappingManager  &texture_mapping = print.texture_mapping_manager();
+    const MixedFilamentManager   &mixed_filaments = print.mixed_filament_manager();
+    const size_t num_physical = print.config().filament_diameter.values.size();
+    const size_t object_id = object.id().id;
+    const ModelObject *model_object = object.model_object();
+    const bool object_bound = model_object != nullptr && active_texture_mapping_object_zone(*model_object, texture_mapping) != nullptr;
+    const std::string object_name =
+        model_object != nullptr ? model_object->name : std::string("N/A");
+
+    std::vector<TextureMappingObjectLayerToolRoutingTarget> targets;
+    std::vector<TextureMappingLayerBodyContext> contexts;
+    targets.reserve(layer.regions().size());
+    contexts.reserve(layer.regions().size());
+
+    for (LayerRegion *layerm : layer.regions()) {
+        if (layerm == nullptr)
+            continue;
+        const bool has_perimeters =
+            texture_mapping_collection_has_paths(layerm->perimeters);
+        const bool has_thin_fills =
+            texture_mapping_collection_has_paths(layerm->thin_fills);
+        const bool has_fills = texture_mapping_collection_has_paths(layerm->fills);
+        if (!has_perimeters && !has_thin_fills && !has_fills)
+            continue;
+
+        const PrintRegionConfig &config = layerm->region().config();
+        const int wall_runtime_id = config.wall_filament.value;
+        const TextureMappingZone *zone = wall_runtime_id > 0 ?
+            texture_mapping.zone_from_runtime_id(
+                static_cast<unsigned int>(wall_runtime_id)) : nullptr;
+
+        TextureMappingLayerBodyContext context;
+        context.region_id = layerm->region().print_object_region_id();
+        context.wall_runtime_id = wall_runtime_id;
+        if (zone != nullptr) {
+            context.zone_stable_id = zone->stable_id;
+            if (!zone->ready_for_assignment()) {
+                throw SlicingError(
+                    std::string("Texture Mapping object-layer tool invariant failed") +
+                    ": reason=zone_not_ready" +
+                    ", object_id=" + std::to_string(object_id) +
+                    ", object=" + object_name +
+                    ", layer=" + std::to_string(layer.id()) +
+                    ", slice_z=" + std::to_string(layer.slice_z) +
+                    ", region=" + std::to_string(context.region_id) +
+                    ", zone_stable_id=" + std::to_string(context.zone_stable_id) +
+                    ", zone_runtime_id=" + std::to_string(wall_runtime_id),
+                    object_id);
+            }
+            const std::optional<unsigned int> physical_id =
+                texture_mapping.resolve_zone_component(
+                    static_cast<unsigned int>(wall_runtime_id),
+                    static_cast<int>(layer.id()));
+            if (!physical_id || *physical_id == 0 ||
+                static_cast<size_t>(*physical_id) > num_physical) {
+                throw SlicingError(
+                    std::string("Texture Mapping object-layer tool invariant failed") +
+                    ": reason=zone_component_unresolved" +
+                    ", object_id=" + std::to_string(object_id) +
+                    ", object=" + object_name +
+                    ", layer=" + std::to_string(layer.id()) +
+                    ", slice_z=" + std::to_string(layer.slice_z) +
+                    ", region=" + std::to_string(context.region_id) +
+                    ", zone_stable_id=" + std::to_string(context.zone_stable_id) +
+                    ", zone_runtime_id=" + std::to_string(wall_runtime_id),
+                    object_id);
+            }
+            context.texture_physical_tool_0based =
+                static_cast<int>(*physical_id - 1);
+        }
+
+        if (!object_bound && (has_perimeters || has_thin_fills) && wall_runtime_id > 0 &&
+            mixed_filaments.is_mixed(
+                static_cast<unsigned int>(wall_runtime_id), num_physical))
+            context.full_spectrum_runtime_id = wall_runtime_id;
+        if (!object_bound && context.full_spectrum_runtime_id == 0 && has_fills)
+            context.full_spectrum_runtime_id =
+                texture_mapping_full_spectrum_fill_runtime(
+                    layerm->fills, config, mixed_filaments, num_physical);
+
+        targets.push_back({
+            &layerm->perimeters,
+            &layerm->thin_fills,
+            &layerm->fills,
+            context.texture_physical_tool_0based,
+            context.full_spectrum_runtime_id > 0
+        });
+        contexts.emplace_back(std::move(context));
+    }
+
+    const TextureMappingObjectLayerToolRoutingResult result =
+        apply_texture_mapping_object_layer_tools(targets, num_physical);
+    if (result.ok())
+        return;
+
+    std::string message =
+        std::string("Texture Mapping object-layer tool invariant failed") +
+        ": reason=" + texture_mapping_routing_state_name(result.state) +
+        ", object_id=" + std::to_string(object_id) +
+        ", object=" + object_name +
+        ", layer=" + std::to_string(layer.id()) +
+        ", slice_z=" + std::to_string(layer.slice_z) +
+        ", selected_tool_1based=" +
+            std::to_string(result.physical_tool_0based + 1);
+    const auto append_context = [&](const char *prefix, size_t index) {
+        if (index >= contexts.size())
+            return;
+        const TextureMappingLayerBodyContext &context = contexts[index];
+        message += std::string(", ") + prefix + "_region=" +
+            std::to_string(context.region_id) +
+            ", " + prefix + "_zone_stable_id=" +
+            std::to_string(context.zone_stable_id) +
+            ", " + prefix + "_zone_runtime_id=" +
+            std::to_string(context.wall_runtime_id) +
+            ", " + prefix + "_full_spectrum_runtime_id=" +
+            std::to_string(context.full_spectrum_runtime_id);
+    };
+    append_context("source", result.source_target_index);
+    append_context("problem", result.problem_target_index);
+    if (result.problem_tool_0based >= 0)
+        message += ", problem_tool_1based=" +
+            std::to_string(result.problem_tool_0based + 1);
+    throw SlicingError(message, object_id);
 }
 
 static float sparse_infill_density_for_surface(const LayerRegion& layerm, const Surface& surface)
@@ -66,12 +317,16 @@ static float sparse_infill_density_for_surface(const LayerRegion& layerm, const 
     const PrintRegionConfig& region_config = layerm.region().config();
     const Print* print = layerm.layer()->object()->print();
     const bool skeleton_packing =
-        no_wipe_tower_no_purge_mode_enabled(*print) ||
+        automatic_no_wipe_tower_model_receiving_enabled(*print, *layerm.layer()->object()) ||
         flush_into_skeleton_packing_mode_enabled(*print);
+    const bool automatic_mode = automatic_no_wipe_tower_mode_enabled(*print);
     const bool use_skeleton_floor = skeleton_packing &&
+        (!automatic_mode || region_config.sparse_infill_density.value > 0.) &&
         surface.surface_type == stInternal &&
         !print->layer_filament_wipe_packing_force_plain_infill(layerm, surface);
-    const float skeleton_density = configured_skeleton_infill_density_percent(layerm.layer()->object()->print()->config(), region_config);
+    const float configured_density = configured_skeleton_infill_density_percent(print->config(), region_config);
+    const float skeleton_density = automatic_mode ?
+        std::max(configured_density, float(region_config.sparse_infill_density.value)) : configured_density;
 
     if (const float* resolved_density = print->layer_filament_wipe_packing_sparse_infill_density(layerm, surface))
         return use_skeleton_floor ? std::max(skeleton_density, *resolved_density) : *resolved_density;
@@ -143,6 +398,7 @@ struct SurfaceFillParams
 
     // Keep regions with different floating-shell speed policies separate.
     float           vertical_shell_speed = 0;
+    size_t          floating_shell_bridge_speed_group = 0;
     float           infill_shift_step  = 0; // param for cross zag
     float           infill_rotate_step = 0; // param for zig zag to get cross texture
 
@@ -190,6 +446,7 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL(top_surface_speed);
 		RETURN_COMPARE_NON_EQUAL(solid_infill_speed);
         RETURN_COMPARE_NON_EQUAL(vertical_shell_speed);
+        RETURN_COMPARE_NON_EQUAL(floating_shell_bridge_speed_group);
         RETURN_COMPARE_NON_EQUAL(infill_shift_step);
         RETURN_COMPARE_NON_EQUAL(infill_rotate_step);
         RETURN_COMPARE_NON_EQUAL(lateral_lattice_angle_1);
@@ -227,6 +484,7 @@ struct SurfaceFillParams
 				this->top_surface_speed		== rhs.top_surface_speed &&
 				this->solid_infill_speed	== rhs.solid_infill_speed &&
                 this->vertical_shell_speed == rhs.vertical_shell_speed &&
+                this->floating_shell_bridge_speed_group == rhs.floating_shell_bridge_speed_group &&
                 this->infill_shift_step == rhs.infill_shift_step &&
                 this->infill_rotate_step == rhs.infill_rotate_step &&
                 this->lateral_lattice_angle_1		== rhs.lateral_lattice_angle_1 &&
@@ -262,20 +520,36 @@ struct LockedZagSimulationOverride
     bool  include_solid_as_sparse   = false;
 };
 
-static float layer_filament_wipe_skin_depth_mm(const LayerRegion& layer_region)
+static float layer_filament_wipe_skin_depth_mm(const LayerRegion& layer_region, int host_filament)
 {
-    // Measure a prospective receiver with its required protection band. The
-    // confirmed plan may remove skin from unused regions, but that extra area
-    // must not overestimate the capacity of a region that will need skin.
+    const PrintRegionConfig& region_config = layer_region.region().config();
+    const Layer* source_layer = layer_region.layer();
+    if (source_layer != nullptr && source_layer->object() != nullptr && source_layer->object()->print() != nullptr) {
+        const Print& print = *source_layer->object()->print();
+        if (!automatic_no_wipe_tower_mode_enabled(print) && no_wipe_tower_no_purge_mode_enabled(print))
+            return no_wipe_tower_skin_infill_depth(print.config(), region_config, host_filament);
+    }
+    const float configured_depth = static_cast<float>(region_config.skin_infill_depth);
+    if (std::isfinite(configured_depth) && configured_depth > EPSILON)
+        return configured_depth;
+
     const Layer* layer = layer_region.layer();
-    if (layer != nullptr && layer->object() != nullptr && layer->object()->print() != nullptr &&
-        no_wipe_tower_no_purge_mode_enabled(*layer->object()->print()))
-        return no_wipe_tower_skin_infill_depth(layer->object()->print()->config(), layer_region.region().config());
-    return std::max(0.f, static_cast<float>(layer_region.region().config().skin_infill_depth));
+    if (layer == nullptr || layer->object() == nullptr || layer->object()->print() == nullptr)
+        return 0.f;
+
+    const PrintConfig& print_config = layer->object()->print()->config();
+    if (print_config.nozzle_diameter.values.empty())
+        return 0.f;
+
+    const unsigned int extruder = layer_region.region().extruder(frInfill);
+    const size_t nozzle_idx = std::min<size_t>(get_physical_nozzle_index(print_config, extruder > 0 ? extruder - 1 : 0),
+                                               print_config.nozzle_diameter.values.size() - 1);
+    return float(2. * print_config.nozzle_diameter.get_at(nozzle_idx));
 }
 
 std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_param,
-                                     const LockedZagSimulationOverride* simulation = nullptr)
+                                     const LockedZagSimulationOverride* simulation = nullptr,
+                                      const NativeFillContext* native = nullptr)
 {
 	std::vector<SurfaceFill> surface_fills;
 
@@ -285,14 +559,22 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
     SurfaceFillParams									params;
     bool 												has_internal_voids = false;
 	const PrintObjectConfig&							object_config = layer.object()->config();
+    std::optional<std::map<std::vector<double>, size_t>> floating_shell_speed_groups;
+    if (layer.regions().size() > 1 && object_config.detect_narrow_internal_solid_infill && object_config.detect_floating_vertical_shell)
+        floating_shell_speed_groups.emplace();
     const bool zaa_top_fill_direction_lock_active =
         object_config.zaa_lock_top_surface_fill_direction && layer.object()->zaa_layer_uses_offset_plane(layer);
+    const bool isolated_model_geometry = native != nullptr || layer.object()->is_detached_model_geometry();
     const size_t solid_skeleton_protected_layers = 2;
     const bool solid_skeleton_protected_layer = layer.id() < solid_skeleton_protected_layers;
-    const bool solid_skeleton_mode = layer.object()->print()->has_prime_volume_solid_skeleton() && !solid_skeleton_protected_layer;
-    const bool no_wipe_tower_no_purge_mode = no_wipe_tower_no_purge_mode_enabled(*layer.object()->print());
-    const bool skeleton_packing_mode = flush_into_skeleton_packing_mode_enabled(*layer.object()->print());
-    const bool force_locked_zag_mode = solid_skeleton_mode || no_wipe_tower_no_purge_mode || skeleton_packing_mode;
+    const bool solid_skeleton_mode = !isolated_model_geometry && layer.object()->print()->has_prime_volume_solid_skeleton() && !solid_skeleton_protected_layer;
+    const bool automatic_no_wipe_mode = !isolated_model_geometry && automatic_no_wipe_tower_mode_enabled(*layer.object()->print());
+    const bool no_wipe_tower_no_purge_mode =
+        !isolated_model_geometry && automatic_no_wipe_tower_model_receiving_enabled(*layer.object()->print(), *layer.object());
+    const bool skeleton_packing_mode = !isolated_model_geometry && flush_into_skeleton_packing_mode_enabled(*layer.object()->print());
+    const auto texture_host = no_wipe_tower_no_purge_mode ? provisional_texture_body_host(layer) : std::nullopt;
+    const bool force_locked_zag_mode = solid_skeleton_mode || no_wipe_tower_no_purge_mode ||
+        skeleton_packing_mode;
     const size_t solid_skeleton_start_corner = solid_skeleton_mode ? ((layer.id() >= solid_skeleton_protected_layers ? layer.id() - solid_skeleton_protected_layers : 0) % 4) : 0;
 
 	auto append_flow_param = [](std::map<Flow, ExPolygons> &flow_params, Flow flow, const ExPolygon &exp) {
@@ -316,6 +598,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 	for (size_t region_id = 0; region_id < layer.regions().size(); ++ region_id) {
 		const LayerRegion  &layerm = *layer.regions()[region_id];
 		region_to_surface_params[region_id].assign(layerm.fill_surfaces.size(), nullptr);
+        size_t region_bridge_speed_group = 0;
 	    for (const Surface &surface : layerm.fill_surfaces.surfaces)
 	        if (surface.surface_type == stInternalVoid)
 	        	has_internal_voids = true;
@@ -327,10 +610,11 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                     (surface.surface_type == stInternal || simulate_solid_as_sparse);
 		        FlowRole extrusion_role = simulate_solid_as_sparse ? frInfill :
                     (surface.is_top() ? frTopSolidInfill : (surface.is_solid() ? frSolidInfill : frInfill));
-		        bool     is_bridge 	    = !simulate_solid_as_sparse && layer.id() > 0 && surface.is_bridge();
+		        bool     is_bridge 	    = !simulate_solid_as_sparse && (native ? !native->bed_contact : layer.id() > 0) && surface.is_bridge();
 		        params.extruder 	 = layerm.region().extruder(extrusion_role);
                 const bool no_wipe_tower_plain_infill = !simulate_wipe_skeleton &&
-                    !(no_wipe_tower_no_purge_mode && region_config.locked_skin_infill_pattern.value == ipConcentric) &&
+                    !(!automatic_no_wipe_mode && no_wipe_tower_no_purge_mode &&
+                      region_config.locked_skin_infill_pattern.value == ipConcentric) &&
                     (no_wipe_tower_no_purge_mode || skeleton_packing_mode) &&
                     surface.surface_type == stInternal &&
                     layer.object()->print()->layer_filament_wipe_packing_force_plain_infill(layerm, surface);
@@ -338,9 +622,27 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                     no_wipe_tower_plain_sparse_infill_pattern(region_config) : region_config.sparse_infill_pattern.value;
                 params.pattern    = simulate_wipe_skeleton ? ipLockedZag :
                                     ((force_locked_zag_mode && !no_wipe_tower_plain_infill) ? ipLockedZag : sparse_pattern);
-		        params.density       = simulate_wipe_skeleton ?
-                    std::max(configured_skeleton_infill_density_percent(layerm.layer()->object()->print()->config(), region_config), simulation->skeleton_density_percent) :
-                    sparse_infill_density_for_surface(layerm, surface);
+                // Automatic no-tower planning changes only real sparse internal
+                // surfaces. Legacy flush permissions do not select this capacity;
+                // final allocation rechecks the actual generated whole groups.
+                const float* automatic_density_override = automatic_no_wipe_mode &&
+                    simulation == nullptr && surface.surface_type == stInternal ?
+                    layer.object()->print()->layer_filament_wipe_packing_sparse_infill_density(layerm, surface) : nullptr;
+                params.density       = simulate_wipe_skeleton ?
+                    std::max(automatic_no_wipe_mode ? float(region_config.sparse_infill_density.value) :
+                        configured_skeleton_infill_density_percent(layer.object()->print()->config(), region_config),
+                        simulation->skeleton_density_percent) :
+                    (automatic_density_override != nullptr ?
+                        std::max({*automatic_density_override, float(region_config.sparse_infill_density.value),
+                                  float(region_config.minimum_skeleton_infill_density.value)}) :
+                        isolated_model_geometry ? static_cast<float>(region_config.sparse_infill_density) :
+                                    sparse_infill_density_for_surface(layerm, surface));
+                // The native automatic baseline and every density trial share the
+                // structural UI floor. Solid/bridge generation below keeps its
+                // own density and cannot become simulated spendable capacity.
+                if (no_wipe_tower_no_purge_mode && surface.surface_type == stInternal &&
+                    std::isfinite(region_config.sparse_infill_density.value) && region_config.sparse_infill_density.value > 0.)
+                    params.density = std::max(params.density, float(region_config.minimum_skeleton_infill_density.value));
                 params.backpack_region = no_wipe_tower_no_purge_mode && surface.surface_type == stInternal ? region_id + 1 : 0;
                 params.multiline     = int(region_config.fill_multiline);
                 params.lateral_lattice_angle_1 = region_config.lateral_lattice_angle_1;
@@ -353,16 +655,19 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 params.skeleton_pattern  = InfillPattern(0);
                 if (params.pattern == ipLockedZag) {
                     params.infill_lock_depth = force_locked_zag_mode ? 0 : scale_(region_config.infill_lock_depth);
-                    params.skin_infill_depth = scale_(simulate_wipe_skeleton ?
-                        layer_filament_wipe_skin_depth_mm(layerm) :
-                        lockedzag_skin_depth_for_layer_region(layerm, &surface));
+                    params.skin_infill_depth = scale_(simulate_wipe_skeleton && !automatic_no_wipe_mode ?
+                        layer_filament_wipe_skin_depth_mm(layerm, texture_host.value_or(region_config.wall_filament.value)) :
+                        isolated_model_geometry ? static_cast<float>(region_config.skin_infill_depth) :
+                    lockedzag_skin_depth_for_layer_region(layerm, &surface, texture_host.value_or(region_config.wall_filament.value)));
                     params.skin_pattern      = region_config.locked_skin_infill_pattern.value;
                     params.skeleton_pattern  = solid_skeleton_mode ? ipAlignedRectilinear :
                                                                           region_config.locked_skeleton_infill_pattern.value;
                     // Keep the configured skin pattern when flushing into the skeleton.
                     // Only the hidden skeleton pattern is specialized for this mode.
-                    const bool flush_into_skeleton = object_config.flush_into_skeleton.value;
-                    params.skeleton_pattern = flush_into_skeleton
+                    const bool tower_skeleton = !isolated_model_geometry && object_config.flush_into_skeleton.value &&
+                        with_tower_skeleton_capability(layer.object()->print()->config());
+                    // Only active tower skeletons specialize the pattern.
+                    params.skeleton_pattern = tower_skeleton
                         ? ipGrid
                         : (solid_skeleton_mode ? ipAlignedRectilinear :
                            region_config.locked_skeleton_infill_pattern.value);
@@ -417,6 +722,22 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                         params.extrusion_role = erSolidInfill;
                     }
                 }
+                params.floating_shell_bridge_speed_group = 0;
+                if (floating_shell_speed_groups && surface.surface_type == stInternalSolid && params.extrusion_role == erSolidInfill) {
+                    if (region_bridge_speed_group == 0) {
+                        // Tool overrides can select another nozzle after these regions have been grouped.
+                        const size_t nozzle_count = std::max<size_t>(1, layer.object()->print()->config().nozzle_diameter.size());
+                        std::vector<double> speeds(nozzle_count);
+                        for (size_t nozzle = 0; nozzle < nozzle_count; ++nozzle) {
+                            const double speed = region_config.get_abs_value_at("internal_bridge_speed", nozzle);
+                            // A nil override must have an ordered key distinct from any valid speed.
+                            speeds[nozzle] = std::isnan(speed) ? -1. : speed;
+                        }
+                        region_bridge_speed_group = floating_shell_speed_groups->emplace(
+                            std::move(speeds), floating_shell_speed_groups->size() + 1).first->second;
+                    }
+                    params.floating_shell_bridge_speed_group = region_bridge_speed_group;
+                }
                 params.bridge_angle = float(surface.bridge_angle);
                 params.solid_skeleton_wipe_path =
                     solid_skeleton_mode && params.pattern == ipLockedZag && params.extrusion_role == erInternalInfill;
@@ -443,13 +764,13 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 // Calculate the actual flow we'll be using for this infill.
 		        params.bridge = is_bridge || Fill::use_bridge_flow(params.pattern);
                 const bool is_thick_bridge = surface.is_bridge() && (surface.is_internal_bridge() ? object_config.thick_internal_bridges : object_config.thick_bridges);
-				params.flow   = params.bridge ?
+				params.flow   = native ? native->flow : params.bridge ?
 					//Orca: enable thick bridge based on config
 					layerm.bridging_flow(extrusion_role, is_thick_bridge) :
 					layerm.flow(extrusion_role, (surface.thickness == -1) ? layer.height : surface.thickness);
 				// record speed params
                 if (!params.bridge) {
-                    const size_t nozzle_idx = get_physical_nozzle_index(layer.object()->print()->config(), params.extruder);
+                    const size_t nozzle_idx = resolve_flow_nozzle_index(*layer.object()->print(), params.extruder);
                     if (params.extrusion_role == erInternalInfill)
                         params.sparse_infill_speed = region_config.sparse_infill_speed.get_at(nozzle_idx);
                     else if (params.extrusion_role == erTopSolidInfill)
@@ -469,7 +790,8 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 		        } else {
 					// Internal infill. Calculating infill line spacing independent of the current layer height and 1st layer status,
 					// so that internall infill will be aligned over all layers of the current region.
-		            params.spacing = layerm.region().flow(*layer.object(), frInfill, layer.object()->config().layer_height, false).spacing();
+		            params.spacing = native ? native->sparse_spacing :
+                        layerm.region().flow(*layer.object(), frInfill, layer.object()->config().layer_height, false).spacing();
 		            // Anchor a sparse infill to inner perimeters with the following anchor length:
 			        params.anchor_length = float(region_config.infill_anchor);
 					if (region_config.infill_anchor.percent)
@@ -483,11 +805,11 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 				//get locked region param
 				if (params.pattern == ipLockedZag){
 					const PrintObject *object = layerm.layer()->object();
-                    Flow skin_flow = params.bridge ? params.flow : resolve_infill_detail_flow_width(*object, layerm.region(), extrusion_role, true).flow(float((surface.thickness == -1) ? layer.height : surface.thickness));
+                    Flow skin_flow = params.bridge || (native && native->bed_contact) ? params.flow : resolve_infill_detail_flow_width(*object, layerm.region(), extrusion_role, true).flow(float((surface.thickness == -1) ? layer.height : surface.thickness));
 					//add skin flow
 					append_flow_param(lock_param.skin_flow_params, skin_flow, surface.expolygon);
 
-					Flow skeleton_flow = params.bridge ? params.flow : resolve_infill_detail_flow_width(*object, layerm.region(), extrusion_role, false).flow(float((surface.thickness == -1) ? layer.height : surface.thickness));
+					Flow skeleton_flow = params.bridge || (native && native->bed_contact) ? params.flow : resolve_infill_detail_flow_width(*object, layerm.region(), extrusion_role, false).flow(float((surface.thickness == -1) ? layer.height : surface.thickness));
 					// add skeleton flow
 					append_flow_param(lock_param.skeleton_flow_params, skeleton_flow, surface.expolygon);
 
@@ -547,7 +869,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 	        }
 	}
 
-    {
+    if (!native || !native->surfaces_partitioned) {
 		Polygons all_polygons;
 		for (SurfaceFill &fill : surface_fills)
 			if (! fill.expolygons.empty()) {
@@ -713,6 +1035,7 @@ struct LockedZagCachedSurface
 {
     const LayerRegion*                    layer_region = nullptr;
     SurfaceFillParams                     params;
+    float configured_skeleton_density_percent = 0.f;
     std::vector<LockedZagCachedSkeletonPart> parts;
 };
 
@@ -737,22 +1060,32 @@ void add_lockedzag_skeleton_metrics(const Polylines& polylines, const Flow& flow
 
 struct LockedZagSkeletonSimulation::Impl
 {
-    const Layer* layer = nullptr;
+    struct Cache {
+        std::once_flag once;
+        std::vector<LockedZagCachedSurface> surfaces;
+    };
+    const Layer* layer;
     BoundingBox bbox;
-    coord_t     bbox_height = 0;
-    double      resolution = 0.;
-    std::vector<LockedZagCachedDensityRegion> density_regions;
-    std::vector<LockedZagCachedSurface>        surfaces;
+    double resolution;
+    bool include_solid_as_sparse;
+    Cache aggregate;
+    Cache joint;
 };
 
 LockedZagSkeletonSimulation::LockedZagSkeletonSimulation(const Layer& layer, bool include_solid_as_sparse)
     : m_impl(new Impl)
 {
-    m_impl->layer       = &layer;
-    m_impl->bbox        = layer.object()->bounding_box();
-    m_impl->bbox_height = layer.object()->height();
-    m_impl->resolution  = layer.object()->print()->config().resolution.value;
+    m_impl->layer = &layer;
+    m_impl->bbox = layer.object()->bounding_box();
+    m_impl->resolution = layer.object()->print()->config().resolution.value;
+    m_impl->include_solid_as_sparse = include_solid_as_sparse;
+}
 
+// Build only the domains consumed by the requested simulation. The two APIs
+// differ in their density key and the coordinate frame used for clipping.
+static std::vector<LockedZagCachedSurface> build_skeleton_surfaces(
+    const Layer& layer, const BoundingBox& bbox, bool include_solid_as_sparse, bool joint)
+{
     // Keep the configured density while building the geometry cache. Candidate
     // densities change line spacing only; the clipped layer regions do not.
     LockedZagSimulationOverride simulation;
@@ -761,13 +1094,14 @@ LockedZagSkeletonSimulation::LockedZagSkeletonSimulation(const Layer& layer, boo
     LockRegionParam lock_param;
     std::vector<SurfaceFill> surface_fills = group_fills(layer, lock_param, &simulation);
 
-    m_impl->density_regions.reserve(lock_param.skeleton_density_params.size());
+    std::vector<LockedZagCachedDensityRegion> density_regions;
+    density_regions.reserve(lock_param.skeleton_density_params.size());
     for (const auto& density_entry : lock_param.skeleton_density_params) {
         LockedZagCachedDensityRegion cached_region;
         cached_region.density    = density_entry.first;
         cached_region.expolygons = union_safety_offset_ex(density_entry.second);
         if (!cached_region.expolygons.empty())
-            m_impl->density_regions.emplace_back(std::move(cached_region));
+            density_regions.emplace_back(std::move(cached_region));
     }
 
     std::vector<LockedZagCachedFlowRegion> flow_regions;
@@ -780,7 +1114,11 @@ LockedZagSkeletonSimulation::LockedZagSkeletonSimulation(const Layer& layer, boo
             flow_regions.emplace_back(std::move(cached_region));
     }
 
-    m_impl->surfaces.reserve(surface_fills.size());
+    const Print& print = *layer.object()->print();
+    const bool solid_skeleton = joint && print.has_prime_volume_solid_skeleton() && layer.id() >= 2;
+    const bool use_sparse_key = !joint || automatic_no_wipe_tower_mode_enabled(print);
+    std::vector<LockedZagCachedSurface> surfaces;
+    surfaces.reserve(surface_fills.size());
     for (const SurfaceFill& surface_fill : surface_fills) {
         if (surface_fill.params.pattern != ipLockedZag ||
             surface_fill.params.extrusion_role != erInternalInfill ||
@@ -790,62 +1128,69 @@ LockedZagSkeletonSimulation::LockedZagSkeletonSimulation(const Layer& layer, boo
         LockedZagCachedSurface cached_surface;
         cached_surface.layer_region = layer.regions()[surface_fill.region_id];
         cached_surface.params       = surface_fill.params;
+        cached_surface.configured_skeleton_density_percent = float(
+            cached_surface.layer_region->region().config().minimum_skeleton_infill_density.value);
         cached_surface.parts.reserve(surface_fill.expolygons.size());
+        const bool mirror = joint && surface_fill.params.symmetric_infill_y_axis;
+        coord_t axis = 0;
+        if (mirror) {
+            std::unique_ptr<Fill> outer(Fill::new_from_type(ipLockedZag));
+            outer->set_bounding_box(bbox);
+            axis = outer->extended_object_bounding_box().center().x();
+        }
+        const float density_key = solid_skeleton ? 1.f : float(0.01 *
+            (use_sparse_key ? surface_fill.params.density : cached_surface.configured_skeleton_density_percent));
+        const auto density_region = std::find_if(density_regions.begin(), density_regions.end(),
+            [density_key](const auto& region) { return std::abs(region.density - density_key) <= EPSILON; });
 
         for (const ExPolygon& expoly : surface_fill.expolygons) {
-            ExPolygons skeleton_expolygons = offset_ex(
-                ExPolygons{expoly}, -double(surface_fill.params.skin_infill_depth));
-
-            // Retain the one-time safety-expanded density clipping used by
-            // FillLockedZag. It is independent of the candidate line spacing.
-            const float density_key = float(0.01 * surface_fill.params.density);
-            for (const LockedZagCachedDensityRegion& density_region : m_impl->density_regions) {
-                if (std::abs(density_region.density - density_key) <= EPSILON) {
-                    skeleton_expolygons = intersection_ex(
-                        density_region.expolygons, skeleton_expolygons);
-                    break;
-                }
-            }
-
-            skeleton_expolygons = intersection_ex(
-                offset_ex(skeleton_expolygons, double(surface_fill.params.infill_lock_depth)),
-                ExPolygons{expoly});
-            if (skeleton_expolygons.empty())
+            ExPolygons source{expoly};
+            if (mirror)
+                source.front().symmetric_y(axis);
+            ExPolygons skeleton = offset_ex(source, -double(surface_fill.params.skin_infill_depth));
+            if (density_region != density_regions.end())
+                skeleton = intersection_ex(density_region->expolygons, skeleton);
+            skeleton = intersection_ex(offset_ex(skeleton, double(surface_fill.params.infill_lock_depth)), source);
+            if (skeleton.empty())
                 continue;
 
             LockedZagCachedSkeletonPart cached_part;
             cached_part.surface = surface_fill.surface;
             cached_part.surface.surface_type = stInternal;
             cached_part.surface.expolygon = expoly;
-            cached_part.skeleton_expolygons = std::move(skeleton_expolygons);
+            cached_part.skeleton_expolygons = std::move(skeleton);
             cached_part.no_overlap_expolygons = intersection_ex(
-                surface_fill.no_overlap_expolygons,
-                ExPolygons{expoly}, ApplySafetyOffset::Yes);
+                surface_fill.no_overlap_expolygons, ExPolygons{expoly}, ApplySafetyOffset::Yes);
 
+            // Joint fillers mirror the output back before flow clipping.
+            ExPolygons mirrored_output;
+            if (mirror) {
+                mirrored_output = cached_part.skeleton_expolygons;
+                for (ExPolygon& part : mirrored_output)
+                    part.symmetric_y(axis);
+            }
+            const auto& output_domain = mirror ? mirrored_output : cached_part.skeleton_expolygons;
             for (const LockedZagCachedFlowRegion& flow_region : flow_regions) {
-                ExPolygons clipped_region = intersection_ex(
-                    flow_region.expolygons, cached_part.skeleton_expolygons);
-                if (clipped_region.empty())
-                    continue;
-                cached_part.flow_regions.push_back(
-                    LockedZagCachedFlowRegion{flow_region.flow, std::move(clipped_region)});
+                ExPolygons clipped = intersection_ex(flow_region.expolygons, output_domain);
+                if (!clipped.empty())
+                    cached_part.flow_regions.push_back({flow_region.flow, std::move(clipped)});
             }
 
             cached_surface.parts.emplace_back(std::move(cached_part));
         }
 
         if (!cached_surface.parts.empty())
-            m_impl->surfaces.emplace_back(std::move(cached_surface));
+            surfaces.emplace_back(std::move(cached_surface));
     }
-
+    return surfaces;
 }
 
 LockedZagSkeletonSimulation::~LockedZagSkeletonSimulation() = default;
 
-LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(
-    float skeleton_density_percent, const LayerRegion* only_region) const
+LockedZagSkeletonGroupsByRegion LockedZagSkeletonSimulation::simulate_groups_impl(
+    float skeleton_density_percent, bool joint_density_planning, const LayerRegion* only_region) const
 {
-    LockedZagSkeletonMetricsByRegion result;
+    LockedZagSkeletonGroupsByRegion result;
     if (!m_impl || m_impl->layer == nullptr)
         return result;
 
@@ -854,7 +1199,13 @@ LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(
     const PrintConfig& print_config = layer.object()->print()->config();
     const PrintObjectConfig& print_object_config = layer.object()->config();
 
-    for (const LockedZagCachedSurface& cached_surface : m_impl->surfaces) {
+    // A simulator can be shared by parallel callers. Publish a complete,
+    // immutable cache once per requested API, independent of trial density.
+    auto& cache = joint_density_planning ? m_impl->joint : m_impl->aggregate;
+    std::call_once(cache.once, [&] {
+        cache.surfaces = build_skeleton_surfaces(layer, m_impl->bbox, m_impl->include_solid_as_sparse, joint_density_planning);
+    });
+    for (const LockedZagCachedSurface& cached_surface : cache.surfaces) {
         const LayerRegion* layer_region = cached_surface.layer_region;
         if (layer_region == nullptr || (only_region != nullptr && layer_region != only_region))
             continue;
@@ -869,7 +1220,9 @@ LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(
         skeleton_f->angle           = cached_surface.params.angle;
         skeleton_f->spacing         = cached_surface.params.spacing;
         skeleton_f->overlap         = 0.;
-        const float effective_density = std::max(cached_surface.params.density, requested_density);
+        const float effective_density = joint_density_planning ?
+            std::max({cached_surface.params.density, cached_surface.configured_skeleton_density_percent, requested_density}) :
+            std::max(cached_surface.params.density, requested_density);
         // Match FillLockedZag's inner skeleton filler. copy_fill_data() keeps the
         // default rotation mode and copies the outer link limit, which is zero
         // when Layer::make_fills() creates the outer LockedZag filler.
@@ -914,15 +1267,20 @@ LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(
         params.symmetric_infill_y_axis = cached_surface.params.symmetric_infill_y_axis;
         const coord_t symmetric_axis = skeleton_f->extended_object_bounding_box().center().x();
 
-        LockedZagSkeletonMetrics& metrics = result[layer_region];
+        auto& groups = result[layer_region];
         for (const LockedZagCachedSkeletonPart& cached_part : cached_surface.parts) {
+            // One native fill_surface_extrusion call publishes ONE skeleton root.
+            // Offset islands and flow subregions below are not independent bins.
+            LockedZagSkeletonMetrics metrics;
+            bool complete_group_valid = true;
             skeleton_f->no_overlap_expolygons = cached_part.no_overlap_expolygons;
             for (const ExPolygon& skeleton_expoly : cached_part.skeleton_expolygons) {
                 Surface skeleton_surface = cached_part.surface;
                 skeleton_surface.expolygon = skeleton_expoly;
                 if (params.symmetric_infill_y_axis) {
                     params.symmetric_y_axis = symmetric_axis;
-                    skeleton_surface.expolygon.symmetric_y(params.symmetric_y_axis);
+                    if (!joint_density_planning)
+                        skeleton_surface.expolygon.symmetric_y(params.symmetric_y_axis);
                 }
 
                 // Fill may adjust spacing for a full-density request.
@@ -931,20 +1289,94 @@ LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(
                 try {
                     skeleton_lines = skeleton_f->fill_surface(&skeleton_surface, params);
                 } catch (InfillFailedException&) {
+                    if (joint_density_planning) {
+                        // The native outer catch precedes skeleton publication.
+                        // An earlier island cannot rescue a failed complete root.
+                        complete_group_valid = false;
+                        break;
+                    }
                     continue;
                 }
 
                 for (const LockedZagCachedFlowRegion& flow_region : cached_part.flow_regions) {
                     const Polylines clipped_lines = intersection_pl(
                         skeleton_lines, flow_region.expolygons);
-                    add_lockedzag_skeleton_metrics(clipped_lines, flow_region.flow, metrics);
+                    if (!joint_density_planning) {
+                        add_lockedzag_skeleton_metrics(clipped_lines, flow_region.flow, metrics);
+                        continue;
+                    }
+                    for (const Polyline& line : clipped_lines) {
+                        // Native append ignores invalid polylines. Every accepted
+                        // leaf must independently satisfy pure positive-E credit.
+                        if (!line.is_valid())
+                            continue;
+                        // The formal plan sees optimized motion. Use the same
+                        // fitting policy on a private trial path before valuing
+                        // a density candidate; never measure its mirror chords.
+                        ExtrusionPath trial(erInternalInfill, flow_region.flow.mm3_per_mm(),
+                            float(flow_region.flow.width()), float(flow_region.flow.height()));
+                        trial.polyline = line;
+                        trial.set_locked_zag_skeleton(true);
+                        if (print_config.enable_arc_fitting && !print_config.spiral_mode)
+                            layer_region->simplify_path(&trial);
+                        const double length = FlushReceiver::receiver_motion_length(trial.polyline);
+                        const double mm3_per_mm = flow_region.flow.mm3_per_mm();
+                        const float width = float(flow_region.flow.width());
+                        const float height = float(flow_region.flow.height());
+                        if (!std::isfinite(length) || length <= 0. ||
+                            !std::isfinite(mm3_per_mm) || mm3_per_mm <= 0. ||
+                            !std::isfinite(width) || width <= 0.f || !std::isfinite(height) || height <= 0.f) {
+                            complete_group_valid = false;
+                            break;
+                        }
+                        // Match the formal collector's per-leaf E5 bound. The
+                        // volume stays geometric: the allocator applies flow and
+                        // incoming filament area to this SAME proved count later.
+                        // A failed count invalidates the complete root, not merely
+                        // this leaf; a valid prefix cannot hide an overflow.
+                        if (!FlushReceiver::accumulate_receiver_e_quantization_steps(
+                                FlushReceiver::receiver_motion_point_count(trial.polyline), metrics.e_quantization_steps)) {
+                            complete_group_valid = false;
+                            break;
+                        }
+                        metrics.trajectory_length_mm += length;
+                        metrics.extrusion_volume_mm3 += length * mm3_per_mm - FlushReceiver::receiver_motion_rounding_loss(trial);
+                    }
+                    if (!complete_group_valid)
+                        break;
                 }
+                if (!complete_group_valid)
+                    break;
             }
+            if (!joint_density_planning || (complete_group_valid &&
+                std::isfinite(metrics.trajectory_length_mm) && metrics.trajectory_length_mm > 0. &&
+                std::isfinite(metrics.extrusion_volume_mm3) && metrics.extrusion_volume_mm3 > 0. &&
+                metrics.e_quantization_steps != 0))
+                groups.emplace_back(metrics);
         }
     }
 
     return result;
 }
+
+LockedZagSkeletonGroupsByRegion LockedZagSkeletonSimulation::simulate_groups(float skeleton_density_percent, const LayerRegion* only_region) const
+{
+    return simulate_groups_impl(skeleton_density_percent, true, only_region);
+}
+
+LockedZagSkeletonMetricsByRegion LockedZagSkeletonSimulation::simulate(float skeleton_density_percent, const LayerRegion* only_region) const
+{
+    LockedZagSkeletonMetricsByRegion result;
+    for (const auto& region_groups : simulate_groups_impl(skeleton_density_percent, false, only_region)) {
+        auto& total = result[region_groups.first];
+        for (const LockedZagSkeletonMetrics& group : region_groups.second) {
+            total.trajectory_length_mm += group.trajectory_length_mm;
+            total.extrusion_volume_mm3 += group.extrusion_volume_mm3;
+        }
+    }
+    return result;
+}
+
 LockedZagSkeletonMetricsByRegion simulate_layer_filament_wipe_locked_zag(
     const Layer& layer, float skeleton_density_percent)
 {
@@ -1005,7 +1437,7 @@ LockedZagSkeletonMetricsByRegion simulate_layer_filament_wipe_locked_zag(
         params.locked_zag = true;
         params.infill_lock_depth = surface_fill.params.infill_lock_depth;
         params.skin_infill_depth = surface_fill.params.skin_infill_depth;
-        params.skin_inside_out = no_wipe_tower_no_purge_mode_enabled(*layer.object()->print());
+        params.skin_inside_out = automatic_no_wipe_tower_model_receiving_enabled(*layer.object()->print(), *layer.object());
         filler->set_lock_region_param(lock_param);
         filler->set_skin_and_skeleton_pattern(surface_fill.params.skin_pattern,
                                               surface_fill.params.skeleton_pattern);
@@ -1071,11 +1503,10 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 }
 #endif
 
-struct FloatingShellSupport
-{
-    ExPolygons unsupported_areas;
-    Polygons sparse_footprints;
-};
+// The sparse generator consumes the local groups (including their polygons).
+static Polylines sparse_infill_polylines_for_anchoring(const Layer& layer, std::vector<SurfaceFill> surface_fills,
+    FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree,
+    FillLightning::Generator* lightning_generator, const Point& offset);
 
 static FloatingShellSupport floating_shell_support(const Layer& layer, const Point& offset)
 {
@@ -1089,6 +1520,8 @@ static FloatingShellSupport floating_shell_support(const Layer& layer, const Poi
             region->fill_surfaces.filter_by_types({stInternal, stInternalVoid})));
     result.unsupported_areas = shrink_ex(union_ex(result.unsupported_areas), SCALED_EPSILON);
 
+    result.unsupported_bounds = get_extents(result.unsupported_areas);
+
     // The existing bridge-anchoring helper subtracts raft layers, whereas CP's
     // printed infill uses the absolute layer id. Do not use a shifted pattern
     // as an anchor; the area mask still provides conservative supported starts.
@@ -1096,7 +1529,7 @@ static FloatingShellSupport floating_shell_support(const Layer& layer, const Poi
         return result;
 
     LockRegionParam unused_lock_params;
-    const std::vector<SurfaceFill> lower_fills = group_fills(*lower, unused_lock_params);
+    std::vector<SurfaceFill> lower_fills = group_fills(*lower, unused_lock_params);
     for (const SurfaceFill& fill : lower_fills) {
         // These patterns require generator context or CP-specific parameters
         // that the anchoring helper does not reproduce. Keep area-based support
@@ -1115,15 +1548,37 @@ static FloatingShellSupport floating_shell_support(const Layer& layer, const Poi
     for (const LayerRegion* region : lower->regions())
         reference_width += region->flow(frInfill).scaled_width();
     reference_width /= lower->regions().size();
-    const Polylines lines = lower->generate_sparse_infill_polylines_for_anchoring(nullptr, nullptr, nullptr, offset);
+    const Polylines lines = sparse_infill_polylines_for_anchoring(*lower, std::move(lower_fills), nullptr, nullptr, nullptr, offset);
     result.sparse_footprints = union_(Slic3r::offset(lines, float(reference_width / 2.)));
     return result;
 }
 
 // friend to Layer
-void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree, const Point offset, FillLightning::Generator* lightning_generator)
+bool NativeFillContext::fill_one(Fill &pattern, Surface &surface, const FillParams &params,
+                                 ExtrusionEntityCollection &out) const
 {
-    const auto check_cancel = [print = this->object()->print()] {
+    // Some generators append more than one collection. Discard all partial
+    // paths of this face on failure, leaving previously completed faces intact.
+    ExtrusionEntityCollection staged;
+    try {
+        pattern.fill_surface_extrusion(&surface, params, staged.entities);
+    } catch (const InfillFailedException &) {
+        if (throw_if_canceled) throw_if_canceled();
+        if (!failed_surfaces || bridge_scan != BridgeScan::Normal) throw;
+        if (params.symmetric_infill_y_axis)
+            surface.expolygon.symmetric_y(params.symmetric_y_axis);
+        failed_surfaces->emplace_back(std::move(surface.expolygon));
+        return false;
+    }
+    out.append(std::move(staged.entities));
+    return true;
+}
+
+void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree, const Point offset, FillLightning::Generator* lightning_generator, const NativeFillContext* native)
+{
+    const auto check_cancel = [print = this->object()->print(), native] {
+        if (native && native->throw_if_canceled)
+            native->throw_if_canceled();
         if (print->canceled())
             throw CanceledException();
     };
@@ -1139,7 +1594,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 //	this->export_region_fill_surfaces_to_svg_debug("10_fill-initial");
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
     LockRegionParam lock_param;
-    std::vector<SurfaceFill>     surface_fills = group_fills(*this, lock_param);
+    std::vector<SurfaceFill>     surface_fills = group_fills(*this, lock_param, nullptr, native);
 	const Slic3r::BoundingBox bbox 			= this->object()->bounding_box();
 	const auto                resolution 	= this->object()->print()->config().resolution.value;
 
@@ -1150,10 +1605,13 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 	}
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
-    std::unique_ptr<FloatingShellSupport> floating_support;
+    std::shared_ptr<const FloatingShellSupport> floating_support;
     for (SurfaceFill &surface_fill : surface_fills) {
         // Create the filler object.
-        std::unique_ptr<Fill> f = std::unique_ptr<Fill>(Fill::new_from_type(surface_fill.params.pattern));
+        const bool native_monotonic_top = native && surface_fill.params.pattern == ipMonotonicLine &&
+            surface_fill.params.extrusion_role == erTopSolidInfill && !surface_fill.params.bridge;
+        std::unique_ptr<Fill> f(native_monotonic_top ? static_cast<Fill *>(new FillMonotonicLineWGapFill()) :
+                                  Fill::new_from_type(surface_fill.params.pattern));
         if (auto *hilbert = dynamic_cast<FillHilbertCurve *>(f.get()))
             hilbert->set_cancel_callback(check_cancel);
         f->set_bounding_box(bbox);
@@ -1175,19 +1633,21 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         f->print_object_config = &this->object()->config();
         if (surface_fill.params.pattern == ipFloatingConcentric) {
             if (!floating_support)
-                floating_support = std::make_unique<FloatingShellSupport>(floating_shell_support(*this, offset));
-            auto* floating = static_cast<FillFloatingConcentric*>(f.get());
-            floating->lower_layer_unsupport_areas = floating_support->unsupported_areas;
-            floating->lower_sparse_polys = floating_support->sparse_footprints;
+                floating_support = std::make_shared<const FloatingShellSupport>(floating_shell_support(*this, offset));
+            static_cast<FillFloatingConcentric*>(f.get())->lower_support = floating_support;
         }
         //this->object()->con
 
         LayerRegion* layerm = this->m_regions[surface_fill.region_id];
         //creality for zero linewidth
         const PrintConfig &print_config = this->object()->print()->config();
-        const size_t nozzle_index = get_physical_nozzle_index(print_config, layerm->region().extruder(frInfill) - 1);
+        const size_t nozzle_index = resolve_flow_nozzle_index(*this->object()->print(), layerm->region().extruder(frInfill));
         const double nozzle_diameter = print_config.nozzle_diameter.get_at(nozzle_index);
-        double sparse_infill_line_width = nozzle_variant_abs_value(layerm->region().config().sparse_infill_line_width, nozzle_index, nozzle_diameter);
+        double sparse_infill_line_width = native ? native->sparse_line_width :
+            nozzle_variant_abs_value(layerm->region().config().sparse_infill_line_width, nozzle_index, nozzle_diameter);
+        if (!native && multi_nozzle_diameter_mode_enabled(print_config))
+            sparse_infill_line_width = resolve_model_flow_width(*this->object(), layerm->region(), frInfill, false)
+                .flow(float(this->height)).width();
         if(sparse_infill_line_width == 0.0)
             sparse_infill_line_width = nozzle_diameter;
         double infill_line_distance = layerm->region().config().sparse_infill_density <= 0 ? 4.6 : sparse_infill_line_width * 100.0 / layerm->region().config().sparse_infill_density;
@@ -1229,12 +1689,14 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         FillParams params;
         params.density 		     = float(0.01 * surface_fill.params.density);
         params.multiline         = surface_fill.params.multiline;
-		params.dont_adjust		 = false; //  surface_fill.params.dont_adjust;
+		params.dont_adjust		 = native && surface_fill.params.bridge; // Preserve the resolved bridge cross-section.
         params.anchor_length     = surface_fill.params.anchor_length;
 		params.anchor_length_max = surface_fill.params.anchor_length_max;
 		params.resolution        = resolution;
         params.use_arachne       = surface_fill.params.pattern == ipConcentric || surface_fill.params.pattern == ipConcentricInternal || surface_fill.params.pattern == ipFloatingConcentric;
         params.layer_height      = layerm->layer()->height;
+        params.nozzle_diameter_override = native ? native->flow.nozzle_diameter() : 0.;
+        params.propagate_fill_failure = native != nullptr;
         params.lateral_lattice_angle_1   = surface_fill.params.lateral_lattice_angle_1;
         params.lateral_lattice_angle_2   = surface_fill.params.lateral_lattice_angle_2;
         params.infill_overhang_angle   = surface_fill.params.infill_overhang_angle;
@@ -1432,7 +1894,8 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 			params.locked_zag = true;
             params.infill_lock_depth = surface_fill.params.infill_lock_depth;
             params.skin_infill_depth = surface_fill.params.skin_infill_depth;
-            params.skin_inside_out = no_wipe_tower_no_purge_mode_enabled(*this->object()->print());
+            params.skin_inside_out = native == nullptr && !this->object()->is_detached_model_geometry() &&
+                    automatic_no_wipe_tower_model_receiving_enabled(*this->object()->print(), *this->object());
             f->set_lock_region_param(lock_param);
             f->set_skin_and_skeleton_pattern(surface_fill.params.skin_pattern, surface_fill.params.skeleton_pattern);
         }
@@ -1466,10 +1929,24 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 			if(surface_fill.params.bridge && surface_fill.surface.is_external() && surface_fill.params.density > 99.0){
 				params.density = layerm->region().config().bridge_density.get_abs_value(1.0);
 			}
+            if (native && native->bridge_scan != NativeFillContext::BridgeScan::Normal && surface_fill.params.bridge &&
+                FillRectilinear::supports_centered_bridge(params.pattern)) {
+                params.retain_narrow_bridge_core = native->bridge_scan == NativeFillContext::BridgeScan::CenteredNarrow;
+                const auto shift = static_cast<const FillRectilinear &>(*f).centered_bridge_shift(surface_fill.surface, params);
+                if (!shift || (*shift == 0 && !params.retain_narrow_bridge_core))
+                    continue;
+                params.horiz_move = *shift;
+            }
 			// BBS: make fill
-			f->fill_surface_extrusion(&surface_fill.surface,
-				params,
-				m_regions[surface_fill.region_id]->fills.entities);
+            auto &fills = m_regions[surface_fill.region_id]->fills;
+            const size_t before = fills.entities.size();
+            if (native) {
+                if (!native->fill_one(*f, surface_fill.surface, params, fills)) continue;
+            } else {
+                f->fill_surface_extrusion(&surface_fill.surface, params, fills.entities);
+            }
+            if (native_monotonic_top && native->empty_monotonic_tops && fills.entities.size() == before)
+                native->empty_monotonic_tops->emplace_back(std::move(surface_fill.surface.expolygon));
             check_cancel();
 		}
     }
@@ -1481,9 +1958,13 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 	for (LayerRegion *layerm : m_regions)
 	    for (const ExtrusionEntity *thin_fill : layerm->thin_fills.entities) {
 	        ExtrusionEntityCollection &collection = *(new ExtrusionEntityCollection());
+	        collection.texture_mapping_extruder_override =
+	            layerm->thin_fills.texture_mapping_extruder_override;
 	        layerm->fills.entities.push_back(&collection);
 	        collection.entities.push_back(thin_fill->clone());
 	    }
+
+    finalize_texture_mapping_body_tool_routing(*this);
 
 #ifndef NDEBUG
 	for (LayerRegion *layerm : m_regions)
@@ -1493,13 +1974,18 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 }
 
 Polylines Layer::generate_sparse_infill_polylines_for_anchoring(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree, FillLightning::Generator* lightning_generator, const Point offset) const
-//Polylines Layer::generate_sparse_infill_polylines_for_anchoring(FillAdaptivinfill_polylines_for_anchoring(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree,  FillLightning::Generator* lightning_generator) const
-//Polylines Layer::generate_sparse_infill_polylines_for_anchoring(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree, FillLightning::Generator* lightning_generator, Cross::SierpinskiFillProvider* cross_fill_provider, const Point offset) const
 {
     LockRegionParam skin_inner_param;
-    std::vector<SurfaceFill> surface_fills = group_fills(*this, skin_inner_param);
-	const Slic3r::BoundingBox bbox = this->object()->bounding_box();
-	const auto                resolution = this->object()->print()->config().resolution.value;
+    return sparse_infill_polylines_for_anchoring(*this, group_fills(*this, skin_inner_param),
+        adaptive_fill_octree, support_fill_octree, lightning_generator, offset);
+}
+
+static Polylines sparse_infill_polylines_for_anchoring(const Layer& layer, std::vector<SurfaceFill> surface_fills,
+    FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree,
+    FillLightning::Generator* lightning_generator, const Point& offset)
+{
+	const Slic3r::BoundingBox bbox = layer.object()->bounding_box();
+	const auto                resolution = layer.object()->print()->config().resolution.value;
 
     Polylines sparse_infill_polylines{};
 
@@ -1513,7 +1999,7 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(FillAdaptive::Oc
         case ipField:
             // Use the selected regular TPMS cell to estimate bridge directions.
             // FillField's non-extrusion fallback generates straight lines instead.
-            switch (m_regions[surface_fill.region_id]->region().config().cell_type.value) {
+            switch (layer.regions()[surface_fill.region_id]->region().config().cell_type.value) {
             case FieldCell_Gyroid:   anchoring_pattern = ipGyroid; break;
             case FieldCell_SchwarzD: anchoring_pattern = ipTpmsD; break;
             case FieldCell_FK:       anchoring_pattern = ipTpmsFK; break;
@@ -1562,20 +2048,23 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(FillAdaptive::Oc
         // Create the filler object.
         std::unique_ptr<Fill> f = std::unique_ptr<Fill>(Fill::new_from_type(anchoring_pattern));
         f->set_bounding_box(bbox);
-        f->layer_id = this->id() - this->object()->get_layer(0)->id(); // We need to subtract raft layers.
-        f->z        = this->print_z;
+        f->layer_id = layer.id() - layer.object()->get_layer(0)->id(); // We need to subtract raft layers.
+        f->z        = layer.print_z;
         f->angle    = surface_fill.params.angle;
         f->adapt_fill_octree   = (surface_fill.params.pattern == ipSupportCubic) ? support_fill_octree : adaptive_fill_octree;
-        f->print_config        = &this->object()->print()->config();
-        f->print_object_config = &this->object()->config();
+        f->print_config        = &layer.object()->print()->config();
+        f->print_object_config = &layer.object()->config();
 
-        LayerRegion &layerm = *m_regions[surface_fill.region_id];
+        const LayerRegion &layerm = *layer.regions()[surface_fill.region_id];
 
         //creality for zero linewidth
-        const PrintConfig &print_config = this->object()->print()->config();
-        const size_t nozzle_index = get_physical_nozzle_index(print_config, layerm.region().extruder(frInfill) - 1);
+        const PrintConfig &print_config = layer.object()->print()->config();
+        const size_t nozzle_index = resolve_flow_nozzle_index(*layer.object()->print(), layerm.region().extruder(frInfill));
         const double nozzle_diameter = print_config.nozzle_diameter.get_at(nozzle_index);
         double sparse_infill_line_width = nozzle_variant_abs_value(layerm.region().config().sparse_infill_line_width, nozzle_index, nozzle_diameter);
+        if (multi_nozzle_diameter_mode_enabled(print_config))
+            sparse_infill_line_width = resolve_model_flow_width(*layer.object(), layerm.region(), frInfill, false)
+                .flow(float(layer.height)).width();
         if(sparse_infill_line_width == 0.0)
             sparse_infill_line_width = nozzle_diameter;
         double infill_line_distance = layerm.region().config().sparse_infill_density <= 0 ? 4.6 : sparse_infill_line_width * 100.0 / layerm.region().config().sparse_infill_density;
@@ -1584,15 +2073,15 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(FillAdaptive::Oc
             dynamic_cast<FillLightning::Filler *>(f.get())->generator = lightning_generator;
         else if (surface_fill.params.pattern == ipCross || surface_fill.params.pattern == ipCross3d)
         {
-            auto boundingbox = this->object()->bounding_box();
+            auto boundingbox = layer.object()->bounding_box();
             dynamic_cast<FillCross*>(f.get())->set_cross_fill_provider(boundingbox, offset, surface_fill.params.pattern, infill_line_distance * 1000.0f, sparse_infill_line_width * 1000.0f);
         }
         else if (surface_fill.params.pattern == ipquarter_cubic || surface_fill.params.pattern == iptetrahedral)
         {
-            Vec3crd center = this->object()->size();
+            Vec3crd center = layer.object()->size();
             Point _offset = offset;
 
-            dynamic_cast<FillQuarter*>(f.get())->setOrigin(surface_fill.params.pattern,Point(center.x() / 2.0, center.y() / 2.0), _offset, slice_z* 1000.0f, infill_line_distance * 1000.0f, sparse_infill_line_width * 1000.0f);
+            dynamic_cast<FillQuarter*>(f.get())->setOrigin(surface_fill.params.pattern,Point(center.x() / 2.0, center.y() / 2.0), _offset, layer.slice_z* 1000.0f, infill_line_distance * 1000.0f, sparse_infill_line_width * 1000.0f);
         }
 
         // calculate flow spacing for infill pattern generation
@@ -1773,7 +2262,8 @@ void Layer::make_ironing()
 
 		// Create the ironing extrusions for regions <i, j)
 		ExPolygons ironing_areas;
-		double nozzle_dmr = get_physical_nozzle_diameter(this->object()->print()->config(), ironing_params.extruder - 1);
+		const size_t nozzle_index = resolve_flow_nozzle_index(*this->object()->print(), ironing_params.extruder);
+		double nozzle_dmr = this->object()->print()->config().nozzle_diameter.get_at(nozzle_index);
 		if (ironing_params.just_infill) {
 			//TODO just_infill is currently not used.
 			// Just infill.
@@ -1859,6 +2349,10 @@ void Layer::make_ironing()
 		// Regions up to j were processed.
 		i = j;
 	}
+
+    // Ironing appends new fill collections after make_fills(). Re-assert the
+    // per-layer body routing so those paths cannot fall back to a base tool.
+    finalize_texture_mapping_body_tool_routing(*this);
 }
 
 } // namespace Slic3r

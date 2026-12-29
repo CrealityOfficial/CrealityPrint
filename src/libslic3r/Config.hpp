@@ -3,6 +3,8 @@
 
 #include <assert.h>
 #include <map>
+#include <functional>
+#include <iosfwd>
 #include <climits>
 #include "clonable_ptr.hpp"
 #include "Exception.hpp"
@@ -1788,6 +1790,8 @@ public:
     ConfigOptionType                    type            = coNone;
 	// If a type is nullable, then it accepts a "nil" value (scalar) or "nil" values (vector).
 	bool								nullable		= false;
+    // A complete project may omit this option when its registered default preserves the previous behavior.
+    bool                                default_when_missing_from_project = false;
     // Default value of this option. The default value object is owned by ConfigDef, it is released in its destructor.
     Slic3r::clonable_ptr<const ConfigOption> default_value;
     void 								set_default_value(const ConfigOption* ptr) { this->default_value = Slic3r::clonable_ptr<const ConfigOption>(ptr); }
@@ -1982,6 +1986,7 @@ public:
         t_optiondef_map::iterator it = const_cast<ConfigDef*>(this)->options.find(opt_key);
         return (it == this->options.end()) ? nullptr : &it->second;
     }
+    const ConfigOptionDef*  get_with_alias(const t_config_option_key &key) const;
     // Serialize JSON array elements according to the option type (including aliases).
     std::string serialize_array(const t_config_option_key& key, const std::vector<std::string>& values) const;
 
@@ -2000,6 +2005,7 @@ public:
         std::function<bool(const ConfigOptionDef &)> filter = [](const ConfigOptionDef &){ return true; }) const;
 
 protected:
+    void                    register_serialization_key(ConfigOptionDef &option);
     ConfigOptionDef*        add(const t_config_option_key &opt_key, ConfigOptionType type);
     ConfigOptionDef*        add_nullable(const t_config_option_key &opt_key, ConfigOptionType type);
 };
@@ -2173,7 +2179,17 @@ public:
     ConfigSubstitutions load(const std::string &file, ForwardCompatibilitySubstitutionRule compatibility_rule);
     //BBS support load from ini string
     ConfigSubstitutions load_string_map(std::map<std::string, std::string> &key_values, ForwardCompatibilitySubstitutionRule compatibility_rule);
-    //BBS: add json support
+    // A project importer may handle selected options after legacy conversion.
+    // Return false to omit a setting and its associated composite edits.
+    struct OptionReader {
+        std::function<bool(const std::string &)> accepts;
+        std::function<bool(const std::string &, const std::string &)> read;
+        std::function<void(const std::string &)> skipped;
+    };
+    bool read_option(const t_config_option_key &key, const std::string &value, ConfigSubstitutionContext &substitutions,
+                     const OptionReader &reader);
+    int load_from_json(const std::string &file, ConfigSubstitutionContext &substitutions, bool load_inherits_in_config,
+                       std::map<std::string, std::string> &key_values, std::string &reason, const OptionReader &reader);
     int load_from_json(const std::string &file, ConfigSubstitutionContext& substitutions, bool load_inherits_in_config, std::map<std::string, std::string>& key_values, std::string& reason);
     ConfigSubstitutions load_from_json(const std::string &file, ForwardCompatibilitySubstitutionRule compatibility_rule, std::map<std::string, std::string>& key_values, std::string& reason);
 
@@ -2183,6 +2199,8 @@ public:
     // Accepts the same data as load_from_ini_string(), only with each configuration line possibly prefixed with a semicolon (G-code comment).
     ConfigSubstitutions load_from_ini_string_commented(std::string &&data, ForwardCompatibilitySubstitutionRule compatibility_rule);
     ConfigSubstitutions load_from_gcode_file(const std::string &file, ForwardCompatibilitySubstitutionRule compatibility_rule);
+    // Borrows completed export text for the duration of this synchronous parse.
+    ConfigSubstitutions load_from_gcode_text(const std::string &text, ForwardCompatibilitySubstitutionRule compatibility_rule);
     ConfigSubstitutions load(const boost::property_tree::ptree &tree, ForwardCompatibilitySubstitutionRule compatibility_rule);
     void save(const std::string &file) const;
 
@@ -2200,6 +2218,10 @@ public:
     static size_t load_from_gcode_string_legacy(ConfigBase& config, const char* str, ConfigSubstitutionContext& substitutions);
 
 private:
+    ConfigSubstitutions load_from_gcode_stream(std::istream &ifs, const std::string &file, ForwardCompatibilitySubstitutionRule compatibility_rule);
+
+    t_config_option_key resolve_legacy_option(const t_config_option_key &source, std::string &value,
+                                              ConfigSubstitutionContext *substitutions) const;
     // Set a configuration value from a string.
     bool set_deserialize_raw(const t_config_option_key& opt_key_src, const std::string& value, ConfigSubstitutionContext& substitutions, bool append);
 };

@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import platform
+import socket
 import statistics
 import subprocess
 import time
@@ -19,23 +21,40 @@ SCHEMA_VERSION = 1
 PERFORMANCE_PATH_PREFIX = "path."
 WARMUP_COUNT = 1
 CAPTURE_ATTEMPTS = 3
+SUMMARY_PATHS = (
+    "path.slice.process",
+    "path.gcode.export",
+    "path.support.total",
+    "path.wall.total",
+    "path.infill.total",
+)
+DISPLAY_PATHS = ("path.engine.total",) + SUMMARY_PATHS
+INFILL_PHASE_PATHS = ("path.infill.prepare", "path.infill.generate", "path.infill.ironing", "path.infill.rebuild")
 
 
-def environment_info() -> dict:
-    return {
+def environment_info(diagnostic_thread_count: int | None = None) -> dict:
+    result = {
         "platform": platform.platform(),
         "processor": os.environ.get("PROCESSOR_IDENTIFIER") or platform.processor(),
         "logical_cpu_count": os.cpu_count(),
+        "capture_protocol": "tracy-cli-handshake-drain-v1",
+        "system_tracing": False,
     }
+    if diagnostic_thread_count is not None:
+        result["diagnostic_thread_count"] = diagnostic_thread_count
+    return result
 
 
-def slicer_command(executable: Path, case: dict, model: Path, output_dir: Path) -> list[str]:
+def slicer_command(executable: Path, case: dict, model: Path, output_dir: Path,
+                   diagnostic_thread_count: int | None = None) -> list[str]:
     command = [
         str(executable), "--cli",
         "--diagnostics", "performance",
         "--slice", str(case.get("plate", 0)),
         "--outputdir", str(output_dir),
     ]
+    if diagnostic_thread_count is not None:
+        command.extend(["--diagnostics-threads", str(diagnostic_thread_count)])
     command.extend(str(value) for value in case.get("args", []))
     command.append(str(model))
     return command
@@ -52,13 +71,53 @@ def stop_process(process: subprocess.Popen | None) -> None:
         process.wait(timeout=5)
 
 
-def run_slicer(command: list[str], timeout: int) -> None:
-    process = subprocess.run(
-        command, capture_output=True, text=True, errors="replace", timeout=timeout
-    )
+def run_slicer(command: list[str], timeout: int, *,
+               capture_environment: dict | None = None, log_dir: Path | None = None) -> None:
+    # Keep startup symbol discovery from competing with the measured stages.
+    # This environment belongs only to the performance slicer child process.
+    environment = os.environ.copy()
+    environment["TRACY_NO_DBGHELP_INIT_LOAD"] = "1"
+    environment["TRACY_NO_EXIT"] = "0"
+    # Main-stage timings need zones, not ETW CPU/context-switch sampling.
+    # Its background teardown can delay the CLI transport shutdown.
+    environment["TRACY_NO_SYS_TRACE"] = "1"
+    environment["CP_DIAGNOSTICS_TRACY_CAPTURE"] = "0"
+    if capture_environment:
+        environment.update(capture_environment)
+    def save_logs(stdout, stderr, status):
+        if log_dir is None:
+            return
+        log_dir.mkdir(parents=True, exist_ok=True)
+        def text(value):
+            return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
+        (log_dir / "slicer.stdout.log").write_text(text(stdout), encoding="utf-8")
+        (log_dir / "slicer.stderr.log").write_text(text(stderr), encoding="utf-8")
+        common.write_json(log_dir / "execution.json", dict(command=command, status=status,
+                          capture_environment=capture_environment or {}))
+    try:
+        process = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=timeout,
+            env=environment,
+        )
+    except subprocess.TimeoutExpired as error:
+        save_logs(error.stdout, error.stderr, "timeout")
+        raise
+    save_logs(process.stdout, process.stderr, process.returncode)
     if process.returncode != 0:
         tail = "\n".join((process.stdout + "\n" + process.stderr).splitlines()[-40:])
         raise RuntimeError(f"切片程序退出码为 {process.returncode}\n{tail}")
+    if capture_environment and capture_environment.get("CP_DIAGNOSTICS_TRACY_CAPTURE") == "1":
+        if not all(marker in process.stderr for marker in
+                   ("DIAGNOSTICS_TRACY_CONNECTED", "DIAGNOSTICS_TRACY_CLOSED")):
+            raise RuntimeError("诊断构建未确认 Tracy 连接及排空关闭；请使用包含采集链路修复的新构建，不能将旧构建采样视为有效")
+
+
+def capture_port() -> int:
+    # Do not connect a probe to Tracy's socket: that consumes its handshake.
+    # A per-run port also avoids attaching to an unrelated GUI profiler.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        return reservation.getsockname()[1]
 
 
 def capture_run(command: list[str], output_dir: Path, capture_tool: Path,
@@ -70,25 +129,27 @@ def capture_run(command: list[str], output_dir: Path, capture_tool: Path,
 
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     capture_process = None
+    port = capture_port()
     with capture_log_path.open("w", encoding="utf-8", errors="replace") as capture_log:
         try:
             capture_process = subprocess.Popen(
-                [str(capture_tool), "-o", str(trace_path), "-f"],
+                [str(capture_tool), "-o", str(trace_path), "-f", "-p", str(port)],
                 stdout=capture_log,
                 stderr=subprocess.STDOUT,
                 text=True,
                 creationflags=creation_flags,
             )
-            # The capture process connects before slicing starts, so
-            # TRACY_ON_DEMAND does not miss the first performance zone.
-            time.sleep(0.25)
+            # The CLI gates slicing on the actual Tracy handshake, not on
+            # elapsed startup time. The collector may connect after launch.
             if capture_process.poll() is not None:
                 raise RuntimeError(
                     f"Tracy Capture 提前退出，退出码 {capture_process.returncode}；"
                     f"请查看 {capture_log_path}"
                 )
 
-            run_slicer(command, timeout)
+            run_slicer(command, timeout + 20,
+                       capture_environment={"CP_DIAGNOSTICS_TRACY_CAPTURE": "1", "TRACY_PORT": str(port)},
+                       log_dir=output_dir)
             try:
                 capture_process.wait(timeout=60)
             except subprocess.TimeoutExpired as error:
@@ -198,7 +259,51 @@ def parse_trace_csv(csv_path: Path) -> list[dict]:
         raise RuntimeError(
             "Tracy 捕获中没有 path.* 性能观察点；请确认已重新编译 RelWithDebInfo"
         )
+    infill = infill_phase_measurement(measurements)
+    if infill is not None:
+        measurements.append(infill)
     return measurements
+
+
+def infill_phase_measurement(measurements: list[dict]) -> dict | None:
+    """Union real phase intervals per plate; exclude idle gaps and double counts.
+
+    Keep all raw phase events in the run evidence, but persist only the major
+    module metric in compact baselines. Rebuild is optional; the other three
+    phases must cover the same objects or this capture is incomplete.
+    """
+    phases = {m['path']: m for m in measurements if m['path'] in INFILL_PHASE_PATHS}
+    if not phases:
+        return None
+    required = INFILL_PHASE_PATHS[:3]
+    if not all(path in phases for path in required):
+        return None
+    key = lambda s: (s.get('plate_id'), s.get('object_id'))
+    objects = [{key(s) for s in phases[path]['samples']} for path in required]
+    if not objects[0] or any(observed != objects[0] for observed in objects[1:]):
+        return None
+    events = [{**sample, 'phase': path} for path, metric in phases.items() for sample in metric['samples']]
+    by_plate = {}
+    for sample in events:
+        if sample['elapsed_ns'] < 0:
+            raise ValueError('填充阶段出现负耗时')
+        by_plate.setdefault(sample.get('plate_id'), []).append(sample)
+    plates = []
+    for plate, samples in sorted(by_plate.items(), key=lambda item: (-1 if item[0] is None else item[0])):
+        intervals = sorted((s['start_ns'], s['start_ns'] + s['elapsed_ns']) for s in samples)
+        first, last = intervals[0]
+        total = 0
+        for begin, end in intervals[1:]:
+            if begin > last:
+                total += last - first
+                first, last = begin, end
+            else:
+                last = max(last, end)
+        total += last - first
+        plates.append(dict(plate_id=plate, call_count=len(samples), span_ns=total))
+    return dict(path='path.infill.total', call_count=len(events),
+                span_ns=sum(p['span_ns'] for p in plates), sum_ns=sum(s['elapsed_ns'] for s in events),
+                plate_spans=plates, samples=events, aggregation='phase_interval_union')
 
 
 def write_run_report(path: Path, trace_path: Path, measurements: list[dict]) -> None:
@@ -210,44 +315,35 @@ def write_run_report(path: Path, trace_path: Path, measurements: list[dict]) -> 
     })
 
 
-def summarize(case: dict, model: Path, executable: Path, module: str,
-              module_snapshot: dict, run_reports: list[dict]) -> dict:
-    for report in run_reports:
-        by_path = {
-            item["path"]: item
-            for item in report["measurements"]
-        }
-        process = by_path.get("path.slice.process")
-        export = by_path.get("path.gcode.export")
-        if process is not None and export is not None:
-            report["measurements"].append({
-                "path": "path.engine.total",
-                "call_count": 1,
-                "span_ns": process["span_ns"] + export["span_ns"],
-                "sum_ns": process["sum_ns"] + export["sum_ns"],
-                "plate_spans": [],
-                "samples": [],
-            })
-
+def summarize(case: dict, model: Path, executable: Path, module: str | None,
+              module_snapshot: dict | None, run_reports: list[dict],
+              diagnostic_thread_count: int | None = None, *,
+              include_details: bool = False) -> dict:
     paths = sorted({
         item["path"]
         for report in run_reports
         for item in report["measurements"]
+        if item["path"] != "path.engine.total" and
+        (include_details or item["path"] in SUMMARY_PATHS)
     })
     measurements = []
     for path in paths:
         spans_ms = []
+        sums_ms = []
         call_counts = []
         for report in run_reports:
             matches = [item for item in report["measurements"] if item["path"] == path]
             if len(matches) != 1:
                 continue
             spans_ms.append(matches[0]["span_ns"] / 1_000_000.0)
+            sums_ms.append(matches[0]["sum_ns"] / 1_000_000.0)
             call_counts.append(matches[0]["call_count"])
         if not spans_ms:
             continue
         median_ms = statistics.median(spans_ms)
         mad_ms = statistics.median(abs(value - median_ms) for value in spans_ms)
+        sum_median_ms = statistics.median(sums_ms)
+        sum_mad_ms = statistics.median(abs(value - sum_median_ms) for value in sums_ms)
         measurements.append({
             "path": path,
             "run_count": len(spans_ms),
@@ -257,7 +353,14 @@ def summarize(case: dict, model: Path, executable: Path, module: str,
             "mad_ms": round(mad_ms, 6),
             "min_ms": round(min(spans_ms), 6),
             "max_ms": round(max(spans_ms), 6),
+            "sum_samples_ms": [round(value, 6) for value in sums_ms],
+            "sum_median_ms": round(sum_median_ms, 6),
+            "sum_mad_ms": round(sum_mad_ms, 6),
+            "sum_min_ms": round(min(sums_ms), 6),
+            "sum_max_ms": round(max(sums_ms), 6),
         })
+        if path == 'path.infill.total':
+            measurements[-1]['aggregation'] = 'per-plate-union-of-prepare-generate-ironing-rebuild'
 
     build = {
         "configuration": executable.parent.name,
@@ -273,13 +376,51 @@ def summarize(case: dict, model: Path, executable: Path, module: str,
         "schema_version": SCHEMA_VERSION,
         "source": "tracy",
         "module": module,
-        "input_fingerprints": module_snapshot["input_fingerprints"],
         "build": build,
-        "environment": environment_info(),
+        "environment": environment_info(diagnostic_thread_count),
         "sample_count": len(run_reports),
         "measurements": measurements,
     })
+    if module is not None:
+        if module_snapshot is None:
+            raise ValueError("模块性能基线缺少模块输入预检")
+        summary["input_fingerprints"] = module_snapshot["input_fingerprints"]
     return summary
+
+
+def derived_engine_total(metrics: dict[str, dict], sample_count: int | None) -> dict | None:
+    """Derive from paired runs; never add independent stage medians."""
+    process = metrics.get("path.slice.process")
+    export = metrics.get("path.gcode.export")
+    if process is None or export is None:
+        return None
+    samples = process.get("samples_ms")
+    exports = export.get("samples_ms")
+    if not isinstance(samples, list) or not isinstance(exports, list) or not samples or len(samples) != len(exports):
+        raise ValueError("引擎总耗时需要同轮对齐的process/export采样数组")
+    count = len(samples)
+    if sample_count is not None and sample_count != count:
+        raise ValueError("引擎总耗时采样数与报告不一致")
+    if any(metric.get("run_count") != count for metric in (process, export)):
+        raise ValueError("引擎总耗时不能合并缺轮的阶段采样")
+    sums = []
+    for field in ("samples_ms", "sum_samples_ms"):
+        left, right = process.get(field), export.get(field)
+        if not isinstance(left, list) or not isinstance(right, list) or len(left) != count or len(right) != count:
+            raise ValueError("引擎总耗时累计采样不完整")
+        values = [a + b for a, b in zip(left, right)]
+        if any(not math.isfinite(v) or v < 0 for v in values):
+            raise ValueError("引擎总耗时采样无效")
+        sums.append(values)
+    result = {"path": "path.engine.total", "run_count": count, "call_counts": [1] * count}
+    for prefix, values in zip(("", "sum_"), sums):
+        median = statistics.median(values)
+        result.update({prefix + "samples_ms": [round(v, 6) for v in values],
+                       prefix + "median_ms": round(median, 6),
+                       prefix + "mad_ms": round(statistics.median(abs(v - median) for v in values), 6),
+                       prefix + "min_ms": round(min(values), 6),
+                       prefix + "max_ms": round(max(values), 6)})
+    return result
 
 
 def measurement_map(report: dict) -> dict[str, dict]:
@@ -294,6 +435,12 @@ def measurement_map(report: dict) -> dict[str, dict]:
         if not isinstance(path, str) or not path or path in result:
             raise ValueError(f"性能报告包含无效或重复路径：{path!r}")
         result[path] = item
+    # Old reports may persist a total. Recompute it rather than trusting a
+    # potentially stale redundant field; new reports store only the stage data.
+    result.pop("path.engine.total", None)
+    total = derived_engine_total(result, report.get("sample_count"))
+    if total is not None:
+        result["path.engine.total"] = total
     return result
 
 
@@ -303,17 +450,18 @@ def compare_performance_context(expected: dict, actual: dict) -> list[str]:
         differences.append(
             f"module: 基线 {expected.get('module')!r}，当前 {actual.get('module')!r}"
         )
-    differences.extend(fingerprint.compare_fingerprint_baseline(
-        expected.get("input_fingerprints", {}),
-        actual.get("input_fingerprints", {}),
-    ))
+    if expected.get("module") is not None or actual.get("module") is not None:
+        differences.extend(fingerprint.compare_fingerprint_baseline(
+            expected.get("input_fingerprints", {}),
+            actual.get("input_fingerprints", {}),
+        ))
     old_configuration = (expected.get("build") or {}).get("configuration")
     new_configuration = (actual.get("build") or {}).get("configuration")
     if old_configuration != new_configuration:
         differences.append(
             f"构建配置不一致：基线 {old_configuration!r}，当前 {new_configuration!r}"
         )
-    for field in ("processor", "logical_cpu_count"):
+    for field in ("processor", "logical_cpu_count", "diagnostic_thread_count", "capture_protocol", "system_tracing"):
         old = (expected.get("environment") or {}).get(field)
         new = (actual.get("environment") or {}).get(field)
         if old != new:
@@ -350,12 +498,7 @@ def compare_performance_metrics(expected: dict, actual: dict,
 
 def print_metric_summary(report: dict, case: dict) -> None:
     metrics = measurement_map(report)
-    paths = [
-        "path.slice.process",
-        "path.gcode.export",
-        "path.engine.total",
-    ]
-    paths.extend((case.get("performance") or {}).get("metrics", {}))
+    paths = list(DISPLAY_PATHS)
     for path in dict.fromkeys(paths):
         metric = metrics.get(path)
         if metric is None:
@@ -383,12 +526,25 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
         raise ValueError(f"案例没有配置 performance 指标：{', '.join(missing)}")
     if not performance_cases:
         raise ValueError("没有配置性能测试案例")
+    if args.mode != "collect":
+        unsupported = sorted({
+            path for case in performance_cases
+            for path in case["performance"]["metrics"] if path not in DISPLAY_PATHS
+        })
+        if unsupported:
+            raise ValueError("正式性能基线仅支持主要阶段指标；细项请使用开发分析入口：" + ", ".join(unsupported))
 
-    action = "更新性能基线" if args.mode == "record" else "性能回归测试"
+    actions = {
+        "record": "更新性能基线",
+        "check": "性能回归测试",
+        "collect": "采集性能数据",
+    }
+    action = actions[args.mode]
     print("=" * 68)
-    print(f"切片引擎性能：{action}（{args.module}）")
+    print(f"切片引擎性能：{action}（{args.module or '全部案例'}）")
     print(f"案例数量：{len(performance_cases)}")
     print(f"采样次数：{args.count}")
+    print(f"TBB 并行度：{args.threads if args.threads is not None else '不限制'}")
     print(f"工作目录：{work_root}")
     print(f"基线目录：{baseline_dir}")
     print("=" * 68, flush=True)
@@ -398,7 +554,7 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
         name = case["name"]
         model = common.resolve_from(manifest_path.parent, case["input"])
         performance_baseline_path = (
-            baseline_dir / f"{name}.{args.module}-performance-baseline.json"
+            baseline_dir / f"{name}.performance-baseline.json"
         )
         case_root = work_root / name
         case_root.mkdir(parents=True, exist_ok=True)
@@ -407,36 +563,73 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
         try:
             if not model.is_file():
                 raise FileNotFoundError(f"输入文件不存在：{model}")
-            input_check_dir = case_root / "module-input-check"
-            input_check_dir.mkdir(parents=True, exist_ok=True)
-            print("  检查模块输入条件……", flush=True)
-            _, fingerprint_report, _ = fingerprint.run_case(
-                executable, case, manifest_path.parent, input_check_dir,
-                args.timeout, need_gcode=False, require_report=True,
-            )
-            assert fingerprint_report is not None
-            module_snapshot = fingerprint.create_module_input_snapshot(
-                case, model, args.module, fingerprint_report
-            )
+            module = args.module or ("support" if "support" in case.get("modules", []) else None)
+            module_snapshot = None
+            if module is not None:
+                input_check_dir = case_root / "module-input-check"
+                input_check_dir.mkdir(parents=True, exist_ok=True)
+                print("  检查模块输入条件……", flush=True)
+                _, fingerprint_report, _ = fingerprint.run_case(
+                    executable, case, manifest_path.parent, input_check_dir,
+                    args.timeout, need_gcode=False, require_report=True,
+                )
+                assert fingerprint_report is not None
+                module_snapshot = fingerprint.create_module_input_snapshot(
+                    case, model, module, fingerprint_report
+                )
             for warmup_index in range(1, WARMUP_COUNT + 1):
                 output_dir = case_root / f"warmup-{warmup_index:02d}"
                 output_dir.mkdir(parents=True, exist_ok=True)
                 print(f"  自动预热 {warmup_index}/{WARMUP_COUNT}……", flush=True)
-                run_slicer(slicer_command(executable, case, model, output_dir), args.timeout)
+                run_slicer(
+                    slicer_command(executable, case, model, output_dir, args.threads),
+                    args.timeout,
+                    log_dir=output_dir,
+                )
 
             run_reports = []
             for run_index in range(1, args.count + 1):
                 output_dir = case_root / f"run-{run_index:02d}"
                 output_dir.mkdir(parents=True, exist_ok=True)
-                print(f"  采样 {run_index}/{args.count}：正在切片和捕获……", flush=True)
-                command = slicer_command(executable, case, model, output_dir)
                 required_paths = {
                     "path.slice.process",
-                    "path.gcode.export",
                 }
-                required_paths.update(case["performance"]["metrics"])
+                if module == 'wall' or 'wall' in case.get('modules', []):
+                    required_paths.add('path.wall.total')
+                if module == 'infill' or 'infill' in case.get('modules', []):
+                    required_paths.add('path.infill.total')
+                if args.mode != "collect":
+                    required_paths.add("path.gcode.export")
+                # engine.total is derived from the two required stage spans,
+                # not an independently emitted Tracy zone.
+                required_paths.update(path for path in case["performance"]["metrics"]
+                                      if path != "path.engine.total")
+                existing_report_path = output_dir / "performance-report.json"
+                if args.mode == "collect" and existing_report_path.is_file():
+                    existing_report = common.read_json(existing_report_path)
+                    existing_measurements = existing_report.get("measurements", [])
+                    observed_paths = {
+                        item.get("path") for item in existing_measurements
+                        if isinstance(item, dict)
+                    }
+                    if required_paths.issubset(observed_paths):
+                        print(
+                            f"  采样 {run_index}/{args.count}：复用已有结果",
+                            flush=True,
+                        )
+                        run_reports.append({
+                            "schema_version": SCHEMA_VERSION,
+                            "source": "tracy",
+                            "measurements": existing_measurements,
+                        })
+                        continue
+
+                print(f"  采样 {run_index}/{args.count}：正在切片和捕获……", flush=True)
                 for attempt in range(1, CAPTURE_ATTEMPTS + 1):
-                    trace_path = capture_run(command, output_dir, capture_tool, args.timeout)
+                    attempt_dir = output_dir / f"attempt-{attempt:02d}"
+                    attempt_dir.mkdir(parents=True, exist_ok=False)
+                    attempt_command = slicer_command(executable, case, model, attempt_dir, args.threads)
+                    trace_path = capture_run(attempt_command, attempt_dir, capture_tool, args.timeout)
                     csv_path = export_trace(trace_path, csvexport_tool)
                     measurements = parse_trace_csv(csv_path)
                     observed_paths = {item["path"] for item in measurements}
@@ -461,8 +654,9 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
                 run_reports.append(run_report)
 
             report = summarize(
-                case, model, executable, args.module,
-                module_snapshot, run_reports,
+                case, model, executable, module,
+                module_snapshot, run_reports, args.threads,
+                include_details=args.mode == "collect",
             )
             report_path = case_root / "performance-report.json"
             common.write_json(report_path, report)
@@ -470,7 +664,7 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
             if args.mode == "record":
                 common.write_json(performance_baseline_path, report)
                 print(f"  RECORDED {name}: {performance_baseline_path.name}")
-            else:
+            elif args.mode == "check":
                 if not performance_baseline_path.is_file():
                     raise RuntimeError(f"缺少性能基线：{performance_baseline_path}")
                 expected = common.read_json(performance_baseline_path)
@@ -491,6 +685,8 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
                             print(f"    {item}")
                     else:
                         print(f"  PASS {name}")
+            else:
+                print(f"  COLLECTED {name}")
             print(f"  性能报告：{report_path}")
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
             failures += 1

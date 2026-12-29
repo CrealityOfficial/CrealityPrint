@@ -87,6 +87,10 @@ TriangleMesh mcut_to_triangle_mesh(const McutMesh &mcutmesh);
 using BooleanCancelCB = std::function<bool()>;
 using BooleanProgressCB = std::function<void(float)>;
 using BooleanFailedCB = std::function<void()>;
+// Subtract a complete volume, retaining the winding of any enclosed cavities.
+// A successful subtraction may empty source. On failure or cancellation source is unchanged.
+bool subtract_volume(TriangleMesh &source, const TriangleMesh &cutter,
+                     const BooleanCancelCB &cancel_cb = {}, const BooleanProgressCB &progress_cb = {});
 // do boolean and save result to srcMesh
 // return true if sucessful
 bool do_boolean_single(McutMesh& srcMesh, const McutMesh& cutMesh, const std::string& boolean_opts, const BooleanCancelCB& cancel_cb = nullptr, const BooleanProgressCB& progress_cb = nullptr);

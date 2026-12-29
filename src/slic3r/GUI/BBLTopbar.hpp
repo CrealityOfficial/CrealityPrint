@@ -6,6 +6,12 @@
 #include "SelectMachine.hpp"
 #include "TopbarLayout.hpp"
 #include "DeviceManager.hpp"
+#include <wx/timer.h>
+#include <memory>
+#include <thread>
+
+class wxPopupTransientWindow;
+struct TopbarAvatarDownload;
 
 
 using namespace Slic3r::GUI;
@@ -20,7 +26,6 @@ public:
     void Init(wxFrame *parent);
     ~BBLTopbar();
     void UpdateToolbarWidth(int width);
-    int GetMinimumToolbarWidth(int screen_client_width) const;
     void Rescale(bool isResize);
     void OnIconize(wxAuiToolBarEvent& event);
     void OnUpload3mf(wxAuiToolBarEvent& event);
@@ -53,6 +58,7 @@ public:
     void EnableUndoItem(bool enable);
     void EnableRedoItem(bool enable);
     wxAuiToolBarItem* FindToolByCurrentPosition();
+    bool IsActionPressed(const wxRect& rect, const wxPoint& pointer) const;
 	
     void SetFileMenu(wxMenu* file_menu);
     void AddDropDownSubMenu(wxMenu* sub_menu, const wxString& title);
@@ -101,12 +107,8 @@ private:
 
     void OnWindowResize(wxSizeEvent& event);
     void UpdateResponsiveLayout(int width, bool rebuild_metrics = false);
-    void SetActionsCollapsed(bool collapsed);
-    void OnMore(wxAuiToolBarEvent& event);
-    void BindWindowDragEvents(wxWindow* window);
-    void OnChildDragLeftDown(wxMouseEvent& event);
-    void OnChildDragLeftUp(wxMouseEvent& event);
-    void OnChildDragMotion(wxMouseEvent& event);
+    void UpdateAccount(bool force = false);
+    void CloseAccountPopup();
     void OnFileLoaded(const wxString& fileName) { UpdateFileNameDisplay(fileName); }
 
 
@@ -115,7 +117,6 @@ private:
     wxAuiToolBarItem* logo_item = nullptr;
     wxAuiToolBarItem* tool_item = nullptr;
     wxAuiToolBarItem* m_preference_item = nullptr;
-    wxAuiToolBarItem* item_ctrl = nullptr;
     wxAuiToolBarItem* m_file_menu_item;
     wxAuiToolBarItem* m_dropdown_menu_item;
     wxRect m_normalRect;
@@ -127,8 +128,18 @@ private:
     wxMenu*           m_helpItem{NULL};   
     wxAuiToolBarItem* m_relationsItem1{NULL};   
 
-    wxAuiToolBarItem* m_title_item;
-    wxAuiToolBarItem* m_account_item;
+    wxAuiToolBarItem* m_account_item{nullptr};
+    wxTimer m_account_timer;
+    wxPopupTransientWindow* m_account_popup{nullptr};
+    bool m_account_logged_in{false};
+    bool m_account_expired{false};
+    std::string m_account_id;
+    std::string m_account_name;
+    std::string m_account_avatar_url;
+    std::string m_avatar_requested_key;
+    wxImage m_account_avatar;
+    std::shared_ptr<TopbarAvatarDownload> m_avatar_download;
+    std::thread m_avatar_worker;
     wxAuiToolBarItem* m_model_store_item;
     
     wxAuiToolBarItem *m_publish_item;
@@ -137,16 +148,12 @@ private:
     wxAuiToolBarItem* m_calib_item;
     wxAuiToolBarItem* maximize_btn;
     wxAuiToolBarItem* m_save_project_item;
-    wxAuiToolBarItem* m_upload_btn;
-    wxAuiToolBarItem* m_feedback_separator_item{nullptr};
+    wxAuiToolBarItem* m_upload_btn{nullptr};
     wxAuiToolBarItem* m_feedback_item;
-    wxAuiToolBarItem* m_tabs_leading_spacer_item{nullptr};
+    wxAuiToolBarItem* m_tabs_item{nullptr};
     wxAuiToolBarItem* m_title_spacer_item{nullptr};
-    wxControl* m_easy_mode_switch_ctrl{ nullptr };
-    wxAuiToolBarItem* m_easy_mode_switch_item{ nullptr };
     wxControl* m_tabCtrol;
-    wxAuiToolBarItem* m_more_item{nullptr};
-    std::vector<wxAuiToolBarItem*> m_action_spacer_items;
+    wxAuiToolBarItem* m_feedback_gap{nullptr};
     Slic3r::GUI::TopbarWidths m_layout_widths;
     Slic3r::GUI::TopbarLayout m_toolbar_layout{Slic3r::GUI::TopbarLayout::Normal};
     bool m_responsive_layout_busy{false};

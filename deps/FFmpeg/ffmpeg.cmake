@@ -21,24 +21,42 @@ ExternalProject_Add(dep_FFmpeg
 )
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+    if(IS_CROSS_COMPILE)
+        set(TARGET_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+        set(_target_flags "-arch ${TARGET_ARCH} -mmacosx-version-min=${DEP_OSX_TARGET}")
+        if(IS_DIRECTORY "${CMAKE_OSX_SYSROOT}")
+            string(APPEND _target_flags " -isysroot ${CMAKE_OSX_SYSROOT}")
+        endif()
+        set(_x264_env ${CMAKE_COMMAND} -E env "CC=${CMAKE_C_COMPILER}")
+        set(_x264_args "--host=${TARGET_ARCH}-apple-darwin"
+            "--extra-cflags=${_target_flags}" "--extra-ldflags=${_target_flags}")
+        if(TARGET_ARCH STREQUAL "arm64")
+            list(APPEND _x264_args "--extra-asflags=${_target_flags}")
+        endif()
+        set(_ffmpeg_env ${CMAKE_COMMAND} -E env "PKG_CONFIG_LIBDIR=${DESTDIR}/lib/pkgconfig")
+        list(APPEND _ffmpeg_flags --enable-cross-compile "--arch=${TARGET_ARCH}" --target-os=darwin
+            "--cc=${CMAKE_C_COMPILER}" "--extra-cflags=${_target_flags}" "--extra-ldflags=${_target_flags}")
+    endif()
     ExternalProject_Add(dep_x264
         URL "https://code.videolan.org/videolan/x264/-/archive/master/x264-master.tar.bz2"
         DOWNLOAD_DIR ${DEP_DOWNLOAD_DIR}/x264
-        CONFIGURE_COMMAND ./configure --prefix=${DESTDIR} --enable-static --disable-opencl
+        CONFIGURE_COMMAND ${_x264_env} ./configure --prefix=${DESTDIR} --enable-static --disable-opencl ${_x264_args}
         BUILD_COMMAND make -j${NPROC}
         INSTALL_COMMAND make install
         BUILD_IN_SOURCE ON
     )
+    if(IS_CROSS_COMPILE AND TARGET_ARCH STREQUAL "arm64")
+        # x264's Makefile does not track changes to assembler flags in config.mak.
+        ExternalProject_Add_Step(dep_x264 clean_after_configure
+            COMMAND make clean
+            WORKING_DIRECTORY <SOURCE_DIR>
+            DEPENDEES configure
+            DEPENDERS build)
+    endif()
     set(_conf_cmd ./configure)
     set(_make_cmd make -j${NPROC})
     set(_install_cmd make -j${NPROC} install)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
-        set(TARGET_ARCH "x86_64")
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "arm|aarch64")
-        set(TARGET_ARCH "arm64")
-    elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "loongarch|loongarch64")
-        set(TARGET_ARCH "loongarch")
-    endif()
     list(APPEND _ffmpeg_flags
         "--prefix=${DESTDIR}"
         "--libdir=${DESTDIR}/lib"
@@ -63,7 +81,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         URL "https://ffmpeg.org/releases/ffmpeg-4.2.tar.bz2"
         URL_HASH SHA256=306bde5f411e9ee04352d1d3de41bd3de986e42e2af2a4c44052dce1ada26fb8
         DOWNLOAD_DIR ${DEP_DOWNLOAD_DIR}/FFmpeg
-        CONFIGURE_COMMAND ${_conf_cmd}
+        CONFIGURE_COMMAND ${_ffmpeg_env} ${_conf_cmd}
             ${_ffmpeg_flags}
         BUILD_IN_SOURCE ON
         BUILD_COMMAND ${_make_cmd}

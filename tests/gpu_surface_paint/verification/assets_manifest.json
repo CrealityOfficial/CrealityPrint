@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "assets": [
+    {
+      "id": "test_orient_3_stl_8461756_v1",
+      "path_env": "GPU_PAINT_VERIFY_ASSET_8M_STL",
+      "bytes": 423087934,
+      "sha256": "6f819b1200318243d3ddaa954a954cdf32a0cd33bf617159a01c05bee5e02229",
+      "format": "binary STL",
+      "repair_enabled": true,
+      "simplification": false,
+      "distribution": "External asset. Do not copy the large STL into git; resolve by env or explicit local asset map."
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "source_camera_8m_gui_three_pose_v1",
+      "asset_id": "test_orient_3_stl_8461756_v1",
+      "fixture": {
+        "path": "fixtures/gui_source_camera_three_pose_v1.camera-fixture",
+        "sha256": "6dd515cf93098d5bab5ea677c34a97d1245ee3b32b8f651ca166eb85da1689aa",
+        "version": 1,
+        "origin": {
+          "capture_native_pid": 41252,
+          "original_fixture_sha256": "a35506e2318fc5b028ff1e901939590e5020af5218656b57a4bcf7c9b41e95fe",
+          "frozen_gui_profile_sha256": "055146a1f699d7377c9edac9bdcb07e09e9425262f6d116a686d4fadeb7ee0aa",
+          "derivation": "Exact first three captured matrix-token rows cycled to 124 rows; 4 warmup, 120 measured, 40 per pose; no matrix arithmetic"
+        }
+      },
+      "pose_ids": [
+        380,
+        1025,
+        683
+      ],
+      "minimum_processes": 3,
+      "minimum_samples_per_pose": 40,
+      "environment": {
+        "configuration": "Release",
+        "debugger_attached": 0,
+        "camera_trace": 0,
+        "page_draw_trace": 1,
+        "no_debug_heap": "1"
+      },
+      "camera": {
+        "width": 1478,
+        "height": 977,
+        "requested_samples": 4,
+        "actual_gl_samples": 4,
+        "warmup_frames": 4,
+        "measured_frames": 120
+      },
+      "geometry": {
+        "raw_geometry_hash": 3468615987918005835,
+        "geometry_hash": 4640874003355003480,
+        "model_volume_geometry_hash": 4640874003355003480,
+        "vertices": 4244886,
+        "facets": 8461756,
+        "index_count": 25385268
+      },
+      "camera_proofs": {
+        "actual_frame_replay": true,
+        "camera_mode": "actual_frame_replay",
+        "replay_input_frames": 124,
+        "replay_warmup_first_index": 0,
+        "replay_measured_first_index": 4,
+        "actual_real_chunks": true,
+        "render_chunk_count": 33054,
+        "render_chunk_facet_total": 8461756,
+        "chunk_source_ids_hash": 225564812262069095,
+        "chunk_source_ids_full_gpu_readback_verified": true,
+        "correctness_snapshots_enabled": true,
+        "flat_requested": false,
+        "blend_requested": true,
+        "actual_blend": true,
+        "blend_src_rgb": 770,
+        "blend_dst_rgb": 771,
+        "blend_src_alpha": 1,
+        "blend_dst_alpha": 771,
+        "blend_equation_rgb": 32774,
+        "blend_equation_alpha": 32774,
+        "single_inflight": true,
+        "submission_mode": "per_frame_end_timestamp_ready",
+        "application_fps": null,
+        "original_annotation_and_history_unchanged": true
+      },
+      "baseline_camera_fields": [
+        "vendor",
+        "renderer",
+        "gl_version",
+        "width",
+        "height",
+        "requested_samples",
+        "actual_gl_samples",
+        "flat_requested",
+        "actual_blend",
+        "blend_src_rgb",
+        "blend_dst_rgb",
+        "blend_src_alpha",
+        "blend_dst_alpha",
+        "blend_equation_rgb",
+        "blend_equation_alpha",
+        "single_inflight",
+        "submission_mode"
+      ],
+      "route": {
+        "source_facets": 8461756,
+        "source_body_indexed": 1,
+        "draw_calls": 1,
+        "submitted_triangles": 8461756,
+        "source_body_draw_vertices": 25385268,
+        "source_body_chunk_culled": 0,
+        "source_body_frustum_culled_facets": 0,
+        "source_body_backface_culled_facets": 0,
+        "render_path": "committed_active_roots",
+        "provisional_display": 0,
+        "stable_frame_cache_restored": 0,
+        "body_flat_diagnostic": 0,
+        "committed_active_roots_ready": 1,
+        "committed_active_root_count": 0,
+        "pending_composite_backend": "none",
+        "root_display_active": 0,
+        "compact_display_active": 0,
+        "show_wireframe": 0,
+        "height_hover_active": 0,
+        "sparse_preview_display_aa": 0,
+        "source_body_shading_policy": "full_source_shading"
+      },
+      "allowed_culling_policies": [
+        "small_frustum_saving",
+        "indexed_priority_many_legacy_ranges"
+      ],
+      "thresholds": {
+        "gpu_p50_us": {
+          "relative": 0.15,
+          "absolute_us": 2000
+        },
+        "gpu_p95_us": {
+          "relative": 0.2,
+          "absolute_us": 2000
+        }
+      },
+      "threshold_scope": "Initial reviewable limits: fail only when both relative and absolute deltas exceed the limit. GPU per-pose median of process quantiles; host wall recorded separately. No GUI FPS claim."
+    },
+    {
+      "id": "actual_gui_original_8m_height8_exit_v1",
+      "asset_id": "test_orient_3_stl_8461756_v1",
+      "entry": "Production Plater original STL import without simplification; real wx Height slider and toolbars",
+      "source_facets": 8461756,
+      "stroke_counts": [1, 2, 3, 4],
+      "height_mm": 8.0,
+      "separate_process_per_stroke_count": true,
+      "height_bands": "Actual sealed queue local_min/local_max; distinct nonoverlapping 8 mm bands; model transform is unchanged",
+      "geometry_views": ["front", "right", "iso_front_right"],
+      "geometry_oracle": "Same-camera original green source foreground depth versus painted production Scene; pre-swap raw readback excluded from exit measurement",
+      "engineering_limits": {
+        "version": 1,
+        "exit_elapsed_ms": 30000.0,
+        "exit_sampled_private_growth_bytes": 4294967296,
+        "owned_process_private_safety_bytes": 25769803776
+      },
+      "memory_scope": "Owned GUI GetProcessMemoryInfo CPU samples and OS lifetime high-water counters; paint Host accounting and real requested GL allocation lifetimes remain separate; physical VRAM unmeasured",
+      "required_lifecycle": ["exit_to_complete_scene", "reentry", "actual_plater_undo_redo", "actual_3mf_save"],
+      "approval_scope": "Reviewed engineering protection limits; no automatic performance-baseline approval and no complete GUI FPS claim"
+    }
+  ]
+}

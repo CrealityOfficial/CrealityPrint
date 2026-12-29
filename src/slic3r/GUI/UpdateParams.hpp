@@ -19,7 +19,15 @@ namespace nsUpdateParams {
 // Read installation receipts afresh; catalog downloads are not installations.
 std::map<std::string, std::string> loadInstalledPrinterVersions();
 // Share the same definition of added printers between tips and automatic updates.
-std::set<std::string> getAddedPrinterNames();
+std::set<std::string> getAddedPrinterNames(bool creality_only = false);
+
+const std::set<std::string>& bundledTypeNozzleModels();
+void filterPresetPackages(nlohmann::json& printers);
+std::string packageNozzleSizes(const nlohmann::json& package);
+void prepareMachineCatalog(nlohmann::json& catalog);
+std::map<std::string, nlohmann::json> selectAddedUpdates(const nlohmann::json& catalog,
+    const std::set<std::string>& added, const std::map<std::string, std::string>& installed,
+    const std::set<std::string>& existing_files);
 
 class CXCloud
 {

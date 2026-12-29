@@ -223,6 +223,11 @@ public:
     void set_mode(EMode mode) { m_mode = mode; }
 
     int query_real_volume_idx_from_other_view(unsigned int object_idx, unsigned int instance_idx, unsigned int model_volume_idx);
+    // Cross-model selection mapping for the independent assembly model.
+    int query_real_volume_idx_by_part_guid(const std::string& part_guid, unsigned int instance_idx = 0);
+    int query_real_volume_idx_from_other_model_volume(const GLVolume* source_volume,
+                                                      const Model& source_model,
+                                                      bool use_assembly_src_guid);
     void add(unsigned int volume_idx, bool as_single_selection = true, bool check_for_already_contained = false);
     void remove(unsigned int volume_idx);
 
@@ -415,6 +420,8 @@ public:
     std::vector<unsigned int> get_missing_volume_idxs_from(const std::vector<unsigned int>& volume_idxs) const;
     // returns the list of idxs of the volumes contained in the given list but not in the selection
     std::vector<unsigned int> get_unselected_volume_idxs_from(const std::vector<unsigned int>& volume_idxs) const;
+    ModelVolume* get_selected_single_volume(int& out_object_idx, int& out_volume_idx);
+    void mark_bounding_boxes_dirty() { set_bounding_boxes_dirty(); }
 
 private:
     void update_valid();

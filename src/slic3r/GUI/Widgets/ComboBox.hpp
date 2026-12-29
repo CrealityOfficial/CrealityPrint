@@ -17,6 +17,8 @@ class ComboBox : public wxWindowWithItems<TextInput, wxItemContainer>
     std::vector<bool>           group_headers;
     std::vector<int>              indents;
     std::vector<char>             bolds;
+    std::vector<wxString>         suffixes;
+    std::vector<char>             item_enabled;
 
     DropDown               drop;
     bool     drop_down = false;
@@ -73,11 +75,19 @@ public:
 
     wxString GetItemTooltip(unsigned int n) const;
     void     SetItemTooltip(unsigned int n, wxString const &value);
+    void     SetItemSuffix(unsigned int n, const wxString& suffix);
+    void     EnableItem(unsigned int n, bool enabled);
+    bool     IsItemEnabled(unsigned int n) const;
 
     wxBitmap GetItemBitmap(unsigned int n);
     void     GetItemBitmaps(std::vector<wxBitmap>& out_icons);
     void     SetItemBitmap(unsigned int n, wxBitmap const &bitmap);
     bool     is_drop_down(){return drop_down;}
+    bool     uses_default_drop_icon() const
+    {
+        const int selected = GetSelection();
+        return selected < 0 || size_t(selected) >= icons.size() || icons[selected].IsNull();
+    }
     void     DeleteOneItem(unsigned int pos) { DoDeleteOneItem(pos); }
     void     ForceDropdownOpen();
 

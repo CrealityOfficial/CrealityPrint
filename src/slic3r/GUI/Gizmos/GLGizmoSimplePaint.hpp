@@ -15,6 +15,9 @@ public:
 
     void data_changed(bool is_serializing) override;
 
+    // remap[old_id - 1] is the new 1-based filament ID, or zero if removed.
+    void on_filament_ids_remapped(const std::vector<unsigned int>& remap);
+
     void render_triangles(const Selection& selection) const override;
 
     // TriangleSelector::serialization/deserialization has a limit to store 19 different states.
@@ -36,12 +39,12 @@ protected:
     ColorRGBA get_cursor_hover_color() const override;
     void on_set_state() override;
 
-    EnforcerBlockerType get_left_button_state_type() const override { return EnforcerBlockerType(m_selected_extruder_idx + 1); }
+    EnforcerBlockerType get_left_button_state_type() const override;
     EnforcerBlockerType get_right_button_state_type() const override { return EnforcerBlockerType(-1); }
 
     void on_render_input_window(float x, float y, float bottom_limit, bool force_update_pos = false) override;
     std::string on_get_name() const override;
-    void show_tooltip_information(float caption_max, float x, float y);
+    void show_tooltip_information();
     bool on_is_selectable() const override;
     bool on_is_activable() const override;
 
@@ -80,6 +83,9 @@ private:
     // BBS
     void update_triangle_selectors_colors();
     void init_extruders_data();
+    std::vector<unsigned int> selectable_filament_ids() const;
+    unsigned int selected_filament_id() const;
+    void ensure_selected_filament_is_visible();
 
     // This map holds all translated description texts, so they can be easily referenced during layout calculations
     // etc. When language changes, GUI is recreated and this class constructed again, so the change takes effect.

@@ -74,14 +74,17 @@ public:
         this->clear_all_but_object_collision();
         m_collision_cache.clear();
     }
-    void clear_all_but_object_collision() { 
+    void clear_all_but_object_collision(bool keep_model_landings = false) {
         //m_collision_cache.clear_all_but_radius0();
         m_collision_cache_holefree.clear();
         m_avoidance_cache.clear();
         m_avoidance_cache_slow.clear();
         m_avoidance_cache_to_model.clear();
         m_avoidance_cache_to_model_slow.clear();
-        m_placeable_areas_cache.clear();
+        if (keep_model_landings)
+            m_placeable_areas_cache.clear_all_but_radius0();
+        else
+            m_placeable_areas_cache.clear();
         m_avoidance_cache_holefree.clear();
         m_avoidance_cache_holefree_to_model.clear();
         m_wall_restrictions_cache.clear();
@@ -361,7 +364,8 @@ private:
      */
     void calculateCollision(const std::vector<RadiusLayerPair> &keys, std::function<void()> throw_on_cancel,
                             StatusProgress status_progress = {});
-    void calculateCollision(const coord_t radius, const LayerIndex max_layer_idx, std::function<void()> throw_on_cancel);
+    void calculateCollision(const coord_t radius, const LayerIndex max_layer_idx, std::function<void()> throw_on_cancel,
+                            const std::vector<std::vector<ExPolygons>> *normalized_collision_areas = nullptr);
     /*!
      * \brief Creates the areas that have to be avoided by the tree's branches to prevent collision with the model on this layer. Holes are removed.
      *
@@ -413,7 +417,9 @@ private:
      * Result is saved in the cache.
      * \param key RadiusLayerPair of the requested areas. It will be calculated up to the provided layer.
      */
-    void calculatePlaceables(const coord_t radius, const LayerIndex max_required_layer, std::function<void()> throw_on_cancel);
+    // Optional read-only layer data is owned by the batch caller until all workers finish.
+    void calculatePlaceables(const coord_t radius, const LayerIndex max_required_layer, std::function<void()> throw_on_cancel,
+                             const std::vector<ExPolygons>* normalized_placeables = nullptr);
 
 
     /*!

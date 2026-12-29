@@ -7,8 +7,11 @@
 #include <wx/event.h>
 
 #include "GLTexture.hpp"
+#include "GLModel.hpp"
 #include "Event.hpp"
 #include "libslic3r/Point.hpp"
+
+struct ImRect;
 
 class wxEvtHandler;
 
@@ -310,6 +313,12 @@ class GLToolbar
 {
 public:
     static const float Default_Icons_Size;
+    static constexpr float Main_Icons_Size = 32.0f;
+    static constexpr float Prepare_Height = 44.0f;
+    static constexpr float Prepare_Padding_Y = (Prepare_Height - Main_Icons_Size) * 0.5f;
+    static constexpr float Prepare_Padding_X = 8.0f;
+    static constexpr float Prepare_Gap = 4.0f;
+    static constexpr float Group_Heading_Height = 22.0f;
 
     enum EType : unsigned char
     {
@@ -377,6 +386,14 @@ private:
     EType m_type;
     std::string m_name;
     bool m_enabled;
+    GLTexture m_glass_backdrop;
+    GLModel m_glass_quad;
+public:
+    bool render_glass(const GLCanvas3D& parent, float left, float bottom, float width, float height,
+                      const Vec4f& tint = Vec4f::Zero(), const ImRect* clip = nullptr, bool prepare_toolbar = false,
+                      const Vec2f& printer_options_size = Vec2f::Zero());
+private:
+    bool render_prepare_glass(const GLCanvas3D& parent);
     GLTexture m_icons_texture;
     bool m_icons_texture_dirty;
     mutable GLTexture m_images_texture;
@@ -384,6 +401,8 @@ private:
     BackgroundTexture m_background_texture;
     GLTexture m_arrow_texture;
     Layout m_layout;
+    int m_page_index{0};
+    int m_page_count{1};
 
     ItemsList m_items;
 
@@ -440,7 +459,6 @@ public:
     void set_scale(float scale);
 
     float get_scaled_icon_size();
-    float get_scaled_gap_size();
 
     bool is_enabled() const { return m_enabled; }
     void set_enabled(bool enable) { m_enabled = enable; }
@@ -494,10 +512,17 @@ public:
     void set_horizontal_expand(bool b_h_expand=true){ m_horizontal_expand=b_h_expand; }
 
     Vec2f get_separator_position(int separator_idx);
+    void render_group_separators(const GLCanvas3D& parent) const;
+    void layout_prepare_page(float available, float arrow_lane);
+    void change_page(int delta);
+    bool has_previous_page() const { return m_page_index > 0; }
+    bool has_next_page() const { return m_page_index + 1 < m_page_count; }
     //Vec2f get_item_position(const std::string& name);
     Vec2f get_item_position_from_top_left(const GLCanvas3D& parent, const std::string& name);
 
     void set_limit_width(float w) { m_layout.limit_width = w; };
+
+    void refresh_horizontal_hover(GLCanvas3D& parent);
 
     void  set_scroll(float scroll) { m_layout.scroll = scroll; }
     float get_scroll() { return m_layout.scroll; }
@@ -521,9 +546,12 @@ public:
 
  private:
     void calc_layout();
+    bool contains_horizontal_viewport(double x) const;
     float get_width_horizontal() const;
     float get_width_vertical() const;
     float get_height_horizontal() const;
+    // Only the expanded main toolbar has a category heading row; Assembly View keeps its top border.
+    float get_top_border() const { return m_name == "Main" && m_horizontal_expand ? 0.0f : m_layout.border; }
     float get_height_vertical() const;
     float get_main_size() const;
     void update_hover_state(const Vec2d& mouse_pos, GLCanvas3D& parent);

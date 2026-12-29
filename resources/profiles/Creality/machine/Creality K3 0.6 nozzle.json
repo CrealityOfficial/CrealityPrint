@@ -1,0 +1,53 @@
+{
+    "default_filament_profile": [
+        "CR-PETG @Creality K3 0.6 nozzle"
+    ],
+    "default_print_profile": "0.30mm Standard @Creality K3 0.6 nozzle",
+    "deretraction_speed": [
+        "30"
+    ],
+    "extruder_variant_list": [
+        "Direct Drive Standard,Direct Drive TPU High Flow",
+        "Direct Drive Standard,Direct Drive TPU High Flow",
+        "Direct Drive Standard,Direct Drive TPU High Flow",
+        "Direct Drive Standard,Direct Drive TPU High Flow"
+    ],
+    "from": "system",
+    "inherits": "Creality K3",
+    "instantiation": "true",
+    "max_layer_height": [
+        "0.42",
+        "0.42",
+        "0.42",
+        "0.42"
+    ],
+    "min_layer_height": [
+        "0.12",
+        "0.12",
+        "0.12",
+        "0.12"
+    ],
+    "name": "Creality K3 0.6 nozzle",
+    "nozzle_diameter": [
+        "0.6",
+        "0.6",
+        "0.6",
+        "0.6"
+    ],
+    "printer_model": "Creality K3",
+    "printer_variant": "0.6",
+    "retract_length_toolchange": [
+        "1.5"
+    ],
+    "retraction_length": [
+        "1.5"
+    ],
+    "retraction_minimum_travel": [
+        "2"
+    ],
+    "retraction_speed": [
+        "30"
+    ],
+    "setting_id": "CPM-dd8dfce2cd45e8ba83686ea59489a446",
+    "type": "machine"
+}

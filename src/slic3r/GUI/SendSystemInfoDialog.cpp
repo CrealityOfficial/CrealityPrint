@@ -88,11 +88,11 @@ private:
 
 
 // A dialog to show when the upload is in progress (with a Cancel button).
-class SendSystemInfoProgressDialog : public wxDialog
+class SendSystemInfoProgressDialog : public DialogWindow
 {
 public:
     SendSystemInfoProgressDialog(wxWindow* parent, const wxString& message)
-        : wxDialog(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxCAPTION)
+        : DialogWindow(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxCAPTION)
     {
         auto* text = new wxStaticText(this, wxID_ANY, message, wxDefaultPosition, wxDefaultSize, wxALIGN_CENTER_HORIZONTAL);
         //auto* btn = new wxButton(this, wxID_CANCEL, _L("Cancel"));
@@ -113,12 +113,12 @@ public:
 
 
 // A dialog with multiline read-only text control to show the JSON.
-class ShowJsonDialog : public wxDialog
+class ShowJsonDialog : public DialogWindow
 {
 public:
     ShowJsonDialog(wxWindow* parent, const wxString& json, const wxSize& size)
         //: wxDialog(parent, wxID_ANY, _L("Data to send"), wxDefaultPosition, size, wxCAPTION|wxRESIZE_BORDER)
-        : wxDialog(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, size, wxCAPTION|wxRESIZE_BORDER)
+        : DialogWindow(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, size, wxCAPTION|wxRESIZE_BORDER)
     {
         auto* text = new wxTextCtrl(this, wxID_ANY, json,
                                     wxDefaultPosition, wxDefaultSize,

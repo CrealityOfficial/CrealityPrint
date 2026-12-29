@@ -68,6 +68,10 @@ struct FillParams
 
     // Preserve concentric skin offsets from the core towards the visible walls.
     bool        skin_inside_out = false;
+    // Detached planning must recover a failed footprint rather than accept partial paths.
+    bool        propagate_fill_failure = false;
+    // Only the detached, individually validated thin-bridge retry keeps a subthreshold core.
+    bool        retain_narrow_bridge_core = false;
     // Fill density, fraction in <0, 1>
     float       density 		{ 0.f };
     int   multiline{1};
@@ -95,6 +99,8 @@ struct FillParams
     bool        use_arachne{ false };
     // Layer height for Concentric infill with Arachne.
     coordf_t    layer_height    { 0.f };
+    // Zero preserves plate-wide defaults; detached tasks supply their real nozzle.
+    double      nozzle_diameter_override { 0. };
 
     // For Lateral lattice
     coordf_t    lateral_lattice_angle_1    { 0.f };

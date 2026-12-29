@@ -41,15 +41,23 @@ ZaaIntervalMarker ZaaIntervalTracker::consume_line(std::string_view line)
 
 void ZaaIntervalTracker::consume_gcode(std::string_view gcode)
 {
-    size_t start = 0;
-    while (start < gcode.size()) {
-        const size_t end = gcode.find('\n', start);
-        if (end == std::string_view::npos) {
-            consume_line(gcode.substr(start));
+    size_t search = 0;
+    while (search < gcode.size()) {
+        const size_t pos = gcode.find("; ZAA_", search);
+        if (pos == std::string_view::npos)
+            break;
+        // Only LF starts a new line, matching the original per-line scan.
+        if (pos != 0 && gcode[pos - 1] != '\n') {
+            search = pos + 1;
+            continue;
+        }
+        const size_t lf = gcode.find('\n', pos);
+        if (lf == std::string_view::npos) {
+            consume_line(gcode.substr(pos));
             break;
         }
-        consume_line(gcode.substr(start, end - start + 1));
-        start = end + 1;
+        consume_line(gcode.substr(pos, lf - pos + 1));
+        search = lf + 1;
     }
 }
 

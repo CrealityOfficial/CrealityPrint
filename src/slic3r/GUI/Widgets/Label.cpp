@@ -60,6 +60,12 @@ wxFont Label::Body_8;
 
 void Label::initSysFont()
 {
+#if wxUSE_PRIVATE_FONTS
+    static const bool source_han_loaded = wxFont::AddPrivateFont(
+        wxString::FromUTF8(Slic3r::resources_dir() + "/fonts/SourceHanSansCN-Medium.otf"));
+    if (!source_han_loaded)
+        BOOST_LOG_TRIVIAL(warning) << "Could not load the private Source Han Sans CN Medium font";
+#endif
 #if defined(__linux__) || defined(_WIN32)
     const std::string &resource_path = Slic3r::resources_dir();
     wxString font_path = wxString::FromUTF8(resource_path + "/fonts/HarmonyOS_Sans_SC_Bold.ttf");
@@ -160,7 +166,8 @@ public:
 
                     // ===== 3. Windows HDC Check =====
                     #ifdef __WXMSW__
-                    if (dc.GetHDC() == nullptr) {
+                    // A graphics-backed DC (e.g. the splash screen) has no native GDI handle.
+                    if (!dc.GetGraphicsContext() && !dc.GetHDC()) {
                         BOOST_LOG_TRIVIAL(error) << (caller ? caller : "") << " - Null HDC [text=" << logText << "]";
                         try {
                             // 获取系统错误码
@@ -189,10 +196,13 @@ public:
                 wxArrayInt widths;               
                 dc.GetPartialTextExtents(line, widths);
 
-                const size_t posEnd = std::lower_bound(widths.begin(), widths.end(), widthMax) - widths.begin();
+                const size_t posEnd = std::upper_bound(widths.begin(), widths.end(), widthMax) - widths.begin();
 
-                // Does the entire remaining line fit?
-                if (posEnd == line.length()) {
+                // A full-width closing parenthesis has trailing blank space.
+                // Let a small part of that space hang past the column edge.
+                const bool hanging_parenthesis = posEnd + 1 == line.length() && line.Last() == L'\uFF09' &&
+                    widths.Last() - widthMax <= (widths.Last() - widths[posEnd - 1]) / 3;
+                if (posEnd == line.length() || hanging_parenthesis) {
                     DoOutputLine(line);
                     break;
                 }
@@ -217,6 +227,15 @@ public:
                 if (lastSpace == 0) {
                     // Break at least one char
                     lastSpace = 1;
+                }
+
+                // Keep a closing parenthesis off the start of a line. For a
+                // parenthetical suffix, wrap before the opening parenthesis.
+                const wxUniChar next = line[lastSpace];
+                if (lastSpace > 1 && (next == ')' || next == L'\uFF09')) {
+                    const wxUniChar opening = next == ')' ? wxUniChar('(') : wxUniChar(L'\uFF08');
+                    const size_t opening_pos = line.rfind(opening, lastSpace - 1);
+                    lastSpace = opening_pos != wxString::npos && opening_pos > 0 ? opening_pos : lastSpace - 1;
                 }
 
                 // Output the part that fits.

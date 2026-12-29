@@ -1,8 +1,11 @@
 #include <catch2/catch.hpp>
 
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/PrintHostConfig.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/ModelObject.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 
 #include <cereal/types/polymorphic.hpp>
@@ -12,6 +15,32 @@
 
 using namespace Slic3r;
 
+
+TEST_CASE("Printer connection settings tolerate incomplete presets", "[Config][PrintHost]")
+{
+    DynamicPrintConfig cfg;
+    CHECK(PrintHostConfig::url(cfg).empty());
+    CHECK_FALSE(cfg.has("print_host_webui"));
+    CHECK_FALSE(cfg.has("print_host"));
+
+    cfg.set_key_value("print_host", new ConfigOptionString("printer.local"));
+    CHECK(PrintHostConfig::url(cfg) == "printer.local");
+    cfg.set_key_value("print_host_webui", new ConfigOptionBool(true));
+    CHECK(PrintHostConfig::url(cfg) == "printer.local");
+    cfg.set_key_value("print_host_webui", new ConfigOptionString(""));
+    CHECK(PrintHostConfig::url(cfg) == "printer.local");
+    cfg.set_key_value("print_host_webui", new ConfigOptionString("https://printer.local/ui"));
+    CHECK(PrintHostConfig::url(cfg) == "https://printer.local/ui");
+
+    cfg.set_key_value("printhost_apikey", new ConfigOptionString("test-key"));
+    CHECK(PrintHostConfig::api_key(cfg).empty());
+    cfg.set_key_value("host_type", new ConfigOptionEnum<PrintHostType>(htSimplyPrint));
+    CHECK(PrintHostConfig::api_key(cfg).empty());
+    cfg.set_key_value("host_type", new ConfigOptionEnum<PrintHostType>(htOctoPrint));
+    CHECK(PrintHostConfig::api_key(cfg) == "test-key");
+    cfg.set_key_value("printhost_apikey", new ConfigOptionBool(false));
+    CHECK(PrintHostConfig::api_key(cfg).empty());
+}
 
 TEST_CASE("Shared process percentages use the mapped physical nozzle", "[Config][NozzleVariant][17885]")
 {
@@ -110,6 +139,36 @@ TEST_CASE("Indexed percentages retain vector and scalar base semantics", "[Confi
     REQUIRE(absolute_config.get_abs_value_at("sparse_infill_acceleration", 1) == Approx(9927.));
 }
 
+TEST_CASE("Saved filament diameters do not enable multi-diameter slicing", "[Config][NozzleVariant][19314]")
+{
+    DynamicPrintConfig config;
+    config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.4, 0.4});
+    config.set_key_value("filament_diameter_map", new ConfigOptionStrings{"0.4", "0.4", "0.4", "0.4", "0.4"});
+
+    SECTION("Single-diameter projects can retain a selection for every filament")
+    {
+        config.set_key_value("multi_nozzle_diameter_mode", new ConfigOptionBool(false));
+        REQUIRE_NOTHROW(require_nozzle_type_runtime_ready(config));
+        CHECK_FALSE(is_multi_diameter_execution_candidate(config));
+    }
+    SECTION("A saved diameter from another printer is inactive when the mode is absent")
+    {
+        config.option<ConfigOptionStrings>("filament_diameter_map")->values[0] = "0.6";
+        REQUIRE_NOTHROW(require_nozzle_type_runtime_ready(config));
+        CHECK_FALSE(is_multi_diameter_execution_candidate(config));
+    }
+    SECTION("Explicit multi-diameter mode still requires type-based presets")
+    {
+        config.set_key_value("multi_nozzle_diameter_mode", new ConfigOptionBool(true));
+        REQUIRE_THROWS_AS(require_nozzle_type_runtime_ready(config), ConfigurationError);
+    }
+    SECTION("Malformed diameter strings are still rejected")
+    {
+        config.option<ConfigOptionStrings>("filament_diameter_map")->values[0] = "invalid";
+        REQUIRE_THROWS_AS(require_nozzle_type_runtime_ready(config), ConfigurationError);
+    }
+}
+
 TEST_CASE("Nozzle diameter variant selects per-extruder parameter rows", "[Config][NozzleVariant]")
 {
     DynamicPrintConfig printer = DynamicPrintConfig::full_print_config();
@@ -156,6 +215,8 @@ TEST_CASE("Nozzle combination variant selects layer-height limits", "[Config][No
     source.option<ConfigOptionFloats>("min_layer_height")->values = {0.08, 0.04, 0.08, 0.04};
     source.option<ConfigOptionFloats>("max_layer_height")->values = {0.32, 0.14, 0.32, 0.14};
 
+    // Legacy project-only arrays are registered in the dynamic schema.
+    source.option<ConfigOptionEnumsGeneric>("nozzle_variant_volume_types", true)->values = {nvtStandard, nvtStandard};
     REQUIRE(source.get_parameter_size("min_layer_height", 2) == 4);
     const std::vector<int> selected = source.select_extruder_variant_values(
         printer, {nvtStandard, nvtStandard}, {"min_layer_height", "max_layer_height"},
@@ -172,7 +233,7 @@ TEST_CASE("Printer motion variants omit Silent stride when the preset has no Sil
 {
     DynamicPrintConfig printer = DynamicPrintConfig::full_print_config();
     printer.option<ConfigOptionEnumsGeneric>("extruder_type")->values = {etDirectDrive, etDirectDrive};
-    printer.option<ConfigOptionStrings>("nozzle_variant_ids")->values = {
+    printer.option<ConfigOptionStrings>("nozzle_variant_ids", true)->values = {
         "E1-0.4-standard", "E1-0.2-standard", "E2-0.4-standard", "E2-0.2-standard"
     };
     printer.option<ConfigOptionInts>("printer_extruder_id")->values = {1, 1, 2, 2};
@@ -198,7 +259,7 @@ TEST_CASE("Printer motion variants omit Silent stride when the preset has no Sil
             std::vector<double>{20.0, 30.0});
 
     DynamicPrintConfig silent_printer = DynamicPrintConfig::full_print_config();
-    silent_printer.option<ConfigOptionStrings>("nozzle_variant_ids")->values = {"E1-0.4-standard"};
+    silent_printer.option<ConfigOptionStrings>("nozzle_variant_ids", true)->values = {"E1-0.4-standard"};
     silent_printer.option<ConfigOptionInts>("printer_nozzle_variant", true)->values = {0};
     silent_printer.option<ConfigOptionStrings>("printer_extruder_variant")->values = {"Direct Drive Standard"};
     silent_printer.option<ConfigOptionBool>("silent_mode")->value = true;
@@ -213,37 +274,72 @@ TEST_CASE("Printer motion variants omit Silent stride when the preset has no Sil
 
 TEST_CASE("Object process overrides are materialized by selected nozzle source rows", "[Config][NozzleVariant][Object]")
 {
-    PrintObjectConfig defaults;
-    defaults.default_acceleration.values = {60.0, 70.0};
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_num_extruders(2);
+    config.option<ConfigOptionFloats>("nozzle_diameter")->values = {0.4, 0.4};
+    config.option<ConfigOptionFloats>("filament_diameter")->values = {1.75, 1.75};
+    config.option<ConfigOptionStrings>("filament_colour")->values = {"#FFFFFF", "#000000"};
+    config.option<ConfigOptionStrings>("filament_type")->values = {"PLA", "PLA"};
+    config.option<ConfigOptionBool>("support_filament_nozzle_mapping")->value = true;
+    config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode")->value = fmmManual;
+    config.option<ConfigOptionInts>("filament_map")->values = {1, 2};
+    config.option<ConfigOptionInts>("filament_map_2")->values = {0, 1};
+    config.option<ConfigOptionInts>("filament_volume_map")->values = {0, 0};
+    config.option<ConfigOptionFloatsNullable>("default_acceleration")->values = {60.0, 70.0};
 
     Model model;
-    ModelObject* object = model.add_object();
+    ModelObject* object = model.add_object("cube", "", make_cube(20.0, 20.0, 20.0));
+    object->add_instance();
     object->config.set_key_value("default_acceleration", new ConfigOptionFloatsNullable({
         ConfigOptionFloatsNullable::nil_value(), 80.0,
         ConfigOptionFloatsNullable::nil_value(), 40.0
     }));
 
+    const auto materialize = [&](const std::vector<int>& source_rows) -> PrintObjectConfig {
+        config.set_key_value("process_variant_source_indices", new ConfigOptionInts(source_rows));
+        Print print;
+        print.apply(model, config);
+        REQUIRE(print.objects().size() == 1);
+        return print.objects().front()->config();
+    };
+
     SECTION("non-nil source rows override their physical nozzle")
     {
-        const PrintObjectConfig materialized = PrintObject::object_config_from_model_object(
-            defaults, *object, 2, {1, 3});
+        const PrintObjectConfig materialized = materialize({1, 3});
         REQUIRE(materialized.default_acceleration.values == std::vector<double>{80.0, 40.0});
     }
 
     SECTION("nil source rows keep the inherited process value")
     {
-        const PrintObjectConfig materialized = PrintObject::object_config_from_model_object(
-            defaults, *object, 2, {0, 3});
+        const PrintObjectConfig materialized = materialize({0, 3});
         REQUIRE(materialized.default_acceleration.values == std::vector<double>{60.0, 40.0});
     }
 
     SECTION("a legacy single common value still applies to every runtime nozzle")
     {
         object->config.set_key_value("default_acceleration", new ConfigOptionFloatsNullable({90.0}));
-        const PrintObjectConfig materialized = PrintObject::object_config_from_model_object(
-            defaults, *object, 2, {1, 3});
+        const PrintObjectConfig materialized = materialize({1, 3});
         REQUIRE(materialized.default_acceleration.values == std::vector<double>{90.0, 90.0});
     }
+}
+
+TEST_CASE("Bambu infill pattern names serialize in CP format", "[Config][18778]")
+{
+    DynamicPrintConfig config;
+    for (const char *key : {"sparse_infill_pattern", "locked_skin_infill_pattern", "locked_skeleton_infill_pattern"}) {
+        CAPTURE(key);
+        config.set_deserialize_strict(key, "zigzag");
+        CHECK(config.opt_serialize(key) == "zig-zag2");
+        config.set_deserialize_strict(key, "crosszag");
+        CHECK(config.opt_serialize(key) == "cross-zag");
+        config.set_deserialize_strict(key, "zig-zag");
+        CHECK(config.opt_serialize(key) == "zig-zag");
+    }
+
+    config.set_deserialize_strict("sparse_infill_pattern", "lockedzag");
+    CHECK(config.opt_serialize("sparse_infill_pattern") == "locked-zag");
+    config.set_deserialize_strict("support_pillar_connection_mode", "zigzag");
+    CHECK(config.opt_serialize("support_pillar_connection_mode") == "zigzag");
 }
 
 TEST_CASE("Filament nozzle mapping configuration and normalization", "[Config][FilamentMap]")
@@ -343,21 +439,21 @@ TEST_CASE("Filament nozzle mapping mode resolution", "[Config][FilamentMap]")
 SCENARIO("Generic config validation performs as expected.", "[Config]") {
     GIVEN("A config generated from default options") {
         Slic3r::DynamicPrintConfig config = Slic3r::DynamicPrintConfig::full_print_config();
-        WHEN( "perimeter_extrusion_width is set to 250%, a valid value") {
-            config.set_deserialize_strict("perimeter_extrusion_width", "250%");
+        WHEN( "inner_wall_line_width is set to 250%, a valid value") {
+            config.set_deserialize_strict("inner_wall_line_width", "250%");
             THEN( "The config is read as valid.") {
                 REQUIRE(config.validate().empty());
             }
         }
-        WHEN( "perimeter_extrusion_width is set to -10, an invalid value") {
-            config.set("perimeter_extrusion_width", -10);
+        WHEN( "inner_wall_line_width is set to -10, an invalid value") {
+            config.set_deserialize_strict("inner_wall_line_width", "-10");
             THEN( "Validate returns error") {
                 REQUIRE(! config.validate().empty());
             }
         }
 
-        WHEN( "perimeters is set to -10, an invalid value") {
-            config.set("perimeters", -10);
+        WHEN( "wall_loops is set to -10, an invalid value") {
+            config.set("wall_loops", -10);
             THEN( "Validate returns error") {
                 REQUIRE(! config.validate().empty());
             }

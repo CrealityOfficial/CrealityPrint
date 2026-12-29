@@ -10,6 +10,15 @@
 #include "wx/dataview.h"
 #include "wx/numformatter.h"
 #include "Widgets/Label.hpp"
+#include "Widgets/PopupListStyle.hpp"
+#include <wx/dcbuffer.h>
+#include <wx/display.h>
+#include <wx/dcclient.h>
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#elif defined(__WXOSX__)
+#include "slic3r/Utils/MacDarkMode.hpp"
+#endif
 
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -404,15 +413,8 @@ Option OptionsSearcher::get_option(const std::string &opt_key, const wxString &l
 void OptionsSearcher::show_dialog(Preset::Type type, wxWindow *parent, TextInput *input, wxWindow* ssearch_btn)
 {
     if (parent == nullptr || input == nullptr) return;
-    auto    search_dialog = new SearchDialog(this, type, parent, input, ssearch_btn);
-    wxPoint pos = input->GetParent()->ClientToScreen(wxPoint(0, 0));
-#ifndef __WXGTK__
-    pos.y += input->GetParent()->GetRect().height;
-#else
-    input->GetParent()->Hide();
-#endif
-    search_dialog->SetPosition(pos);
-    search_dialog->Popup();
+    auto* popup = new SearchDialog(this, type, parent, input, ssearch_btn);
+    popup->Popup();
 }
 
 void OptionsSearcher::dlg_sys_color_changed()
@@ -434,13 +436,11 @@ void OptionsSearcher::add_key(const std::string &opt_key, Preset::Type type, con
 //          SearchItem
 //------------------------------------------
 
-SearchItem::SearchItem(wxWindow *parent, wxString text, int index, SearchDialog* sdialog, SearchObjectDialog* search_dialog, wxString tooltip)
+SearchItem::SearchItem(wxWindow* parent, wxString text, SearchObjectDialog* search_dialog, wxString tooltip)
     : wxWindow(parent, wxID_ANY, wxDefaultPosition, wxSize(parent->GetSize().GetWidth(), 3 * GUI::wxGetApp().em_unit()))
 {
-    m_sdialog = sdialog;
     m_search_object_dialog = search_dialog;
-    m_text  = text;
-    m_index = index;
+    m_text = text;
 
     this->SetToolTip(tooltip);
 
@@ -552,15 +552,6 @@ void SearchItem::on_mouse_left_down(wxMouseEvent &evt)
 void SearchItem::on_mouse_left_up(wxMouseEvent &evt)
 {
 
-    //if (m_sdialog->prevent_list_events) return;
-    // if (wxGetMouseState().LeftIsDown())
-    if (m_sdialog) {
-        m_sdialog->Die();
-        wxCommandEvent event(wxCUSTOMEVT_JUMP_TO_OPTION);
-        event.SetInt(m_index);
-        wxPostEvent(GUI::wxGetApp().plater(), event);
-    }
-
     if (m_search_object_dialog) {
         m_search_object_dialog->Dismiss();
         wxCommandEvent event(wxCUSTOMEVT_JUMP_TO_OBJECT);
@@ -577,326 +568,433 @@ static const std::map<const char, int> icon_idxs = {
     {ImGui::PrintIconMarker, 0}, {ImGui::PrinterIconMarker, 1}, {ImGui::PrinterSlaIconMarker, 2}, {ImGui::FilamentIconMarker, 3}, {ImGui::MaterialIconMarker, 4},
 };
 
-SearchDialog::SearchDialog(OptionsSearcher *searcher, Preset::Type type, wxWindow *parent, TextInput *input, wxWindow *search_btn) 
-    : PopupWindow(parent, wxBORDER_NONE | wxPU_CONTAINS_CONTROLS), searcher(searcher)
+namespace popup_style = GUI::PopupListStyle;
+
+SearchDialog::SearchDialog(OptionsSearcher* searcher, Preset::Type type, wxWindow* parent,
+                           TextInput* input, wxWindow* search_btn)
+    : PopupWindow(parent, wxBORDER_NONE | wxPU_CONTAINS_CONTROLS),
+      m_searcher(searcher), m_search_type(type), m_trigger(input),
+      m_input(input->GetTextCtrl()),
+      m_anchor(search_btn && search_btn->IsShownOnScreen() ? search_btn : input->GetParent())
 {
-    m_event_tag       = parent;
-    search_line       = input;
-    search_type       = type;
-
-    m_search_item_tag = search_btn;
-
-    // set border color
-    Freeze();
-    SetBackgroundColour(wxColour(238, 238, 238));
-
-    em = GUI::wxGetApp().em_unit();
-
-    m_text_color   = wxColour(38, 46, 48);
-    m_bg_colour    = wxColour(255, 255, 255);
-    m_hover_colour = wxColour(248, 248, 248);
-    m_thumb_color  = wxColour(196, 196, 196);
-
-    SetFont(Label::Body_13);
-    SetSizeHints(wxDefaultSize, wxDefaultSize);
-
-    m_sizer_border = new wxBoxSizer(wxVERTICAL);
-    m_sizer_main   = new wxBoxSizer(wxVERTICAL);
-    m_sizer_body   = new wxBoxSizer(wxVERTICAL);
-
-    // border
-    m_border_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxSize(POPUP_WIDTH * em, POPUP_HEIGHT * em), wxTAB_TRAVERSAL);
-    m_border_panel->SetBackgroundColour(m_bg_colour);
-
-    // client
-    m_client_panel = new wxPanel(m_border_panel, wxID_ANY, wxDefaultPosition, wxSize(POPUP_WIDTH * em, POPUP_HEIGHT * em), wxTAB_TRAVERSAL);
-    m_client_panel->SetBackgroundColour(m_bg_colour);
-
-    // search line
-    //search_line = new wxTextCtrl(m_client_panel, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+    SetFont(popup_style::ListFont(*input, m_input->GetFont()));
+    SetBackgroundStyle(wxBG_STYLE_PAINT);
 #ifdef __WXGTK__
-    search_line = new TextInput(m_client_panel, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, wxDefaultSize, 0);
-    search_line->SetBackgroundColour(wxColour(238, 238, 238));
-    search_line->SetForegroundColour(wxColour(43, 52, 54));
-    search_line->SetFont(GUI::wxGetApp().bold_font());
+    m_popup_input = new TextInput(this, wxEmptyString, wxEmptyString, wxEmptyString, wxDefaultPosition, wxDefaultSize, 0);
+    m_popup_input->GetTextCtrl()->SetFont(GetFont());
+    m_input = m_popup_input->GetTextCtrl();
 #endif
-
-    // default_string = _L("Enter a search term");
-    search_line->Bind(wxEVT_TEXT, &SearchDialog::OnInputText, this);
-    search_line->Bind(wxEVT_LEFT_UP, &SearchDialog::OnLeftUpInTextCtrl, this);
-    search_line->Bind(wxEVT_KEY_DOWN, &SearchDialog::OnKeyDown, this);
-    search_line2 = search_line->GetTextCtrl();
-
-    // scroll window
-    m_scrolledWindow = new ScrolledWindow(m_client_panel, wxID_ANY, wxDefaultPosition, wxSize(POPUP_WIDTH * em - (em + em /2), POPUP_HEIGHT * em), wxVSCROLL, 6, 6);
-    m_scrolledWindow->SetMarginColor(m_bg_colour);
-    m_scrolledWindow->SetScrollbarColor(m_thumb_color);
-    m_scrolledWindow->SetBackgroundColour(m_bg_colour);
-
-    auto m_listsizer = new wxBoxSizer(wxVERTICAL);
-    auto m_listPanel = new wxWindow(m_scrolledWindow->GetPanel(), -1);
-    m_listPanel->SetBackgroundColour(m_bg_colour);
-    m_listPanel->SetSize(wxSize(m_scrolledWindow->GetSize().GetWidth(), -1));
-
-    m_listPanel->SetSizer(m_listsizer);
-    m_listPanel->Fit();
-    m_scrolledWindow->SetScrollbars(1, 1, 0, m_listPanel->GetSize().GetHeight());
-
-#ifdef __WXGTK__
-    m_sizer_body->Add(search_line, 0, wxEXPAND | wxALL, em / 2);
-    search_line = input;
-#endif
-    m_sizer_body->Add(m_scrolledWindow, 0, wxEXPAND | wxALL, em);
-
-    m_client_panel->SetSizer(m_sizer_body);
-    m_client_panel->Layout();
-    m_sizer_body->Fit(m_client_panel);
-    m_sizer_main->Add(m_client_panel, 1, wxEXPAND, 0);
-
-    m_border_panel->SetSizer(m_sizer_main);
-    m_border_panel->Layout();
-    m_sizer_border->Add(m_border_panel, 1, wxEXPAND | wxALL, 1);
-
-    SetSizer(m_sizer_border);
-    Layout();
-    m_sizer_border->Fit(this);
-    Thaw();
-
-    // check_category->Bind(wxEVT_CHECKBOX, &SearchDialog::OnCheck, this);
-    // Bind(wxEVT_MOTION, &SearchDialog::OnMotion, this);
-    // Bind(wxEVT_LEFT_DOWN, &SearchDialog::OnLeftDown, this);
-
-    // SetSizer(topSizer);
-    // topSizer->SetSizeHints(this);
+    m_input->Bind(wxEVT_TEXT, &SearchDialog::OnInputText, this);
+    Bind(wxEVT_PAINT, &SearchDialog::paint, this);
+    Bind(wxEVT_MOTION, [this](wxMouseEvent& event) {
+        if (m_thumb_grab >= 0) {
+            const auto view = popup_style::Viewport(*this, GetClientSize(), header_height());
+            const auto bar = popup_style::ScrollbarRects(*this, view, content_height(), m_scroll);
+            set_scroll(popup_style::ScrollForThumb(bar, content_height(), event.GetY() - m_thumb_grab));
+            return;
+        }
+        const int hover = item_at(event.GetPosition());
+        if (m_hover != hover) {
+            m_hover = hover;
+            Refresh(false);
+        }
+    });
+    Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent&) {
+        m_hover = -1;
+        Refresh(false);
+    });
+    Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent& event) {
+        const auto view = popup_style::Viewport(*this, GetClientSize(), header_height());
+        const auto bar = popup_style::ScrollbarRects(*this, view, content_height(), m_scroll);
+        if (!bar.track.IsEmpty() && bar.track.Contains(event.GetPosition())) {
+            m_thumb_grab = bar.thumb.Contains(event.GetPosition()) ? event.GetY() - bar.thumb.y : bar.thumb.height / 2;
+            m_hover = -1;
+            set_scroll(popup_style::ScrollForThumb(bar, content_height(), event.GetY() - m_thumb_grab));
+            if (!HasCapture())
+                CaptureMouse();
+        } else {
+            m_pressed = m_hover = item_at(event.GetPosition());
+        }
+        Refresh(false);
+    });
+    Bind(wxEVT_LEFT_UP, [this](wxMouseEvent& event) {
+        if (m_thumb_grab >= 0) {
+            m_thumb_grab = -1;
+            if (HasCapture())
+                ReleaseMouse();
+            Refresh(false);
+            return;
+        }
+        const int index = item_at(event.GetPosition());
+        const bool select = index >= 0 && index == m_pressed;
+        m_pressed = -1;
+        if (!select) {
+            Refresh(false);
+            return;
+        }
+        wxCommandEvent jump(wxCUSTOMEVT_JUMP_TO_OPTION);
+        jump.SetInt(index);
+        Die();
+        wxPostEvent(GUI::wxGetApp().plater(), jump);
+    });
+    Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent&) {
+        m_thumb_grab = m_pressed = m_hover = -1;
+        Refresh(false);
+    });
+    Bind(wxEVT_MOUSEWHEEL, [this](wxMouseEvent& event) {
+        if (event.GetWheelAxis() == wxMOUSE_WHEEL_VERTICAL)
+            set_scroll(m_scroll - event.GetWheelRotation());
+    });
     GUI::wxGetApp().UpdateDarkUIWin(this);
+#ifdef __WXMSW__
+    const HWND hwnd = GetHandle();
+    ::SetWindowLongPtr(hwnd, GWL_EXSTYLE, ::GetWindowLongPtr(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+    m_layered = popup_style::EnableRoundedPopup(*this, true);
+    wxEvtHandler::AddFilter(this);
+    Bind(wxEVT_SHOW, [this](wxShowEvent& event) {
+        if (!event.IsShown())
+            m_light_shadow.Hide();
+        event.Skip();
+    });
+#elif defined(__WXOSX__)
+    GUI::set_panel_key_only_if_needed(GetHandle());
+    wxEvtHandler::AddFilter(this);
+#endif
 }
 
-SearchDialog::~SearchDialog() {}
-
-void SearchDialog::Popup(wxPoint position /*= wxDefaultPosition*/)
+SearchDialog::~SearchDialog()
 {
-    /* const std::string& line = searcher->search_string();
-     search_line->SetValue(line.empty() ? default_string : from_u8(line));
+#if defined(__WXMSW__) || defined(__WXOSX__)
+    wxEvtHandler::RemoveFilter(this);
+#endif
+    detach_input();
+}
 
-     update_list();
-
-     const OptionViewParameters& params = searcher->view_params;
-     check_category->SetValue(params.category);*/
-
-    //const std::string &line = searcher->search_string();
-    //search_line->SetValue(line.empty() ? default_string : from_u8(line));
-    search_line2->SetValue(wxString(""));
-    //const std::string &line = searcher->search_string();
-    //searcher->search(into_u8(line), true);
-    PopupWindow::Popup();
-    search_line2->SetFocus();
+void SearchDialog::Popup(wxWindow*)
+{
+    const wxString query = m_trigger->GetTextCtrl()->GetValue();
+    if (m_popup_input) {
+        m_input->ChangeValue(query);
+        m_input->SetInsertionPointEnd();
+    }
+    m_searcher->search(into_u8(query), true, m_search_type);
     update_list();
+#ifdef __WXGTK__
+    if (m_anchor)
+        m_anchor->Hide();
+#endif
+#ifdef __WXMSW__
+    // Native transient popups activate on show and dismiss when the editor
+    // takes focus back. The result list must leave focus in the search field.
+    m_input->SetFocus();
+    wxWindowBase::Show(true);
+    ::ShowWindow(GetHandle(), SW_SHOWNOACTIVATE);
+    if (m_layered)
+        present_layered();
+    else
+        m_light_shadow.Sync(*this, FromDIP(popup_style::frame_radius));
+#elif defined(__WXOSX__)
+    // Cocoa shows the list without activation. The transient Popup() would
+    // capture clicks in the editor and dismiss the list on ordinary characters.
+    wxPopupWindow::Show(true);
+    m_input->SetFocus();
+#else
+    PopupWindow::Popup(m_input.get());
+    m_input->SetFocus();
+#endif
 }
 
-
-void SearchDialog::MSWDismissUnfocusedPopup()
+#ifdef __WXMSW__
+void SearchDialog::Refresh(bool erase_background, const wxRect* rect)
 {
-    Dismiss();
+    if (!m_layered) {
+        PopupWindow::Refresh(erase_background, rect);
+        return;
+    }
+    if (IsShown() && !m_repaint_pending) {
+        m_repaint_pending = true;
+        CallAfter([this] {
+            m_repaint_pending = false;
+            if (m_layered && IsShown() && !m_finished && !IsBeingDeleted())
+                present_layered();
+        });
+    }
+}
+
+void SearchDialog::present_layered()
+{
+    const int radius = FromDIP(popup_style::frame_radius);
+    if (!popup_style::PresentRoundedPopup(*this, radius, [this](wxDC& dc) { render(dc, true); })) {
+        popup_style::EnableRoundedPopup(*this, false);
+        m_layered = false;
+        popup_style::Shape(*this, radius);
+        Refresh(false);
+        Update();
+    }
+    m_light_shadow.Sync(*this, radius);
+}
+
+WXLRESULT SearchDialog::MSWWindowProc(WXUINT message, WXWPARAM wparam, WXLPARAM lparam)
+{
+    if (message == WM_MOUSEACTIVATE)
+        return MA_NOACTIVATE;
+    return PopupWindow::MSWWindowProc(message, wparam, lparam);
+}
+#endif
+
+#if defined(__WXMSW__) || defined(__WXOSX__)
+int SearchDialog::FilterEvent(wxEvent& event)
+{
+    if (m_finished || !IsShown() || !m_anchor)
+        return Event_Skip;
+
+    const auto type = event.GetEventType();
+    auto* source = event.GetEventObject();
+    auto* owner = wxGetTopLevelParent(m_anchor.get());
+    if (source == m_input.get() && type == wxEVT_MOUSEWHEEL && GetScreenRect().Contains(wxGetMousePosition())) {
+        const auto& wheel = static_cast<const wxMouseEvent&>(event);
+        if (wheel.GetWheelAxis() == wxMOUSE_WHEEL_VERTICAL) {
+            set_scroll(m_scroll - wheel.GetWheelRotation());
+            return Event_Processed;
+        }
+    }
+
+    bool dismiss = false;
+    if (type == wxEVT_LEFT_DOWN || type == wxEVT_RIGHT_DOWN || type == wxEVT_MIDDLE_DOWN) {
+#ifdef __WXOSX__
+        // Hit-test the original click even if the pointer has moved since.
+        auto* window = dynamic_cast<wxWindow*>(source);
+        const auto pos = window ? window->ClientToScreen(static_cast<const wxMouseEvent&>(event).GetPosition())
+                                : wxGetMousePosition();
+#else
+        const auto pos = wxGetMousePosition();
+#endif
+        dismiss = !GetScreenRect().Contains(pos) && !m_anchor->GetScreenRect().Contains(pos);
+    } else if (type == wxEVT_ACTIVATE && source == owner) {
+        dismiss = !static_cast<const wxActivateEvent&>(event).GetActive();
+    } else if (type == wxEVT_SHOW && (source == owner || source == m_anchor.get())) {
+        dismiss = !static_cast<const wxShowEvent&>(event).IsShown();
+    } else if (type == wxEVT_KILL_FOCUS && source == m_input.get()) {
+        // A native IME candidate window may have no wxWindow counterpart.
+        dismiss = static_cast<const wxFocusEvent&>(event).GetWindow() != nullptr;
+    } else if (type == wxEVT_CHAR_HOOK && source == m_input.get() &&
+               static_cast<const wxKeyEvent&>(event).GetKeyCode() == WXK_ESCAPE) {
+#ifdef __WXOSX__
+        // Let the input method cancel its composition first.
+        if (m_input && GUI::text_input_has_marked_text(m_input->GetHandle()))
+            return Event_Skip;
+#endif
+        CallAfter(&SearchDialog::Die);
+        return Event_Processed;
+    }
+
+    if (dismiss)
+        CallAfter(&SearchDialog::Die);
+    return Event_Skip;
+}
+#endif
+
+void SearchDialog::detach_input()
+{
+    if (m_input)
+        m_input->Unbind(wxEVT_TEXT, &SearchDialog::OnInputText, this);
+}
+
+void SearchDialog::OnDismiss()
+{
+    if (m_finished)
+        return;
+    m_finished = true;
+#ifdef __WXOSX__
+    // Dismissal can precede mouse-up while dragging the scrollbar.
+    if (HasCapture())
+        ReleaseMouse();
+#endif
+    detach_input();
+    if (m_trigger) {
+        wxCommandEvent event(wxCUSTOMEVT_EXIT_SEARCH);
+        wxPostEvent(m_trigger.get(), event);
+    }
+    Destroy();
+}
+
+void SearchDialog::Die()
+{
+    if (m_finished)
+        return;
+    PopupWindow::Dismiss();
     OnDismiss();
 }
 
-void SearchDialog::OnDismiss() { }
-
-void SearchDialog::Dismiss()
+void SearchDialog::OnInputText(wxCommandEvent&)
 {
-    auto pos = wxGetMousePosition();
-    auto focus_window = wxWindow::FindFocus();
-    if (!focus_window)
-        Die();
-    else if (!m_event_tag->GetScreenRect().Contains(pos) && !this->GetScreenRect().Contains(pos) && !m_search_item_tag->GetScreenRect().Contains(pos)) {
-        Die();
-    }
-}
-
-void SearchDialog::Die() 
-{
-    PopupWindow::Dismiss();
-    wxCommandEvent event(wxCUSTOMEVT_EXIT_SEARCH);
-    wxPostEvent(search_line, event);
-}
-
-void SearchDialog::ProcessSelection(wxDataViewItem selection)
-{
-    if (!selection.IsOk()) return;
-    // this->EndModal(wxID_CLOSE);
-
-    // If call GUI::wxGetApp().sidebar.jump_to_option() directly from here,
-    // then mainframe will not have focus and found option will not be "active" (have cursor) as a result
-    // SearchDialog have to be closed and have to lose a focus
-    // and only after that jump_to_option() function can be called
-    // So, post event to plater:
-    wxCommandEvent event(wxCUSTOMEVT_JUMP_TO_OPTION);
-    event.SetInt(search_list_model->GetRow(selection));
-    wxPostEvent(GUI::wxGetApp().plater(), event);
-}
-
-void SearchDialog::OnInputText(wxCommandEvent &)
-{
-    search_line2->SetInsertionPointEnd();
-    wxString input_string = search_line2->GetValue();
-    if (input_string == default_string) input_string.Clear();
-    searcher->search(into_u8(input_string), true, search_type);
+    const wxString query = m_input->GetValue();
+    if (m_popup_input && m_trigger)
+        m_trigger->GetTextCtrl()->ChangeValue(query);
+    m_searcher->search(into_u8(query), true, m_search_type);
     update_list();
 }
 
-void SearchDialog::OnLeftUpInTextCtrl(wxEvent &event)
+int SearchDialog::header_height() const { return m_popup_input ? FromDIP(30 + popup_style::outer_inset) : 0; }
+
+int SearchDialog::row_height() const
 {
-    if (search_line2->GetValue() == default_string) search_line2->SetValue("");
-    event.Skip();
+    return std::max(FromDIP(popup_style::minimum_row_height), GetCharHeight() + FromDIP(8));
 }
 
-void SearchDialog::OnKeyDown(wxKeyEvent &event)
+int SearchDialog::content_height() const { return int(m_results.size()) * row_height(); }
+
+int SearchDialog::item_at(const wxPoint& point) const
 {
-    event.Skip();
-    /* int key = event.GetKeyCode();
-
-     if (key == WXK_UP || key == WXK_DOWN)
-     {
-         search_list->SetFocus();
-
-         auto item = search_list->GetSelection();
-
-         if (item.IsOk()) {
-             unsigned selection = search_list_model->GetRow(item);
-
-             if (key == WXK_UP && selection > 0)
-                 selection--;
-             if (key == WXK_DOWN && selection < unsigned(search_list_model->GetCount() - 1))
-                 selection++;
-
-             prevent_list_events = true;
-             search_list->Select(search_list_model->GetItem(selection));
-             prevent_list_events = false;
-         }
-     }
-
-     else if (key == WXK_NUMPAD_ENTER || key == WXK_RETURN)
-         ProcessSelection(search_list->GetSelection());
-     else
-         event.Skip();*/
+    const auto view = popup_style::Viewport(*this, GetClientSize(), header_height());
+    const auto bar = popup_style::ScrollbarRects(*this, view, content_height(), m_scroll);
+    if (!popup_style::RowBounds(*this, view, bar).Contains(point))
+        return -1;
+    const int index = (point.y - view.y + m_scroll) / row_height();
+    return index >= 0 && index < int(m_results.size()) ? index : -1;
 }
 
-void SearchDialog::OnActivate(wxDataViewEvent &event) { ProcessSelection(event.GetItem()); }
-
-void SearchDialog::OnSelect(wxDataViewEvent &event)
+void SearchDialog::set_scroll(int offset)
 {
-    if (prevent_list_events) return;
-    // if (wxGetMouseState().LeftIsDown())
-    // ProcessSelection(search_list->GetSelection());
+    const auto view = popup_style::Viewport(*this, GetClientSize(), header_height());
+    offset = std::clamp(offset, 0, std::max(0, content_height() - view.height));
+    if (offset != m_scroll) {
+        m_scroll = offset;
+        m_pressed = -1;
+        m_hover = m_thumb_grab >= 0 ? -1 : item_at(ScreenToClient(wxGetMousePosition()));
+        Refresh(false);
+    }
 }
+
+void SearchDialog::msw_rescale() { update_list(); }
 
 void SearchDialog::update_list()
 {
-#ifndef __WXGTK__
-    Freeze();
-#endif
-    m_scrolledWindow->Destroy();
-
-    m_scrolledWindow = new ScrolledWindow(m_client_panel, wxID_ANY, wxDefaultPosition, wxSize(POPUP_WIDTH * em - (em + em / 2), POPUP_HEIGHT * em - em), wxVSCROLL, 6, 6);
-    m_scrolledWindow->SetMarginColor(StateColor::darkModeColorFor(m_bg_colour));
-    m_scrolledWindow->SetScrollbarColor(StateColor::darkModeColorFor(m_thumb_color));
-    m_scrolledWindow->SetBackgroundColour(StateColor::darkModeColorFor(m_bg_colour));
-
-    auto m_listsizer = new wxBoxSizer(wxVERTICAL);
-    auto m_listPanel = new wxWindow(m_scrolledWindow->GetPanel(), -1);
-    m_listPanel->SetBackgroundColour(StateColor::darkModeColorFor(m_bg_colour));
-    m_listPanel->SetSize(wxSize(m_scrolledWindow->GetSize().GetWidth(), -1));
-
-    const std::vector<FoundOption> &filters = searcher->found_options();
-    auto                            index   = 0;
-    for (const FoundOption &item : filters) {
-        wxString str = from_u8(item.label).Remove(0, 1);
-        auto     tmp = new SearchItem(m_listPanel, str, index, this);
-        m_listsizer->Add(tmp, 0, wxEXPAND, 0);
-        index++;
+    if (!m_anchor)
+        return;
+    m_results.clear();
+    const wxFont font = popup_style::ListFont(*m_anchor.get(), m_trigger ? m_trigger->GetTextCtrl()->GetFont() : GetFont());
+    if (GetFont() != font) {
+        SetFont(font);
+        if (m_popup_input)
+            m_popup_input->GetTextCtrl()->SetFont(font);
+    }
+    wxClientDC measure(m_anchor.get());
+    auto bold = GetFont().Bold();
+    measure.SetFont(bold);
+    const wxRect anchor = m_anchor->GetScreenRect();
+    int preferred_width = anchor.width;
+    const auto& results = m_searcher->found_options();
+    m_results.reserve(results.size());
+    for (const FoundOption& item : results) {
+        wxString label = from_u8(item.label).Mid(1);
+        m_results.push_back(label);
+        label.Replace("<b>", "");
+        label.Replace("</b>", "");
+        const int text_width = measure.GetTextExtent(label).x;
+        preferred_width = std::max(preferred_width, text_width + 2 * FromDIP(popup_style::outer_inset + popup_style::text_inset));
     }
 
-    m_listPanel->SetSizer(m_listsizer);
-    m_listPanel->Fit();
-    m_scrolledWindow->SetScrollbars(1, 1, 0, m_listPanel->GetSize().GetHeight());
-
-    m_sizer_body->Add(m_scrolledWindow, 0, wxEXPAND | wxALL, em);
-    m_sizer_body->Fit(m_client_panel);
-    m_sizer_body->Layout();
-#ifndef __WXGTK__
-    Thaw();
+    const int display = wxDisplay::GetFromPoint(anchor.GetTopLeft());
+    const wxRect screen = wxDisplay(display == wxNOT_FOUND ? 0u : static_cast<unsigned>(display)).GetClientArea();
+    const int inset = FromDIP(popup_style::outer_inset);
+    const int gap = FromDIP(popup_style::anchor_gap);
+    const int desired_rows = std::clamp(int(m_results.size()), 1, 13);
+    const int desired_height = 2 * inset + header_height() + desired_rows * row_height();
+    const int below_y = m_popup_input ? anchor.y : anchor.GetBottom() + 1 + gap;
+    const int below = screen.GetBottom() + 1 - below_y;
+    const int above = anchor.y - gap - screen.y;
+    const bool open_up = below < desired_height && above > below;
+    const int height = std::min(desired_height, std::max(1, open_up ? above : below));
+    if (content_height() > height - 2 * inset - header_height())
+        preferred_width += FromDIP(popup_style::scrollbar_width + popup_style::scrollbar_gap);
+    const int width = std::min(preferred_width, screen.width);
+    const int x = std::clamp(anchor.x, screen.x, screen.GetRight() + 1 - width);
+    const int y = open_up ? anchor.y - gap - height : below_y;
+    SetSize(x, y, width, height);
+#ifdef __WXOSX__
+    popup_style::Shape(*this, FromDIP(popup_style::frame_radius));
+#elif defined(__WXMSW__)
+    if (!m_layered) {
+        const int radius = FromDIP(popup_style::frame_radius);
+        popup_style::Shape(*this, radius);
+        if (IsShown())
+            m_light_shadow.Sync(*this, radius);
+    }
 #endif
-
-    // Under OSX model->Clear invoke wxEVT_DATAVIEW_SELECTION_CHANGED, so
-    // set prevent_list_events to true already here
-    // prevent_list_events = true;
-    // search_list_model->Clear();
-
-    /* const std::vector<FoundOption> &filters = searcher->found_options();
-      for (const FoundOption &item : filters)
-          search_list_model->Prepend(item.label);*/
-
-    // select first item, if search_list
-    /*if (search_list_model->GetCount() > 0)
-        search_list->Select(search_list_model->GetItem(0));
-        prevent_list_events = false;*/
-    // Refresh();
+    if (m_popup_input)
+        m_popup_input->SetSize(inset, inset, std::max(1, width - 2 * inset), FromDIP(30));
+    m_scroll = 0;
+    m_pressed = -1;
+    m_hover = IsShown() ? item_at(ScreenToClient(wxGetMousePosition())) : -1;
+    Refresh(false);
 }
 
-void SearchDialog::OnCheck(wxCommandEvent &event)
+static void paint_search_label(wxDC& dc, const wxString& label, const wxRect& bounds, const wxFont& font)
 {
-    OptionViewParameters &params = searcher->view_params;
-    params.category              = check_category->GetValue();
-
-    searcher->search();
-    update_list();
+    // Preserve the fuzzy-match emphasis and clip the result to its text column.
+    wxDCClipper clip(dc, bounds);
+    const wxFont bold = font.Bold();
+    bool emphasized = false;
+    int x = bounds.x;
+    size_t start = 0;
+    while (start < label.length() && x <= bounds.GetRight()) {
+        const wxString tag = emphasized ? "</b>" : "<b>";
+        const size_t next = label.find(tag, start);
+        wxString text = label.Mid(start, next == wxString::npos ? wxString::npos : next - start);
+        dc.SetFont(emphasized ? bold : font);
+        const int available = bounds.GetRight() + 1 - x;
+        const auto size = dc.GetTextExtent(text);
+        if (size.x > available)
+            text = wxControl::Ellipsize(text, dc, wxELLIPSIZE_END, available);
+        dc.DrawText(text, x, bounds.y + (bounds.height - size.y) / 2);
+        if (next == wxString::npos || size.x >= available)
+            break;
+        start = next + tag.length();
+        x += size.x;
+        emphasized = !emphasized;
+    }
 }
 
-void SearchDialog::OnMotion(wxMouseEvent &event)
+void SearchDialog::paint(wxPaintEvent&)
 {
-    wxDataViewItem    item;
-    wxDataViewColumn *col;
-    wxWindow *        win = this;
-
-    // search_list->HitTest(wxGetMousePosition() - win->GetScreenPosition(), item, col);
-    // search_list->Select(item);
-
-    event.Skip();
+#ifdef __WXMSW__
+    if (m_layered) {
+        wxPaintDC dc(this);
+        return;
+    }
+#endif
+    wxAutoBufferedPaintDC dc(this);
+    render(dc);
 }
 
-void SearchDialog::OnLeftDown(wxMouseEvent &event) { ProcessSelection(search_list->GetSelection()); }
-
-void SearchDialog::msw_rescale()
+void SearchDialog::render(wxDC& dc, bool composite_corners)
 {
-    /* const int &em = GUI::wxGetApp().em_unit();
+    popup_style::PaintFrame(dc, *this, *this, FromDIP(popup_style::frame_radius),
+        wxNullColour, wxNullColour, composite_corners);
+    const auto view = popup_style::Viewport(*this, GetClientSize(), header_height());
+    const auto bar = popup_style::ScrollbarRects(*this, view, content_height(), m_scroll);
+    popup_style::PaintThumb(dc, bar.thumb);
+    const auto rows = popup_style::RowBounds(*this, view, bar);
+    if (rows.IsEmpty())
+        return;
 
-     search_list_model->msw_rescale();
-     search_list->GetColumn(SearchListModel::colIcon      )->SetWidth(3  * em);
-     search_list->GetColumn(SearchListModel::colMarkedText)->SetWidth(45 * em);
-
-     msw_buttons_rescale(this, em, { wxID_CANCEL });
-
-     const wxSize& size = wxSize(40 * em, 30 * em);
-     SetMinSize(size);
-
-     Fit();
-     Refresh();*/
+    wxDCClipper clip(dc, rows);
+    dc.SetTextForeground(popup_style::TextColour());
+    dc.SetBackgroundMode(wxTRANSPARENT);
+    const int height = row_height();
+    for (int i = m_scroll / height; i < int(m_results.size()); ++i) {
+        const int y = rows.y + i * height - m_scroll;
+        if (y > rows.GetBottom())
+            break;
+        const wxRect row(rows.x, y, rows.width, height);
+        if (i == m_hover)
+            popup_style::PaintRow(dc, *this, row, popup_style::HoverColour(i == m_pressed));
+        const wxRect text = wxRect(row).Deflate(FromDIP(popup_style::text_inset), 0);
+        if (!text.IsEmpty())
+            paint_search_label(dc, m_results[i], text, GetFont());
+    }
 }
-
-// void SearchDialog::on_sys_color_changed()
-//{
-//#ifdef _WIN32
-//    GUI::wxGetApp().UpdateAllStaticTextDarkUI(this);
-//    GUI::wxGetApp().UpdateDarkUI(static_cast<wxButton*>(this->FindWindowById(wxID_CANCEL, this)), true);
-//    for (wxWindow* win : std::vector<wxWindow*> {search_line, search_list, check_category, check_english})
-//        if (win) GUI::wxGetApp().UpdateDarkUI(win);
-//#endif
-//
-//    // msw_rescale updates just icons, so use it
-//    search_list_model->msw_rescale();
-//
-//    Refresh();
-//}
 
 // ----------------------------------------------------------------------------
 // SearchListModel
@@ -1039,12 +1137,10 @@ void SearchObjectDialog::update_list()
     m_listPanel->SetSize(wxSize(m_scrolledWindow->GetSize().GetWidth(), -1));
 
     const std::vector<std::tuple<GUI::ObjectDataViewModelNode*, wxString, wxString>>& found = m_object_list->GetModel()->get_found_list();
-    auto                            index = 0;
     for (const auto& [model_node, name, tip] : found) {
-        auto     tmp = new SearchItem(m_listPanel, name, index, nullptr, this, tip);
-        tmp->m_item = model_node;
-        m_listsizer->Add(tmp, 0, wxEXPAND, 0);
-        index++;
+        auto* item = new SearchItem(m_listPanel, name, this, tip);
+        item->m_item = model_node;
+        m_listsizer->Add(item, 0, wxEXPAND, 0);
     }
 
     m_listPanel->SetSizer(m_listsizer);

@@ -78,6 +78,9 @@ public:
 
     void setTakeFocusedAsHovered(bool set);
 
+    // Use literal colours when the caller has already resolved the theme.
+    void setUseDarkModeMapping(bool use) { useDarkModeMapping_ = use; }
+
 private:
     template<typename Color, typename ...Colors>
     void fill(std::pair<Color, int> color, std::pair<Colors, int>... colors) {
@@ -97,6 +100,7 @@ private:
     std::vector<int> statesList_;
     std::vector<wxColour> colors_;
     bool takeFocusedAsHovered_ = true;
+    bool useDarkModeMapping_ = true;
 };
 
 #endif // !slic3r_GUI_StateColor_hpp_

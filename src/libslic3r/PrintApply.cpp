@@ -2,7 +2,18 @@
 #include "ModelVolume.hpp"
 #include "ModelInstance.hpp"
 #include "Print.hpp"
+#include "Layer.hpp"
+#include "FDM/FlushReceiver/Program.hpp"
+#include "Flow.hpp"
+#include "I18N.hpp"
+#include "format.hpp"
+#include "SupportMergePlan.hpp"
+#include "Utils.hpp"
+#include "MultiDiameterModel.hpp"
 #include "MixedFilament.hpp"  // 添加这行
+#include "TextureMapping.hpp"
+#include "VirtualFilamentResolver.hpp"
+#include "TextureMappingTargetColor.hpp"
 
 #include "libslic3r/FDM/MachineVender.hpp"
 #include "libslic3r/FDM/Serialization.hpp"
@@ -89,6 +100,8 @@ static inline void model_volume_list_copy_configs(ModelObject &model_object_dst,
         mv_dst.seam_facets.assign(mv_src.seam_facets);
         assert(mv_dst.mmu_segmentation_facets.id() == mv_src.mmu_segmentation_facets.id());
         mv_dst.mmu_segmentation_facets.assign(mv_src.mmu_segmentation_facets);
+        assert(mv_dst.surface_color_data.id() == mv_src.surface_color_data.id());
+        mv_dst.surface_color_data.assign(mv_src.surface_color_data);
         assert(mv_dst.fuzzy_skin_facets.id() == mv_src.fuzzy_skin_facets.id());
         mv_dst.fuzzy_skin_facets.assign(mv_src.fuzzy_skin_facets);
         //FIXME what to do with the materials?
@@ -304,7 +317,8 @@ DynamicPrintConfig Print::materialize_filament_retraction_config(
             // A legacy printer may store one shared item; ConfigOptionVector::get_at()
             // intentionally falls back to item zero when physical_nozzles is larger.
             effective_vector->set_at(printer_option, logical_tool, physical_nozzles[logical_tool]);
-
+            // The physical row already includes the selected diameter's preset.
+            // An explicit material override (including zero) always wins.
             if (!valid_filament_override)
                 continue;
 
@@ -328,6 +342,17 @@ DynamicPrintConfig Print::materialize_filament_retraction_config(
     }
 
     return result;
+}
+
+// Short project arrays inherit the first anchor on all remaining plates.
+// Compare the same values that tower generation and bed validation consume.
+static bool tower_coordinate_changed(const ConfigOption* before, const ConfigOption* after, int plate_index)
+{
+    const auto* old_values = dynamic_cast<const ConfigOptionFloats*>(before);
+    const auto* new_values = dynamic_cast<const ConfigOptionFloats*>(after);
+    if (!old_values || !new_values || old_values->empty() || new_values->empty() || plate_index < 0)
+        return true;
+    return old_values->get_at(plate_index) != new_values->get_at(plate_index);
 }
 
 // Collect changes to print config, account for overrides of extruder retract values by filament presets.
@@ -366,21 +391,8 @@ static t_config_option_keys print_config_diffs(
                     continue;
             }
 
-            //BBS: add plate_index logic for wipe_tower_x/wipe_tower_y
-            if (!opt_key.compare("wipe_tower_x") || !opt_key.compare("wipe_tower_y")) {
-                const ConfigOptionFloats* option_new = dynamic_cast<const ConfigOptionFloats*>(opt_new);
-                const ConfigOptionFloats* option_old = dynamic_cast<const ConfigOptionFloats*>(opt_old);
-                if ((plate_index < option_new->values.size())&&(plate_index < option_old->values.size()))
-                {
-                    float value_new = option_new->values[plate_index];
-                    float value_old = option_old->values[plate_index];
-                    if (value_old != value_new)
-                        print_diff.emplace_back(opt_key);
-                }
-                else if ((plate_index < option_new->values.size())||(plate_index < option_old->values.size()))
-                    print_diff.emplace_back(opt_key);
-            }
-            else
+            if ((opt_key != "wipe_tower_x" && opt_key != "wipe_tower_y") ||
+                tower_coordinate_changed(opt_old, opt_new, plate_index))
                 print_diff.emplace_back(opt_key);
         }
     }
@@ -397,21 +409,8 @@ static t_config_option_keys full_print_config_diffs(const DynamicPrintConfig &cu
         const ConfigOption *opt_old = current_full_config.option(opt_key);
         const ConfigOption *opt_new = new_full_config.option(opt_key);
         if (opt_old == nullptr || *opt_new != *opt_old) {
-            //BBS: add plate_index logic for wipe_tower_x/wipe_tower_y
-            if (opt_old && (!opt_key.compare("wipe_tower_x") || !opt_key.compare("wipe_tower_y"))) {
-                const ConfigOptionFloats* option_new = dynamic_cast<const ConfigOptionFloats*>(opt_new);
-                const ConfigOptionFloats* option_old = dynamic_cast<const ConfigOptionFloats*>(opt_old);
-                if ((plate_index < option_new->values.size())&&(plate_index < option_old->values.size()))
-                {
-                    float value_new = option_new->values[plate_index];
-                    float value_old = option_old->values[plate_index];
-                    if (value_old != value_new)
-                        full_config_diff.emplace_back(opt_key);
-                }
-                else if ((plate_index < option_new->values.size())||(plate_index < option_old->values.size()))
-                    full_config_diff.emplace_back(opt_key);
-            }
-            else
+            if ((opt_key != "wipe_tower_x" && opt_key != "wipe_tower_y") ||
+                tower_coordinate_changed(opt_old, opt_new, plate_index))
                 full_config_diff.emplace_back(opt_key);
         }
     }
@@ -808,8 +807,144 @@ PrintObjectRegions::BoundingBox find_modifier_volume_extents(const PrintObjectRe
 PrintRegionConfig region_config_from_model_volume(
     const PrintRegionConfig &default_or_parent_region_config,
     const DynamicPrintConfig *layer_range_config, const ModelVolume &volume,
-    size_t num_extruders, size_t extruders_count,
-    const std::vector<int> &process_variant_source_indices);
+    size_t num_extruders, const std::vector<int> &process_variant_source_indices,
+    int ignored_legacy_wall_filament, const DynamicPrintConfig *process_variant_context);
+
+// Texture Mapping virtual IDs describe a sidewall treatment, not executable
+// tools for infill. Invalid generic assignments must fail closed instead of
+// being silently rewritten to a physical component.
+static PrintRegionConfig normalize_texture_mapping_region_config(
+    PrintRegionConfig                  config,
+    const TextureMappingManager       &texture_mapping,
+    const ModelObject                 *model_object = nullptr)
+{
+    const TextureMappingZone *wall_zone = config.wall_filament.value > 0 ?
+        texture_mapping.zone_from_runtime_id(static_cast<unsigned int>(config.wall_filament.value)) : nullptr;
+    const TextureMappingZone *sparse_zone = config.sparse_infill_filament.value > 0 ?
+        texture_mapping.zone_from_runtime_id(static_cast<unsigned int>(config.sparse_infill_filament.value)) : nullptr;
+    const TextureMappingZone *solid_zone = config.solid_infill_filament.value > 0 ?
+        texture_mapping.zone_from_runtime_id(static_cast<unsigned int>(config.solid_infill_filament.value)) : nullptr;
+
+    if (sparse_zone != nullptr || solid_zone != nullptr)
+        throw SlicingError("Texture Mapping zones may be assigned only to sidewalls, not directly to infill roles.");
+    if (model_object != nullptr) {
+        if (const TextureMappingZone *bound = active_texture_mapping_object_zone(*model_object, texture_mapping)) {
+            if (!bound->ready_for_assignment() || bound->component_ids.empty() ||
+                !bound->zone_id_1based)
+                throw SlicingError("An object references a disabled or broken Texture Mapping binding.");
+            config.wall_filament.value = static_cast<int>(*bound->zone_id_1based);
+            // Generic material and MMU paint identify target colors. The object
+            // palette owns all executable body tools, including the fill substrate.
+            config.sparse_infill_filament.value = static_cast<int>(bound->component_ids.front());
+            config.solid_infill_filament.value = static_cast<int>(bound->component_ids.front());
+            return config;
+        }
+    }
+    if (wall_zone == nullptr)
+        return config;
+    if (!wall_zone->ready_for_assignment() || wall_zone->component_ids.empty())
+        throw SlicingError("A sidewall references a disabled or broken Texture Mapping zone.");
+    return config;
+}
+
+// Preserve semantic color overrides before normalizing bound execution roles.
+// Ordinary parts keep their source-volume base; ranges and modifiers supply a
+// regional base without replacing the bound recipe's executable tools.
+static unsigned int texture_mapping_region_base_override(
+    const ModelVolume &volume, const DynamicPrintConfig *layer_range_config,
+    unsigned int inherited, const TextureMappingManager &texture_mapping)
+{
+    if (active_texture_mapping_object_zone(*volume.get_object(), texture_mapping) == nullptr)
+        return 0;
+    const bool independent_binding =
+        texture_mapping_object_binding_stable_id(
+            volume.get_object()->config).has_value();
+    unsigned int result = volume.is_model_part() ? 0 : inherited;
+    const auto apply = [&result, independent_binding](
+                           const DynamicPrintConfig &config) {
+        if (const ConfigOption *option = config.option("extruder");
+            option != nullptr && option->getInt() > 0)
+            result = static_cast<unsigned int>(option->getInt());
+        if (independent_binding)
+            if (const ConfigOption *option =
+                    config.option("wall_filament");
+                option != nullptr && option->getInt() > 0)
+                result = static_cast<unsigned int>(option->getInt());
+    };
+    if (volume.is_modifier()) {
+        apply(volume.config.get());
+        if (!volume.material_id().empty())
+            if (const ModelMaterial *material = volume.material())
+                apply(material->config.get());
+    }
+    if (volume.is_model_part() && layer_range_config != nullptr)
+        apply(*layer_range_config);
+    return result;
+}
+
+static PrintRegionConfig painted_region_config(
+    const PrintRegionConfig          &parent,
+    unsigned int                      painted_extruder_id,
+    const TextureMappingManager      &texture_mapping,
+    bool                              object_bound)
+{
+    PrintRegionConfig config = parent;
+    if (object_bound) {
+        // The original MMU facet ID remains in PaintedRegion / ModelVolume for
+        // target sampling. It must never replace the bound wall recipe or become
+        // a legacy FullSpectrum execution tool.
+        return normalize_texture_mapping_region_config(std::move(config), texture_mapping);
+    }
+    if (texture_mapping.zone_from_runtime_id(painted_extruder_id) != nullptr) {
+        // Texture-painted facets alter the wall only. Preserve the parent
+        // sparse/solid material so no virtual Texture ID reaches infill.
+        config.wall_filament.value = static_cast<int>(painted_extruder_id);
+        return normalize_texture_mapping_region_config(std::move(config), texture_mapping);
+    }
+
+    // Preserve the established FullSpectrum / MMU painting behavior byte for
+    // byte in semantics: roles following the old wall follow the new paint.
+    const int  parent_wall = config.wall_filament.value;
+    const bool keep_sparse = config.sparse_infill_filament.value != parent_wall;
+    const bool keep_solid  = config.solid_infill_filament.value != parent_wall;
+    config.wall_filament.value = static_cast<int>(painted_extruder_id);
+    if (!keep_sparse) config.sparse_infill_filament.value = config.wall_filament.value;
+    if (!keep_solid)  config.solid_infill_filament.value  = config.wall_filament.value;
+    return config;
+}
+
+static PrintRegionConfig region_config_from_painted_filament(
+    const PrintObjectRegions::LayerRangeRegions    &layer_range,
+    int                                            parent_region_id,
+    unsigned int                                   painted_filament_id,
+    const MixedFilamentManager                    &mixed_filaments,
+    size_t                                         num_physical_filaments,
+    const TextureMappingManager                   &texture_mapping)
+{
+    const PrintObjectRegions::VolumeRegion &parent = layer_range.volume_regions[parent_region_id];
+    const bool object_bound =
+        active_texture_mapping_object_zone(*parent.model_volume->get_object(), texture_mapping) != nullptr;
+    if (object_bound || texture_mapping.zone_from_runtime_id(painted_filament_id) != nullptr)
+        return painted_region_config(parent.region->config(), painted_filament_id, texture_mapping, object_bound);
+
+    PrintRegionConfig cfg = parent.region->config();
+    const MixedFilament *mixed = mixed_filaments.mixed_filament_from_id(painted_filament_id, num_physical_filaments);
+    const size_t total_filaments = mixed_filaments.total_filaments(num_physical_filaments);
+    const bool has_inner_wall_recipe = mixed != nullptr && mixed->is_available(num_physical_filaments) &&
+        std::any_of(mixed->inner_wall_filaments.begin(), mixed->inner_wall_filaments.end(),
+                    [total_filaments](unsigned int id) { return id >= 1 && id <= total_filaments; });
+
+    // A painted two-wall recipe owns both its inner walls and the fill they enclose.
+    // Keep the logical recipe ID so slicing can resolve every inner wall and its mixed helpers.
+    // Ordinary painting continues to inherit independent fill assignments.
+    const int parent_wall_filament = cfg.wall_filament.value;
+    if (has_inner_wall_recipe || cfg.sparse_infill_filament.value == parent_wall_filament)
+        cfg.sparse_infill_filament.value = painted_filament_id;
+    if (has_inner_wall_recipe || cfg.solid_infill_filament.value == parent_wall_filament)
+        cfg.solid_infill_filament.value = painted_filament_id;
+    cfg.wall_filament.value = painted_filament_id;
+    return cfg;
+}
 
 void print_region_ref_inc(PrintRegion &r) { ++ r.m_ref_cnt; }
 void print_region_ref_reset(PrintRegion &r) { r.m_ref_cnt = 0; }
@@ -822,11 +957,14 @@ bool verify_update_print_object_regions(
     ModelVolumePtrs                     model_volumes,
     const PrintRegionConfig            &default_region_config,
     size_t                              num_extruders,
-    size_t                              extruders_count,
     const std::vector<unsigned int>    &painting_extruders,
+    const MixedFilamentManager        &mixed_filaments,
+    size_t                              num_physical_filaments,
+    const TextureMappingManager        &texture_mapping,
     PrintObjectRegions                 &print_object_regions,
     const std::function<void(const PrintRegionConfig&, const PrintRegionConfig&, const t_config_option_keys&)> &callback_invalidate,
-    const std::vector<int>             &process_variant_source_indices)
+    const std::vector<int>             &process_variant_source_indices,
+    const DynamicPrintConfig          *process_variant_context)
 {
     // Sort by ModelVolume ID.
     model_volumes_sort_by_id(model_volumes);
@@ -845,6 +983,8 @@ bool verify_update_print_object_regions(
             if (region.model_volume->is_model_part() || region.model_volume->is_modifier()) {
                 auto it_model_volume = lower_bound_by_predicate(model_volumes.begin(), model_volumes.end(), [&region](const ModelVolume *l){ return l->id() < region.model_volume->id(); });
                 assert(it_model_volume != model_volumes.end() && (*it_model_volume)->id() == region.model_volume->id());
+                const int ignored_legacy_wall =
+                    inactive_legacy_texture_mapping_wall(*(*it_model_volume)->get_object(), texture_mapping);
                 if (region.model_volume->is_modifier() && it_model_volume != it_model_volume_modifier_last) {
                     // A modifier ModelVolume is visited for the first time.
                     // A visited modifier may not have had parent volume_regions created overlapping with some model parts or modifiers,
@@ -871,16 +1011,31 @@ bool verify_update_print_object_regions(
                             } else if (PrintObjectRegions::BoundingBox parent_bbox = find_modifier_volume_extents(layer_range, parent_region_id); parent_bbox.intersects(*bbox))
                                 // Such parent region does not exist. If it is needed, then we need to reslice.
                                 // Only create new region for a modifier, which actually modifies config of it's parent.
-                                if (PrintRegionConfig config = region_config_from_model_volume(parent_region.region->config(), nullptr, **it_model_volume, num_extruders, extruders_count, process_variant_source_indices);
-                                    config != parent_region.region->config())
+                                if (PrintRegionConfig config = normalize_texture_mapping_region_config(
+                                        region_config_from_model_volume(parent_region.region->config(), nullptr, **it_model_volume, num_extruders, process_variant_source_indices, ignored_legacy_wall, process_variant_context),
+                                        texture_mapping, (*it_model_volume)->get_object());
+                                    config != parent_region.region->config() ||
+                                    texture_mapping_region_base_override(**it_model_volume, nullptr,
+                                        parent_region.region->texture_mapping_base_override(), texture_mapping) !=
+                                        parent_region.region->texture_mapping_base_override())
                                     // This modifier newly overrides a region, which it did not before. We need to reslice.
                                     return false;
                         }
                     }
                 }
-                PrintRegionConfig cfg = region.parent == -1 ?
-                    region_config_from_model_volume(default_region_config, layer_range.config, **it_model_volume, num_extruders, extruders_count, process_variant_source_indices) :
-                    region_config_from_model_volume(layer_range.volume_regions[region.parent].region->config(), nullptr, **it_model_volume, num_extruders, extruders_count, process_variant_source_indices);
+                PrintRegionConfig cfg = normalize_texture_mapping_region_config(
+                    region.parent == -1 ?
+                        region_config_from_model_volume(default_region_config, layer_range.config, **it_model_volume, num_extruders, process_variant_source_indices, ignored_legacy_wall, process_variant_context) :
+                        region_config_from_model_volume(layer_range.volume_regions[region.parent].region->config(), nullptr, **it_model_volume, num_extruders, process_variant_source_indices, ignored_legacy_wall, process_variant_context),
+                    texture_mapping, (*it_model_volume)->get_object());
+                const unsigned int target_base = texture_mapping_region_base_override(**it_model_volume,
+                    region.parent == -1 ? layer_range.config : nullptr,
+                    region.parent == -1 ? 0 : layer_range.volume_regions[region.parent].region->texture_mapping_base_override(),
+                    texture_mapping);
+                // A semantic-only edit must rebuild the clipped regions and both
+                // Texture Mapping modes, even when all executable roles match.
+                if (target_base != region.region->texture_mapping_base_override())
+                    return false;
                 if (cfg != region.region->config()) {
                     // Region configuration changed.
                     if (print_region_ref_cnt(*region.region) == 0) {
@@ -907,16 +1062,12 @@ bool verify_update_print_object_regions(
     // Verify and / or update PrintRegions produced by color painting.
     for (const PrintObjectRegions::LayerRangeRegions &layer_range : print_object_regions.layer_ranges)
         for (const PrintObjectRegions::PaintedRegion &region : layer_range.painted_regions) {
-            const PrintObjectRegions::VolumeRegion &parent_region   = layer_range.volume_regions[region.parent];
-            PrintRegionConfig                       cfg             = parent_region.region->config();
-            // Default behavior for painted regions: wall / sparse infill / solid infill follow painted extruder.
-            // If sparse/solid infill was explicitly assigned to a different extruder than wall, keep that assignment.
-            const int parent_wall_filament = cfg.wall_filament.value;
-            const bool keep_sparse_from_parent = (cfg.sparse_infill_filament.value != parent_wall_filament);
-            const bool keep_solid_from_parent  = (cfg.solid_infill_filament.value != parent_wall_filament);
-            cfg.wall_filament.value = region.extruder_id;
-            if (!keep_sparse_from_parent) cfg.sparse_infill_filament.value = cfg.wall_filament.value;
-            if (!keep_solid_from_parent)  cfg.solid_infill_filament.value = cfg.wall_filament.value;
+            const PrintObjectRegions::VolumeRegion &parent_region = layer_range.volume_regions[region.parent];
+            PrintRegionConfig cfg = region_config_from_painted_filament(
+                layer_range, region.parent, region.extruder_id,
+                mixed_filaments, num_physical_filaments, texture_mapping);
+            if (parent_region.region->texture_mapping_base_override() != region.region->texture_mapping_base_override())
+                return false;
             if (cfg != region.region->config()) {
                 // Region configuration changed.
                 if (print_region_ref_cnt(*region.region) == 0) {
@@ -939,6 +1090,8 @@ bool verify_update_print_object_regions(
             const PrintRegion &parent_print_region = *region.parent_print_object_region(layer_range);
             PrintRegionConfig  cfg                 = parent_print_region.config();
             cfg.fuzzy_skin.value                   = FuzzySkinType::All;
+            if (parent_print_region.texture_mapping_base_override() != region.region->texture_mapping_base_override())
+                return false;
             if (cfg != region.region->config()) {
                 // Region configuration changed.
                 if (print_region_ref_cnt(*region.region) == 0) {
@@ -964,12 +1117,12 @@ bool verify_update_print_object_regions(
             assert(print_region_ref_cnt(*region) > 0);
             regions.emplace_back(&(*region.get()));
         }
-        std::sort(regions.begin(), regions.end(), [](const PrintRegion *l, const PrintRegion *r){ return l->config_hash() < r->config_hash(); });
+        std::sort(regions.begin(), regions.end(), [](const PrintRegion *l, const PrintRegion *r){ return l->identity_hash() < r->identity_hash(); });
         for (size_t i = 0; i < regions.size(); ++ i) {
-            size_t hash = regions[i]->config_hash();
+            size_t hash = regions[i]->identity_hash();
             size_t j = i;
-            for (++ j; j < regions.size() && regions[j]->config_hash() == hash; ++ j)
-                if (regions[i]->config() == regions[j]->config()) {
+            for (++ j; j < regions.size() && regions[j]->identity_hash() == hash; ++ j)
+                if (*regions[i] == *regions[j]) {
                     // Regions were merged. We need to reslice.
                     return false;
                 }
@@ -1071,10 +1224,13 @@ static PrintObjectRegions* generate_print_object_regions(
     const PrintRegionConfig                     &default_region_config,
     const Transform3d                           &trafo,
     size_t                                       num_extruders,
-    size_t                                       extruders_count,
     const float                                  xy_contour_compensation,
     const std::vector<unsigned int>             & painting_extruders,
+    const MixedFilamentManager                  &mixed_filaments,
+    size_t                                       num_physical_filaments,
+    const TextureMappingManager                 & texture_mapping,
     const std::vector<int>                      &process_variant_source_indices,
+    const DynamicPrintConfig                   *process_variant_context,
     const bool                                   has_painted_fuzzy_skin)
 {
     // Reuse the old object or generate a new one.
@@ -1110,14 +1266,17 @@ static PrintObjectRegions* generate_print_object_regions(
     update_volume_bboxes(layer_ranges_regions, out->cached_volume_ids, model_volumes, out->trafo_bboxes, is_mm_painted ? 0.f : std::max(0.f, xy_contour_compensation));
 
     std::vector<PrintRegion*> region_set;
-    auto get_create_region = [&region_set, &all_regions](PrintRegionConfig &&config) -> PrintRegion* {
-        size_t hash = config.hash();
-        auto it = Slic3r::lower_bound_by_predicate(region_set.begin(), region_set.end(), [&config, hash](const PrintRegion* l) {
-            return l->config_hash() < hash || (l->config_hash() == hash && l->config() < config); });
-        if (it != region_set.end() && (*it)->config_hash() == hash && (*it)->config() == config)
+    auto get_create_region = [&region_set, &all_regions](PrintRegionConfig &&config, unsigned int target_base = 0) -> PrintRegion* {
+        const size_t config_hash = config.hash();
+        const size_t hash = PrintRegion::identity_hash(config_hash, target_base);
+        auto it = Slic3r::lower_bound_by_predicate(region_set.begin(), region_set.end(), [&config, hash, target_base](const PrintRegion* l) {
+            return l->identity_hash() < hash || (l->identity_hash() == hash &&
+                (l->config() < config || (l->config() == config && l->texture_mapping_base_override() < target_base))); });
+        if (it != region_set.end() && (*it)->identity_hash() == hash &&
+            (*it)->texture_mapping_base_override() == target_base && (*it)->config() == config)
             return *it;
         // Insert into a sorted array, it has O(n) complexity, but the calling algorithm has an O(n^2*log(n)) complexity anyways.
-        all_regions.emplace_back(std::make_unique<PrintRegion>(std::move(config), hash, int(all_regions.size())));
+        all_regions.emplace_back(std::make_unique<PrintRegion>(std::move(config), config_hash, int(all_regions.size()), target_base));
         PrintRegion *region = all_regions.back().get();
         region_set.emplace(it, region);
         return region;
@@ -1127,13 +1286,18 @@ static PrintObjectRegions* generate_print_object_regions(
     for (int volume_id = 0; volume_id < int(model_volumes.size()); ++ volume_id) {
         const ModelVolume &volume = *model_volumes[volume_id];
         if (model_volume_solid_or_modifier(volume)) {
+            const int ignored_legacy_wall =
+                inactive_legacy_texture_mapping_wall(*volume.get_object(), texture_mapping);
             for (PrintObjectRegions::LayerRangeRegions &layer_range : layer_ranges_regions)
                 if (const PrintObjectRegions::BoundingBox *bbox = find_volume_extents(layer_range, volume); bbox) {
                     if (volume.is_model_part()) {
                         // Add a model volume, assign an existing region or generate a new one.
                         layer_range.volume_regions.push_back({
                             &volume, -1,
-                            get_create_region(region_config_from_model_volume(default_region_config, layer_range.config, volume, num_extruders, extruders_count, process_variant_source_indices)),
+                            get_create_region(normalize_texture_mapping_region_config(
+                                region_config_from_model_volume(default_region_config, layer_range.config, volume, num_extruders, process_variant_source_indices, ignored_legacy_wall, process_variant_context),
+                                texture_mapping, volume.get_object()),
+                                texture_mapping_region_base_override(volume, layer_range.config, 0, texture_mapping)),
                             bbox
                         });
                     } else if (volume.is_negative_volume()) {
@@ -1150,10 +1314,17 @@ static PrintObjectRegions* generate_print_object_regions(
                             if (parent_volume.is_model_part() || parent_volume.is_modifier())
                                 if (PrintObjectRegions::BoundingBox parent_bbox = find_modifier_volume_extents(layer_range, parent_region_id); parent_bbox.intersects(*bbox)) {
                                     // Only create new region for a modifier, which actually modifies config of it's parent.
-                                    if (PrintRegionConfig config = region_config_from_model_volume(parent_region.region->config(), nullptr, volume, num_extruders, extruders_count, process_variant_source_indices);
-                                        config != parent_region.region->config()) {
+                                    if (PrintRegionConfig config = normalize_texture_mapping_region_config(
+                                            region_config_from_model_volume(parent_region.region->config(), nullptr, volume, num_extruders, process_variant_source_indices, ignored_legacy_wall, process_variant_context),
+                                            texture_mapping, volume.get_object());
+                                        config != parent_region.region->config() ||
+                                        texture_mapping_region_base_override(volume, nullptr,
+                                            parent_region.region->texture_mapping_base_override(), texture_mapping) !=
+                                            parent_region.region->texture_mapping_base_override()) {
                                         added = true;
-                                        layer_range.volume_regions.push_back({ &volume, parent_region_id, get_create_region(std::move(config)), bbox });
+                                        layer_range.volume_regions.push_back({ &volume, parent_region_id,
+                                            get_create_region(std::move(config), texture_mapping_region_base_override(volume, nullptr,
+                                                parent_region.region->texture_mapping_base_override(), texture_mapping)), bbox });
                                     } else if (parent_model_part_id == -1 && parent_volume.is_model_part())
                                         parent_model_part_id = parent_region_id;
                                 }
@@ -1173,16 +1344,11 @@ static PrintObjectRegions* generate_print_object_regions(
             for (int parent_region_id = 0; parent_region_id < int(layer_range.volume_regions.size()); ++ parent_region_id)
                 if (const PrintObjectRegions::VolumeRegion &parent_region = layer_range.volume_regions[parent_region_id];
                     parent_region.model_volume->is_model_part() || parent_region.model_volume->is_modifier()) {
-                    PrintRegionConfig cfg = parent_region.region->config();
-                    // Default behavior for painted regions: wall / sparse infill / solid infill follow painted extruder.
-                    // If sparse/solid infill was explicitly assigned to a different extruder than wall, keep that assignment.
-                    const int parent_wall_filament = cfg.wall_filament.value;
-                    const bool keep_sparse_from_parent = (cfg.sparse_infill_filament.value != parent_wall_filament);
-                    const bool keep_solid_from_parent  = (cfg.solid_infill_filament.value != parent_wall_filament);
-                    cfg.wall_filament.value = painted_extruder_id;
-                    if (!keep_sparse_from_parent) cfg.sparse_infill_filament.value = cfg.wall_filament.value;
-                    if (!keep_solid_from_parent)  cfg.solid_infill_filament.value = cfg.wall_filament.value;
-                    layer_range.painted_regions.push_back({ painted_extruder_id, parent_region_id, get_create_region(std::move(cfg))});
+                    PrintRegionConfig cfg = region_config_from_painted_filament(
+                        layer_range, parent_region_id, painted_extruder_id,
+                        mixed_filaments, num_physical_filaments, texture_mapping);
+                    layer_range.painted_regions.push_back({ painted_extruder_id, parent_region_id,
+                        get_create_region(std::move(cfg), parent_region.region->texture_mapping_base_override())});
                 }
         // Sort the regions by parent region::print_object_region_id() and extruder_id to help the slicing algorithm when applying MMU segmentation.
         std::sort(layer_range.painted_regions.begin(), layer_range.painted_regions.end(), [&layer_range](auto &l, auto &r) {
@@ -1202,7 +1368,8 @@ static PrintObjectRegions* generate_print_object_regions(
                 if (const PrintObjectRegions::VolumeRegion &parent_volume_region = layer_range.volume_regions[parent_volume_region_id]; parent_volume_region.model_volume->is_model_part() || parent_volume_region.model_volume->is_modifier()) {
                     PrintRegionConfig cfg = parent_volume_region.region->config();
                     cfg.fuzzy_skin.value  = FuzzySkinType::All;
-                    layer_range.fuzzy_skin_painted_regions.push_back({FuzzySkinParentType::VolumeRegion, parent_volume_region_id, get_create_region(std::move(cfg))});
+                    layer_range.fuzzy_skin_painted_regions.push_back({FuzzySkinParentType::VolumeRegion, parent_volume_region_id,
+                        get_create_region(std::move(cfg), parent_volume_region.region->texture_mapping_base_override())});
                 }
             }
 
@@ -1211,7 +1378,8 @@ static PrintObjectRegions* generate_print_object_regions(
 
                 PrintRegionConfig cfg = parent_painted_region.region->config();
                 cfg.fuzzy_skin.value  = FuzzySkinType::All;
-                layer_range.fuzzy_skin_painted_regions.push_back({FuzzySkinParentType::PaintedRegion, parent_painted_regions_id, get_create_region(std::move(cfg))});
+                layer_range.fuzzy_skin_painted_regions.push_back({FuzzySkinParentType::PaintedRegion, parent_painted_regions_id,
+                    get_create_region(std::move(cfg), parent_painted_region.region->texture_mapping_base_override())});
             }
 
             // Sort the regions by parent region::print_object_region_id() to help the slicing algorithm when applying fuzzy skin segmentation.
@@ -1285,78 +1453,102 @@ bool detect_creality_cfs(const Slic3r::DynamicPrintConfig& config)
 }
 size_t count_used_physical_extruders(const std::vector<unsigned int> &used_extruders_1based,
                                       const MixedFilamentManager    &mixed_mgr,
+                                      const TextureMappingManager   &texture_mgr,
                                       size_t                         num_physical)
 {
-    return mixed_mgr.expand_filament_usage(used_extruders_1based, num_physical).physical_filament_ids.size();
-}
-
-static unsigned int max_used_filament_id(const std::vector<unsigned int> &used_extruders_1based)
-{
-    unsigned int max_id = 0;
-    for (unsigned int filament_id : used_extruders_1based)
-        max_id = std::max(max_id, filament_id);
-    return max_id;
-}
-
-static const ConfigOption* find_config_option(std::initializer_list<const ConfigBase*> configs, const char* key)
-{
-    for (auto it = configs.end(); it != configs.begin();) {
-        --it;
-        if (*it == nullptr)
+    std::unordered_set<unsigned int> physical_extruders;
+    for (unsigned int filament_id : used_extruders_1based) {
+        if (filament_id >= 1 && filament_id <= num_physical) {
+            physical_extruders.insert(filament_id);
             continue;
-        if (const ConfigOption* opt = (*it)->option(key))
-            return opt;
+        }
+        if (mixed_mgr.is_mixed(filament_id, num_physical)) {
+            const std::vector<unsigned int> components =
+                mixed_mgr.expand_filament_usage({filament_id}, num_physical).physical_filament_ids;
+            physical_extruders.insert(components.begin(), components.end());
+            continue;
+        }
+        if (const TextureMappingZone *zone = texture_mgr.zone_from_runtime_id(filament_id);
+            zone != nullptr && zone->ready_for_assignment()) {
+            for (const unsigned int component_id : zone->component_ids)
+                if (component_id >= 1 && component_id <= num_physical)
+                    physical_extruders.insert(component_id);
+        }
     }
-    return nullptr;
+    return physical_extruders.size();
 }
 
-static int config_int(std::initializer_list<const ConfigBase*> configs, const char* key, int default_value = 0)
+static void normalize_automatic_filament_mapping(DynamicPrintConfig &config,
+                                                 unsigned int max_used_physical)
 {
-    if (const ConfigOption* opt = find_config_option(configs, key))
-        return opt->getInt();
-    return default_value;
+    const ConfigOptionEnum<FilamentMapMode> *mode =
+        config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", false);
+    if (mode == nullptr || mode->value != fmmAutoForSaving)
+        return;
+
+    // Mapping-capable printers already have a project-prepared physical map.
+    // Preserve it: resolve_filament_mapping() validates that map before adding
+    // runtime-only proxies for mixed filaments. Rebuilding it here would both
+    // replace the selected nozzles and append virtual slots to the project map.
+    const auto *supports_mapping = config.option<ConfigOptionBool>("support_filament_nozzle_mapping", false);
+    if (supports_mapping != nullptr && supports_mapping->value)
+        return;
+
+    auto strings_size = [&config](const char *key) {
+        const ConfigOptionStrings *option = config.option<ConfigOptionStrings>(key, false);
+        return option != nullptr ? option->values.size() : size_t(0);
+    };
+
+    const ConfigOptionInts *saved_map = config.option<ConfigOptionInts>("filament_map", false);
+    FilamentMapAutoInput input;
+    input.filament_count = std::max({
+        strings_size("filament_settings_id"),
+        strings_size("filament_type"),
+        strings_size("filament_colour"),
+        saved_map != nullptr ? saved_map->values.size() : size_t(0)
+    });
+    input.filament_count = std::max(input.filament_count, size_t(max_used_physical));
+    const ConfigOptionFloats *nozzles = config.option<ConfigOptionFloats>("nozzle_diameter", false);
+    input.nozzle_count = nozzles != nullptr ? nozzles->values.size() : size_t(0);
+    if (input.filament_count == 0 || input.nozzle_count == 0)
+        return;
+
+    std::string error;
+    const std::vector<int> effective_map = resolve_effective_filament_map(
+        fmmAutoForSaving,
+        saved_map != nullptr ? saved_map->values : std::vector<int>(),
+        input,
+        &error);
+    if (!error.empty())
+        return;
+
+    config.option<ConfigOptionInts>("filament_map", true)->values = effective_map;
+    config.option<ConfigOptionInts>("filament_map_2", true)->values = build_filament_map_2(effective_map);
+    config.option<ConfigOptionInts>("filament_volume_map", true)->values.assign(effective_map.size(), 0);
 }
 
-static double config_float(std::initializer_list<const ConfigBase*> configs, const char* key, double default_value = 0.0)
-{
-    if (const ConfigOption* opt = find_config_option(configs, key))
-        return opt->getFloat();
-    return default_value;
-}
-
-static bool is_explicit_role_filament(int extruder)
-{
-    return extruder > 0;
-}
-
-static void append_role_extruders(std::vector<unsigned int>& extruders, std::initializer_list<const ConfigBase*> configs)
-{
-    const bool has_brim = config_int(configs, "brim_type", int(btNoBrim)) != int(btNoBrim);
-    if (config_int(configs, "wall_loops") > 0 || has_brim) {
-        const int extruder = config_int(configs, "wall_filament");
-        if (is_explicit_role_filament(extruder))
-            extruders.push_back(static_cast<unsigned int>(extruder));
-    }
-    if (config_float(configs, "sparse_infill_density") > 0.0) {
-        const int extruder = config_int(configs, "sparse_infill_filament");
-        if (is_explicit_role_filament(extruder))
-            extruders.push_back(static_cast<unsigned int>(extruder));
-    }
-    if (config_int(configs, "top_shell_layers") > 0 || config_int(configs, "bottom_shell_layers") > 0) {
-        const int extruder = config_int(configs, "solid_infill_filament");
-        if (is_explicit_role_filament(extruder))
-            extruders.push_back(static_cast<unsigned int>(extruder));
-    }
-}
-
-std::vector<unsigned int> get_used_extruders(const Model &model, DynamicPrintConfig new_full_config,int curr_plate_index)
+std::vector<unsigned int> get_used_extruders(const Model &model, DynamicPrintConfig new_full_config,
+                                             int curr_plate_index, bool include_custom_gcode = true)
 {
     std::vector<unsigned int> plate_extruders;
+    const auto *diameters = new_full_config.option<ConfigOptionFloats>("filament_diameter");
+    const size_t num_physical = diameters != nullptr ? diameters->values.size() : 0;
+    const auto *colors_option = new_full_config.option<ConfigOptionStrings>("filament_colour");
+    std::vector<std::string> colors = colors_option != nullptr ? colors_option->values : std::vector<std::string>{};
+    colors.resize(num_physical, "#26A69A");
+    MixedFilamentManager mixed_snapshot;
+    mixed_snapshot.load_custom_entries(new_full_config.has("mixed_filament_definitions") ?
+        new_full_config.opt_string("mixed_filament_definitions") : std::string(), colors);
+    TextureMappingManager texture_snapshot;
+    texture_snapshot.load_definitions(new_full_config.has("texture_mapping_definitions") ?
+        new_full_config.opt_string("texture_mapping_definitions") : std::string(),
+        texture_mapping_id_context(num_physical, mixed_snapshot));
 
 	int glb_support_intf_extr = new_full_config.opt_int("support_interface_filament");
 	int glb_support_extr = new_full_config.opt_int("support_filament");
-	bool glb_support = new_full_config.opt_bool("enable_support");
-    glb_support |= new_full_config.opt_int("raft_layers") > 0;
+    const bool glb_support = new_full_config.opt_bool("enable_support");
+    const bool glb_raft = new_full_config.opt_int("raft_layers") > 0;
+    const bool glb_enforced_support = new_full_config.opt_int("enforce_support_layers") > 0;
 
 	for (int obj_idx = 0; obj_idx < model.objects.size(); obj_idx++) {
 
@@ -1365,67 +1557,48 @@ std::vector<unsigned int> get_used_extruders(const Model &model, DynamicPrintCon
         {
             if (!ins->is_printable())
                 continue;
-            append_role_extruders(plate_extruders, {&new_full_config, &mo->config.get()});
-            for (ModelVolume* mv : mo->volumes) {
-			    std::vector<int> volume_extruders = mv->get_extruders();
-			    plate_extruders.insert(plate_extruders.end(), volume_extruders.begin(), volume_extruders.end());
-                if (mv->is_model_part() || mv->is_modifier())
-                    append_role_extruders(plate_extruders, {&new_full_config, &mo->config.get(), &mv->config.get()});
-		    }
-            // layer range
-            for (auto layer_range : mo->layer_config_ranges) {
-                if (layer_range.second.has("extruder")) {
-                    if (auto id = layer_range.second.option("extruder")->getInt(); id > 0)
-                        plate_extruders.push_back(id);
-                }
-                append_role_extruders(plate_extruders, {&new_full_config, &mo->config.get(), &layer_range.second.get()});
-            }
-            bool obj_support = false;
-            const ConfigOption* obj_support_opt = mo->config.option("enable_support");
-            const ConfigOption *obj_raft_opt    = mo->config.option("raft_layers");
-            if (obj_support_opt != nullptr || obj_raft_opt != nullptr) {
-                if (obj_support_opt != nullptr)
-                    obj_support = obj_support_opt->getBool();
-                if (obj_raft_opt != nullptr)
-                    obj_support |= obj_raft_opt->getInt() > 0;
-            }
-            else
-                obj_support = glb_support;
-
+            const std::vector<unsigned int> body_extruders =
+                collect_object_body_runtime_filaments(*mo, new_full_config, texture_snapshot);
+            plate_extruders.insert(plate_extruders.end(), body_extruders.begin(), body_extruders.end());
+            // Support, raft and enforced layers inherit independently, including explicit zero overrides.
+            const ConfigOption *obj_support_opt = mo->config.option("enable_support");
+            const ConfigOption *obj_raft_opt = mo->config.option("raft_layers");
+            const ConfigOption *obj_enforced_support_opt = mo->config.option("enforce_support_layers");
+            const bool obj_support = (obj_support_opt != nullptr ? obj_support_opt->getBool() : glb_support) ||
+                                     (obj_raft_opt != nullptr ? obj_raft_opt->getInt() > 0 : glb_raft) ||
+                                     (obj_enforced_support_opt != nullptr ?
+                                          obj_enforced_support_opt->getInt() > 0 : glb_enforced_support);
             if (!obj_support)
                 continue;
 
-            int obj_support_intf_extr = 0;
-            const ConfigOption* support_intf_extr_opt = mo->config.option("support_interface_filament");
-            if (support_intf_extr_opt != nullptr)
-                obj_support_intf_extr = support_intf_extr_opt->getInt();
+            // An explicit zero selects the object's body tools, not the global
+            // fixed support filament. Only a missing object option inherits.
+            const ConfigOption *support_intf_extr_opt = mo->config.option("support_interface_filament");
+            const int obj_support_intf_extr = support_intf_extr_opt != nullptr ?
+                support_intf_extr_opt->getInt() : glb_support_intf_extr;
             if (obj_support_intf_extr != 0)
                 plate_extruders.push_back(obj_support_intf_extr);
-            else if (glb_support_intf_extr != 0)
-                plate_extruders.push_back(glb_support_intf_extr);
 
-            int obj_support_extr = 0;
-            const ConfigOption* support_extr_opt = mo->config.option("support_filament");
-            if (support_extr_opt != nullptr)
-                obj_support_extr = support_extr_opt->getInt();
+            const ConfigOption *support_extr_opt = mo->config.option("support_filament");
+            const int obj_support_extr = support_extr_opt != nullptr ?
+                support_extr_opt->getInt() : glb_support_extr;
             if (obj_support_extr != 0)
                 plate_extruders.push_back(obj_support_extr);
-            else if (glb_support_extr != 0)
-                plate_extruders.push_back(glb_support_extr);
         }
         
 	}
        
-	if (true) {
-		//BBS
+    if (include_custom_gcode) {
+        //BBS
         // Mixed filament IDs can exceed the physical filament count.
         // Do not filter them out here; downstream functions (e.g.
         // count_used_physical_extruders) resolve mixed IDs correctly.
         if (const ConfigOptionStrings *color_option = new_full_config.option<ConfigOptionStrings>("filament_colour")) {
 			if (model.plates_custom_gcodes.find(curr_plate_index) != model.plates_custom_gcodes.end()) {
-				for (auto item : model.plates_custom_gcodes.at(curr_plate_index).gcodes) {
-					if (item.type == CustomGCode::Type::ToolChange)
-						plate_extruders.push_back(item.extruder);
+				for (const CustomGCode::Item &item : model.plates_custom_gcodes.at(curr_plate_index).gcodes) {
+					if ((item.type == CustomGCode::Type::ToolChange ||
+                         item.type == CustomGCode::Type::ColorChange) && item.extruder > 0)
+						plate_extruders.push_back(unsigned(item.extruder));
 				}
 			}
 		}
@@ -1465,11 +1638,62 @@ std::vector<unsigned int> get_used_extruders(const Model &model, DynamicPrintCon
 
 
 
+// Use the actual Print objects, not all printable objects in the incoming
+// project: the latter may include instances belonging to another plate.
+static std::optional<std::string> texture_mapping_print_dependency_signature(const Print &print)
+{
+    const TextureMappingManager &manager = print.texture_mapping_manager();
+    std::vector<uint64_t> used_zone_ids;
+    for (const PrintObject *object : print.objects()) {
+        if (object == nullptr)
+            return std::nullopt;
+        const auto object_zone_ids = texture_mapping_used_zone_ids(*object, manager);
+        if (!object_zone_ids)
+            return std::nullopt;
+        used_zone_ids.insert(used_zone_ids.end(), object_zone_ids->begin(), object_zone_ids->end());
+    }
+    return manager.slicing_dependency_signature(used_zone_ids);
+}
+
+[[noreturn]] static void throw_missing_filament(unsigned int filament_id, const std::string &location = {})
+{
+    if (!location.empty())
+        BOOST_LOG_TRIVIAL(error) << "Invalid filament assignment " << filament_id << " at " << location;
+    throw SlicingError(Slic3r::format(_u8L("Filament %1% was not found. Please select another filament before slicing."), filament_id));
+}
+
 Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_config)
 {
+    require_nozzle_type_runtime_ready(new_full_config);
+    const bool type_based_runtime = has_nozzle_type_parameters(new_full_config);
+    DynamicPrintConfig process_variant_context;
+    if (type_based_runtime) {
+        if (const ConfigOption* types = new_full_config.option("print_nozzle_types"))
+            process_variant_context.set_key_value("print_nozzle_types", types->clone());
+        const auto* variants = process_variant_context.option<ConfigOptionStrings>("print_nozzle_types");
+        const auto* nozzles = new_full_config.option<ConfigOptionFloats>("nozzle_diameter");
+        if (variants == nullptr || nozzles == nullptr || variants->empty() || variants->size() != nozzles->size())
+            throw ConfigurationError("Incomplete runtime process nozzle identities");
+        const auto validate_local = [&process_variant_context](const DynamicPrintConfig& local) {
+            for (const auto& key : local.keys())
+                if (print_options_with_variant.count(key) != 0 && !is_process_variant_selector(key))
+                    local_process_parameter_value_index(local, process_variant_context, key, 0);
+        };
+        for (const ModelObject* object : model.objects) {
+            validate_local(object->config.get());
+            for (const ModelVolume* volume : object->volumes)
+                validate_local(volume->config.get());
+            for (const auto& range : object->layer_config_ranges)
+                validate_local(range.second.get());
+        }
+        for (const auto& material : model.materials)
+            validate_local(material.second->config.get());
+    }
     std::vector<int> process_variant_source_indices;
     if (const auto* indices = new_full_config.option<ConfigOptionInts>("process_variant_source_indices")) {
-        process_variant_source_indices = indices->values;
+        // Global source-row positions have no meaning for a sparse shared local table.
+        if (process_variant_context.empty())
+            process_variant_source_indices = indices->values;
         new_full_config.erase("process_variant_source_indices");
         const auto* nozzles = new_full_config.option<ConfigOptionFloats>("nozzle_diameter");
         const size_t physical_nozzle_count = nozzles == nullptr ? 0 : nozzles->size();
@@ -1478,6 +1702,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
              std::any_of(process_variant_source_indices.begin(), process_variant_source_indices.end(),
                          [](int index) { return index < 0; }));
         if (invalid_mapping) {
+            if (type_based_runtime)
+                throw ConfigurationError("Invalid runtime process type mapping");
             BOOST_LOG_TRIVIAL(error) << "Invalid Process variant source mapping: mapping_size="
                                      << process_variant_source_indices.size()
                                      << ", physical_nozzle_count=" << physical_nozzle_count
@@ -1500,14 +1726,13 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         }
     }
 
-#if 1
-    boost::filesystem::path temp_path(temporary_dir());
-    // std::string cache_file_name = temp_path.string() + "/temp.slice.cache";
-    // cache_slice_scene(*this, model, new_full_config, cache_file_name);
-
-    std::string json_file_name = temp_path.string() + "/full_print_config.json";
-    new_full_config.save_to_json(json_file_name, "", "", "");
-#endif
+    // Applying a preset runs several times before the first frame. Keep the
+    // full diagnostic dump available at debug/trace level without serializing
+    // and writing every option during normal startup and editing.
+    if (get_logging_level() >= 4) {
+        const auto file = boost::filesystem::path(temporary_dir()) / "full_print_config.json";
+        new_full_config.save_to_json(file.string(), "", "", "");
+    }
 
 #if _DEBUG
     ConfigOptionFloats *wipe_x_option = dynamic_cast<ConfigOptionFloats *>(new_full_config.option("wipe_tower_x"));
@@ -1587,12 +1812,16 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     new_full_config.option("mixed_filament_definitions", true);
     new_full_config.option("enable_mixed_color_sublayer", true);
     new_full_config.option("mixed_color_min_sublayer_height", true);
+    new_full_config.option("texture_mapping_definitions", true);
+    new_full_config.option("texture_mapping_global_settings", true);
     // NOTE: enable_mixed_color_sublayer is NOT a member of PrintConfig / PrintObjectConfig
     // (it's only registered dynamically via the config definition system), so we cannot
     // register it on m_config / m_default_object_config here. Instead, the diff for this
     // key is handled manually further below in Print::apply().
-    // Initialize mixed filament manager before normalize_fdm_2 so that
-    // extruders(true) can correctly count mixed/virtual filaments.
+    // Validate the incoming virtual filament namespace without replacing the
+    // managers still used by the current config/objects during invalidation.
+    MixedFilamentManager next_mixed_filaments = mixed_filament_manager();
+    TextureMappingManager next_texture_mapping;
     size_t num_physical = 0;
     {
         int   mixed_gradient_mode   = 0;
@@ -1622,25 +1851,403 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         const ConfigOptionStrings *filament_colour_opt = new_full_config.option<ConfigOptionStrings>("filament_colour");
         std::vector<std::string> physical_filament_colors = filament_colour_opt ? filament_colour_opt->values : std::vector<std::string>();
         physical_filament_colors.resize(num_physical, "#26A69A");
-        mixed_filament_manager().mixed_filaments().clear();
-        mixed_filament_manager().load_custom_entries(mixed_custom_definitions, physical_filament_colors);
-        mixed_filament_manager().apply_gradient_settings(mixed_gradient_mode, mixed_height_lower, mixed_height_upper, mixed_advanced_dither);
+        next_mixed_filaments.mixed_filaments().clear();
+        next_mixed_filaments.load_custom_entries(mixed_custom_definitions, physical_filament_colors);
+        next_mixed_filaments.apply_gradient_settings(mixed_gradient_mode, mixed_height_lower, mixed_height_upper, mixed_advanced_dither);
     }
+
+    // Build the incoming Texture Mapping snapshot from the exact same
+    // configuration snapshot. Its runtime range starts after FullSpectrum.
+    const std::string texture_mapping_definitions =
+        new_full_config.has("texture_mapping_definitions") ?
+            new_full_config.opt_string("texture_mapping_definitions") : std::string();
+    const ConfigOptionString *old_texture_definitions =
+        m_full_print_config.option<ConfigOptionString>("texture_mapping_definitions");
+    const bool texture_definitions_changed = texture_mapping_definitions !=
+        (old_texture_definitions != nullptr ? old_texture_definitions->value : std::string());
+    std::optional<std::string> old_texture_dependencies;
+    if (texture_definitions_changed) {
+        // Stop the worker before replacing its manager, even when this plate
+        // will ultimately be able to keep its completed slicing milestones.
+        std::scoped_lock<std::mutex> dependency_lock(this->state_mutex());
+        this->call_cancel_callback();
+        old_texture_dependencies = texture_mapping_print_dependency_signature(*this);
+    }
+    const TextureMappingIdContext texture_id_context =
+        texture_mapping_id_context(num_physical, next_mixed_filaments);
+    const TextureMappingLoadResult texture_load =
+        next_texture_mapping.load_definitions(texture_mapping_definitions, texture_id_context);
+    if (texture_load.read_only())
+        throw SlicingError("Texture Mapping definitions are malformed, use an unsupported schema, or contain unknown fields; reset or repair them before slicing.");
+    if (!next_texture_mapping.layout().executable())
+        throw SlicingError(next_texture_mapping.layout().diagnostic.empty() ?
+            "Texture Mapping runtime channel layout is not executable." :
+            next_texture_mapping.layout().diagnostic);
+
     // Use only physical extruders actually referenced by the model/custom gcode.
     // Auto-generated mixed rows should not make a single-filament print look multi-filament.
     const auto used_extruders_normalize_started_at = std::chrono::steady_clock::now();
     std::vector<unsigned int> used_extruders = get_used_extruders(model, new_full_config, this->m_plate_index);
+
+    // Gate 1: classify every referenced runtime ID before normalize_fdm_2,
+    // PrintRegion creation, or runtime-ID indexed arrays. FullSpectrum remains
+    // a black-box family here; only its already-known availability is checked.
+    VirtualFilamentResolver virtual_filaments(num_physical,
+                                               next_mixed_filaments,
+                                               next_texture_mapping);
+    if (!virtual_filaments.ready())
+        throw SlicingError(virtual_filaments.diagnostic().empty() ?
+            "Virtual filament layout is not executable." : virtual_filaments.diagnostic());
+    for (const unsigned int runtime_id : used_extruders) {
+        const ResolvedVirtualFilament resolved = virtual_filaments.resolve(runtime_id);
+        if (resolved.kind == VirtualFilamentKind::Invalid)
+            throw_missing_filament(runtime_id);
+        if (resolved.kind == VirtualFilamentKind::FullSpectrum) {
+            if (resolved.status == VirtualFilamentStatus::BrokenDefinition)
+                throw SlicingError(MixedFilament::unavailable_message());
+        } else if (resolved.kind == VirtualFilamentKind::TextureMappingZone) {
+            if (resolved.status == VirtualFilamentStatus::Disabled)
+                throw SlicingError("Referenced Texture Mapping zone " + std::to_string(runtime_id) +
+                                   " is disabled.");
+            if (resolved.status != VirtualFilamentStatus::Ready)
+                throw SlicingError("Referenced Texture Mapping zone " + std::to_string(runtime_id) +
+                                   " has a broken definition.");
+        }
+    }
+    // Structured events and global/tool-order roles are not Texture assignment
+    // locations. FullSpectrum may coexist on independent objects; conflicting
+    // body paths are checked per object layer after regions have been built.
+    // Ordinary custom G-code text remains untouched.
+    auto reject_texture_location = [&](int runtime_id_1based, const std::string &location) {
+        if (runtime_id_1based == 0)
+            return;
+        if (runtime_id_1based < 0)
+            throw SlicingError("Negative filament assignment at " +
+                               location + ".");
+        const ResolvedVirtualFilament resolved =
+            virtual_filaments.resolve(unsigned(runtime_id_1based));
+        if (resolved.kind == VirtualFilamentKind::Invalid)
+            throw_missing_filament(static_cast<unsigned int>(runtime_id_1based), location);
+        if (resolved.kind == VirtualFilamentKind::FullSpectrum) {
+            if (resolved.status != VirtualFilamentStatus::Ready)
+                throw SlicingError(MixedFilament::unavailable_message());
+        } else if (resolved.kind == VirtualFilamentKind::TextureMappingZone) {
+            throw SlicingError("Texture Mapping zone " +
+                               std::to_string(runtime_id_1based) +
+                               " is not allowed at " + location + ".");
+        }
+    };
+
+    // Print sequences are ordering hints over the complete N+M namespace, not
+    // evidence that every listed slot is used. Accept allocated FullSpectrum
+    // entries regardless of availability; actual assignments are validated
+    // above. Texture IDs and values outside N+M are never valid order entries.
+    auto validate_print_sequence_entry =
+        [&](int runtime_id_1based, const std::string &location) {
+            if (runtime_id_1based == 0)
+                return;
+            if (runtime_id_1based < 0) {
+                throw SlicingError(
+                    "Negative filament ID in print sequence at " + location + ".");
+            }
+            const ResolvedVirtualFilament resolved = virtual_filaments.resolve(
+                static_cast<unsigned int>(runtime_id_1based));
+            if (resolved.kind == VirtualFilamentKind::Invalid ||
+                resolved.kind == VirtualFilamentKind::NoAssignment)
+                throw_missing_filament(static_cast<unsigned int>(runtime_id_1based), location);
+            if (resolved.kind == VirtualFilamentKind::TextureMappingZone) {
+                throw SlicingError(
+                    "Texture Mapping zone is not allowed in print sequence at " +
+                    location + ".");
+            }
+        };
+
+    // Classify every object-scoped assignment while retaining its concrete
+    // location for diagnostics. Surface ownership is intentionally resolved
+    // later from PrintObjectRegions rather than inferred from this ID scan.
+    auto note_object_virtual_assignment = [&](int runtime_id_1based,
+                                              const std::string &location) {
+        if (runtime_id_1based == 0)
+            return;
+        if (runtime_id_1based < 0)
+            throw SlicingError("Negative filament assignment at " +
+                               location + ".");
+        const ResolvedVirtualFilament resolved =
+            virtual_filaments.resolve(static_cast<unsigned int>(runtime_id_1based));
+        if (resolved.kind == VirtualFilamentKind::Invalid)
+            throw_missing_filament(static_cast<unsigned int>(runtime_id_1based), location);
+        if (resolved.kind == VirtualFilamentKind::FullSpectrum) {
+            if (resolved.status != VirtualFilamentStatus::Ready)
+                throw SlicingError(MixedFilament::unavailable_message());
+            return;
+        }
+        if (resolved.kind != VirtualFilamentKind::TextureMappingZone)
+            return;
+
+        if (resolved.status == VirtualFilamentStatus::Disabled) {
+            throw SlicingError("Texture Mapping zone " +
+                               std::to_string(runtime_id_1based) +
+                               " is disabled at " + location + ".");
+        }
+        if (resolved.status != VirtualFilamentStatus::Ready) {
+            throw SlicingError("Texture Mapping zone " +
+                               std::to_string(runtime_id_1based) +
+                               " has a broken definition at " + location + ".");
+        }
+    };
+
+    // Surface-color validation is ownership-sensitive and therefore runs in
+    // TextureMappingSurfaceSampler after PrintObjectRegions have been built.
+
+    const auto custom_gcode_it = model.plates_custom_gcodes.find(this->m_plate_index);
+    if (custom_gcode_it != model.plates_custom_gcodes.end()) {
+        for (size_t event_index = 0;
+             event_index < custom_gcode_it->second.gcodes.size(); ++event_index) {
+            const CustomGCode::Item &item = custom_gcode_it->second.gcodes[event_index];
+            if (item.type == CustomGCode::Type::ToolChange ||
+                item.type == CustomGCode::Type::ColorChange) {
+                if (item.type == CustomGCode::Type::ColorChange &&
+                    item.extruder > 0 && size_t(item.extruder) > num_physical) {
+                    throw SlicingError(
+                        "Structured ColorChange must reference a physical filament at plate " +
+                        std::to_string(this->m_plate_index + 1) + " event #" +
+                        std::to_string(event_index + 1) + ".");
+                }
+                reject_texture_location(
+                    item.extruder,
+                    "plate " + std::to_string(this->m_plate_index + 1) +
+                    (item.type == CustomGCode::Type::ToolChange ?
+                        " structured ToolChange #" : " structured ColorChange #") +
+                    std::to_string(event_index + 1));
+            }
+        }
+    }
+
+    static constexpr const char *global_role_keys[] = {
+        "wall_filament", "sparse_infill_filament", "solid_infill_filament",
+        "support_filament", "support_interface_filament", "wipe_tower_filament"
+    };
+    for (const char *key : global_role_keys) {
+        if (const ConfigOption *option = new_full_config.option(key))
+            reject_texture_location(option->getInt(),
+                                    std::string("global role '") + key + "'");
+    }
+    if (const ConfigOption *wipe =
+            new_full_config.option("wipe_tower_filament")) {
+        const int wipe_filament = wipe->getInt();
+        if (wipe_filament > 0 && size_t(wipe_filament) > num_physical) {
+            throw SlicingError(
+                "Wipe tower filament must reference a physical filament.");
+        }
+    }
+
+    static constexpr const char *non_wall_role_keys[] = {
+        "sparse_infill_filament", "solid_infill_filament",
+        "support_filament", "support_interface_filament"
+    };
+    std::vector<std::string> target_colors = new_full_config.option<ConfigOptionStrings>("filament_colour")->values;
+    target_colors.resize(num_physical, "#26A69A");
+    std::unordered_set<const ModelMaterial *> checked_materials;
+    checked_materials.reserve(model.materials.size());
+    for (size_t object_index = 0; object_index < model.objects.size(); ++object_index) {
+        const ModelObject *model_object = model.objects[object_index];
+        if (model_object == nullptr ||
+            std::none_of(model_object->instances.begin(), model_object->instances.end(),
+                         [](const ModelInstance *instance) {
+                             return instance != nullptr && instance->is_printable();
+                         }))
+            continue;
+
+        const TextureMappingZone *bound_zone = active_texture_mapping_object_zone(*model_object, next_texture_mapping);
+        const bool object_bound = bound_zone != nullptr;
+        const int inactive_legacy_wall = inactive_legacy_texture_mapping_wall(
+            *model_object, next_texture_mapping);
+        const bool independent_binding =
+            texture_mapping_object_binding_stable_id(
+                model_object->config).has_value();
+        const auto validate_body_assignment = [&](int runtime_id, const std::string &location, bool body_role = true) {
+            reject_texture_location(runtime_id, location);
+            if (object_bound && body_role && runtime_id > 0 &&
+                !resolve_texture_mapping_target_color(static_cast<unsigned int>(runtime_id), next_mixed_filaments,
+                    target_colors))
+                throw SlicingError("The Texture Mapping target color is unavailable at " + location + ".");
+        };
+        const auto validate_body_wall = [&](int runtime_id, const std::string &location) {
+            if (object_bound && independent_binding)
+                validate_body_assignment(runtime_id, location);
+            else {
+                const ConfigOption *legacy_wall =
+                    model_object->config.option("wall_filament");
+                if (object_bound && runtime_id != 0 &&
+                    (legacy_wall == nullptr ||
+                     runtime_id != legacy_wall->getInt()))
+                    throw SlicingError("A wall assignment conflicts with the object's legacy Texture Mapping binding at " + location + ".");
+                note_object_virtual_assignment(runtime_id, location);
+            }
+        };
+        // Runtime assignment classification remains an early Gate 1 check.
+        if (const ConfigOption *option =
+                model_object->config.option("extruder"))
+            validate_body_assignment(
+                option->getInt(),
+                "object " + std::to_string(object_index + 1) +
+                    " assignment 'extruder'");
+        if (const ConfigOption *option =
+                model_object->config.option("wall_filament");
+            option != nullptr && (inactive_legacy_wall == 0 || option->getInt() != inactive_legacy_wall)) {
+            if (independent_binding)
+                validate_body_assignment(
+                    option->getInt(),
+                    "object " + std::to_string(object_index + 1) +
+                        " assignment 'wall_filament'");
+            else
+                note_object_virtual_assignment(
+                    option->getInt(),
+                    "object " + std::to_string(object_index + 1) +
+                        " assignment 'wall_filament'");
+        }
+        for (const char *key : non_wall_role_keys) {
+            if (const ConfigOption *option = model_object->config.option(key))
+                validate_body_assignment(option->getInt(),
+                    "object " + std::to_string(object_index + 1) +
+                    " role '" + key + "'", std::string_view(key) != "support_filament" && std::string_view(key) != "support_interface_filament");
+        }
+
+        for (size_t volume_index = 0; volume_index < model_object->volumes.size(); ++volume_index) {
+            const ModelVolume *volume = model_object->volumes[volume_index];
+            if (volume == nullptr || (!volume->is_model_part() && !volume->is_modifier()))
+                continue;
+
+            const std::string volume_location =
+                "object " + std::to_string(object_index + 1) + " volume " +
+                std::to_string(volume_index + 1);
+            // Facet-only IDs include compatibility recovery for old annotations
+            // whose used-state cache was not serialized. Generic assignments are
+            // validated independently at their concrete configuration locations.
+            for (int runtime_id_1based : volume->get_mmu_segmentation_extruders()) {
+                if (object_bound)
+                    validate_body_assignment(runtime_id_1based, volume_location + " painted facet");
+                else
+                    note_object_virtual_assignment(runtime_id_1based, volume_location + " painted facet");
+            }
+            if (const ConfigOption *option =
+                    volume->config.option("extruder"))
+                validate_body_assignment(
+                    option->getInt(),
+                    volume_location + " assignment 'extruder'");
+            if (const ConfigOption *option =
+                    volume->config.option("wall_filament");
+                option != nullptr && !(volume->is_model_part() && inactive_legacy_wall != 0 &&
+                                       option->getInt() == inactive_legacy_wall))
+                validate_body_wall(
+                    option->getInt(),
+                    volume_location + " assignment 'wall_filament'");
+            for (const char *key : non_wall_role_keys) {
+                if (const ConfigOption *option = volume->config.option(key))
+                    validate_body_assignment(option->getInt(),
+                        volume_location + " role '" + key + "'", std::string_view(key) != "support_filament" && std::string_view(key) != "support_interface_filament");
+            }
+
+            if (!volume->material_id().empty()) {
+                const ModelMaterial *material = volume->material();
+                if (material == nullptr)
+                    throw SlicingError("A printable volume references a missing model material at " +
+                                       volume_location + ".");
+                if (object_bound || checked_materials.insert(material).second) {
+                    const std::string material_location = volume_location + " material";
+                    if (const ConfigOption *option = material->config.option("extruder"))
+                        validate_body_assignment(
+                            option->getInt(), material_location + " assignment 'extruder'");
+                    if (const ConfigOption *option = material->config.option("wall_filament"))
+                        validate_body_wall(
+                            option->getInt(), material_location + " assignment 'wall_filament'");
+                    for (const char *key : non_wall_role_keys) {
+                        if (const ConfigOption *option = material->config.option(key))
+                            validate_body_assignment(
+                                option->getInt(), material_location + " role '" + key + "'", std::string_view(key) != "support_filament" && std::string_view(key) != "support_interface_filament");
+                    }
+                }
+            }
+        }
+
+        size_t range_index = 0;
+        for (const auto &layer_range : model_object->layer_config_ranges) {
+            ++range_index;
+            const std::string range_location =
+                "object " + std::to_string(object_index + 1) + " layer range " +
+                std::to_string(range_index);
+            if (const ConfigOption *option =
+                    layer_range.second.option("extruder"))
+                validate_body_assignment(
+                    option->getInt(),
+                    range_location + " assignment 'extruder'");
+            if (const ConfigOption *option =
+                    layer_range.second.option("wall_filament"))
+                validate_body_wall(
+                    option->getInt(),
+                    range_location + " assignment 'wall_filament'");
+            for (const char *key : non_wall_role_keys) {
+                if (const ConfigOption *option = layer_range.second.option(key))
+                    validate_body_assignment(option->getInt(),
+                        range_location + " role '" + key + "'", std::string_view(key) != "support_filament" && std::string_view(key) != "support_interface_filament");
+            }
+        }
+
+        // The exact model-part source set is not knowable until regions exist.
+    }
+
+    if (const ConfigOptionInts *first_sequence =
+            new_full_config.option<ConfigOptionInts>("first_layer_print_sequence")) {
+        for (size_t index = 0; index < first_sequence->values.size(); ++index)
+            validate_print_sequence_entry(first_sequence->values[index],
+                "plate " + std::to_string(this->m_plate_index + 1) +
+                " first-layer print sequence item " + std::to_string(index + 1));
+    }
+    const ConfigOptionInts *other_sequence =
+        new_full_config.option<ConfigOptionInts>("other_layers_print_sequence");
+    const ConfigOptionInt *other_sequence_count =
+        new_full_config.option<ConfigOptionInt>("other_layers_print_sequence_nums");
+    if (other_sequence_count != nullptr && other_sequence_count->value < 0)
+        throw SlicingError(
+            "The number of other-layer print sequences cannot be negative.");
+    if (other_sequence_count != nullptr && other_sequence_count->value > 0) {
+        if (other_sequence == nullptr || other_sequence->values.empty() ||
+            other_sequence->values.size() %
+                    size_t(other_sequence_count->value) !=
+                0)
+            throw SlicingError(
+                "Other-layer print sequence data is malformed.");
+        const size_t item_size =
+            other_sequence->values.size() / size_t(other_sequence_count->value);
+        if (item_size <= 2)
+            throw SlicingError(
+                "Other-layer print sequence data is malformed.");
+        for (size_t group = 0;
+             group < size_t(other_sequence_count->value); ++group) {
+            for (size_t item = 2; item < item_size; ++item) {
+                validate_print_sequence_entry(
+                    other_sequence->values[group * item_size + item],
+                    "plate " + std::to_string(this->m_plate_index + 1) +
+                    " other-layer print sequence " + std::to_string(group + 1));
+            }
+        }
+    }
+
     BOOST_LOG_TRIVIAL(warning) << "[SLICE_PREFLIGHT_TIMING] stage=USED_EXTRUDERS_NORMALIZE elapsed_ms="
                                << std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - used_extruders_normalize_started_at)
                                       .count();
-    int used_filaments = int(count_used_physical_extruders(used_extruders, mixed_filament_manager(), num_physical));
+    int used_filaments = int(count_used_physical_extruders(used_extruders, next_mixed_filaments, next_texture_mapping, num_physical));
     if (new_full_config.opt_bool("single_extruder_multi_material"))
-        used_filaments = std::max(used_filaments, int(max_used_filament_id(used_extruders)));
+        used_filaments = std::max(
+            used_filaments,
+            int(max_used_physical_filament_id(used_extruders, num_physical,
+                                              next_mixed_filaments, next_texture_mapping)));
 
     //new_full_config.normalize_fdm(used_filaments);
     new_full_config.normalize_fdm_1();
-    t_config_option_keys changed_keys = new_full_config.normalize_fdm_2(objects().size(), used_filaments);
+    t_config_option_keys changed_keys = new_full_config.normalize_fdm_2(objects().size(), used_filaments,
+        is_multi_diameter_execution_candidate(new_full_config));
     if (changed_keys.size() > 0) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got changed_keys, size=%1%")%changed_keys.size();
         for (int i = 0; i < changed_keys.size(); i++)
@@ -1648,6 +2255,13 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", i=%1%, key=%2%")%i %changed_keys[i];
         }
     }
+
+    // Normalize legacy automatic mappings before diffing, while preserving the
+    // prepared project map for printers with explicit nozzle mapping support.
+    normalize_automatic_filament_mapping(new_full_config,
+        max_used_physical_filament_id(used_extruders, num_physical,
+                                     next_mixed_filaments, next_texture_mapping));
+
     const ConfigOption* enable_support_option = new_full_config.option("enable_support");
     if (enable_support_option && enable_support_option->getBool())
         m_support_used = true;
@@ -1682,10 +2296,24 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     const DynamicPrintConfig effective_retraction_config = materialize_filament_retraction_config(
         new_full_config, configured_filament_map, logical_filament_count);
 
+    // Clear material IDs from the previous project when the new one omits them.
+    new_full_config.option("filament_ids", true);
+
     // Find modified keys of the various configs. Retraction values are already materialized by logical tool.
     //BBS: add plate index
     t_config_option_keys print_diff       = print_config_diffs(m_config, new_full_config, effective_retraction_config, this->m_plate_index);
     t_config_option_keys full_config_diff = full_print_config_diffs(m_full_print_config, new_full_config, this->m_plate_index);
+    if (is_multi_diameter_execution_candidate(m_config) &&
+        is_multi_diameter_execution_candidate(new_full_config)) {
+        // The effective tower and support settings depend on the plate. Compare the authored
+        // values here so an unchanged Save keeps the finished slice.
+        for (const char *key : {"enable_prime_tower", "independent_support_layer_height"}) {
+            const auto *old_value = m_full_print_config.option<ConfigOptionBool>(key);
+            const auto *new_value = new_full_config.option<ConfigOptionBool>(key);
+            if (old_value && new_value && old_value->value == new_value->value)
+                print_diff.erase(std::remove(print_diff.begin(), print_diff.end(), key), print_diff.end());
+        }
+    }
     {
         // [SUB-APPLY] debug breadcrumb: capture the relevant sublayer fields.
         auto full_opt = new_full_config.option<ConfigOptionBool>("enable_mixed_color_sublayer", false);
@@ -1728,6 +2356,21 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         if (changed && std::find(print_diff.begin(), print_diff.end(), sequence_choice_key) == print_diff.end())
             print_diff.emplace_back(sequence_choice_key);
     }
+    // Per-nozzle bridge spans are dynamic-only and must invalidate the mixed-diameter tower.
+    if (is_multi_diameter_execution_candidate(new_full_config)) {
+        for (const char *key : wipe_tower_bridge_span_keys) {
+            const ConfigOption *old_value = m_full_print_config.option(key);
+            const ConfigOption *new_value = new_full_config.option(key);
+            if ((old_value == nullptr) != (new_value == nullptr) ||
+                (old_value && new_value && *old_value != *new_value)) {
+                print_diff.emplace_back(key);
+                // The full diff only scans incoming keys. Reload even if an old project omits this row.
+                if (full_config_diff.empty())
+                    full_config_diff.emplace_back(key);
+                break;
+            }
+        }
+    }
     // Collect changes to object and region configs.
     t_config_option_keys object_diff      = m_default_object_config.diff(new_full_config);
     t_config_option_keys region_diff      = m_default_region_config.diff(new_full_config);
@@ -1756,43 +2399,98 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         }
     }
 
+    // Preview Result Colors is project display state only. Keep it out of both
+    // slicing and G-code-export invalidation while synchronizing the config
+    // baselines below so subsequent apply() calls compare against the live value.
+    const bool texture_preview_settings_changed =
+        std::find(print_diff.begin(), print_diff.end(),
+                  "texture_mapping_global_settings") != print_diff.end() ||
+        std::find(full_config_diff.begin(), full_config_diff.end(),
+                  "texture_mapping_global_settings") != full_config_diff.end();
+    if (texture_preview_settings_changed) {
+        print_diff.erase(
+            std::remove(print_diff.begin(), print_diff.end(),
+                        "texture_mapping_global_settings"),
+            print_diff.end());
+        full_config_diff.erase(
+            std::remove(full_config_diff.begin(), full_config_diff.end(),
+                        "texture_mapping_global_settings"),
+            full_config_diff.end());
+    }
+
+    // Compare this key after synchronizing the actual objects and regions of
+    // this Print. Another plate's Zone edit must not invalidate slicing or
+    // G-code export just because the complete project definition JSON changed.
+    if (texture_definitions_changed) {
+        const auto remove_definitions = [](t_config_option_keys &keys) {
+            keys.erase(std::remove(keys.begin(), keys.end(),
+                                   "texture_mapping_definitions"), keys.end());
+        };
+        remove_definitions(print_diff);
+        remove_definitions(full_config_diff);
+    }
+
+    // These selections are dynamic-only. They may change validity even when
+    // the projected numerical values happen to be identical, so do not reuse
+    // a slice or compatibility result from the previous recipe/target.
+    bool nozzle_type_selection_changed = false;
+    if (type_based_runtime || has_nozzle_type_parameters(m_full_print_config)) {
+        for (const char *key : {"printer_nozzle_types", "print_nozzle_types", "filament_nozzle_types",
+                                "multi_nozzle_diameter_mode", "filament_diameter_map", "printer_variant"}) {
+            const ConfigOption *old_value = m_full_print_config.option(key);
+            const ConfigOption *new_value = new_full_config.option(key);
+            if ((old_value == nullptr) != (new_value == nullptr) ||
+                (old_value != nullptr && new_value != nullptr && *old_value != *new_value)) {
+                nozzle_type_selection_changed = true;
+                break;
+            }
+        }
+    }
     // Do not use the ApplyStatus as we will use the max function when updating apply_status.
     unsigned int apply_status = APPLY_STATUS_UNCHANGED;
-    const bool process_variant_mapping_changed =
-        m_process_variant_source_indices != process_variant_source_indices;
-    auto update_apply_status = [&apply_status](bool invalidated)
+    const bool process_variant_mapping_changed = nozzle_type_selection_changed ||
+        m_process_variant_source_indices != process_variant_source_indices ||
+        m_process_variant_context != process_variant_context;
+    auto update_config_status = [&apply_status](bool invalidated)
         { apply_status = std::max<unsigned int>(apply_status, invalidated ? APPLY_STATUS_INVALIDATED : APPLY_STATUS_CHANGED); };
+    if (texture_definitions_changed)
+        update_config_status(false);
     if (! (print_diff.empty() && object_diff.empty() && region_diff.empty())) {
-        update_apply_status(false);
+        update_config_status(false);
         //BBS: add more logs
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got print_diff %1%, object_diff %2%, region_diff %3%, set status to APPLY_STATUS_CHANGED")%print_diff.size() %object_diff.size() %region_diff.size();
     }
 
     // Grab the lock for the Print / PrintObject milestones.
 	std::scoped_lock<std::mutex> lock(this->state_mutex());
+    // A pose edit invalidates the exported G-code, but the previous local
+    // extrusion area still tells us whether the same tower fits its new pose.
+    if (m_execution_tower_preview && is_step_done_unguarded(psGCodeExport) &&
+        std::any_of(print_diff.begin(), print_diff.end(), MultiDiameter::is_tower_placement_option))
+        m_moved_tower_preview = m_execution_tower_preview;
 
     if (process_variant_mapping_changed) {
         this->call_cancel_callback();
-        update_apply_status(this->invalidate_all_steps());
+        update_config_status(this->invalidate_all_steps());
         for (PrintObject* object : m_objects)
-            update_apply_status(object->invalidate_all_steps());
+            update_config_status(object->invalidate_all_steps());
         m_process_variant_source_indices = process_variant_source_indices;
+        m_process_variant_context = process_variant_context;
     }
 
     // The following call may stop the background processing.
     if (! print_diff.empty())
-        update_apply_status(this->invalidate_state_by_config_options(new_full_config, print_diff));
+        update_config_status(this->invalidate_state_by_config_options(new_full_config, print_diff));
 
     // Apply variables to placeholder parser. The placeholder parser is used by G-code export,
     // which should be stopped if print_diff is not empty.
     size_t num_extruders   = m_config.filament_diameter.size();
-    size_t extruders_count = m_config.nozzle_diameter.size();
     bool   num_extruders_changed  = process_variant_mapping_changed;
     if (! full_config_diff.empty()) {
         //BBS: add more logs
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: found full_config_diff changed.")%__LINE__;
-        //update_apply_status(this->invalidate_steps({psWipeTower, psGCodeExport}));
-        update_apply_status(this->invalidate_step(psGCodeExport));
+        //update_config_status(this->invalidate_steps({psWipeTower, psGCodeExport}));
+        update_config_status(this->invalidate_step(psGCodeExport));
         m_placeholder_parser.clear_config();
         // Set the profile aliases for the PrintBase::output_filename()
 		m_placeholder_parser.set("print_preset",              new_full_config.option("print_settings_id")->clone());
@@ -1823,9 +2521,6 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             num_extruders = m_config.filament_diameter.size();
             num_extruders_changed = true;
         }
-        if (extruders_count != m_config.nozzle_diameter.size()) {
-            extruders_count = m_config.nozzle_diameter.size();
-        }
     }
 
     // For an append-only mixed-filament change we removed "mixed_filament_definitions"
@@ -1837,10 +2532,49 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         m_config.apply_only(new_full_config, mixed_defs_key, true);
         m_full_print_config.apply_only(new_full_config, mixed_defs_key, true);
     }
+    if (texture_definitions_changed) {
+        const t_config_option_keys definitions_key = { "texture_mapping_definitions" };
+        m_config.apply_only(new_full_config, definitions_key, true);
+        m_full_print_config.apply_only(new_full_config, definitions_key, true);
+    }
+    if (texture_preview_settings_changed) {
+        const t_config_option_keys preview_settings_key = {
+            "texture_mapping_global_settings"
+        };
+        m_config.apply_only(new_full_config, preview_settings_key, true);
+        m_full_print_config.apply_only(new_full_config, preview_settings_key, true);
+    }
 
-    // Total filaments = physical extruders + allocated mixed (virtual) slots.
-    // Pre-computed after mixed_filament_manager() initialization.
-    const size_t num_total_filaments = mixed_filament_manager().total_filaments(num_extruders);
+    // Configuration invalidation has finished against the complete old snapshot.
+    // Publish the validated managers only after the new config is synchronized.
+    m_mixed_filament_mgr = std::move(next_mixed_filaments);
+    m_texture_mapping_mgr = std::move(next_texture_mapping);
+
+    // The checked layout is the single authority for N + M + T. Disabled and
+    // broken Texture zones retain slots; only deletion releases one.
+    const TextureMappingLayout &runtime_layout = texture_mapping_manager().layout();
+    if (!runtime_layout.executable() || !runtime_layout.total_runtime_channels)
+        throw SlicingError(runtime_layout.diagnostic.empty() ?
+            "Texture Mapping runtime channel layout is not executable." : runtime_layout.diagnostic);
+    const size_t num_total_filaments = *runtime_layout.total_runtime_channels;
+
+    const auto changes_tower_inputs = [](const t_config_option_keys &keys) {
+        return std::any_of(keys.begin(), keys.end(), [](const std::string &key) {
+            return !MultiDiameter::is_tower_placement_option(key);
+        });
+    };
+    if (texture_definitions_changed || process_variant_mapping_changed || !object_diff.empty() || !region_diff.empty() ||
+        changes_tower_inputs(print_diff) || changes_tower_inputs(full_config_diff)) {
+        m_model_geometry_cache.reset();
+        m_outside_bed_tower_preview.reset();
+        m_moved_tower_preview.reset();
+    }
+    const auto update_apply_status = [&](bool invalidated) {
+        m_model_geometry_cache.reset();
+        m_outside_bed_tower_preview.reset();
+        m_moved_tower_preview.reset();
+        update_config_status(invalidated);
+    };
 
     ModelObjectStatusDB model_object_status_db;
 
@@ -1862,16 +2596,19 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 		for (const ModelObject *model_object : m_model.objects)
 			model_object_status_db.add(*model_object, ModelObjectStatus::New);
     } else {
-        //BBS: replace model custom gcode with current plate custom gcode
+        // Capture controls before switching plates: pauses are plate state,
+        // independent of object geometry and configuration option keys.
+        const CustomGCode::Info old_custom_gcode = m_model.get_curr_plate_custom_gcodes();
+        const bool control_plate_changed = m_model.curr_plate_index != model.curr_plate_index;
         m_model.curr_plate_index = model.curr_plate_index;
         CustomGCode::Info new_custom_gcode = model.get_curr_plate_custom_gcodes();
-        
-        if (m_model.get_curr_plate_custom_gcodes() != new_custom_gcode) {
+
+        if (control_plate_changed || old_custom_gcode != new_custom_gcode) {
             update_apply_status(num_extruders_changed ||
                 // Tool change G-codes are applied as color changes for a single extruder printer, no need to invalidate tool ordering.
                 //FIXME The tool ordering may be invalidated unnecessarily if the custom_gcode_per_print_z.mode is not applicable
                 // to the active print / model state, and then it is reset, so it is being applicable, but empty, thus the effect is the same.
-                (num_extruders > 1 && custom_per_printz_gcodes_tool_changes_differ(m_model.get_curr_plate_custom_gcodes().gcodes, new_custom_gcode.gcodes)) ?
+                (num_extruders > 1 && custom_per_printz_gcodes_tool_changes_differ(old_custom_gcode.gcodes, new_custom_gcode.gcodes)) ?
                 // The Tool Ordering and the Wipe Tower are no more valid.
                 this->invalidate_steps({ psWipeTower, psGCodeExport }) :
                 // There is no change in Tool Changes stored in custom_gcode_per_print_z, therefore there is no need to update Tool Ordering.
@@ -1930,6 +2667,15 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                     // Do not delete this ModelObject instance.
                     model_object = nullptr;
             if (deleted_any) {
+                // Detach borrowers while every owner is still alive. Support-only
+                // sharing also holds raw layer pointers, even without shared model layers.
+                for (PrintObject* object : m_objects) {
+                    const PrintObject* owner = object->get_shared_support_object();
+                    if (owner != nullptr && model_object_status_db.get(*owner->model_object()).status == ModelObjectStatus::Deleted) {
+                        object->clear_shared_object_unguarded();
+                        update_apply_status(true);
+                    }
+                }
                 // Delete PrintObjects of the deleted ModelObjects.
                 PrintObjectPtrs print_objects_old = std::move(m_objects);
                 m_objects.clear();
@@ -1952,6 +2698,15 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // 2) Map print objects including their transformation matrices.
     PrintObjectStatusDB print_object_status_db(m_objects);
 
+    // Compare every bound object's material snapshot before synchronizing it:
+    // one material can be referenced by several objects in this Print.
+    std::unordered_set<t_model_material_id> bound_target_materials;
+    for (const ModelObject *incoming_object : model.objects)
+        if (active_texture_mapping_object_zone(*incoming_object, texture_mapping_manager()) != nullptr)
+            for (const ModelVolume *volume : incoming_object->volumes)
+                if (!volume->material_id().empty() && volume->material() != nullptr)
+                    bound_target_materials.insert(volume->material_id());
+
     // 3) Synchronize ModelObjects & PrintObjects.
     const std::initializer_list<ModelVolumeType> solid_or_modifier_types { ModelVolumeType::MODEL_PART, ModelVolumeType::NEGATIVE_VOLUME, ModelVolumeType::PARAMETER_MODIFIER };
     for (size_t idx_model_object = 0; idx_model_object < model.objects.size(); ++ idx_model_object) {
@@ -1967,8 +2722,48 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         // Only volume IDs, volume types, transformation matrices and their order are checked, configuration and other parameters are NOT checked.
         bool solid_or_modifier_differ   = model_volume_list_changed(model_object, model_object_new, solid_or_modifier_types) ||
                                           model_mmu_segmentation_data_changed(model_object, model_object_new) ||
+                                          model_surface_color_data_changed(model_object, model_object_new) ||
                                           (model_object_new.is_mm_painted() && num_extruders_changed ) ||
                                           model_fuzzy_skin_data_changed(model_object, model_object_new);
+        // These process scalars also support sparse object overrides, including
+        // historical volume-only mappings outside the object-binding path below.
+        for (const char *key : {"texture_mapping_max_outer_wall_width",
+                                "texture_mapping_min_outer_wall_width", "texture_mapping_global_strength"}) {
+            const ConfigOption *previous = model_object.config.option(key);
+            const ConfigOption *incoming = model_object_new.config.option(key);
+            solid_or_modifier_differ |= (previous != nullptr) != (incoming != nullptr) ||
+                (previous != nullptr && incoming != nullptr && previous->serialize() != incoming->serialize());
+        }
+        // Target colors are intentionally absent from executable region roles.
+        // Rebuild bound geometry when a base/material assignment changes even
+        // if normalizing to the same palette leaves every PrintRegion equal.
+        const bool has_object_binding =
+            active_texture_mapping_object_zone(model_object, texture_mapping_manager()) != nullptr ||
+            active_texture_mapping_object_zone(model_object_new, texture_mapping_manager()) != nullptr;
+        if (has_object_binding) {
+            bool target_config_changed = !model_object.config.timestamp_matches(model_object_new.config);
+            if (!target_config_changed && model_object.volumes.size() == model_object_new.volumes.size()) {
+                for (size_t volume_index = 0; volume_index < model_object.volumes.size(); ++volume_index) {
+                    const ModelVolume &old_volume = *model_object.volumes[volume_index];
+                    const ModelVolume &new_volume = *model_object_new.volumes[volume_index];
+                    const auto material_target = [](const ModelVolume &volume) {
+                        const ModelMaterial *material = volume.material_id().empty() ? nullptr : volume.material();
+                        const ConfigOption *target = material == nullptr ? nullptr : material->config.option("extruder");
+                        return target == nullptr ? 0 : target->getInt();
+                    };
+                    target_config_changed |= !old_volume.config.timestamp_matches(new_volume.config) ||
+                        old_volume.material_id() != new_volume.material_id() ||
+                        material_target(old_volume) != material_target(new_volume);
+                }
+            }
+            if (!target_config_changed && model_object.layer_config_ranges.size() == model_object_new.layer_config_ranges.size()) {
+                auto old_range = model_object.layer_config_ranges.begin();
+                auto new_range = model_object_new.layer_config_ranges.begin();
+                for (; old_range != model_object.layer_config_ranges.end(); ++old_range, ++new_range)
+                    target_config_changed |= !old_range->second.timestamp_matches(new_range->second);
+            }
+            solid_or_modifier_differ |= target_config_changed;
+        }
         bool supports_differ            = model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SUPPORT_BLOCKER) ||
                                           model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SUPPORT_ENFORCER);
         bool layer_height_ranges_differ = ! layer_height_ranges_equal(model_object.layer_config_ranges, model_object_new.layer_config_ranges, model_object_new.layer_height_profile.empty());
@@ -2032,13 +2827,23 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 				model_object.config.assign_config(model_object_new.config);
             if (! object_diff.empty() || object_config_changed || num_extruders_changed ) {
                 PrintObjectConfig new_config = PrintObject::object_config_from_model_object(
-                    m_default_object_config, model_object, num_extruders, process_variant_source_indices);
+                    m_default_object_config, model_object, num_extruders, process_variant_source_indices, &process_variant_context);
                 for (const PrintObjectStatus &print_object_status : print_object_status_db.get_range(model_object)) {
                     t_config_option_keys diff = print_object_status.print_object->config().diff(new_config);
                     if (! diff.empty()) {
                         update_apply_status(print_object_status.print_object->invalidate_state_by_config_options(print_object_status.print_object->config(), new_config, diff));
                         print_object_status.print_object->config_apply_only(new_config, diff, true);
                     }
+                }
+            }
+            // A part-level beam setting also controls wall support in the mixed-diameter model plan.
+            // Region config comparisons do not see this object/part option.
+            if (uses_multi_diameter_execution()) {
+                for (const PrintObjectStatus &status : print_objects_range) {
+                    const bool fallback = status.print_object->config().interlocking_beam.value;
+                    if (MultiDiameter::requests_interlocking_wall_shells(model_object, fallback) !=
+                        MultiDiameter::requests_interlocking_wall_shells(model_object_new, fallback))
+                        update_apply_status(status.print_object->invalidate_step(posPrepareInfill));
                 }
             }
             // Synchronize (just copy) the remaining data of ModelVolumes (name, config, custom supports data).
@@ -2092,6 +2897,43 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         }
     }
 
+    // Material IDs live on volumes, but the color selection lives in the
+    // Model's shared material table. Preserve existing material objects and
+    // unrelated attributes/configuration while synchronizing this target key.
+    for (const t_model_material_id &material_id : bound_target_materials) {
+        const auto incoming_entry = model.materials.find(material_id);
+        const ModelMaterial *incoming = incoming_entry == model.materials.end() ? nullptr : incoming_entry->second;
+        if (incoming == nullptr)
+            continue;
+        ModelMaterial *stored = m_model.get_material(material_id);
+        if (stored == nullptr || stored->id() != incoming->id()) {
+            m_model.add_material(material_id, *incoming);
+        } else if (const ConfigOption *target = incoming->config.option("extruder"); target != nullptr) {
+            const ConfigOption *previous = stored->config.option("extruder");
+            if (previous == nullptr || previous->getInt() != target->getInt())
+                stored->config.set("extruder", target->getInt());
+        } else {
+            stored->config.erase("extruder");
+        }
+    }
+
+    // The managers and ModelConfigs now use the incoming namespace, while
+    // existing PrintObjects may still own regions from the previous namespace.
+    // Derive instance scaling from the incoming body/support assignments rather
+    // than resolving those stale regions. Structured G-code does not shape models.
+    const PhysicalFilamentCandidateResolution incoming_shrinkage_usage =
+        resolve_runtime_filament_candidates(
+            get_used_extruders(model, new_full_config, this->m_plate_index, false),
+            num_physical, mixed_filament_manager(), texture_mapping_manager());
+    if (!incoming_shrinkage_usage.complete())
+        throw SlicingError("An unavailable filament is referenced by the incoming shrinkage assignments.");
+    std::vector<unsigned int> incoming_shrinkage_filaments;
+    incoming_shrinkage_filaments.reserve(incoming_shrinkage_usage.physical_ids_1based.size());
+    for (const unsigned int physical_id : incoming_shrinkage_usage.physical_ids_1based)
+        incoming_shrinkage_filaments.emplace_back(physical_id - 1);
+    const Vec3d incoming_shrinkage_compensation =
+        this->shrinkage_compensation(incoming_shrinkage_filaments);
+
     // 4) Generate PrintObjects from ModelObjects and their instances.
     {
         PrintObjectPtrs print_objects_new;
@@ -2101,7 +2943,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         for (ModelObject *model_object : m_model.objects) 
         {
             ModelObjectStatus &model_object_status = const_cast<ModelObjectStatus&>(model_object_status_db.reuse(*model_object));
-            model_object_status.print_instances    = print_objects_from_model_object(*model_object, this->shrinkage_compensation());
+            model_object_status.print_instances    = print_objects_from_model_object(*model_object, incoming_shrinkage_compensation);
 
             //creality belt
             //old_printable_area = config.option<ConfigOptionPoints>("printable_area", true)->values;
@@ -2166,10 +3008,10 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             // Generate a list of trafos and XY offsets for instances of a ModelObject
             // Producing the config for PrintObject on demand, caching it at print_object_last.
             const PrintObject *print_object_last = nullptr;
-            auto print_object_apply_config = [this, &print_object_last, model_object, num_extruders, &process_variant_source_indices](PrintObject *print_object) {
+            auto print_object_apply_config = [this, &print_object_last, model_object, num_extruders, &process_variant_source_indices, &process_variant_context](PrintObject *print_object) {
                 print_object->config_apply(print_object_last ?
                     print_object_last->config() :
-                    PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, process_variant_source_indices));
+                    PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, process_variant_source_indices, &process_variant_context));
                 print_object_last = print_object;
             };
             double offset = model_object->current_min_y();
@@ -2279,6 +3121,15 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: found print object changed.")%__LINE__;
             this->call_cancel_callback();
 			update_apply_status(this->invalidate_all_steps());
+            // Geometry/transform edits can replace a PrintObject without deleting
+            // its ModelObject. Detach its borrowers before releasing the old owner.
+            for (PrintObject* object : m_objects) {
+                const PrintObject* owner = object->get_shared_support_object();
+                if (owner != nullptr && std::find(print_objects_new.begin(), print_objects_new.end(), owner) == print_objects_new.end()) {
+                    object->clear_shared_object_unguarded();
+                    update_apply_status(true);
+                }
+            }
             m_objects = print_objects_new;
             // Delete the PrintObjects marked as Unknown or Deleted.
             bool deleted_objects = false;
@@ -2318,10 +3169,14 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                                << std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - new_used_extruders_started_at)
                                       .count();
-    int new_used_filaments = int(count_used_physical_extruders(new_used_extruders, mixed_filament_manager(), num_extruders));
+    int new_used_filaments = int(count_used_physical_extruders(new_used_extruders, mixed_filament_manager(), texture_mapping_manager(), num_extruders));
     if (new_full_config.opt_bool("single_extruder_multi_material"))
-        new_used_filaments = std::max(new_used_filaments, int(max_used_filament_id(new_used_extruders)));
-    t_config_option_keys new_changed_keys = new_full_config.normalize_fdm_2(objects().size(), new_used_filaments);
+        new_used_filaments = std::max(
+            new_used_filaments,
+            int(max_used_physical_filament_id(new_used_extruders, num_extruders,
+                                              mixed_filament_manager(), texture_mapping_manager())));
+    t_config_option_keys new_changed_keys = new_full_config.normalize_fdm_2(objects().size(), new_used_filaments,
+                is_multi_diameter_execution_candidate(new_full_config));
     if (new_changed_keys.size() > 0) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got new_changed_keys, size=%1%")%new_changed_keys.size();
         for (int i = 0; i < new_changed_keys.size(); i++)
@@ -2389,11 +3244,11 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                                               [](const ModelVolume* v) { return !v->mmu_segmentation_facets.empty(); }) != volumes.end()) {
             std::array<bool, static_cast<size_t>(EnforcerBlockerType::ExtruderMax) + 1> used_facet_states{};
             for (const ModelVolume* volume : volumes) {
-                const std::vector<bool>& volume_used_facet_states = volume->mmu_segmentation_facets.get_data().used_states;
-
-                assert(volume_used_facet_states.size() == used_facet_states.size());
-                for (size_t state_idx = 0; state_idx < std::min(volume_used_facet_states.size(), used_facet_states.size()); ++state_idx)
-                    used_facet_states[state_idx] |= volume_used_facet_states[state_idx];
+                for (int runtime_id_1based : volume->get_mmu_segmentation_extruders()) {
+                    assert(runtime_id_1based > 0 && static_cast<size_t>(runtime_id_1based) < used_facet_states.size());
+                    if (runtime_id_1based > 0 && static_cast<size_t>(runtime_id_1based) < used_facet_states.size())
+                        used_facet_states[static_cast<size_t>(runtime_id_1based)] = true;
+                }
             }
 
             for (size_t state_idx = static_cast<size_t>(EnforcerBlockerType::Extruder1); state_idx < used_facet_states.size(); ++state_idx) {
@@ -2427,15 +3282,17 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                     print_object.model_object()->volumes,
                     m_default_region_config,
                     total_num_extruders,
-                    extruders_count,
                     painting_extruders,
+                    mixed_filament_manager(),
+                    num_extruders,
+                    texture_mapping_manager(),
                     *print_object_regions,
                     [it_print_object, it_print_object_end, &update_apply_status](const PrintRegionConfig &old_config, const PrintRegionConfig &new_config, const t_config_option_keys &diff_keys) {
                         for (auto it = it_print_object; it != it_print_object_end; ++it)
                             if ((*it)->m_shared_regions != nullptr)
                                 update_apply_status((*it)->invalidate_state_by_config_options(old_config, new_config, diff_keys));
                     },
-                    process_variant_source_indices)) {
+                    process_variant_source_indices, &process_variant_context)) {
                     // Regions are valid, just keep them.
                 } else {
                     // Regions were reshuffled.
@@ -2457,10 +3314,13 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                 m_default_region_config,
                 model_object_status.print_instances.front().trafo,
                 total_num_extruders,
-                extruders_count,
                 print_object.is_mm_painted() ? 0.f : float(print_object.config().xy_contour_compensation.value),
                 painting_extruders,
+                mixed_filament_manager(),
+                num_extruders,
+                texture_mapping_manager(),
                 process_variant_source_indices,
+                &process_variant_context,
                 print_object.is_fuzzy_skin_painted());
         }
         for (auto it = it_print_object; it != it_print_object_end; ++it)
@@ -2475,7 +3335,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
 
     if (print_regions_reshuffled) {
         // Update Print::m_print_regions from objects.
-        struct cmp { bool operator() (const PrintRegion *l, const PrintRegion *r) const { return l->config_hash() == r->config_hash() && l->config() == r->config(); } };
+        struct cmp { bool operator() (const PrintRegion *l, const PrintRegion *r) const { return *l == *r; } };
         std::set<const PrintRegion*, cmp> region_set;
         m_print_regions.clear();
         PrintObjectRegions *print_object_regions = nullptr;
@@ -2493,11 +3353,119 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             }
     }
 
+    // Native support receipts freeze the full print's seam contract. Object
+    // deletion/replacement or a region-only edit can invalidate that contract
+    // without invalidating support through the ordinary step graph. Rebuild
+    // from the real producer instead of retaining an unusable receipt.
+    for (PrintObject* object : m_objects) {
+        // apply() already owns state_mutex(); use the guarded-by-caller query.
+        if (object->get_shared_support_object() != nullptr || !object->is_step_done_unguarded(posSupportMaterial)) continue;
+        for (const SupportLayer* layer : object->support_layers()) {
+            // Organic and ordinary shell programs also capture the plate's object
+            // identities/regions. Rebuild their snapshots after a structural edit.
+            if (print_regions_reshuffled &&
+                ((layer->organic_receiver_metadata && layer->organic_receiver_metadata->native_snapshot) ||
+                 (layer->ordinary_receiver_metadata && layer->ordinary_receiver_metadata->native_snapshot))) {
+                update_apply_status(object->invalidate_step(posSupportMaterial));
+                break;
+            }
+            if (!layer->tree_receiver_metadata || !layer->tree_receiver_metadata->native_continuity) continue;
+            if (!FlushReceiver::native_tree_continuity_configuration_valid(*object, *layer))
+                update_apply_status(object->invalidate_step(posSupportMaterial));
+            break;
+        }
+    }
+
+    if (texture_definitions_changed) {
+        const auto new_texture_dependencies = texture_mapping_print_dependency_signature(*this);
+        if (!old_texture_dependencies || !new_texture_dependencies ||
+            *old_texture_dependencies != *new_texture_dependencies) {
+            // Referenced Zones or the runtime namespace changed. Keep normal
+            // posSlice invalidation and all its dependent milestones.
+            update_apply_status(this->invalidate_state_by_config_options(
+                m_full_print_config, { "texture_mapping_definitions" }));
+        }
+    }
+
+    // Keep the final runtime route on unchanged applies: an automatic mapping is
+    // restored after slicing, and must not invalidate a completed preview on Save.
+    if (apply_status != APPLY_STATUS_UNCHANGED) {
+        std::string reason;
+        const double single_nozzle = this->resolve_single_diameter_layering_nozzle(&reason);
+        auto sequential_tools = resolve_sequential_tools();
+        if (std::abs(single_nozzle - m_single_diameter_layering_nozzle) > EPSILON || sequential_tools != m_sequential_tools) {
+            // Stop background readers before changing the layer stack of the plate.
+            for (PrintObject *object : m_objects)
+                update_apply_status(object->invalidate_all_steps());
+            m_single_diameter_layering_nozzle = single_nozzle;
+            m_sequential_tools = std::move(sequential_tools);
+        }
+        if (multi_nozzle_diameter_mode_enabled(m_config))
+            BOOST_LOG_TRIVIAL(warning) << "[K3 layering route] stage=apply route="
+                << (uses_per_object_vase_layering() ? "native_vase" : uses_per_object_sequential_layering() ? "native_by_object" :
+                    single_nozzle > EPSILON ? "native_single_diameter" : "fine_grid")
+                << " nozzle=" << single_nozzle << " reason=" << reason;
+    }
+
+    const bool tower_enabled = resolved_prime_tower_enabled();
+    if (tower_enabled != m_config.enable_prime_tower.value) {
+        update_apply_status(this->invalidate_state_by_config_options(m_full_print_config, {"enable_prime_tower"}));
+        m_config.enable_prime_tower.value = tower_enabled;
+    }
+    const bool independent_support = resolved_independent_support_layer_height();
+    if (independent_support != m_config.independent_support_layer_height.value) {
+        update_apply_status(this->invalidate_state_by_config_options(m_full_print_config,
+            {"independent_support_layer_height"}));
+        m_config.independent_support_layer_height.value = independent_support;
+        for (PrintObject *object : m_objects) {
+            // Native single-diameter raft gaps also move the model's Z stack.
+            if (object->has_raft())
+                update_apply_status(object->invalidate_step(posSlice));
+            object->m_slicing_params.valid = false;
+        }
+    }
+
+    if (apply_status != APPLY_STATUS_UNCHANGED && is_multi_diameter_execution_candidate(m_config)) {
+        m_placeholder_parser.set("enable_prime_tower", tower_enabled);
+        m_placeholder_parser.set("independent_support_layer_height", independent_support);
+    }
+
     // Update SlicingParameters for each object where the SlicingParameters is not valid.
     // If it is not valid, then it is ensured that PrintObject.m_slicing_params is not in use
     // (posSlicing and posSupportMaterial was invalidated).
     for (PrintObject *object : m_objects)
     {
+        // Legacy export resolves automatic support once for geometry/tool order.
+        // The model support planner instead resolves each final contact interval.
+        // Re-read authored values so that automatic (zero) remains distinguishable
+        // from an explicit material when entering that planner.
+        if (type_based_runtime) {
+            PrintObjectConfig support_config = PrintObject::object_config_from_model_object(
+                m_default_object_config, *object->model_object(), num_extruders,
+                process_variant_source_indices, &process_variant_context);
+            const bool planned_support = MultiDiameter::uses_support_merge_plan(*object);
+            if (!planned_support && multi_nozzle_diameter_mode_enabled(m_full_print_config) &&
+                (support_config.enable_support.value || support_config.raft_layers.value > 0 ||
+                 (uses_per_object_sequential_layering() && support_config.enforce_support_layers.value > 0))) {
+                const int body = int(resolve_support_filament(*object, false, &support_config));
+                const int interface_filament = int(resolve_support_filament(*object, true, &support_config));
+                support_config.support_filament.value = body;
+                support_config.support_interface_filament.value = interface_filament;
+            }
+            t_config_option_keys support_diff;
+            if (support_config.support_filament != object->config().support_filament)
+                support_diff.emplace_back("support_filament");
+            if (support_config.support_interface_filament != object->config().support_interface_filament)
+                support_diff.emplace_back("support_interface_filament");
+            if (!support_diff.empty()) {
+                update_apply_status(object->invalidate_state_by_config_options(object->config(), support_config, support_diff));
+                object->config_apply_only(support_config, support_diff, true);
+                if (planned_support)
+                    BOOST_LOG_TRIVIAL(warning) << "[K3 support selection] object=" << object->id().id
+                        << " authored_base=" << support_config.support_filament.value
+                        << " authored_interface=" << support_config.support_interface_filament.value;
+            }
+        }
         object->update_slicing_parameters();
         m_support_used |= object->config().enable_support;
 

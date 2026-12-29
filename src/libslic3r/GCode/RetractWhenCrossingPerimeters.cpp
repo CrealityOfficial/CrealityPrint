@@ -6,6 +6,66 @@
 
 namespace Slic3r {
 
+void RetractWhenCrossingPerimeters::reset()
+{
+    m_layer = nullptr;
+    m_internal_islands.clear();
+    m_aabbtree_internal_islands.clear();
+    m_support_islands.polys = nullptr;
+    m_support_islands.tree.clear();
+    m_support_no_retract_areas.polys = nullptr;
+    m_support_no_retract_areas.tree.clear();
+}
+
+bool RetractWhenCrossingPerimeters::inside_support_islands(const ExPolygons &islands, const Polyline &travel)
+{
+    return inside_cached(m_support_islands, islands, travel);
+}
+
+bool RetractWhenCrossingPerimeters::inside_support_no_retract_areas(const ExPolygons &areas, const Polyline &travel)
+{
+    return inside_cached(m_support_no_retract_areas, areas, travel);
+}
+
+bool RetractWhenCrossingPerimeters::inside_cached(ExPolygonCache &cache, const ExPolygons &polys, const Polyline &travel)
+{
+    if (cache.polys != &polys) {
+        cache.polys = nullptr;
+        std::vector<AABBTreeIndirect::BoundingBoxWrapper> bboxes;
+        bboxes.reserve(polys.size());
+        for (size_t i = 0; i < polys.size(); ++i)
+            bboxes.emplace_back(i, get_extents(polys[i]));
+        cache.tree.build_modify_input(bboxes);
+        cache.polys = &polys;
+    }
+    if (polys.empty())
+        return false;
+
+    // ExPolygon::contains currently tests the uninflated bounds (its inflated()
+    // return value is discarded). Preserve that boundary behavior here.
+    const BoundingBox bbox_travel = get_extents(travel);
+    const AABBTree::BoundingBox bbox_query{ bbox_travel.min, bbox_travel.max };
+    bool inside = false;
+    AABBTreeIndirect::traverse(cache.tree,
+        [&bbox_query](const AABBTree::Node &node) {
+            return bbox_query.intersects(node.bbox);
+        },
+        [&polys, &travel, &bbox_travel, &inside](const AABBTree::Node &node) {
+            // The tree has already performed contains()'s bounding-box rejection.
+            // Run its exact predicate without rescanning either set of vertices
+            // for bounding boxes on every candidate island.
+            const BoundingBox island_bounds(node.bbox.min(), node.bbox.max());
+            if (!island_bounds.overlap(bbox_travel))
+                return true;
+            if (diff_pl(travel, polys[node.idx]).empty()) {
+                inside = true;
+                return false;
+            }
+            return true;
+        });
+    return inside;
+}
+
 bool RetractWhenCrossingPerimeters::travel_inside_internal_regions(const Layer &layer, const Polyline &travel)
 {
     if (m_layer != &layer) {

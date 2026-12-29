@@ -59,7 +59,7 @@ CxAgentEndpointSelection resolve_cxagent_endpoint(
     }
 
     const std::string production_base = production_api_base(region);
-    if (channel == "beta") {
+    if (cxagent_channel_allows_environment_override(channel)) {
         if (configured_api_base.empty()) {
             return {production_base,
                     CxAgentEndpointEnvironment::Production,
@@ -95,12 +95,33 @@ CxAgentEndpointSelection resolve_cxagent_endpoint(
 
 bool cxagent_channel_allows_environment_override(const std::string& build_channel)
 {
-    return normalized_token(build_channel) == "beta";
+    const std::string channel = normalized_token(build_channel);
+    return channel == "beta" || channel == "beta1" || channel == "beta2";
+}
+
+std::string cxagent_startup_api_base(
+    const std::string& build_channel,
+    const std::string& /*region*/,
+    const std::string& configured_api_base)
+{
+    // Region may still be unset before the first-run guide. Clear Beta's
+    // previous selection and let each AI entry resolve its current region.
+    return cxagent_channel_allows_environment_override(build_channel)
+        ? std::string()
+        : configured_api_base;
 }
 
 bool is_cxagent_development_api_base(const std::string& api_base)
 {
     return normalized_known_api_base(api_base) == kCxAgentDevelopmentApiBase;
+}
+
+std::string cxagent_api_base_for_region(const std::string& api_base, const std::string& region)
+{
+    const std::string known_base = normalized_known_api_base(api_base);
+    if (known_base == kCxAgentChinaProductionApiBase || known_base == kCxAgentGlobalProductionApiBase)
+        return production_api_base(region);
+    return api_base;
 }
 
 const char* cxagent_development_api_base()

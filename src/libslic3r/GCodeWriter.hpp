@@ -15,6 +15,7 @@
 namespace Slic3r {
 
 class GCodeWriter {
+    friend struct IdlePurgeCheckpoint;
 public:
     struct ReadySnapshot {
         unsigned int expected_extruder_id{0};
@@ -57,6 +58,8 @@ public:
     const Extruder*      extruder()     const   { return m_extruder; }
 
     void                 apply_print_config(const PrintConfig &print_config);
+    // Custom or envelope G-code may have changed firmware state outside the writer.
+    void                 invalidate_motion_cache();
     // Extruders are expected to be sorted in an increasing order.
     void                 set_extruders(std::vector<unsigned int> extruder_ids);
     const std::vector<Extruder>& extruders() const { return m_extruders; }
@@ -106,11 +109,12 @@ public:
     // SoftFever NOTE: the returned speed is mm/minute
     double      get_current_speed() const { return m_current_speed;}
     std::string travel_to_xy(const Vec2d &point, const std::string &comment = std::string(),const double limitSpeed = 0.0);
-    std::string travel_to_xyz(const Vec3d &point, const std::string &comment = std::string(),const double limitSpeed = 0.0);
-    std::string travel_to_xyz_exact(const Vec3d &point, const std::string &comment = std::string(),const double limitSpeed = 0.0);
+    // Optional byte offset after the lift in the returned G-code (zero if there is no lift).
+    std::string travel_to_xyz(const Vec3d &point, const std::string &comment = std::string(),const double limitSpeed = 0.0, size_t *lift_end = nullptr);
+    std::string travel_to_xyz_exact(const Vec3d &point, const std::string &comment = std::string(),const double limitSpeed = 0.0, size_t *lift_end = nullptr);
     std::string travel_to_z(double z, const std::string &comment = std::string(),const double limitSpeed = 0.0);
-    // Synchronize a ZAA start target using the formatter's emitted precision.
-    std::string travel_to_z_exact(double z, const std::string &comment = std::string(),const double limitSpeed = 0.0);
+    // Synchronize an exact Z target; force also emits when the cached Z already matches.
+    std::string travel_to_z_exact(double z, const std::string &comment = std::string(),const double limitSpeed = 0.0, bool force = false);
     bool        will_move_z(double z) const;
     std::string extrude_to_xy(const Vec2d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false);
     //BBS: generate G2 or G3 extrude which moves by arc
@@ -121,7 +125,15 @@ public:
     ReadySnapshot ready_snapshot(unsigned int expected_extruder_id, const Vec3d &expected_start_xyz, double layer_print_z_mm) const;
     std::string retract(bool before_wipe = false, double retract_length = 0);
     std::string retract_for_toolchange(bool before_wipe = false, double retract_length = 0);
+    // Return exactly the retracted filament after a dry, same-line ironing pass.
+    std::string retract_for_ironing(double length) { return _retract(length, 0., "tower ironing retract"); }
     std::string unretract();
+    double retraction_lift_height(double z) const;
+    double spiral_lift_radius(double rise) const;
+    // Emit only the ascent for a separately generated transfer, without changing writer state.
+    std::string preview_lift_to(const Vec3d& from_on_plate, const Vec3d& target_at_clearance_on_plate,
+                                LiftType type, double limit_speed, const Pointfs& printable_area) const;
+    std::string travel_to_lift_top(const Vec3d& target, const Vec2d& spiral_offset, const std::string& comment, double limit_speed);
     std::string lift(LiftType lift_type = LiftType::NormalLift, bool spiral_vase = false, const double limitSpeed = 0.0f);
     std::string unlift(const double limitSpeed = 0.0f);
     Vec3d       get_position() const { return m_pos; }
@@ -168,6 +180,8 @@ public:
     static bool supports_separate_travel_acceleration(GCodeFlavor flavor);
   private:
     void trace_retraction_state() const; // Temporary debug/trace diagnostics.
+    void update_nozzle_machine_limits();
+    MachineEnvelopeConfig m_nozzle_machine_limits;
 	// Extruders are sorted by their ID, so that binary search is possible.
     std::vector<Extruder> m_extruders;
     bool            m_single_extruder_multi_material;
@@ -175,7 +189,7 @@ public:
     unsigned int    m_last_acceleration;
     unsigned int    m_last_travel_acceleration;
     unsigned int    m_max_travel_acceleration;
-    unsigned int    m_last_dec;
+    unsigned int    m_last_dec{0};
 
     // Limit for setting the acceleration, to respect the machine limits set for the Marlin firmware.
     // If set to zero, the limit is not in action.
@@ -185,7 +199,7 @@ public:
     double          m_max_jerk_z;
     double          m_max_jerk_e;
 
-    unsigned int  m_travel_acceleration;
+    unsigned int  m_travel_acceleration{0};
     unsigned int  m_travel_jerk;
 
 
@@ -226,7 +240,9 @@ public:
         Print
     };
 
-    std::string _travel_to_xyz(const Vec3d &point, const std::string &comment, double limitSpeed, bool apply_legacy_zero_z_guard);
+    double layer_travel_speed(double limit_speed) const;
+    double z_travel_speed(double limit_speed) const;
+    std::string _travel_to_xyz(const Vec3d &point, const std::string &comment, double limitSpeed, bool apply_legacy_zero_z_guard, size_t *lift_end);
     std::string _travel_to_z(double z, const std::string &comment,const double limitSpeed = 0.0f, bool force_emit_z = false);
     std::string _spiral_travel_to_z(double z, const Vec2d &ij_offset, const std::string &comment, const double limitSpeed = 0.0f);
     std::string _extrude_to_xyz(const Vec3d &point, double dE, const std::string &comment, bool force_no_extrusion, bool apply_legacy_zero_z_guard);

@@ -117,6 +117,7 @@ namespace Slic3r {
 
         private:
             void SendAPIKey();
+            void ask_ai_about_device_error(const nlohmann::json& snapshot);
             std::string get_plate_data_on_show();
             std::string get_user_operation_state_file_path() const;
             bool save_user_operation_state(const nlohmann::json& state_data);
@@ -140,6 +141,7 @@ namespace Slic3r {
                 std::string path;
             };
             void down_file(std::string url, std::string name, std::string path_type);
+            void selectDeviceLogDirectory(const nlohmann::json& request);
             void startDeviceLogDownload(const nlohmann::json& request);
             void down_files(const std::string& address, bool secureConnection, const std::vector<DownloadItem>& download_items, std::string savePath, std::string path_type);
             void scan_device(const std::string& request_id = {});
@@ -162,6 +164,7 @@ namespace Slic3r {
             bool m_plate_data_sent_on_show {false};
 
             std::unordered_map<std::string, std::function<void(const nlohmann::json&)>> m_commandHandlers;
+            std::unordered_map<std::string, wxString> m_device_log_directories;
             std::unordered_map<std::string,std::string> m_devicePool;
             mutable std::mutex m_devicePoolMutex;
             boost::thread m_scanPoolThread;

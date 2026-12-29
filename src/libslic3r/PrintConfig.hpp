@@ -28,6 +28,7 @@
 #include <boost/preprocessor/tuple/to_seq.hpp>
 
 #include <memory>
+#include <optional>
 
 namespace Slic3r {
 
@@ -354,7 +355,8 @@ enum FilamentMapMode : int {
 enum ExtruderType {
     etDirectDrive = 0,
     etBowden,
-    etMaxExtruderType = etBowden
+    etDirectDrive4IN1,
+    etMaxExtruderType = etDirectDrive4IN1
 };
 
 enum NozzleVolumeType {
@@ -367,6 +369,8 @@ enum NozzleVolumeType {
 
 std::string get_extruder_variant_string(ExtruderType extruder_type, NozzleVolumeType nozzle_volume_type);
 
+enum class FilamentCompatibilityStatus;
+
 struct FilamentMapAutoInput
 {
     size_t filament_count { 0 };
@@ -376,10 +380,38 @@ struct FilamentMapAutoInput
     // legacy behavior in callers which do not apply a layer-height constraint.
     std::vector<bool> nozzle_compatibility; // Hard layer-height limits.
     std::vector<bool> nozzle_recommendation; // Preferred candidates, never a manual-map veto.
+    // Real filament x physical nozzle; empty keeps legacy mapping behavior.
+    std::vector<std::vector<FilamentCompatibilityStatus>> filament_nozzle_compatibility;
+    // Provisional initialization may retain unavailable materials at a legal slot.
+    bool preserve_unavailable_filaments { false };
+    // Explicitly empty usage is distinct from the legacy empty-means-all input.
+    bool use_only_listed_filaments { false };
     std::vector<std::string> filament_types;
     std::vector<std::string> filament_colours;
     std::vector<std::string> filament_presets;
 };
+
+struct FilamentNozzleSupply
+{
+    bool direct_feed { false };
+    std::vector<std::pair<int, int>> cfs_slots;
+};
+
+struct FilamentNozzleGrouping
+{
+    std::vector<int> mapping;
+    std::vector<size_t> conflicting_filaments;
+    bool has_alternative { false };
+    bool needs_supply_confirmation { false };
+};
+
+// Candidates are 1-based nozzle IDs, in preference order. Plate filament IDs
+// are 0-based and empty candidate rows are skipped. Unknown supply is optional.
+FilamentNozzleGrouping plan_filament_nozzle_grouping(const std::vector<int>& current_mapping,
+                                                     const std::vector<std::vector<int>>& candidates,
+                                                     const std::vector<size_t>& nozzle_groups,
+                                                     const std::vector<std::vector<size_t>>& plate_filaments,
+                                                     const std::vector<std::optional<FilamentNozzleSupply>>& supply);
 
 bool nozzle_supports_layer_heights(double nozzle_diameter, double layer_height, double initial_layer_height);
 
@@ -674,6 +706,8 @@ private:
     void init_extruder_option_keys();
     void init_sla_params();
 
+    ConfigOptionDef m_retired_tower_options[5];
+
     std::vector<std::string>    m_extruder_option_keys;
     std::vector<std::string>    m_extruder_retract_keys;
 
@@ -717,10 +751,11 @@ public:
     // Overrides ConfigBase::def(). Static configuration definition. Any value stored into this ConfigBase shall have its definition here.
     const ConfigDef*    def() const override { return &print_config_def; }
 
-    void                normalize_fdm(int used_filaments = 0);
+    // Defer legacy tower coupling until Print resolves the actual plate route.
+    void                normalize_fdm(int used_filaments = 0, bool defer_legacy_tower_rules = false);
     void                normalize_fdm_1();
     //return the changed param set
-    t_config_option_keys normalize_fdm_2(int num_objects, int used_filaments = 0);
+    t_config_option_keys normalize_fdm_2(int num_objects, int used_filaments = 0, bool defer_legacy_tower_rules = false);
 
     size_t              get_parameter_size(const std::string &param_name, size_t extruder_nums) const;
     bool                printer_motion_options_per_nozzle() const;
@@ -770,6 +805,13 @@ public:
     bool is_custom_defined();
 };
 
+// Constraint vectors contain one value per real filament, never per nozzle variant.
+const std::vector<std::string>& filament_constraint_keys();
+// Check sparse input before default filling, normalization or per-filament splitting.
+void validate_filament_constraint_cardinality(const DynamicPrintConfig &config, size_t filament_count);
+// Restore explicit values and absence after defaults/conversion have been applied.
+void restore_filament_constraint_overrides(DynamicPrintConfig &target, const DynamicPrintConfig &sparse_source);
+
 extern std::set<std::string> printer_extruder_options;
 extern std::set<std::string> print_options_with_variant;
 extern std::set<std::string> filament_options_with_variant;
@@ -785,6 +827,192 @@ struct PresetVariantOptionDiff
     size_t      edited_index {0};
 };
 
+// Type identities are real source-table columns; ordinary presets leave them empty.
+enum class NozzleParameterTable { Printer, Process, Filament };
+bool has_nozzle_type_parameters(const ConfigOptionResolver &config);
+const char *nozzle_type_parameter_key(NozzleParameterTable table);
+enum class NozzleTypeParameterStorage {
+    Other, Identity, Common, Type, TypeAndMode, Physical, ProjectState
+};
+
+NozzleTypeParameterStorage nozzle_type_parameter_storage(
+    NozzleParameterTable table, const std::string &option_key);
+size_t nozzle_type_parameter_option_stride(
+    const DynamicPrintConfig &config, NozzleParameterTable table, const std::string &option_key);
+void validate_nozzle_type_parameter_table(
+    const DynamicPrintConfig &config, NozzleParameterTable table,
+    const DynamicPrintConfig *printer_config = nullptr);
+// Check that every installed drive/flow has a printer and process row without resolving material assignments.
+void validate_installed_nozzle_type_rows(const DynamicPrintConfig &printer, const DynamicPrintConfig &process);
+// Append missing named rows from a matching preset, retaining existing parameter values and physical hardware.
+bool append_missing_nozzle_type_rows(DynamicPrintConfig &config, const DynamicPrintConfig &baseline,
+                                    NozzleParameterTable table, const std::vector<std::string> &requested_types);
+int find_nozzle_type_parameter_row(
+    const DynamicPrintConfig &config, NozzleParameterTable table,
+    ExtruderType drive, NozzleVolumeType volume_type);
+// Common parameters return index 0. Hardware/metadata do not have a type-row index.
+int nozzle_type_parameter_value_index(
+    const DynamicPrintConfig &config, NozzleParameterTable table,
+    const std::string &option_key, size_t row, size_t mode = 0);
+// Only for a copy of registered defaults, before applying an explicit source.
+// Never use this to discard fields from an actual parent or user preset.
+void prepare_nozzle_type_parameter_defaults(
+    DynamicPrintConfig &defaults, NozzleParameterTable table, const DynamicPrintConfig *overrides = nullptr);
+// A zero filament_count leaves the project material count unspecified.
+void validate_nozzle_type_parameter_state(
+    const ConfigOptionResolver &config, size_t filament_count = 0);
+bool multi_nozzle_diameter_mode_enabled(const ConfigOptionResolver &config);
+// Hardware, preset eligibility and the project's active mode are separate.
+// A preset and project may be supplied separately before runtime projection.
+bool has_independent_nozzle_types(const ConfigOptionResolver &printer);
+bool has_independent_nozzle_mapping(const ConfigOptionResolver &printer);
+bool is_multi_diameter_execution_candidate(const ConfigOptionResolver &printer, const ConfigOptionResolver &project);
+bool is_multi_diameter_execution_candidate(const ConfigOptionResolver &config);
+
+inline constexpr const char *wipe_tower_bridge_span_keys[] = {
+    "filament_wipe_tower_bridge_span_02", "filament_wipe_tower_bridge_span_04",
+    "filament_wipe_tower_bridge_span_06", "filament_wipe_tower_bridge_span_08"
+};
+double wipe_tower_bridge_span(const ConfigOptionResolver &config, size_t filament, double nozzle_diameter);
+// Preserve the previous API name for existing callers.
+inline double k3_wipe_tower_bridge_span(const ConfigOptionResolver &config, size_t filament, double nozzle_diameter)
+{
+    return wipe_tower_bridge_span(config, filament, nozzle_diameter);
+}
+
+// Multi-diameter planning uses the installed nozzle. Legacy projects can repeat
+// the base preset's limits for every diameter. Keep the preset argument for
+// existing callers and config projection, but never apply it to a merged band.
+double multi_nozzle_min_layer_height(double nozzle_diameter, double /*preset_value*/);
+double multi_nozzle_max_layer_height(double nozzle_diameter, double /*preset_value*/);
+// Scale physical shell counts from the selected process variant to the active nozzle.
+int multi_nozzle_wall_loops(const ConfigOptionResolver &config, double nozzle_diameter, int preset_value);
+int multi_nozzle_top_shell_layers(const ConfigOptionResolver &config, double nozzle_diameter, int preset_value);
+int multi_nozzle_bottom_shell_layers(const ConfigOptionResolver &config, double nozzle_diameter, int preset_value);
+double multi_nozzle_top_shell_thickness(double nozzle_diameter, double preset_value);
+double multi_nozzle_bottom_shell_thickness(double nozzle_diameter, double preset_value);
+double multi_nozzle_support_z_distance(double nozzle_diameter, double preset_value);
+bool is_multi_nozzle_auto_option(const std::string &option_key);
+// Preset diameter is distinct from installed/assigned diameters. The 0.2 grid
+// reference is used even if no 0.2 nozzle is installed; it is not a layer height.
+constexpr double multi_diameter_grid_nozzle_diameter = 0.2;
+double primary_nozzle_diameter(const ConfigOptionResolver &config);
+double layer_grid_nozzle_diameter(const ConfigOptionResolver &config);
+int layer_grid_subdivision(const ConfigOptionResolver &config);
+
+// Require projected physical runtime rows for type-based configurations.
+void require_nozzle_type_runtime_ready(const ConfigOptionResolver &config);
+
+// Normal-mode value in a materialized machine table; legacy configs retain row 0.
+size_t nozzle_machine_limit_index(const GCodeConfig &config, size_t physical_nozzle);
+// Apply to raw overrides before default filling; omitted type columns inherit the parent.
+void validate_nozzle_parameter_inheritance(const DynamicPrintConfig &parent, const DynamicPrintConfig &overrides);
+// Unlike the legacy type label, this encoding preserves Hybrid as a distinct flow.
+std::string nozzle_parameter_variant_name(ExtruderType drive, NozzleVolumeType volume_type);
+// Validate a resolved preset, not an inheritance delta or flattened runtime
+// config. Without a printer, process/filament validation checks table shape;
+// with a printer it also requires the same type-based parameter representation.
+void validate_nozzle_parameter_table(const DynamicPrintConfig &config, NozzleParameterTable table,
+                                     const DynamicPrintConfig *printer_config = nullptr);
+
+// Zero means the option is not a shared business parameter (including selectors).
+size_t nozzle_parameter_option_stride(const DynamicPrintConfig &config,
+                                       NozzleParameterTable table, const std::string &option_key);
+int nozzle_parameter_value_index(const DynamicPrintConfig &config, NozzleParameterTable table,
+                                 const std::string &option_key, size_t row, size_t mode = 0);
+// Expand only common business defaults for editing. Identity columns and nil values are preserved.
+void prepare_nozzle_parameter_table_for_editing(DynamicPrintConfig &config, NozzleParameterTable table,
+                                                const DynamicPrintConfig *printer_config = nullptr);
+// Change machine mode support without reinterpreting one specification's values as another's.
+void set_nozzle_parameter_silent_mode(DynamicPrintConfig &config, bool enabled);
+// Shared option indices are logical row * stride + mode, even for a compact common default.
+// Match source/target attributes before copying; a missing identity fails atomically.
+// For restoring unchecked edits, keys may refer to target indices instead of source indices.
+void copy_nozzle_parameter_options(
+    DynamicPrintConfig &target, const DynamicPrintConfig &target_printer,
+    const DynamicPrintConfig &source, const DynamicPrintConfig &source_printer,
+    NozzleParameterTable table, const std::vector<std::string> &option_keys,
+    bool indices_from_target = false);
+// One dependent preset, captured before the source printer is switched.
+struct PrinterSwitchEdits {
+    DynamicPrintConfig source;
+    DynamicPrintConfig reference;
+    DynamicPrintConfig printer;
+    std::vector<std::string> options;
+    double recipe_diameter = 0.;
+};
+
+// Only for process and filament edits during a printer switch. Returns skipped keys.
+// A broken table throws without modifying the target. Unmatched rows are independent.
+std::vector<std::string> transfer_printer_switch_options(
+    DynamicPrintConfig &target, const DynamicPrintConfig &target_printer,
+    NozzleParameterTable table, const PrinterSwitchEdits &edits, double target_recipe_diameter = 0.);
+
+int nozzle_parameter_reference_index(
+    const DynamicPrintConfig &reference_config, const DynamicPrintConfig &reference_printer,
+    const DynamicPrintConfig &edited_config, const DynamicPrintConfig &edited_printer,
+    NozzleParameterTable table, const std::string &option_key, size_t edited_row, size_t mode = 0);
+// Compare by drive/flow identity, independent of source table order.
+// Valid for one read-only comparison pass. Both configs must remain unchanged.
+class NozzleParameterComparison
+{
+public:
+    NozzleParameterComparison(const DynamicPrintConfig &reference, const DynamicPrintConfig &reference_printer,
+                              const DynamicPrintConfig &edited, const DynamicPrintConfig &edited_printer,
+                              NozzleParameterTable table);
+    bool valid() const { return m_valid; }
+    bool compare(const std::string &key, std::vector<PresetVariantOptionDiff> &differences) const;
+
+private:
+    const DynamicPrintConfig &m_reference;
+    const DynamicPrintConfig &m_edited;
+    NozzleParameterTable m_table;
+    std::vector<size_t> m_reference_rows;
+    bool m_valid = false;
+};
+
+bool compare_nozzle_parameter_option_by_identity(
+    const DynamicPrintConfig &reference_config, const DynamicPrintConfig &reference_printer,
+    const DynamicPrintConfig &edited_config, const DynamicPrintConfig &edited_printer,
+    NozzleParameterTable table, const std::string &option_key,
+    std::vector<PresetVariantOptionDiff> &differences);
+
+// Resolve type rows using the installed physical attributes. The printer's
+// printer_variant remains the base preset diameter; nozzle_diameter and flow
+// arrays describe the installed nozzles. Source tables remain unchanged.
+std::vector<int> project_nozzle_type_parameter_table(
+    DynamicPrintConfig &runtime, const DynamicPrintConfig &source,
+    const DynamicPrintConfig &physical_printer, NozzleParameterTable table,
+    int only_extruder_id = 0);
+// Empty usage validates the assembled runtime structure only. Nonempty usage
+// contains 1-based real filament IDs and additionally checks their targets.
+// A spare material with an unresolved recipe has an empty runtime type; it is
+// permitted for display only and is rejected as soon as it is actually used.
+void validate_nozzle_type_runtime_config(
+    const ConfigOptionResolver &runtime, const std::vector<unsigned int> &used_filaments = {});
+
+// Local overrides use drive/flow type identities from the active process table.
+// The reference may be a complete type table or physical runtime identity rows.
+// Missing local rows/nil inherit; an unbound single value applies to all identities.
+// Malformed or unbound multi-row values throw instead of guessing a source index.
+int local_process_parameter_row(const DynamicPrintConfig &local,
+                                 const DynamicPrintConfig &reference, size_t reference_row);
+int local_process_parameter_value_index(const DynamicPrintConfig &local,
+                                         const DynamicPrintConfig &reference,
+                                         const std::string &key, size_t reference_row);
+std::unique_ptr<ConfigOption> make_nil_local_process_parameter(ConfigOptionType type, size_t rows);
+// Preserve extra local identities; these functions may replace local option objects.
+void prepare_local_process_parameter_table(DynamicPrintConfig &local,
+                                           const DynamicPrintConfig &reference);
+// Only shared business values are overlaid. Scalars retain their existing merge path.
+void apply_local_process_parameter_overrides(DynamicPrintConfig &effective,
+                                              const DynamicPrintConfig &local);
+// Clipboard copies may clear explicit rows with nil; parent/child flattening must skip nil.
+void merge_local_process_parameter_overrides(DynamicPrintConfig &target,
+                                              const DynamicPrintConfig &source,
+                                              const DynamicPrintConfig &reference,
+                                              const std::vector<std::string> &keys, bool copy_nil = true);
+
 // These options describe the identity of each preset-variant row. They are
 // structural metadata, not independently editable preset parameters.
 bool is_process_variant_selector(const std::string &option_key);
@@ -799,8 +1027,20 @@ bool compare_process_variant_option_by_identity(
     const std::string &option_key,
     std::vector<PresetVariantOptionDiff> &differences);
 
-// Filament variants use (extruder variant, nozzle variant) as their stable
-// identity. A single vector value is the common default for all identities.
+// Filament rows are shared by drive type and the printer's diameter/flow catalog.
+// Catalog IDs use first declaration order, independent of physical nozzle selection.
+bool has_filament_variants(const DynamicPrintConfig &config);
+void validate_filament_variant_table(const DynamicPrintConfig &config);
+int filament_nozzle_variant_index(const DynamicPrintConfig &printer_config, size_t physical_nozzle, int local_index);
+int filament_nozzle_variant_index_for_spec(const DynamicPrintConfig &printer_config, double diameter, NozzleVolumeType flow);
+int find_filament_variant_row(const DynamicPrintConfig &config,
+                              const std::string &extruder_variant, int nozzle_variant);
+int filament_variant_reference_index(const DynamicPrintConfig &reference_config,
+                                      const DynamicPrintConfig &edited_config,
+                                      const std::string &option_key, size_t edited_index);
+
+// Filament variants match drive type and shared nozzle specification.
+// A single vector value is the common default for all supported identities.
 bool compare_filament_variant_option_by_identity(
     const DynamicPrintConfig &reference_config,
     const DynamicPrintConfig &edited_config,
@@ -1172,6 +1412,8 @@ PRINT_CONFIG_CLASS_DEFINE(
 
     // Move all acceleration and jerk settings to object
     ((ConfigOptionFloatsNullable,     default_acceleration))
+    ((ConfigOptionBool,               enable_island_detection))
+    ((ConfigOptionFloat,              island_acceleration_multiplier))
     ((ConfigOptionFloatsNullable,     outer_wall_acceleration))
     ((ConfigOptionFloatsNullable,     inner_wall_acceleration))
     ((ConfigOptionFloatsNullable,     top_surface_acceleration))
@@ -1206,6 +1448,11 @@ PRINT_CONFIG_CLASS_DEFINE(
 
 #undef PRINT_OBJECT_TIME_ANALYTICS_CONFIG_SEQ
 
+inline bool support_interface_ironing_enabled(const PrintObjectConfig& config)
+{
+    return config.support_ironing.value || (!is_tree(config.support_type.value) && config.ironing_support_layer.value);
+}
+
 // This object is mapped to Perl as Slic3r::Config::PrintRegion.
 PRINT_CONFIG_CLASS_DEFINE(
     PrintRegionConfig,
@@ -1213,6 +1460,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     
     ((ConfigOptionInt,                  bottom_shell_layers))
     ((ConfigOptionFloat,                bottom_shell_thickness))
+    ((ConfigOptionInt,                  bottom_color_penetration_layers))
     ((ConfigOptionFloat,                bridge_angle))
     ((ConfigOptionFloat,                bridge_flow))
     ((ConfigOptionFloat,                internal_bridge_flow))
@@ -1304,6 +1552,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatsOrPercentsNullable, top_surface_line_width))
     ((ConfigOptionInt, top_shell_layers))
     ((ConfigOptionFloat, top_shell_thickness))
+    ((ConfigOptionInt, top_color_penetration_layers))
     ((ConfigOptionFloatsNullable, top_surface_speed))
     ((ConfigOptionBool,               automatic_extrusion_widths))
     //BBS
@@ -1326,6 +1575,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                 wipe_before_external_loop))
     ((ConfigOptionEnum<WallInfillOrder>, wall_infill_order))
     ((ConfigOptionBool,                 precise_outer_wall))
+    ((ConfigOptionFloat,                wall_wall_overlap))
     ((ConfigOptionBool,                 overhang_speed_classic))
     ((ConfigOptionPercent,              bridge_density))
     ((ConfigOptionFloat,                 filter_out_gap_fill))
@@ -1435,10 +1685,17 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionInts,                temperature_vitrification))  //BBS
     ((ConfigOptionFloats,              filament_max_volumetric_speed))
     ((ConfigOptionInts,                required_nozzle_HRC))
+    ((ConfigOptionInts,                filament_extruder_compatibility))
+    ((ConfigOptionStrings,             filament_allowed_nozzle_variants))
     ((ConfigOptionEnum<FilamentMapMode>, filament_map_mode))
     ((ConfigOptionInts,                filament_map))
     ((ConfigOptionInts,                filament_volume_map))
     ((ConfigOptionInts,                filament_map_2))
+    ((ConfigOptionStrings,             printer_nozzle_types))
+    ((ConfigOptionStrings,             print_nozzle_types))
+    ((ConfigOptionStrings,             filament_nozzle_types))
+    ((ConfigOptionBool,                multi_nozzle_diameter_mode))
+    ((ConfigOptionString,              printer_variant))
     ((ConfigOptionStrings,             filament_extruder_variant))
     ((ConfigOptionInts,                filament_self_index))
     ((ConfigOptionInts,                print_extruder_id))
@@ -1502,6 +1759,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                manual_filament_change))
     ((ConfigOptionBool,                single_extruder_multi_material_priming))
     ((ConfigOptionBool,                wipe_tower_no_sparse_layers))
+    ((ConfigOptionBool,                single_color_time_flush_tower))
     ((ConfigOptionInt,                 wipe_tower_extra_interlayer_wipe_layers))
     ((ConfigOptionString,              change_filament_gcode))
     ((ConfigOptionFloat,               time_flush_interval))
@@ -1725,6 +1983,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionPercent,            wipe_tower_extra_spacing))
     ((ConfigOptionEnum<PrimeTowerStartIroningType>, prime_tower_start_ironing))
     ((ConfigOptionFloat,              prime_tower_start_offset))
+    ((ConfigOptionBool,               wipe_tower_wipe_before_nozzle_change))
     ((ConfigOptionBool,               prime_tower_toolchange_at_start))
     ((ConfigOptionFloat,              prime_tower_corner_rib_length))
     ((ConfigOptionBool,               prime_tower_fillet_wall))
@@ -1743,6 +2002,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloat,              flush_multiplier))
     ((ConfigOptionFloat,              z_offset))
     // BBS: project filaments
+    ((ConfigOptionStrings,            filament_ids))
     ((ConfigOptionFloats,             filament_colour_new))
     // BBS: not in any preset, calculated before slicing
     ((ConfigOptionFloatsNullable,     nozzle_volume))
@@ -1793,6 +2053,11 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloat,              mixed_filament_pointillism_line_gap))
     ((ConfigOptionFloat,              mixed_filament_surface_indentation))
     ((ConfigOptionString,             mixed_filament_definitions))
+    ((ConfigOptionString,             texture_mapping_definitions))
+    ((ConfigOptionString,             texture_mapping_global_settings))
+    ((ConfigOptionPercent,            texture_mapping_global_strength))
+    ((ConfigOptionFloat,              texture_mapping_max_outer_wall_width))
+    ((ConfigOptionFloat,              texture_mapping_min_outer_wall_width))
     ((ConfigOptionFloat,              dithering_z_step_size))
     ((ConfigOptionBool,               dithering_local_z_mode))
     ((ConfigOptionBool,               dithering_step_painted_zones_only))
@@ -2321,7 +2586,10 @@ namespace cereal {
             assert(serialization_key_ordinal > 0);
             auto it = Slic3r::print_config_def.by_serialization_key_ordinal.find(serialization_key_ordinal);
             assert(it != Slic3r::print_config_def.by_serialization_key_ordinal.end());
-            config.set_key_value(it->second->opt_key, it->second->load_option_from_archive(archive));
+            // Retired options keep only a binary type and ordinal. Consume their values without restoring them.
+            std::unique_ptr<Slic3r::ConfigOption> value(it->second->load_option_from_archive(archive));
+            if (!it->second->opt_key.empty())
+                config.set_key_value(it->second->opt_key, value.release());
         }
     }
 

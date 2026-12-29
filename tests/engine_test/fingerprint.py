@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""G-code、模块指纹和内部诊断指纹的采集与比较。"""
+"""模块正式指纹及按需 G-code 快照的采集与比较。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import re
 import subprocess
 import time
 from pathlib import Path
+import seam_evidence
+from common import module_baseline_entry
 
 from common import (
     compare_conditions,
@@ -123,11 +125,12 @@ def discover_outputs(output_dir: Path) -> list[Path]:
 def run_case(executable: Path, case: dict, manifest_dir: Path,
              work_root: Path, timeout: int,
              need_gcode: bool = True,
-             require_report: bool = True) -> tuple[dict | None, dict | None, float]:
+             require_report: bool = True,
+             evidence_dir: Path | None = None) -> tuple[dict | None, dict | None, float]:
     model = resolve_from(manifest_dir, case["input"])
     if not model.is_file():
         raise FileNotFoundError(f"输入文件不存在：{model}")
-    output_dir = work_root / case["name"]
+    output_dir = (evidence_dir / "artifacts") if evidence_dir is not None else work_root / case["name"]
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / "fingerprint-report.json"
     if report_path.exists():
@@ -142,11 +145,33 @@ def run_case(executable: Path, case: dict, manifest_dir: Path,
         command.append("--need-gcode-file")
     command.extend(str(value) for value in case.get("args", []))
     command.append(str(model))
+    if evidence_dir is not None:
+        write_json(evidence_dir / "request.json", {
+            "case": case, "input": str(model.resolve()),
+            "slicer": str(executable.resolve()), "command": command,
+            "status": "started", "scope": "cross-layer candidates and first object layer loops",
+        })
     started = time.monotonic()
-    process = subprocess.run(
-        command, capture_output=True, text=True, errors="replace", timeout=timeout
-    )
+    try:
+        process = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=timeout,
+            env=seam_evidence.environment(evidence_dir),
+        )
+    except subprocess.TimeoutExpired as error:
+        if evidence_dir is not None:
+            def text(value):
+                return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
+            write_json(evidence_dir / "execution.json", {
+                "status": "timeout", "timeout_seconds": timeout,
+                "stdout": text(error.stdout), "stderr": text(error.stderr),
+            })
+        raise
     duration = time.monotonic() - started
+    if evidence_dir is not None:
+        write_json(evidence_dir / "execution.json", {
+            "exit_code": process.returncode, "duration_seconds": duration,
+            "stdout": process.stdout, "stderr": process.stderr,
+        })
     if process.returncode != 0:
         tail = "\n".join((process.stdout + "\n" + process.stderr).splitlines()[-40:])
         raise RuntimeError(f"切片程序退出码为 {process.returncode}\n{tail}")
@@ -171,6 +196,8 @@ def run_case(executable: Path, case: dict, manifest_dir: Path,
             path.relative_to(output_dir).as_posix(): fingerprint_gcode(path)
             for path in outputs
         }
+    if evidence_dir is not None:
+        seam_evidence.validate(evidence_dir)
     return gcode, fingerprint_report, duration
 
 
@@ -195,6 +222,29 @@ def compare_gcode_baseline(expected: dict, actual: dict) -> list[str]:
         except (ValueError, TypeError) as error:
             differences.append(f"  无法生成变化行号：{error}")
     return differences
+
+
+def compare_gcode_files(reference: Path, candidate: Path, result_json: Path | None = None) -> int:
+    """Compare existing files using the established normalization; never slice."""
+    reference, candidate = reference.resolve(), candidate.resolve()
+    if result_json is not None and result_json.resolve() in (reference, candidate):
+        raise ValueError("对比结果不能覆盖输入 G-code")
+    old, new = fingerprint_gcode(reference), fingerprint_gcode(candidate)
+    equal = old["sha256"] == new["sha256"]
+    ranges = [] if equal else changed_line_ranges(old, new)
+    result = dict(status="equal" if equal else "different", reference=str(reference),
+                  candidate=str(candidate), normalization="canonical_lines-v1",
+                  reference_sha256=old["sha256"], candidate_sha256=new["sha256"],
+                  reference_line_count=old["line_count"], candidate_line_count=new["line_count"],
+                  changed_line_ranges=ranges)
+    print("G-code 规范化后相同" if equal else "G-code 存在差异（不自动判断是否为缺陷）")
+    for item in ranges[:30]:
+        print(f"  {item}")
+    if len(ranges) > 30:
+        print(f"  另有 {len(ranges) - 30} 个变化区间，完整结果可用 --result-json 保存")
+    if result_json is not None:
+        write_json(result_json, result)
+    return 0 if equal else 1
 
 
 def fingerprint_map(report: dict) -> tuple[
@@ -313,11 +363,6 @@ def filter_fingerprint_report(report: dict, predicate) -> dict:
     return filtered
 
 
-def diagnostics_report(report: dict) -> dict:
-    return filter_fingerprint_report(
-        report, lambda path: not path.startswith("module."))
-
-
 def module_report(report: dict, module: str, direction: str) -> dict:
     expected_path = f"module.{module}.{direction}"
     return filter_fingerprint_report(report, lambda path: path == expected_path)
@@ -370,15 +415,40 @@ def compare_module_output(expected: dict, actual: dict) -> list[str]:
     )
 
 
-def print_diagnostics(differences: list[str]) -> None:
-    if not differences:
-        print("  内部诊断指纹未发现变化。")
-        return
-    print("  内部诊断指纹差异（仅用于定位，不决定测试成败）：")
-    for item in differences[:100]:
-        print(f"    {item}")
-    if len(differences) > 100:
-        print(f"    另有 {len(differences) - 100} 项未显示")
+def select_module_baseline(document: dict, module: str) -> dict:
+    entry = module_baseline_entry(document, module)
+    if entry is None:
+        raise ValueError(f"统一模块基线缺少模块：{module}")
+    for key in ("input_fingerprints", "output_fingerprints"):
+        fingerprint_map(entry[key])
+        if not has_fingerprints(entry[key]):
+            raise ValueError(f"模块基线 {module} 缺少正式 {key}")
+    return {**{k: v for k, v in document.items() if k not in ("modules", "schema_version")},
+            "schema": 1, "module": module, **entry}
+
+
+def merge_module_baseline(document: dict | None, current: dict) -> dict:
+    """Update one module without retaining other modules under changed inputs."""
+    module = current["module"]
+    for key in ("input_fingerprints", "output_fingerprints"):
+        fingerprint_map(current[key])
+        if not has_fingerprints(current[key]):
+            raise ValueError(f"模块 {module} 缺少正式 {key}")
+    existing = {} if document is None else document
+    if document is not None:
+        module_baseline_entry(document, module)  # Validate even if the requested module is absent.
+        differences = compare_conditions(document, current)
+        if document.get("case") != current.get("case"):
+            differences.append("案例身份发生变化")
+        if differences and set(document["modules"]) - {module}:
+            raise ValueError("输入条件变化，不能保留其他模块的旧指纹；请显式重建整个案例模块基线：" + "; ".join(differences))
+    modules = dict(existing.get("modules", {}))
+    modules[module] = {**modules.get(module, {}),
+                       "input_fingerprints": current["input_fingerprints"],
+                       "output_fingerprints": current["output_fingerprints"]}
+    return {**existing, "schema_version": 2,
+            **{k: current[k] for k in ("case", "input", "input_sha256", "plate", "args")},
+            "modules": modules}
 
 
 def run_gcode(args, manifest_path: Path, executable: Path, baseline_dir: Path,
@@ -396,32 +466,25 @@ def run_gcode(args, manifest_path: Path, executable: Path, baseline_dir: Path,
     for case_index, case in enumerate(cases, start=1):
         name = case["name"]
         gcode_path = baseline_dir / f"{name}.gcode-baseline.json"
-        diagnostics_path = baseline_dir / f"{name}.diagnostics-baseline.json"
         print(f"\n[{case_index}/{len(cases)}] {name}（盘 {case.get('plate', 0)}）")
         print(f"  输入：{case['input']}")
         print("  正在切片……", flush=True)
+        evidence_dir = None
+        if getattr(args, "seam_evidence", False):
+            evidence_dir = seam_evidence.create(work_root, name)
+            print(f"  同轮接缝留证：{evidence_dir}")
         try:
             gcode, report, duration = run_case(
                 executable, case, manifest_dir, work_root, args.timeout,
                 need_gcode=True,
                 require_report=False,
+                evidence_dir=evidence_dir,
             )
             assert gcode is not None
-            current_diagnostics = None
-            if report is not None:
-                try:
-                    current_diagnostics = diagnostics_report(report)
-                except ValueError as error:
-                    print(f"  警告：内部诊断报告不可用：{error}")
             print(f"  切片完成，耗时 {duration:.3f} 秒")
             if args.mode == "record":
                 write_json(gcode_path, gcode)
                 print(f"  已更新 G-code 基线：{gcode_path.name}")
-                if current_diagnostics is not None:
-                    write_json(diagnostics_path, current_diagnostics)
-                    print(f"  已更新诊断基线：{diagnostics_path.name}")
-                else:
-                    print("  警告：本轮没有可用诊断报告，未更新诊断基线")
                 print(f"  RECORDED {name}")
             else:
                 if not gcode_path.is_file():
@@ -431,20 +494,19 @@ def run_gcode(args, manifest_path: Path, executable: Path, baseline_dir: Path,
                     failures += 1
                     print(f"  FAIL {name}")
                     print("  G-code 差异：")
+                    if evidence_dir is not None:
+                        print(f"  已保留当轮接缝证据和 G-code：{evidence_dir}")
                     for item in differences[:100]:
                         print(f"    {item}")
-                    if diagnostics_path.is_file() and current_diagnostics is not None:
-                        print_diagnostics(compare_fingerprint_baseline(
-                            read_json(diagnostics_path), current_diagnostics))
-                    elif current_diagnostics is None:
-                        print("  本轮内部诊断报告不可用")
-                    else:
-                        print(f"  无诊断基线：{diagnostics_path.name}")
                 else:
+                    if evidence_dir is not None:
+                        seam_evidence.discard_success(evidence_dir)
                     print(f"  PASS {name}")
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
             failures += 1
             print(f"  FAIL {name}: {error}")
+            if evidence_dir is not None:
+                print(f"  已保留本轮证据目录（可能不完整）：{evidence_dir}")
         progress = case_index * 100 // len(cases)
         print(f"  总进度：{case_index}/{len(cases)}（{progress}%）", flush=True)
 
@@ -473,8 +535,7 @@ def run_module(args, manifest_path: Path, executable: Path, baseline_dir: Path,
     for case_index, case in enumerate(cases, start=1):
         name = case["name"]
         model = resolve_from(manifest_dir, case["input"])
-        module_path = baseline_dir / f"{name}.{module}-baseline.json"
-        diagnostics_path = baseline_dir / f"{name}.diagnostics-baseline.json"
+        module_path = baseline_dir / f"{name}.module-baseline.json"
         print(f"\n[{case_index}/{len(cases)}] {name}（盘 {case.get('plate', 0)}）")
         print(f"  输入：{case['input']}")
         print("  正在切片……", flush=True)
@@ -485,18 +546,16 @@ def run_module(args, manifest_path: Path, executable: Path, baseline_dir: Path,
             )
             assert report is not None
             current = create_module_baseline(case, model, module, report)
-            current_diagnostics = diagnostics_report(report)
             print(f"  切片完成，耗时 {duration:.3f} 秒")
             if args.mode == "record":
-                write_json(module_path, current)
-                write_json(diagnostics_path, current_diagnostics)
+                existing = read_json(module_path) if module_path.is_file() else None
+                write_json(module_path, merge_module_baseline(existing, current))
                 print(f"  已更新模块基线：{module_path.name}")
-                print(f"  已更新诊断基线：{diagnostics_path.name}")
                 print(f"  RECORDED {name}")
             else:
                 if not module_path.is_file():
                     raise ValueError(f"缺少模块基线 {module_path}")
-                expected = read_json(module_path)
+                expected = select_module_baseline(read_json(module_path), module)
                 input_differences = compare_module_input(expected, current)
                 if input_differences:
                     failures += 1
@@ -511,11 +570,6 @@ def run_module(args, manifest_path: Path, executable: Path, baseline_dir: Path,
                         print(f"  FAIL {name}: {module} 模块输出指纹发生变化")
                         for item in output_differences[:100]:
                             print(f"    {item}")
-                        if diagnostics_path.is_file():
-                            print_diagnostics(compare_fingerprint_baseline(
-                                read_json(diagnostics_path), current_diagnostics))
-                        else:
-                            print(f"  无诊断基线：{diagnostics_path.name}")
                     else:
                         print(f"  PASS {name}")
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
@@ -562,11 +616,9 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
             "status": "failed",
             "duration_seconds": None,
             "gcode_differences": [],
-            "fingerprint_differences": [],
             "error": None,
         }
         gcode_path = baseline_dir / f"{name}.gcode-baseline.json"
-        fingerprint_path = baseline_dir / f"{name}.diagnostics-baseline.json"
         print(f"\n[{case_index}/{len(cases)}] {name}（盘 {case.get('plate', 0)}）")
         print(f"  输入：{case['input']}")
         print("  正在切片……", flush=True)
@@ -580,9 +632,7 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
             print(f"  切片完成，耗时 {duration:.3f} 秒")
             if args.mode == "record":
                 write_json(gcode_path, gcode)
-                write_json(fingerprint_path, diagnostics_report(fingerprint_report))
                 print(f"  已更新 G-code 指纹基线：{gcode_path.name}")
-                print(f"  已更新内部诊断指纹基线：{fingerprint_path.name}")
                 case_result["status"] = "recorded"
                 print(f"  RECORDED {name}")
             elif args.mode == "capture":
@@ -597,17 +647,8 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
                     print(f"  FAIL {name}: {case_result['error']}")
                     continue
                 gcode_differences = compare_gcode_baseline(read_json(gcode_path), gcode)
-                fingerprint_differences = (
-                    compare_fingerprint_baseline(
-                        read_json(fingerprint_path),
-                        diagnostics_report(fingerprint_report),
-                    )
-                    if fingerprint_path.is_file()
-                    else [f"缺少指纹基线 {fingerprint_path}"]
-                )
                 failed = bool(gcode_differences)
                 case_result["gcode_differences"] = gcode_differences
-                case_result["fingerprint_differences"] = fingerprint_differences
                 case_result["status"] = "failed" if failed else "passed"
                 if failed:
                     failures += 1
@@ -618,12 +659,6 @@ def run(args, manifest_path: Path, executable: Path, baseline_dir: Path,
                     print("  G-code 差异：")
                     for item in gcode_differences[:100]:
                         print(f"    {item}")
-                if fingerprint_differences:
-                    print("  指纹差异（仅用于诊断，不决定测试成败）：")
-                    for item in fingerprint_differences[:100]:
-                        print(f"    {item}")
-                    if len(fingerprint_differences) > 100:
-                        print(f"    另有 {len(fingerprint_differences) - 100} 项未显示")
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
             failures += 1
             case_result["error"] = str(error)

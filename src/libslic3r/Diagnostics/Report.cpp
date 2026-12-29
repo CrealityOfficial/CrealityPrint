@@ -65,7 +65,10 @@ json serialize_indexed_samples(const std::vector<Sample> &samples)
     std::vector<IndexedSample> indexed_samples;
     indexed_samples.reserve(samples.size());
     for (const Sample &sample : samples) {
-        if (sample.scope.invocation_id != 0)
+        // A path recorded once per object still needs sample details when a
+        // plate contains multiple objects. Without these entries an aggregate
+        // mismatch cannot be attributed to the object that changed.
+        if (sample.scope.invocation_id != 0 || samples.size() > 1)
             indexed_samples.push_back({&sample, sequence_indices[sample.scope.object_id]++});
     }
     std::sort(indexed_samples.begin(), indexed_samples.end(),
@@ -76,9 +79,10 @@ json serialize_indexed_samples(const std::vector<Sample> &samples)
     json result = json::array();
     for (const IndexedSample &indexed_sample : indexed_samples) {
         const Sample &sample = *indexed_sample.sample;
+        const bool indexed_invocation = sample.scope.invocation_id != 0;
         json item = {
-            {"sample_id", sample.scope.invocation_id - 1},
-            {"sequence_index", indexed_sample.sequence_index},
+            {"sample_id", indexed_invocation ? sample.scope.invocation_id - 1 : 0},
+            {"sequence_index", indexed_invocation ? indexed_sample.sequence_index : 0},
             {"fingerprint", sample.fingerprint}
         };
         if (sample.scope.object_id != no_object)
@@ -109,6 +113,48 @@ void Report::record(const Scope &scope, std::string path,
     m_plates[scope.plate_id][std::move(path)].push_back(Sample{scope, std::move(fingerprint)});
 }
 
+bool Report::has_open_module_boundary(const Scope &scope, const std::string &module) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto plate = m_plates.find(scope.plate_id);
+    if (plate == m_plates.end()) return false;
+    const auto count = [&](const char *suffix) {
+        const auto path = plate->second.find("module." + module + suffix);
+        if (path == plate->second.end()) return size_t(0);
+        return size_t(std::count_if(path->second.begin(), path->second.end(), [&](const Sample &sample) {
+            return sample.scope.object_id == scope.object_id;
+        }));
+    };
+    const size_t inputs = count(".input"), outputs = count(".output");
+    if (outputs > inputs || inputs > outputs + 1)
+        throw std::logic_error("invalid module input/output boundary state");
+    return inputs == outputs + 1;
+}
+
+void Report::record_module_boundary(const Scope &scope, const std::string &module,
+                                    bool input, std::string fingerprint)
+{
+    if (scope.plate_id <= 0 || scope.object_id == no_object)
+        throw std::invalid_argument("module boundary requires plate and object scope");
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string prefix = "module." + module;
+    auto &paths = m_plates[scope.plate_id];
+    auto &inputs = paths[prefix + ".input"];
+    auto &outputs = paths[prefix + ".output"];
+    const auto count = [&](const std::vector<Sample> &samples) {
+        return std::count_if(samples.begin(), samples.end(), [&](const Sample &sample) {
+            return sample.scope.object_id == scope.object_id;
+        });
+    };
+    const auto input_count = count(inputs);
+    const auto output_count = count(outputs);
+    if ((input && input_count != output_count) || (!input && input_count != output_count + 1))
+        throw std::logic_error("unpaired module input/output boundary");
+    Scope indexed = scope;
+    indexed.invocation_id = size_t(input ? input_count + 1 : input_count);
+    (input ? inputs : outputs).push_back(Sample{indexed, std::move(fingerprint)});
+}
+
 void Report::record_error(const Scope &scope, std::string path,
                           std::string message) noexcept
 {
@@ -136,6 +182,22 @@ bool Report::save(const std::string &path, std::string &error) const
             errors = m_errors;
         }
 
+        for (const auto &plate : plates) {
+            for (const char *module : {"wall", "infill"}) {
+                const std::string prefix = std::string("module.") + module;
+                const auto inputs = plate.second.find(prefix + ".input");
+                const auto outputs = plate.second.find(prefix + ".output");
+                if (inputs == plate.second.end()) continue;
+                for (const auto &input : inputs->second) {
+                    const bool paired = outputs != plate.second.end() &&
+                        std::any_of(outputs->second.begin(), outputs->second.end(), [&](const Sample &output) {
+                            return input.scope.object_id == output.scope.object_id &&
+                                   input.scope.invocation_id == output.scope.invocation_id;
+                        });
+                    if (!paired) errors.push_back(Error{input.scope, prefix + ".output", "module did not complete"});
+                }
+            }
+        }
         json root = {{"schema_version", 1}, {"plates", json::array()}};
         for (const auto &[plate_id, samples_by_path] : plates)
         {

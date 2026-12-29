@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <stdexcept>
+#include <string_view>
 #include <queue>
 
 namespace Slic3r { namespace KlipperSim {
@@ -190,8 +191,10 @@ static ParsedGCode parse_gcode_lines_detailed_impl(size_t                line_co
                 parsed.aux_events.push_back({GCodeAuxKind::NozzleFan, line_idx_offset + (int) li, false, 0.0});
                 continue;
             }
-            if (line.compare(s, 4, "M104") == 0 || line.compare(s, 4, "m104") == 0 || line.compare(s, 4, "M109") == 0 ||
-                line.compare(s, 4, "m109") == 0) {
+            std::string_view mcode(line);
+            mcode.remove_prefix(s + 1);
+            mcode = mcode.substr(0, mcode.find_first_not_of("0123456789"));
+            if (mcode == "104" || mcode == "109" || mcode == "8109") {
                 double sval = -1.0;
                 if (parse_word(line, 'S', sval))
                     parsed.aux_events.push_back({GCodeAuxKind::NozzleHeater, line_idx_offset + (int) li, sval > 0.0, sval});

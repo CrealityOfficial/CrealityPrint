@@ -1,8 +1,11 @@
+#include "../GUI_Colors.hpp"
 #include "slic3r/GUI/GCodeRenderer/BaseRenderer.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/FDM/FlushReceiver/Diagnostics.hpp"
+#include "PreviewPathBoundary.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/ModelVolume.hpp"
@@ -18,6 +21,7 @@
 #include "../Config/DispConfig.h"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/MainFrame.hpp"
+#include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/Camera.hpp"
 #include "slic3r/GUI/I18N.hpp"
@@ -29,13 +33,12 @@
 //#include "libslic3r/Print.hpp"
 #include "libslic3r/Layer.hpp"
 #include "slic3r/GUI/Widgets/ProgressDialog.hpp"
-#include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/GUI/MsgDialog.hpp"
 #include <imgui/imgui_internal.h>
+#include <imgui/checkbox_style.h>
 
 #include <glad/gl.h>
 #include <boost/log/trivial.hpp>
-#include <boost/log/core.hpp>
 #include <boost/algorithm/string/split.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/nowide/fstream.hpp>
@@ -47,6 +50,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -55,6 +59,71 @@
 
 namespace Slic3r {
 namespace GUI {
+    bool BaseRenderer::use_original_preview_rendering() const
+    {
+        // Keep the same material, lighting and layer shadow phase even at maximum zoom.
+        return !remove_moire_enabled() || (m_moves_slider && m_moves_slider->is_one_layer());
+    }
+
+    bool BaseRenderer::show_gcode_surface() const
+    {
+        // Internal receiver paths are the subject of the flushing-purpose view.
+        if (m_view_type == EViewType::FlushPurpose || !m_gcode_result || !m_layers_slider || !m_moves_slider)
+            return false;
+        uint32_t present = 0, visible = 0;
+        for (ExtrusionRole role : m_roles) {
+            if (role >= erCount)
+                continue;
+            present |= uint32_t{1} << role;
+            if (is_extrusion_role_visible(role))
+                visible |= uint32_t{1} << role;
+        }
+        const bool all_filaments_visible = std::all_of(m_tools.m_tool_visibles.begin(), m_tools.m_tool_visibles.end(),
+                                                       [](bool visible) { return visible; });
+        return preview_surface_only(m_layers_slider->is_full_span(), m_moves_slider->is_higher_at_max(),
+                                    all_filaments_visible, m_gcode_result->all_surface_with_shell, present, visible);
+    }
+
+    void BaseRenderer::set_color_band_camera_uniforms(GLShaderProgram& shader, const Matrix3d& normal_matrix,
+                                                       const Transform3d& view_model_matrix, const Vec3d& camera_forward)
+    {
+        // Match the float matrices/vectors previously consumed by color_band.fs.
+        // Preserve each renderer's existing lighting coordinate system.
+        const Vec3f up = normal_matrix.col(2).cast<float>().normalized();
+        const Vec3f forward = camera_forward.cast<float>();
+        const Vec3f top_light(-0.4574957f, 0.4574957f, 0.7624929f);
+        const Vec3f front_light(0.6985074f, 0.1397015f, 0.6985074f);
+        const float camera_length = forward.norm();
+        const float vertical_view = camera_length > 1e-6f
+            ? std::clamp(1.75f * (-forward / camera_length).dot(up), -1.f, 1.f) : 0.f;
+        const float top_weight = 0.25f * (1.f + vertical_view);
+        const float bottom_weight = 0.25f * (1.f - vertical_view);
+        const float diffuse_base = 0.3f
+            + 0.48f * (top_weight * std::max(up.dot(top_light), 0.f)
+                     + bottom_weight * std::max(-up.dot(top_light), 0.f))
+            + 0.18f * (top_weight * std::max(up.dot(front_light), 0.f)
+                     + bottom_weight * std::max(-up.dot(front_light), 0.f));
+
+        Vec3f toward_eye = -forward;
+        toward_eye -= up * toward_eye.dot(up);
+        const float eye_length = toward_eye.norm();
+        Vec4f eye_direction = Vec4f::Zero();
+        if (eye_length > 1e-6f) {
+            eye_direction.head<3>() = toward_eye / eye_length;
+            eye_direction.w() = 1.f;
+        }
+
+        // Screen projection uses the view/model matrix, not the lighting matrix
+        // (Legacy intentionally uses identity for the latter).
+        const Vec3f band_up = view_model_matrix.matrix().block<3, 1>(0, 2).cast<float>().normalized();
+        const float projected_length = band_up.head<2>().norm();
+        const float pixel_axis = projected_length > 1e-4f
+            ? (std::abs(band_up.x()) + std::abs(band_up.y())) / projected_length : 1.f;
+        const float footprint_scale = 0.25f * pixel_axis / std::max(projected_length, 0.001f);
+        shader.set_uniform("band_camera_factors", Vec2f(diffuse_base, footprint_scale));
+        shader.set_uniform("band_eye_direction", eye_direction);
+    }
+
 
     const std::vector<ColorRGBA> BaseRenderer::Extrusion_Role_Colors{{
         { 0.90f, 0.70f, 0.70f, 1.0f },   // erNone
@@ -79,6 +148,13 @@ namespace GUI {
         { 0.37f, 0.82f, 0.58f, 1.0f },   // erCustom
         { 0.70f, 0.70f, 0.70f, 1.0f },   // erMixed
         { 0.59f, 0.33f, 0.80f, 1.0f }    // erFloatingVerticalShell (internal solid infill)
+    } };
+
+    // Purpose colors never replace the stored extrusion role or filament ID.
+    const std::vector<ColorRGBA> BaseRenderer::Flush_Purpose_Colors{{
+        { 0.60f, 0.60f, 0.60f, 1.0f }, // Ordinary / unmarked paths.
+        { 0.10f, 0.75f, 1.00f, 1.0f }, // Support body receiver.
+        { 1.00f, 0.55f, 0.12f, 1.0f }  // Skeleton receiver.
     } };
 
     const std::vector<ColorRGBA> BaseRenderer::Options_Colors{{
@@ -122,6 +198,8 @@ static std::string get_view_type_string(EViewType view_type)
         return _u8L("Line Type");
     else if (view_type == EViewType::Custom)
         return _u8L("Custom");
+    else if (view_type == EViewType::FlushPurpose)
+        return _u8L("Flushing purpose");
     else if (view_type == EViewType::Height)
         return _u8L("Layer Height");
     else if (view_type == EViewType::Width)
@@ -147,7 +225,14 @@ static std::string get_view_type_string(EViewType view_type)
     return "";
 }
 
-static std::pair<ColorRGBA, ColorRGBA> pick_interest_region_highlight_colors(const ColorRGBA& base_color)
+static std::string flush_purpose_label(unsigned char kind)
+{
+    if (kind == 1) return _u8L("Support flush receiver");
+    if (kind == 2) return _u8L("Skeleton flush receiver");
+    return _u8L("Ordinary paths");
+}
+
+std::pair<ColorRGBA, ColorRGBA> pick_interest_region_highlight_colors(const ColorRGBA& base_color)
 {
     // Pick two highlight colors with good contrast against the base (filament) color.
     // They are also forced to be different from each other so that Trigger/Defect can be distinguished.
@@ -194,17 +279,6 @@ static std::pair<ColorRGBA, ColorRGBA> pick_interest_region_highlight_colors(con
 static double print_time_for_display(const PrintEstimatedStatistics::Mode& mode)
 {
     return mode.model_time_s();
-}
-
-// The printer's hourly rate (Printer settings > Time cost, per hour) times the print time. The
-// option existed but nothing used it, so the preview only ever showed what the filament costs.
-static double machine_cost_for_display(double print_time_s)
-{
-    const auto* bundle = wxGetApp().preset_bundle;
-    if (bundle == nullptr)
-        return 0.;
-    const auto* rate = bundle->printers.get_edited_preset().config.option<ConfigOptionFloat>("time_cost");
-    return rate != nullptr && rate->value > 0. ? rate->value * print_time_s / 3600. : 0.;
 }
 
 #if 0
@@ -428,11 +502,12 @@ void BaseRenderer::Marker::render(int canvas_width, int canvas_height, const EVi
                                                      ImVec4(78.0f / 255.0f, 89.0f / 255.0f, 105.0f / 255.0f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(225.0f / 255.0f, 228.0f / 255.0f, 233.0f / 255.0f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_WindowBg, m_is_dark ? ImVec4(34.0f / 255.0f, 34.0f / 255.0f, 34.0f / 255.0f, 0.6f) :
-                                                     ImVec4(1.0f, 1.0f, 1.0f, 0.6f));
+                                                     LightTheme::imgui(LightTheme::Role::PopupBackground));
 
     const ImGuiStyle& st = ImGui::GetStyle();
     const float target_h = (ImGui::GetTextLineHeight() + st.WindowPadding.y * 1.4f) * 2.0f;
     ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, target_h), ImVec2(1e9f, target_h));
+    const bool glass = imgui.prepare_glass_window("ExtruderPosition");
     imgui.begin(std::string("ExtruderPosition"),
                 ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -516,6 +591,10 @@ void BaseRenderer::Marker::render(int canvas_width, int canvas_height, const EVi
             break;
         }
 
+        if (view_type == EViewType::FlushPurpose || m_curr_move.flush_receiver_kind != 0) {
+            position_row_texts.emplace_back(_u8L("Purpose") + ": " + flush_purpose_label(m_curr_move.flush_receiver_kind));
+        }
+
         column_width = base_column_width;
         for (const std::string& text : position_row_texts)
             column_width = std::max(column_width, ImGui::CalcTextSize(text.c_str()).x);
@@ -529,27 +608,32 @@ void BaseRenderer::Marker::render(int canvas_width, int canvas_height, const EVi
     }
 
 
-    {
+    if (!glass) {
         ImVec2 win_pos = ImGui::GetWindowPos();
         ImVec2 win_sz  = ImGui::GetWindowSize();
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
         const ImGuiStyle& style = ImGui::GetStyle();
         
-        const ImVec4 sh_rgb = ImVec4(118.0f/255.0f, 142.0f/255.0f, 171.0f/255.0f, 1.0f);
-       
-        const float alphas[8] = { 0.050f, 0.040f, 0.032f, 0.026f, 0.020f, 0.014f, 0.010f, 0.006f };
-        
-        const float steps[8]  = { 2.00f, 1.60f, 1.20f, 0.90f, 0.70f, 0.50f, 0.35f, 0.20f };
-        for (int i = 0; i < 8; ++i) {
-            float spread = steps[i] * m_scale;
-            float round  = style.WindowRounding + spread;
+        if (!m_is_dark) {
+            LightTheme::draw_shadow(bg, win_pos, ImVec2(win_pos.x + win_sz.x, win_pos.y + win_sz.y),
+                style.WindowRounding, m_scale, LightTheme::ShadowRole::GCodePreview);
+        } else {
+            const ImVec4 sh_rgb = ImVec4(118.0f/255.0f, 142.0f/255.0f, 171.0f/255.0f, 1.0f);
 
-            float off_x = spread * 0.10f;
-            float off_y = spread * 0.80f;
-            ImU32 col = ImGui::ColorConvertFloat4ToU32(ImVec4(sh_rgb.x, sh_rgb.y, sh_rgb.z, alphas[i]));
-            bg->AddRectFilled(ImVec2(win_pos.x - off_x, win_pos.y + off_y),
-                              ImVec2(win_pos.x + win_sz.x + off_x, win_pos.y + win_sz.y + spread + off_y),
-                              col, round);
+            const float alphas[8] = { 0.050f, 0.040f, 0.032f, 0.026f, 0.020f, 0.014f, 0.010f, 0.006f };
+
+            const float steps[8]  = { 2.00f, 1.60f, 1.20f, 0.90f, 0.70f, 0.50f, 0.35f, 0.20f };
+            for (int i = 0; i < 8; ++i) {
+                float spread = steps[i] * m_scale;
+                float round  = style.WindowRounding + spread;
+
+                float off_x = spread * 0.10f;
+                float off_y = spread * 0.80f;
+                ImU32 col = ImGui::ColorConvertFloat4ToU32(ImVec4(sh_rgb.x, sh_rgb.y, sh_rgb.z, alphas[i]));
+                bg->AddRectFilled(ImVec2(win_pos.x - off_x, win_pos.y + off_y),
+                                  ImVec2(win_pos.x + win_sz.x + off_x, win_pos.y + win_sz.y + spread + off_y),
+                                  col, round);
+            }
         }
     }
     ImGui::AlignTextToFramePadding();
@@ -647,7 +731,7 @@ void BaseRenderer::GCodeWindow::reset()
     m_filename.shrink_to_fit();
 }
 
-void BaseRenderer::GCodeWindow::renderGcode(uint64_t curr_line_id, int canvas_width, int canvas_height, bool isReduceHeight)
+void BaseRenderer::GCodeWindow::renderGcode(uint64_t curr_line_id)
 {
     if (!wxGetApp().show_gcode_window() 
         || m_filename.empty() 
@@ -672,39 +756,15 @@ void BaseRenderer::GCodeWindow::renderGcode(uint64_t curr_line_id, int canvas_wi
     if (curr_line_id == 0)
         curr_line_id = 1;
 
-    auto pos = ImGui::GetCursorPos();
-    auto siz = ImGui::GetWindowSize();
-
-    float wnd_height ;
-    float scale = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-    auto screenPoxY = ImGui::GetCursorScreenPos().y;
-    float canvas_h = wxGetApp().plater()->get_current_canvas3D()->get_canvas_size().get_height();
-    if (isReduceHeight)
-    {
-        wnd_height = canvas_h - screenPoxY - GCODE_REDUCE_HEIGHT*scale;
-    }
-    else
-    {
-        wnd_height = canvas_h - screenPoxY;
-    }
-
     const float zoom = 0.8f;
-    //float wnd_height = siz.y - pos.y;
-    const float text_height = ImGui::CalcTextSize("0").y* zoom;
+    const float text_height = ImGui::CalcTextSize("0").y * zoom;
     const ImGuiStyle& style = ImGui::GetStyle();
-    uint64_t lines_count = static_cast<uint64_t>((wnd_height - 2.0f * style.WindowPadding.y + style.ItemSpacing.y) / (text_height + style.ItemSpacing.y));
-    float sc = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-    if (lines_count == 0) {
-        ImVec2 size = DispConfig().getWindowSize(DispConfig::e_wt_gcode,sc);
-        if (size.y < 0.0f) {
-            ImVec2 cur_pos = ImGui::GetCursorScreenPos();
-            wnd_height = canvas_height - cur_pos.y;
-
-            lines_count = static_cast<uint64_t>((wnd_height - 2.0f * style.WindowPadding.y + style.ItemSpacing.y) / (text_height + style.ItemSpacing.y));
-            if (lines_count == 0)
-                return;
-        }
-    }
+    const float available_height = ImGui::GetContentRegionAvail().y;
+    const float line_pitch = text_height + style.ItemSpacing.y;
+    const float visible_rows = (available_height + style.ItemSpacing.y) / line_pitch;
+    if (visible_rows < 1.0f)
+        return;
+    const uint64_t lines_count = static_cast<uint64_t>(visible_rows);
 
     // visible range
     const uint64_t half_lines_count = lines_count / 2;
@@ -776,9 +836,6 @@ void BaseRenderer::GCodeWindow::renderGcode(uint64_t curr_line_id, int canvas_wi
     }
     // line number's column width
     const float id_width = ImGui::CalcTextSize(std::to_string(end_id).c_str()).x;
-    // center the text in the window by pushing down the first line
-    const float f_lines_count = static_cast<float>(lines_count);
-    ImGui::SetCursorPosY(0.5f * (wnd_height - f_lines_count * text_height - (f_lines_count - 1.0f) * style.ItemSpacing.y)+ pos.y);
     // Keep the light theme readable over the toolpath preview. The previous
     // light orange/yellow colors had very little contrast against the translucent
     // window and the model behind it.
@@ -802,7 +859,7 @@ void BaseRenderer::GCodeWindow::renderGcode(uint64_t curr_line_id, int canvas_wi
             const float half_ItemSpacing_y = 0.5f * style.ItemSpacing.y;
             const float half_ItemSpacing_x = 0.5f * style.ItemSpacing.x;
             const ImVec2 rect_min{ pos_x, pos_y - half_ItemSpacing_y };
-            const ImVec2 rect_max{ pos_x + ImGui::GetCurrentWindow()->Size.x - half_ItemSpacing_x - 2 * style.WindowPadding.x,
+            const ImVec2 rect_max{ pos_x + ImGui::GetContentRegionAvail().x - half_ItemSpacing_x,
                                    pos_y + text_height + half_ItemSpacing_y };
             if (!m_is_dark)
                 ImGui::GetWindowDrawList()->AddRectFilled(rect_min, rect_max, ImGui::GetColorU32(SELECTION_FILL_COLOR));
@@ -939,34 +996,19 @@ public:
              koef = imperial_units ? GizmoObjectManipulation::in_to_mm : 1000.0;
     }
 
-    DispConfig::WindowConfig prepare(bool fold, float contentWidth) {
-        std::string btn_name = fold ? ">>" : "<<";
-        auto wsz = config.getWindowSize(DispConfig::e_wt_gcode, wxGetApp().plater()->get_current_canvas3D()->get_scale());
-
+    DispConfig::WindowConfig prepare(bool fold, float content_width, float max_height, bool fill_height) {
         GLCanvas3D* canvas = wxGetApp().plater()->get_current_canvas3D();
+        const auto size = config.getWindowSize(DispConfig::e_wt_gcode, canvas->get_scale());
+        const float left = canvas->get_printer_objects_panel_pos().x + m_scale;
+        ImGui::SetNextWindowPos(ImVec2(left, canvas->get_preview_legend_top()), ImGuiCond_Always);
 
-        ImVec2 pos = canvas->get_printer_objects_panel_pos();
-        ImVec2 size = canvas->get_printer_objects_panel_size();
-
-        ImVec2 bias = ImVec2(pos.x + 1.0f * m_scale, pos.y + size.y + 8);
-
-        ImGui::SetNextWindowPos(bias, ImGuiCond_Always);
-
-        float min_width = std::max(wsz.x, 280.0f * m_scale);
-        if (fold || contentWidth < (wsz.x - 2 * window_padding))
-        {
-            ImGui::SetNextWindowSize(ImVec2(min_width, wsz.y));
-        }
-        else
-        {         
-            float target_width = std::max(contentWidth, 300.0f);
-            const float max_window_width = std::max(min_width, ImGui::GetIO().DisplaySize.x - bias.x - 2.0f * m_scale);
-            target_width = std::min(target_width, max_window_width);
-            auto size = ImVec2(target_width, -1.0f);
-            ImGui::SetNextWindowSize(size);
-        }
+        const float available_width = std::max(1.0f, ImGui::GetIO().DisplaySize.x - left - 2.0f * m_scale);
+        const float desired_width = fold ? size.x : std::max(size.x, content_width);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(available_width, max_height));
+        ImGui::SetNextWindowSize(ImVec2(std::min(available_width, desired_width), fill_height ? max_height : 0.0f));
 
         DispConfig::WindowConfig wcfg;
+        wcfg.round = 6.0f * m_scale;
         wcfg.padding = { window_padding,window_padding };
         wcfg.bgalpha = 0.2;
         wcfg.txt = DispConfig::e_ct_white;
@@ -1055,23 +1097,22 @@ public:
         float view_scale = wxGetApp().plater()->get_current_canvas3D()->get_scale();
 
         float title_y = ImGui::GetCursorPosY();
-        config.boldText(_u8L("G-code Preview"), 1.2);
+        config.boldText(_u8L("G-code Preview"), ImGuiWrapper::preview_heading_scale);
         ImGui::SameLine();
 
         float arrow_size = 24.0f * view_scale;
         ImVec2 btn_size{arrow_size, arrow_size};
-        float   btn_y_offset = fold ? 2.0f * view_scale : -2.0f * view_scale;
 
         float right       = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
         float btn_start_x = right - btn_size.x;
-        float baseline_y  = title_y + (ImGui::GetTextLineHeight() - btn_size.y) * 0.5f + btn_y_offset;
+        float baseline_y  = title_y + (ImGui::GetTextLineHeight() - btn_size.y) * 0.5f;
 
         ImVec2 btn_pos_local = ImVec2(btn_start_x, baseline_y);
         ImGui::SetCursorPos(btn_pos_local);
 
         ImVec2 btn_pos = ImGui::GetCursorScreenPos();
         bool pressed = ImGui::InvisibleButton("##gcode_fold_btn", btn_size);
-        const bool hovered = ImGui::IsItemHovered();
+        ImGuiWrapper::draw_panel_button_feedback(view_scale, wxGetApp().dark_mode());
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const ImU32 arrow_tint = wxGetApp().dark_mode() ? IM_COL32_WHITE : IM_COL32(65, 65, 65, 255);
@@ -1085,11 +1126,6 @@ public:
             const float uv_bottom = fold ? 0.0f : 1.0f;
             dl->AddImage(m_fold_icon_texture, icon_min, icon_max,
                 ImVec2(0.0f, uv_top), ImVec2(1.0f, uv_bottom), arrow_tint);
-        }
-        if (hovered) {
-            const ImVec2 btn_max(btn_pos.x + btn_size.x, btn_pos.y + btn_size.y);
-            dl->AddRect(btn_pos, btn_max, IM_COL32(21, 191, 89, 255),
-                6.0f * view_scale, ImDrawFlags_RoundCornersAll, 1.0f * view_scale);
         }
 
         if (pressed) {
@@ -1119,14 +1155,12 @@ public:
             ImGui::SameLine(160 * view_scale);
             ::sprintf(buf, "%s:%.2f", _u8L("Material Cost").c_str(), ps.total_cost);
             imgui->text(buf);
-
-            if (const double machine_cost = machine_cost_for_display(print_time_for_display(time_mode)); machine_cost > 0.) {
+            if (ps.machine_cost > 0.0) {
                 ImGui::Dummy(ImVec2(0, 3));
-                ::sprintf(buf, "%s:%.2f", _u8L("Machine Cost").c_str(), machine_cost);
+                ::sprintf(buf, "%s:%.2f", _u8L("Machine Cost").c_str(), ps.machine_cost);
                 imgui->text(buf);
-
                 ImGui::SameLine(160 * view_scale);
-                ::sprintf(buf, "%s:%.2f", _u8L("Total Cost").c_str(), ps.total_cost + machine_cost);
+                ::sprintf(buf, "%s:%.2f", _u8L("Total Cost").c_str(), ps.total_cost + ps.machine_cost);
                 imgui->text(buf);
             }
             ImGui::Dummy(ImVec2(0, 5));
@@ -1171,7 +1205,7 @@ public:
         ImVec2       toggle_sz  = ImGui::CalcTextSize(toggle_txt.c_str());
         float        line_y     = ImGui::GetCursorPosY();
 
-        config.boldText(title, 1.2);
+        config.boldText(title, ImGuiWrapper::preview_heading_scale);
         ImGui::SameLine();
         ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - toggle_sz.x, line_y));
         ImVec4 transparent(0, 0, 0, 0);
@@ -1186,8 +1220,6 @@ public:
         ImRect txt_rect = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
         ImGui::GetWindowDrawList()->AddLine(ImVec2(txt_rect.Min.x, txt_rect.Max.y - 1.0f), ImVec2(txt_rect.Max.x, txt_rect.Max.y - 1.0f),
                                             ImGui::GetColorU32(ImGuiCol_Text), 1.0f);
-        DispConfig::ButtonConfig cfg;
-        cfg.border = 1;
 
         ImGui::Dummy(ImVec2(0, 5));
         if (s_preview_section_fold) {
@@ -1200,10 +1232,12 @@ public:
         ImVec2       enlarged_padding  = ImVec2(4.0f * view_scale, 3.0f * view_scale);
         ImGui::SetWindowFontScale(enlarged_font);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, enlarged_padding);
-        showbed = config.checkBox(_u8L("Print Platform"), showbed, cfg);
+        ImGui::PushStyleVar(ImGuiStyleVar_ToolPopupScale, view_scale);
+        ImGui::PushStyleVar(ImGuiStyleVar_ToolPopupDark, wxGetApp().dark_mode() ? 1.0f : 0.0f);
+        ImGui::Checkbox(_u8L("Print Platform").c_str(), &showbed);
         ImGui::SameLine();
-        showmark = config.checkBox(_u8L("Nozzle"), showmark, cfg);
-        ImGui::PopStyleVar(1);
+        ImGui::Checkbox(_u8L("Nozzle").c_str(), &showmark);
+        ImGui::PopStyleVar(3);
         ImGui::SetWindowFontScale(prev_font_scale);
 
         // capsule toggle: Color Show (left) / G-code (right)
@@ -1304,7 +1338,7 @@ public:
         return false;
     }
 
-    void showColorHeader( EViewType m_view_type,float& contentWidth) {
+    void showColorHeader(EViewType m_view_type, float& contentWidth, bool preview_lite_mode) {
         initColorData();
         ImGui::Dummy({ window_padding, window_padding });
         ImGui::SameLine();
@@ -1444,6 +1478,23 @@ public:
             }
             break;
         }
+        case EViewType::FlushPurpose:
+            imgui->title(_u8L("Flushing purpose"), true);
+            ImGui::SameLine();
+            ImGui::TextDisabled("(?)");
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 22.0f);
+                ImGui::TextUnformatted(_u8L("Receiver volumes are included in the model and support totals. They are not additional consumption or saved flushing volume.").c_str());
+                ImGui::TextUnformatted(_u8L("Line type and filament views retain the actual role and filament. Use the move slider to inspect each path purpose.").c_str());
+                if (preview_lite_mode)
+                    ImGui::TextUnformatted(_u8L("Lite Mode simplifies ordinary internal paths. Disable Lite Mode to inspect all ordinary paths.").c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            ImGui::Separator();
+            contentWidth = std::max(contentWidth, 360.0f * m_scale);
+            break;
         case EViewType::Height: { imgui->title(_u8L("Layer Height (mm)")); break; }
         case EViewType::Width: { imgui->title(_u8L("Line Width (mm)")); break; }
         case EViewType::Feedrate:
@@ -1582,10 +1633,72 @@ public:
     void showColorTable(EViewType m_view_type
         , const std::vector<CustomGCode::Item>& m_custom_gcode_per_print_z
         , ETools &m_tools, bool preview_lite_mode
-        , std::function<void()>featureFn, std::function<void()>fadeRateFn) {
+        , std::function<void()> featureFn, std::function<void()> travelFn) {
 
         switch (m_view_type)
         {
+        case Slic3r::GUI::EViewType::FlushPurpose:
+        {
+            // The borderless child has no padding; keep content inside the parent clip rect.
+            ImGui::Indent(window_padding);
+            ImGui::PushTextWrapPos(ImGui::GetWindowContentRegionMax().x - window_padding);
+
+            // These are physical-purpose subsets of the existing model/support
+            // totals, not additional consumption or a measurement of saved purge.
+            bool has_receivers = false;
+            for (unsigned char kind = 0; kind < 3; ++kind) {
+                const auto* volumes = kind == 1 ? &m_print_statistics.support_receiver_volumes_per_extruder :
+                    kind == 2 ? &m_print_statistics.skeleton_receiver_volumes_per_extruder : nullptr;
+                double volume = 0.;
+                if (volumes != nullptr)
+                    for (const auto& entry : *volumes)
+                        if (std::isfinite(entry.second) && entry.second > 0.) volume += entry.second;
+                has_receivers = has_receivers || volume > 0.;
+                ImGui::PushID(static_cast<int>(kind));
+                const ColorRGBA& color = BaseRenderer::Flush_Purpose_Colors[kind];
+                ImGui::ColorButton("##flush_purpose", ImVec4(color.r(), color.g(), color.b(), color.a()),
+                    ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop, ImVec2(icon_size, icon_size));
+                ImGui::SameLine();
+                const std::string label = flush_purpose_label(kind);
+                if (kind == 0) ImGui::TextUnformatted(label.c_str());
+                else ImGui::Text("%s: %.2f mm³", label.c_str(), volume);
+                if (volumes != nullptr && volume > 0. && ImGui::IsItemHovered()) {
+                    ImGui::BeginTooltip();
+                    for (const auto& entry : *volumes)
+                        if (std::isfinite(entry.second) && entry.second > 0.)
+                            ImGui::Text("%s %u: %.2f mm³", _u8L("Filament").c_str(), static_cast<unsigned int>(entry.first + 1), entry.second);
+                    ImGui::EndTooltip();
+                }
+                ImGui::PopID();
+            }
+
+            const auto status = FlushReceiver::preview_status(has_receivers, m_print_statistics.total_filamentchanges,
+                                                              m_renderer.flush_receiver_diagnostics());
+            std::string summary;
+            switch (status) {
+            case FlushReceiver::PreviewStatus::Allocated:
+                summary = _u8L("Receiver volumes are included in the model and support material totals.");
+                break;
+            case FlushReceiver::PreviewStatus::NoPaths:
+            case FlushReceiver::PreviewStatus::NoPathsZaa:
+                summary = _u8L("No eligible paths were found. Standard flushing was used.");
+                break;
+            case FlushReceiver::PreviewStatus::ObjectExclusion:
+                summary = _u8L("Object exclusion is enabled. Flushing takes place outside the model.");
+                break;
+            case FlushReceiver::PreviewStatus::Inactive:
+                break;
+            }
+            if (!summary.empty()) {
+                ImGui::Separator();
+                ImGui::TextUnformatted(summary.c_str());
+                if (status == FlushReceiver::PreviewStatus::NoPathsZaa)
+                    imgui->warning_text(_u8L("Objects using Z-layer anti-aliasing cannot currently receive flushing material.").c_str());
+            }
+            ImGui::PopTextWrapPos();
+            ImGui::Unindent(window_padding);
+            break;
+        }
         case Slic3r::GUI::EViewType::FeatureType: 
         {
             const bool is_lite_mode = preview_lite_mode;
@@ -1679,7 +1792,6 @@ public:
                             , false);
                     }
 
-                    //const bool visible = m_buffers[buffer_id(EMoveType::Travel)].visible;
                     const bool visible = m_renderer.is_toolpath_move_type_visible(EMoveType::Travel);
                     std::vector<std::pair<std::string, float>> columns_offsets;
                     columns_offsets.push_back({ _u8L("Travel"), offsets[0] });
@@ -1688,9 +1800,8 @@ public:
                     append_item(EItemType::Rect
                         , BaseRenderer::Travel_Colors[0], columns_offsets
                         , !is_lite_mode, visible, [&]() {
-                            //m_buffers[buffer_id(EMoveType::Travel)].visible = !m_buffers[buffer_id(EMoveType::Travel)].visible;
-	                        m_renderer.set_toolpath_move_type_visible(EMoveType::Travel, !visible),
-                            featureFn();
+                            m_renderer.set_toolpath_move_type_visible(EMoveType::Travel, !visible);
+                            travelFn();
                         });
                 }
             }
@@ -1709,14 +1820,12 @@ public:
             ImGui::SameLine();
             offsets = calculate_offsets({ { _u8L("Options"), { _u8L("Travel")}}, { _u8L("Display"), {""}} }, icon_size);
             append_headers({ {_u8L("Options"), offsets[0] }, { _u8L("Display"), offsets[1]} });
-            //const bool travel_visible = m_buffers[buffer_id(EMoveType::Travel)].visible;
             const bool travel_visible = m_renderer.is_toolpath_move_type_visible(EMoveType::Travel);
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 3.0f));
             append_item(EItemType::None, BaseRenderer::Travel_Colors[0]
                 , { {_u8L("travel"), offsets[0] } }, true, travel_visible, [&]() {
-                //m_buffers[buffer_id(EMoveType::Travel)].visible = !m_buffers[buffer_id(EMoveType::Travel)].visible;
-                m_renderer.set_toolpath_move_type_visible(EMoveType::Travel, !travel_visible);
-                fadeRateFn();
+                    m_renderer.set_toolpath_move_type_visible(EMoveType::Travel, !travel_visible);
+                    travelFn();
                 });
             ImGui::PopStyleVar(1);
         }
@@ -1883,21 +1992,12 @@ public:
             ImGui::SameLine();
             ::sprintf(buf, "%.2f", ps.total_cost);
             imgui->text(buf);
-
-            if (const double machine_cost = machine_cost_for_display(print_time_for_display(time_mode)); machine_cost > 0.) {
+            if (ps.machine_cost > 0.0) {
                 ImGui::Dummy({ window_padding, window_padding });
                 ImGui::SameLine();
-                imgui->text(_u8L("Machine Cost") + ":");
+                imgui->text(_u8L("Machine Cost") + ": " + (boost::format("%.2f") % ps.machine_cost).str());
                 ImGui::SameLine();
-                ::sprintf(buf, "%.2f", machine_cost);
-                imgui->text(buf);
-
-                ImGui::Dummy({ window_padding, window_padding });
-                ImGui::SameLine();
-                imgui->text(_u8L("Total Cost") + ":");
-                ImGui::SameLine();
-                ::sprintf(buf, "%.2f", ps.total_cost + machine_cost);
-                imgui->text(buf);
+                imgui->text(_u8L("Total Cost") + ": " + (boost::format("%.2f") % (ps.total_cost + ps.machine_cost)).str());
             }
         }
             break;
@@ -2026,14 +2126,57 @@ private:
         ImGui::Separator();
     };
 
+    // Submit one item for the entire row, including the indicator. Submitting
+    // a second button with the same ID used to split hover and release feedback.
+    void visibility_row(const std::vector<std::pair<std::string, float>>& columns, bool visible,
+                        const std::function<void()>& toggle)
+    {
+        const bool dark = wxGetApp().dark_mode();
+        const float side = CheckboxStyle::size * m_scale;
+        float height = side;
+        for (const auto& column : columns)
+            height = std::max(height, ImGui::CalcTextSize(column.first.c_str()).y);
+
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.f, ImGui::GetStyle().ItemSpacing.y));
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32_BLACK_TRANS);
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32_BLACK_TRANS);
+        const bool clicked = ImGui::Selectable(("##" + columns.front().first).c_str(), false,
+                                               ImGuiSelectableFlags_DontClosePopups, ImVec2(0.f, height));
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar();
+
+        if (clicked) {
+            toggle();
+            visible = !visible;
+        }
+        if (!ImGui::IsItemVisible())
+            return;
+
+        const bool hovered = ImGui::IsItemHovered();
+        const bool pressed = hovered && ImGui::IsItemActive();
+        const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        if (hovered) {
+            const auto tint = CheckboxStyle::feedback(dark, false, pressed);
+            draw->AddRectFilled(row.Min, row.Max, ImGui::GetColorU32(IM_COL32(tint.color.r, tint.color.g, tint.color.b, tint.alpha)),
+                                4.f * m_scale);
+        }
+        const ImVec2 pos(row.Max.x - 10.f * m_scale - side, row.GetCenter().y - side * 0.5f);
+        CheckboxStyle::draw(*draw, pos, side, dark, visible, false, true, hovered, pressed);
+    }
+
     void append_item(EItemType type,const ColorRGBA& color,
         const std::vector<std::pair<std::string, float>>& columns_offsets,
         bool checkbox = true,bool visible = true,std::function<void()> callback = nullptr)
     {
-        float row_start_y = ImGui::GetCursorPosY();
         auto draw_list = ImGui::GetWindowDrawList();
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(20.f * m_scale, 6.f * m_scale));
         // render icon
         ImVec2 pos = ImVec2(ImGui::GetCursorScreenPos().x + window_padding, ImGui::GetCursorScreenPos().y);
+        if (checkbox && callback)
+            visibility_row(columns_offsets, visible, callback);
+        else
+            ImGui::Dummy(ImVec2(0.f, icon_size));
         switch (type) {
         default:
         case EItemType::Rect: {
@@ -2059,39 +2202,6 @@ private:
         }
         }
 
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(20.0 * m_scale, 6.0 * m_scale));
-        ImGui::Dummy({ 0.0, 0.0 });
-        ImGui::SameLine();
-        if (callback) {
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0 * m_scale, 0.0));
-            float max_height = 0.f;
-            for (auto column_offset : columns_offsets) {
-                if (ImGui::CalcTextSize(column_offset.first.c_str()).y > max_height)
-                    max_height = ImGui::CalcTextSize(column_offset.first.c_str()).y;
-            }
-            bool   b_menu_item = ImGui::BBLMenuItem(("##" + columns_offsets[0].first).c_str(), nullptr, false, true, max_height);
-            ImRect row_rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-            ImGui::PopStyleVar(1);
-            if (b_menu_item)
-                callback();
-            if (checkbox) {
-                const float checkbox_width = ImGui::GetFrameHeight();
-                const float checkbox_right_margin = 6.0f * m_scale;
-                float bias = ImGui::GetWindowContentRegionMax().x - checkbox_width - checkbox_right_margin;
-                bias = std::max(0.0f, bias);
-                ImGui::SameLine(bias);
-                float  check_height  = ImGui::GetFrameHeight();
-                float  target_y      = row_start_y + icon_size * 0.5f - check_height * 0.5f;
-                target_y             = std::max(row_start_y, target_y);
-                ImVec2 checkbox_pos  = ImGui::GetCursorPos();
-                ImGui::SetCursorPos(ImVec2(checkbox_pos.x, target_y));
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * m_scale, 3.0f * m_scale));
-                visible = config.checkBox("##" + columns_offsets[0].first, visible);
-                ImGui::PopStyleVar(1);
-                ImGui::SetCursorPos(checkbox_pos);
-            }
-        }
-
         float dummy_size = type == EItemType::None ? window_padding * 3 : ImGui::GetStyle().ItemSpacing.x + icon_size;
         ImGui::SameLine(dummy_size);
         imgui->text(columns_offsets[0].first);
@@ -2111,13 +2221,16 @@ private:
                      bool                                              visible  = true,
                      std::function<void()>                             callback = nullptr)
     {
-        float row_start_y = ImGui::GetCursorPosY();
         auto draw_list = ImGui::GetWindowDrawList();
 
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(20.0 * m_scale, 6.0 * m_scale));
         float dummy_size = type == EItemType::None ? window_padding * 3 : ImGui::GetStyle().ItemSpacing.x + icon_size;
         // render icon
         ImVec2 pos = ImVec2(ImGui::GetCursorScreenPos().x + dummy_size, ImGui::GetCursorScreenPos().y);
+        if (checkbox && callback)
+            visibility_row(columns_offsets, visible, callback);
+        else
+            ImGui::Dummy(ImVec2(0.f, icon_size));
         switch (type) {
         default:
         case EItemType::Rect: {
@@ -2160,39 +2273,6 @@ private:
             break;
         case EItemType::None: break;
         }
-        }
-
-        
-        //ImGui::Dummy({0.0, 0.0});
-        //ImGui::SameLine();
-        if (callback) {
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0 * m_scale, 0.0));
-            float max_height = 0.f;
-            for (auto column_offset : columns_offsets) {
-                if (ImGui::CalcTextSize(column_offset.first.c_str()).y > max_height)
-                    max_height = ImGui::CalcTextSize(column_offset.first.c_str()).y;
-            }
-            bool   b_menu_item = ImGui::BBLMenuItem(("##" + columns_offsets[0].first).c_str(), nullptr, false, true, max_height);
-            ImRect row_rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-            ImGui::PopStyleVar(1);
-            if (b_menu_item)
-                callback();
-            if (checkbox) {
-                const float checkbox_width = ImGui::GetFrameHeight();
-                const float checkbox_right_margin = 6.0f * m_scale;
-                float bias = ImGui::GetWindowContentRegionMax().x - checkbox_width - checkbox_right_margin;
-                bias = std::max(0.0f, bias);
-                ImGui::SameLine(bias);
-                float  check_height  = ImGui::GetFrameHeight();
-                float  target_y      = row_start_y + icon_size * 0.5f - check_height * 0.5f;
-                target_y             = std::max(row_start_y, target_y);
-                ImVec2 checkbox_pos  = ImGui::GetCursorPos();
-                ImGui::SetCursorPos(ImVec2(checkbox_pos.x, target_y));
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * m_scale, 3.0f * m_scale));
-                visible = config.checkBox("##" + columns_offsets[0].first, visible);
-                ImGui::PopStyleVar(1);
-                ImGui::SetCursorPos(checkbox_pos);
-            }
         }
 
         const auto& t = columns_offsets[0].first;
@@ -2283,6 +2363,9 @@ private:
 
 BaseRenderer::BaseRenderer()
 {
+    // Use preferences until a loaded G-code selects its material-dependent policy.
+    m_preview_lod_mode = preview_lod_mode(wxGetApp().app_config->get_bool("enable_preview_lod"),
+                                         wxGetApp().app_config->get_bool("remove_moire"));
     m_moves_slider  = new IMSlider(0, 0, 0, 100, wxSL_HORIZONTAL);
     m_layers_slider = new IMSlider(0, 0, 0, 100, wxSL_VERTICAL);
     m_cliper_slider = new IMSlider(0, 100, 0, 100, wxSL_VERTICAL);
@@ -2444,6 +2527,8 @@ void BaseRenderer::update_by_mode(ConfigOptionMode mode)
     //    view_type_items.push_back(EViewType::Tool);
     //}
 
+    view_type_items.push_back(EViewType::FlushPurpose);
+
     for (int i = 0; i < view_type_items.size(); i++) {
         view_type_items_str.push_back(get_view_type_string(view_type_items[i]));
     }
@@ -2540,6 +2625,58 @@ void BaseRenderer::load(const GCodeProcessorResult& gcode_result, const Print& p
     m_last_result_id = gcode_result.id;
     m_gcode_result = &gcode_result;
     m_only_gcode_in_preview = only_gcode || only_gcode_3mf;
+    const bool remove_moire = wxGetApp().app_config->get_bool("remove_moire");
+    if (m_only_gcode_in_preview) {
+        m_preview_lod_mode = preview_lod_mode(true, remove_moire && !gcode_result.has_mixed_filament_definitions);
+    } else {
+        m_preview_lod_mode = preview_lod_mode(wxGetApp().app_config->get_bool("enable_preview_lod"), remove_moire);
+    }
+    if (remove_moire_enabled())
+        m_ironing_planes = IroningPlanes(gcode_result);
+    auto has_multiple_parts = [](const PrintObject* object) {
+        const auto& volumes = object->model_object()->volumes;
+        return std::count_if(volumes.begin(), volumes.end(), [](const ModelVolume* volume) {
+            return volume->is_model_part();
+        }) > 1;
+    };
+    // Assemblies share an OBJECT_ID across parts; mixed sublayer emission
+    // may also omit object changes. Resolve LOD groups only in preview memory.
+    if (remove_moire_enabled() && !m_only_gcode_in_preview && !m_is_belt && (gcode_result.mixed_color_sublayer ||
+            std::any_of(print.objects().begin(), print.objects().end(), has_multiple_parts))) {
+        for (const PrintObject* object : print.objects()) {
+            const bool separate_parts = has_multiple_parts(object);
+            for (const PrintInstance& instance : object->instances()) {
+                if (instance.model_instance == nullptr)
+                    continue;
+                constexpr float margin = 0.05f;
+                if (separate_parts) {
+                    for (const ModelVolume* volume : object->model_object()->volumes) {
+                        if (!volume->is_model_part())
+                            continue;
+                        const BoundingBoxf3 bounds = volume->mesh().transformed_bounding_box(
+                            instance.model_instance->get_matrix() * volume->get_matrix());
+                        // Negative IDs below the reserved values cannot collide
+                        // with object labels used by single parts and supports.
+                        const int group = -3 - static_cast<int>(m_color_band_object_bounds.size());
+                        const float z_offset = float(print.config().z_offset.value);
+                        m_color_band_object_bounds.push_back({
+                            {float(bounds.min.x()) - margin, float(bounds.min.y()) - margin},
+                            {float(bounds.max.x()) + margin, float(bounds.max.y()) + margin}, group,
+                            float(bounds.min.z()) + z_offset - ColorBandLOD::epsilon,
+                            float(bounds.max.z()) + z_offset + ColorBandLOD::epsilon});
+                    }
+                    continue;
+                }
+                const BoundingBoxf3 bounds = object->model_object()->instance_bounding_box(*instance.model_instance, false);
+                m_color_band_object_bounds.push_back({
+                    {float(bounds.min.x()) - margin, float(bounds.min.y()) - margin},
+                    {float(bounds.max.x()) + margin, float(bounds.max.y()) + margin},
+                    static_cast<int>(instance.model_instance->get_labeled_id())});
+            }
+        }
+    }
+    if (remove_moire_enabled())
+        m_mixed_model_paths = mixed_model_paths(gcode_result, m_only_gcode_in_preview ? nullptr : &print);
     // Creality:for appearance shortage
     m_user_mode = mode;
     update_by_mode(mode);
@@ -2657,40 +2794,16 @@ void BaseRenderer::load(const GCodeProcessorResult& gcode_result, const Print& p
 
 void BaseRenderer::refresh(const GCodeProcessorResult& gcode_result, const std::vector<std::string>& str_tool_colors)
 {
-    if (!m_bLoaded) {
+    if (!m_bLoaded || m_gcode_result != &gcode_result)
         return;
-    }
-
-	if (m_gcode_result == nullptr) {
-		return;
-	}
-
-	if (m_last_result_id != gcode_result.id || m_gcode_result != &gcode_result) {
-		return;
-	}
 
 #if ENABLE_GCODE_VIEWER_STATISTICS
     auto start_time = std::chrono::high_resolution_clock::now();
 #endif // ENABLE_GCODE_VIEWER_STATISTICS
 
-    //BBS: add mutex for protection of gcode result
-    gcode_result.lock();
-
-    //BBS: add safe check
-    if (gcode_result.moves.size() == 0) {
-        //result cleaned before slicing ,should return here
-        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": gcode result reset before, return directly!");
-        gcode_result.unlock();
+    std::unique_lock<std::mutex> result_lock(gcode_result.result_mutex);
+    if (m_last_result_id != gcode_result.id || gcode_result.moves.empty())
         return;
-    }
-	
-	const auto t_moves_count = gcode_result.moves.size();
-    //BBS: add mutex for protection of gcode result
-    if (t_moves_count == 0) {
-        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": gcode result m_moves_count is 0, return directly!");
-        gcode_result.unlock();
-        return;
-    }
 
     wxBusyCursor busy;
 
@@ -2722,21 +2835,43 @@ void BaseRenderer::refresh(const GCodeProcessorResult& gcode_result, const std::
         m_tools.m_tool_visibles.push_back(true);
     }
 
-    // update ranges for coloring / legend
-    m_extrusions.reset_ranges();
-    for (size_t i = 0; i < t_moves_count; ++i) {
-        // skip first vertex
-        if (i == 0)
-            continue;
+    refresh_ranges_locked(gcode_result);
+    result_lock.unlock();
 
+#if ENABLE_GCODE_VIEWER_STATISTICS
+    m_statistics.refresh_time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start_time).count();
+#endif // ENABLE_GCODE_VIEWER_STATISTICS
+
+    refresh_render_paths();
+}
+
+void BaseRenderer::refresh_ranges_locked(const GCodeProcessorResult& gcode_result)
+{
+    m_extrusions.reset_ranges();
+    float last_height = 0.f, last_width = 0.f;
+    float rounded_height = 0.f, rounded_width = 0.f;
+    const bool show_extrusions = is_toolpath_move_type_visible(EMoveType::Extrude);
+    const bool show_travel = is_toolpath_move_type_visible(EMoveType::Travel);
+    const size_t moves_count = gcode_result.moves.size();
+    // Skip the initial position.
+    for (size_t i = 1; i < moves_count; ++i) {
         const GCodeProcessorResult::MoveVertex& curr = gcode_result.moves[i];
 
         switch (curr.type)
         {
         case EMoveType::Extrude:
         {
-            m_extrusions.ranges.height.update_from(round_to_bin(curr.height));
-            m_extrusions.ranges.width.update_from(round_to_bin(curr.width));
+            // Recompute zero so its sign is preserved.
+            if (curr.height != last_height || curr.height == 0.f) {
+                last_height = curr.height;
+                rounded_height = round_to_bin(curr.height);
+            }
+            if (curr.width != last_width || curr.width == 0.f) {
+                last_width = curr.width;
+                rounded_width = round_to_bin(curr.width);
+            }
+            m_extrusions.ranges.height.update_from(rounded_height);
+            m_extrusions.ranges.width.update_from(rounded_width);
             m_extrusions.ranges.fan_speed.update_from(curr.fan_speed);
             m_extrusions.ranges.temperature.update_from(curr.temperature);
             if (curr.extrusion_role != erCustom || is_visible(erCustom))
@@ -2751,7 +2886,7 @@ void BaseRenderer::refresh(const GCodeProcessorResult& gcode_result, const std::
         }
         case EMoveType::Travel:
         {
-            if (is_toolpath_move_type_visible(curr.type))
+            if (curr.type == EMoveType::Travel ? show_travel : show_extrusions)
                 m_extrusions.ranges.feedrate.update_from(curr.feedrate);
 
             break;
@@ -2759,22 +2894,19 @@ void BaseRenderer::refresh(const GCodeProcessorResult& gcode_result, const std::
         default: { break; }
         }
     }
-
-#if ENABLE_GCODE_VIEWER_STATISTICS
-    m_statistics.refresh_time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start_time).count();
-#endif // ENABLE_GCODE_VIEWER_STATISTICS
-
-    //BBS: add mutex for protection of gcode result
-    gcode_result.unlock();
-
-    // update buffers' render paths
-    refresh_render_paths();
 }
 
-//void BaseRenderer::refresh_render_paths()
-//{
-//    refresh_render_paths(false, false);
-//}
+void BaseRenderer::on_feedrate_travel_toggled()
+{
+    // The legacy renderer draws the legend without holding the result lock.
+    {
+        std::lock_guard<std::mutex> result_lock(m_gcode_result->result_mutex);
+        if (m_last_result_id != m_gcode_result->id || m_gcode_result->moves.empty())
+            return;
+        refresh_ranges_locked(*m_gcode_result);
+    }
+    on_visibility_changed();
+}
 
 void BaseRenderer::sync_shells_extruder_ids()
 {
@@ -2838,15 +2970,61 @@ void BaseRenderer::reset_shell()
     m_shell_bounding_box = BoundingBoxf3();
 }
 
+int BaseRenderer::color_band_object_id(size_t move_id) const
+{
+    const auto& result = *m_gcode_result;
+    if (move_id == 0 || move_id >= result.moves.size())
+        return ColorBandLOD::unresolved_object_id;
+    const auto& move = result.moves[move_id];
+    // Support can extend outside the model bounds; its emission uses the
+    // ordinary object markers rather than the mixed sublayer branch.
+    if (m_color_band_object_bounds.empty() || is_support(move.extrusion_role))
+        return move_id < result.object_id_by_move_id.size() ? result.object_id_by_move_id[move_id] : -1;
+    const auto& start = result.moves[move_id - 1].position;
+    const auto& end = move.position;
+    // G-code Z is the bead top. Use its center to distinguish vertically
+    // stacked parts even when their XY bounds overlap.
+    const float center_z = end.z() - 0.5f * move.height;
+    const int object = ColorBandLOD::object_for_segment(m_color_band_object_bounds,
+        {start.x(), start.y()}, {end.x(), end.y()}, center_z);
+    if (object != ColorBandLOD::unresolved_object_id && move.is_arc_move_with_interpolation_points())
+        for (const auto& point : move.interpolation_points)
+            if (ColorBandLOD::object_for_segment(m_color_band_object_bounds,
+                    {point.x(), point.y()}, {point.x(), point.y()}, center_z) != object)
+                return ColorBandLOD::unresolved_object_id;
+    return object;
+}
+
+void BaseRenderer::reset_project_preview()
+{
+    if (!m_gl_data_initialized)
+        return;
+
+    // reset() also runs on reslice and clears m_roles. Restore every role,
+    // including ones absent from the last plate, through the active renderer.
+    for (unsigned int i = 0; i < erCount; ++i)
+        set_extrusion_role_visible(static_cast<ExtrusionRole>(i), true);
+    for (EMoveType type : options_items)
+        set_toolpath_move_type_visible(type, type == EMoveType::Seam);
+
+    // Full-span endpoints follow the next model even when its height is unchanged.
+    m_layers_slider->reset_selection();
+    m_moves_slider->reset_selection();
+}
+
 void BaseRenderer::reset()
 {
     m_bLoaded = false;
     //BBS: should also reset the result id
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": current result id %1% ")%m_last_result_id;
     m_last_result_id = -1;
+    m_conflict_result.reset();
     //BBS: add only gcode mode
     m_only_gcode_in_preview = false;
 	m_gcode_result = nullptr;
+    m_color_band_object_bounds.clear();
+    m_mixed_model_paths.clear();
+    m_ironing_planes = {};
     m_is_lite_mode = false;
     
     m_ssid_to_moveid_map.clear();
@@ -2975,17 +3153,19 @@ void BaseRenderer::update_moves_slider(bool set_to_max)
         m_moves_slider_keep_min = m_moves_slider->GetActiveValue() == m_moves_slider->GetMinValue();
     }
 
-    std::vector<double> values(view.endpoints.last - view.endpoints.first + 1);
-    std::vector<double> alternate_values(view.endpoints.last - view.endpoints.first + 1);
-    unsigned int        count = 0;
-    for (unsigned int i = view.endpoints.first; i <= view.endpoints.last; ++i) {
-        values[count] = static_cast<double>(i + 1);
-        if (view.gcode_ids[i] > 0) alternate_values[count] = static_cast<double>(view.gcode_ids[i]);
-        ++count;
+    if (!remove_moire_enabled() || !m_moves_slider_position_valid || m_moves_slider_values_range.first != view.endpoints.first ||
+        m_moves_slider_values_range.last != view.endpoints.last) {
+        std::vector<double> values(view.endpoints.last - view.endpoints.first + 1);
+        std::vector<double> alternate_values(values.size());
+        for (size_t i = view.endpoints.first; i <= view.endpoints.last; ++i) {
+            const size_t index = i - view.endpoints.first;
+            values[index] = static_cast<double>(i + 1);
+            if (i < view.gcode_ids.size()) alternate_values[index] = static_cast<double>(view.gcode_ids[i]);
+        }
+        m_moves_slider->SetSliderValues(std::move(values));
+        m_moves_slider->SetSliderAlternateValues(std::move(alternate_values));
+        m_moves_slider_values_range = view.endpoints;
     }
-
-    m_moves_slider->SetSliderValues(values);
-    m_moves_slider->SetSliderAlternateValues(alternate_values);
     m_moves_slider->SetMaxValue(view.endpoints.last - view.endpoints.first);
     m_moves_slider->SetSelectionSpan(view.current.first - view.endpoints.first, view.current.last - view.endpoints.first);
     if (set_to_max) {
@@ -3035,18 +3215,22 @@ void BaseRenderer::update_layers_slider_mode()
     // TODO m_layers_slider->SetModeAndOnlyExtruder(one_extruder_printed_model, only_extruder);
 }
 
-void BaseRenderer::update_marker_curr_move() 
+void BaseRenderer::update_marker_curr_move()
 {
-    if ((int)m_last_result_id != -1) {
-        auto it = std::find_if(m_gcode_result->moves.begin(), m_gcode_result->moves.end(), [this](auto move) {
-                if (m_sequential_view.current.last < m_sequential_view.gcode_ids.size() && m_sequential_view.current.last >= 0) {
-                    return move.gcode_id == static_cast<uint64_t>(m_sequential_view.gcode_ids[m_sequential_view.current.last]);
-                }
-                return false;
-            });
-        if (it != m_gcode_result->moves.end())
-            marker.update_curr_move(*it);
+    if ((int)m_last_result_id == -1 || !m_gcode_result || m_sequential_view.current.last >= m_sequential_view.gcode_ids.size())
+        return;
+    const size_t sid = m_sequential_view.current.last;
+    const uint64_t gcode_id = m_sequential_view.gcode_ids[sid];
+    if (remove_moire_enabled() && sid < m_ssid_to_moveid_map.size()) {
+        const size_t move_id = m_ssid_to_moveid_map[sid];
+        if (move_id < m_gcode_result->moves.size() && m_gcode_result->moves[move_id].gcode_id == gcode_id) {
+            marker.update_curr_move(m_gcode_result->moves[move_id]);
+            return;
+        }
     }
+    const auto it = std::find_if(m_gcode_result->moves.begin(), m_gcode_result->moves.end(),
+                                [gcode_id](const auto& move) { return move.gcode_id == gcode_id; });
+    if (it != m_gcode_result->moves.end()) marker.update_curr_move(*it);
 }
 
 void BaseRenderer::load_shells(const Print& print, bool initialized, bool force_previewing)
@@ -3073,7 +3257,9 @@ void BaseRenderer::load_shells(const Print& print, bool initialized, bool force_
             config.apply(*plate->config());
             if (config.opt_bool("enable_prime_tower") &&
                 (config.opt_enum<PrintSequence>("print_sequence") != PrintSequence::ByObject || plate->printable_instance_size() == 1)) {
-                const auto preview = plater->request_wipe_tower_preview(plate->get_index(), plate->wipe_tower_preview_input(config), true);
+                auto preview = plate->outside_bed_tower_preview(config);
+                if (!preview)
+                    preview = plater->request_wipe_tower_preview(plate->get_index(), plate->wipe_tower_preview_input(config), true);
                 if (preview && !preview->tower_mesh.empty()) {
                     const int plate_idx = print.get_plate_index();
                     const Vec3d origin = plate->get_origin();
@@ -3676,8 +3862,16 @@ void BaseRenderer::render_shells(int canvas_width, int canvas_height)
     glsafe(::glDepthMask(GL_TRUE));
 }
 
-void BaseRenderer::render_legend(int canvas_width, int canvas_height) 
- {
+void BaseRenderer::render_legend(int, int)
+{
+    GLCanvas3D& canvas = *wxGetApp().plater()->get_current_canvas3D();
+    const float bottom = canvas.get_preview_legend_bottom();
+    const float max_height = std::floor(bottom - canvas.get_preview_legend_top());
+    if (max_height < ImGui::GetStyle().WindowMinSize.y) {
+        m_legend_height = 0.0f;
+        return;
+    }
+
     ImVec4 tmp_color = ImVec4(158.0f / 255.0, 158.0f / 255.0, 158.0f / 255.0, 1.0f);
     ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImGui::ColorConvertU32ToFloat4(IM_COL32_BLACK_TRANS));
     ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, tmp_color);
@@ -3699,29 +3893,40 @@ void BaseRenderer::render_legend(int canvas_width, int canvas_height)
     GcodeHelper helper(m_scale, (int) m_time_estimate_mode, options_items, m_roles, *this, m_extrusions, m_print_statistics, m_extruder_ids,
                        m_filament_diameters, m_filament_densities, m_fold_icon_svg_texture);
 
-    auto wcfg = helper.prepare(m_fold, m_contentWidth);
+    const bool fill_with_code = !m_fold && !s_preview_section_fold && !m_showColor &&
+        !m_no_render_path && !wxGetApp().easy_mode();
+    auto wcfg = helper.prepare(m_fold, m_contentWidth, max_height, fill_with_code);
+    const auto remaining_height = [bottom] {
+        return std::floor(bottom - ImGui::GetCursorScreenPos().y - ImGui::GetStyle().WindowPadding.y);
+    };
     // A nearly opaque light background prevents the model/toolpath colors from
     // reducing G-code text contrast. Preserve the existing dark-theme opacity.
     wcfg.bgalpha = m_is_dark ? 0.2f : 0.95f;
     DispConfig().processWindows(
         "gcode_legend",
         [&]() {
-            {
+            m_legend_height = ImGui::GetWindowHeight();
+            if (!wxGetApp().get_shader("prepare_glass")) {
                 const ImGuiStyle& style     = ImGui::GetStyle();
                 ImVec2            win_pos   = ImGui::GetWindowPos();
                 ImVec2            win_sz    = ImGui::GetWindowSize();
                 ImDrawList*       bg        = ImGui::GetBackgroundDrawList();
-                const ImVec4      sh_rgb    = ImVec4(118.0f / 255.0f, 142.0f / 255.0f, 171.0f / 255.0f, 1.0f);
-                const float       alphas[8] = {0.050f, 0.040f, 0.032f, 0.026f, 0.020f, 0.014f, 0.010f, 0.006f};
-                const float       steps[8]  = {2.00f, 1.60f, 1.20f, 0.90f, 0.70f, 0.50f, 0.35f, 0.20f};
-                for (int i = 0; i < 8; ++i) {
-                    float spread = steps[i] * m_scale;
-                    float round  = style.WindowRounding + spread;
-                    float off_x  = spread * 0.10f;
-                    float off_y  = spread * 0.80f;
-                    ImU32 col    = ImGui::ColorConvertFloat4ToU32(ImVec4(sh_rgb.x, sh_rgb.y, sh_rgb.z, alphas[i]));
-                    bg->AddRectFilled(ImVec2(win_pos.x - off_x, win_pos.y + off_y),
-                                      ImVec2(win_pos.x + win_sz.x + off_x, win_pos.y + win_sz.y + spread + off_y), col, round);
+                if (!m_is_dark) {
+                    LightTheme::draw_shadow(bg, win_pos, ImVec2(win_pos.x + win_sz.x, win_pos.y + win_sz.y),
+                        style.WindowRounding, m_scale, LightTheme::ShadowRole::GCodePreview);
+                } else {
+                    const ImVec4      sh_rgb    = ImVec4(118.0f / 255.0f, 142.0f / 255.0f, 171.0f / 255.0f, 1.0f);
+                    const float       alphas[8] = {0.050f, 0.040f, 0.032f, 0.026f, 0.020f, 0.014f, 0.010f, 0.006f};
+                    const float       steps[8]  = {2.00f, 1.60f, 1.20f, 0.90f, 0.70f, 0.50f, 0.35f, 0.20f};
+                    for (int i = 0; i < 8; ++i) {
+                        float spread = steps[i] * m_scale;
+                        float round  = style.WindowRounding + spread;
+                        float off_x  = spread * 0.10f;
+                        float off_y  = spread * 0.80f;
+                        ImU32 col    = ImGui::ColorConvertFloat4ToU32(ImVec4(sh_rgb.x, sh_rgb.y, sh_rgb.z, alphas[i]));
+                        bg->AddRectFilled(ImVec2(win_pos.x - off_x, win_pos.y + off_y),
+                                          ImVec2(win_pos.x + win_sz.x + off_x, win_pos.y + win_sz.y + spread + off_y), col, round);
+                    }
                 }
             }
 
@@ -3736,132 +3941,84 @@ void BaseRenderer::render_legend(int canvas_width, int canvas_height)
             if (wxGetApp().easy_mode())
                 return;
 
-            bool  isReduceHeight      = false;
-            auto* notificationManager = wxGetApp().plater()->get_notification_manager();
-            if (notificationManager) {
-                size_t notificationNum = notificationManager->get_warning_and_error_notification_count();
-                if (notificationNum > 0) {
-                    isReduceHeight = true;
-                }
-            }
-
             bool option_folded = helper.showOption(m_showMark, m_showBed, m_showColor);
             if (option_folded)
                 return;
             if (m_showColor) {
                 ImGui::Dummy(ImVec2(0, 5));
-                int ret = DispConfig().combo(view_type_items_str, m_view_type_sel);
+                const int ret = DispConfig().combo(view_type_items_str, m_view_type_sel, m_scale);
                 if (ret >= 0) {
                     m_view_type_sel = ret;
-                    set_view_type(view_type_items[m_view_type_sel]);
+                    set_view_type(view_type_items[m_view_type_sel], !remove_moire_enabled());
                     m_contentWidth = -1.0f;
-                    reset_visible(view_type_items[m_view_type_sel]);
+                    if (!remove_moire_enabled())
+                        reset_visible(view_type_items[m_view_type_sel]);
                     // refresh_render_paths(false, false);
                     refresh_render_paths();
                     update_moves_slider();
                     wxGetApp().plater()->get_current_canvas3D()->set_as_dirty();
                 }
 
-                {
-                    if (!m_only_gcode_in_preview) {
-                        const bool        is_lite_mode = m_is_lite_mode;
-                        ImGuiContext&     g            = *GImGui;
-                        ImGuiWindow*      window       = g.CurrentWindow;
-                        const ImGuiStyle& style        = g.Style;
+                if (!m_only_gcode_in_preview) {
+                    const std::string label = _u8L("Lite Mode");
+                    const ImVec2 label_size = ImGui::CalcTextSize(label.c_str());
+                    const ImVec2 track_size(34.0f * m_scale, 18.0f * m_scale);
+                    const float gap = 6.0f * m_scale;
+                    const float right_aligned_x = ImGui::GetWindowContentRegionMax().x - label_size.x - gap - track_size.x;
+                    const float combo_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+                    if (right_aligned_x >= combo_end_x + ImGui::GetStyle().ItemSpacing.x)
+                        ImGui::SameLine(right_aligned_x);
+                    else
+                        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right_aligned_x));
 
-                        ImGui::SameLine();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(label.c_str());
+                    const bool label_hovered = ImGui::IsItemHovered();
+                    ImDrawList* draw = ImGui::GetWindowDrawList();
+                    const ImVec2 text_min = ImGui::GetItemRectMin();
+                    const ImVec2 text_max = ImGui::GetItemRectMax();
+                    draw->AddLine(ImVec2(text_min.x, text_max.y), text_max,
+                        label_hovered ? ImGui::GetColorU32(ImGuiWrapper::COL_CREALITY) : ImGui::GetColorU32(ImGuiCol_Text));
+                    if (ImGui::IsItemClicked()) {
+                        wxGetApp().open_browser_with_warning_dialog(wxGetApp().app_config->get("language").find("zh_CN") == 0
+                            ? "https://wiki.creality.com/zh/software/6-0/lite-mode"
+                            : "https://wiki.creality.com/en/software/6-0/lite-mode");
+                    }
 
-                        auto label   = _u8L("Lite Mode");
-                        auto labelsz = ImGui::CalcTextSize(label.c_str());
+                    ImGui::SameLine(0.0f, gap);
+                    const float hit_height = std::max(ImGui::GetFrameHeight(), track_size.y);
+                    const bool toggled = ImGui::InvisibleButton("##lite_mode_toggle", ImVec2(track_size.x, hit_height));
+                    const bool hovered = ImGui::IsItemHovered();
+                    const bool pressed = hovered && ImGui::IsItemActive();
+                    const bool configured = wxGetApp().app_config->get_bool("gcode_preview_lite_mode");
+                    const bool on = toggled ? !configured : configured;
 
-                        const float h = ImGui::GetTextLineHeight();
-                        ImVec2      switch_size(2.0f * h, h);
-                        ImVec2      grap_size(h, h);
+                    ImVec2 track_min = ImGui::GetItemRectMin();
+                    track_min.y += (hit_height - track_size.y) * 0.5f;
+                    const ImVec2 track_max(track_min.x + track_size.x, track_min.y + track_size.y);
+                    const auto track = CheckboxStyle::track(m_is_dark, on, true, hovered, pressed);
+                    ImGuiWrapper::draw_scope_switch_capsule(*draw, track_min, track_max, IM_COL32(track.r, track.g, track.b, 255));
 
-                        // draw text
-                        ImGui::SetCursorPosX(ImGui::GetWindowWidth() - grap_size.x - switch_size.x - labelsz.x - 2);
-                        ImVec2 p_start    = window->DC.CursorPos;
-                        bool   hover_text = ImGui::IsMouseHoveringRect(p_start, ImVec2(p_start.x + labelsz.x, p_start.y + labelsz.y));
-                        ImVec4 text_color = hover_text ? ImGuiWrapper::COL_CREALITY : ImGui::GetStyleColorVec4(ImGuiCol_Text);
-                        ImGui::TextColored(text_color, "%s", label.c_str());
+                    const ImU32 thumb = on ? IM_COL32(233, 255, 241, 255)
+                        : m_is_dark ? IM_COL32(178, 186, 198, 255) : IM_COL32_WHITE;
+                    const ImVec2 thumb_center(track_min.x + (on ? 25.0f : 9.0f) * m_scale,
+                        track_min.y + track_size.y * 0.5f);
+                    draw->AddCircleFilled(thumb_center, 6.0f * m_scale, thumb);
 
-                        ImVec2 textPos = ImGui::GetItemRectMin();
-                        ImGui::GetWindowDrawList()->AddLine(ImVec2(textPos.x, textPos.y + labelsz.y),
-                                                            ImVec2(textPos.x + labelsz.x, textPos.y + labelsz.y),
-                                                            ImGui::ColorConvertFloat4ToU32(text_color));
-
-                        if (ImGui::IsItemHovered()) {
-                            // ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                            if (ImGui::IsMouseClicked(0)) {
-                                wxGetApp().open_browser_with_warning_dialog(wxGetApp().app_config->get("language").find("zh_CN") == 0 ?
-                                                                                "https://wiki.creality.com/zh/software/6-0/lite-mode" :
-                                                                                "https://wiki.creality.com/en/software/6-0/lite-mode");
-                            }
-                        }
-
-                        ImGui::SameLine();
-
-                        // draw switch
-                        ImVec2 cur_pos = window->DC.CursorPos;
-                        ImVec2 p_min(cur_pos.x, cur_pos.y + g.Style.ItemSpacing.y);
-                        ImVec2 p_max = ImVec2(p_min.x + switch_size.x, p_min.y + switch_size.y);
-
-                        ImVec4 border_color = m_is_dark ? ImVec4(64.0f / 255.0f, 64.0f / 255.0f, 64.0f / 255.0f, 1.0f) :
-                                                          ImVec4(218.0f / 255.0f, 219.0f / 255.0f, 223.0f / 255.0f, 1.0f);
-                        ImGui::PushStyleColor(ImGuiCol_Border, border_color);
-                        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, is_lite_mode ? 0.0f : 1.0f);
-
-                        ImU32 sw_bg = is_lite_mode ? IM_COL32(8, 122, 51, 255) : IM_COL32_BLACK_TRANS;
-
-                        ImGui::RenderFrame(p_min, p_max, sw_bg, true, h * 0.5f);
-
-                        if (ImGui::IsMouseHoveringRect(p_start, p_max)) {
-                            ImGui::PushStyleColor(ImGuiCol_PopupBg, ImGuiWrapper::COL_WINDOW_BACKGROUND);
-                            ImGui::PushStyleColor(ImGuiCol_Border, {0, 0, 0, 0});
-                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 1.00f, 1.00f, 1.00f));
-
-                            std::string tooltip = _u8L(
-                                "In lite mode, only the essential toolpath data is displayed.\n"
-                                "If you need to view internal parameters such as infill, please disable this mode and "
-                                "re-slice the model.");
-                            ImGuiIO& io = ImGui::GetIO();
-                            BOOST_LOG_TRIVIAL(warning) << "GCodeViewer LiteMode tooltip, is_lite_mode=" << (is_lite_mode ? 1 : 0)
-                                                       << ", only_gcode_in_preview=" << (m_only_gcode_in_preview ? 1 : 0)
-                                                       << ", mouse_x=" << io.MousePos.x << ", mouse_y=" << io.MousePos.y;
-                            boost::log::core::get()->flush();
-                            ImGui::SetTooltip("%s", tooltip.c_str());
-                            /*ImGui::SetTooltip(_u8L("In lite mode, only the essential toolpath data is displayed.\n"
-                                                   "If you need to view internal parameters such as infill, please disable this mode and "
-                                                   "re-slice the model.")
-                                                  .c_str());*/
-                            ImGui::PopStyleColor(3);
-                        }
-
-                        if (is_lite_mode) {
-                            // on at right
-                            ImVec2 p = ImVec2(p_min.x + 1.0 * grap_size.x, p_min.y);
-                            ImGui::RenderFrame(p, ImVec2(p.x + grap_size.x, p.y + grap_size.y),
-                                               ImGui::ColorConvertFloat4ToU32(ImGuiWrapper::COL_CREALITY), true, h * 0.5f);
-                        } else {
-                            // off at left
-                            ImU32 fill_col = m_is_dark ? IM_COL32(3, 3, 3, 255) : IM_COL32(204, 204, 204, 255);
-                            ImGui::RenderFrame(p_min, ImVec2(p_min.x + grap_size.x, p_min.y + grap_size.y), fill_col, true, h * 0.5f);
-                        }
-
-                        bool toggled = ImGui::InvisibleButton("##lite_mode_toggle", switch_size);
-
-                        if (toggled) {
-                            bool k = !is_lite_mode;
-                            wxGetApp().app_config->set("gcode_preview_lite_mode", (k ? "true" : "false"));
-                            wxGetApp().plater()->invalid_slice_result_need_reslice();
-                        }
-
-                        ImGui::PopStyleColor();
-                        ImGui::PopStyleVar();
+                    if (label_hovered || hovered) {
+                        const std::string tooltip = _u8L(
+                            "In lite mode, only the essential toolpath data is displayed.\n"
+                            "If you need to view internal parameters such as infill, please disable this mode and "
+                            "re-slice the model.");
+                        ImGui::SetTooltip("%s", tooltip.c_str());
+                    }
+                    if (toggled) {
+                        wxGetApp().app_config->set("gcode_preview_lite_mode", on ? "true" : "false");
+                        wxGetApp().plater()->invalid_slice_result_need_reslice();
                     }
                 }
 
-                helper.showColorHeader(m_view_type, m_contentWidth);
+                helper.showColorHeader(m_view_type, m_contentWidth, m_is_lite_mode);
                 if (m_user_mode != wxGetApp().get_mode()) {
                     update_by_mode(wxGetApp().get_mode());
                     m_user_mode    = wxGetApp().get_mode();
@@ -3875,30 +4032,23 @@ void BaseRenderer::render_legend(int canvas_width, int canvas_height)
                                                      ImGuiWindowFlags_NoBackground;
                 const ImGuiID child_id = ImGui::GetID("color_table");
 
-                float pos_y    = ImGui::GetCursorScreenPos().y;
-                float canvas_h = wxGetApp().plater()->get_current_canvas3D()->get_canvas_size().get_height();
+                const float available = remaining_height();
+                if (available < 1.0f || !m_bLoaded)
+                    return;
+                const float table_height = m_color_table_height > 0.0f ? std::min(available, m_color_table_height) : available;
+                const bool child_is_visible = ImGui::BeginChild(child_id, ImVec2(-1.0f, table_height), false, child_flags);
 
-                float scale        = wxGetApp().plater()->get_current_canvas3D()->get_scale();
-                float reduceHeight = isReduceHeight ? GCODE_REDUCE_HEIGHT * scale : 20.0f;
-
-                const bool child_is_visible = ImGui::BeginChild(child_id, ImVec2(-1.0f, canvas_h - pos_y - reduceHeight), false,
-                                                                child_flags);
-
-                if (m_bLoaded) {
+                if (child_is_visible) {
                     helper.showColorTable(
                         m_view_type, m_custom_gcode_per_print_z, m_tools, m_is_lite_mode,
-                        [this]() {
-                            // refresh_render_paths(false, false);
-                            /*refresh_render_paths();
-                            update_moves_slider();
-                            wxGetApp().plater()->get_current_canvas3D()->set_as_dirty();*/
-                            on_visibility_changed();
-                        },
-                        [this]() {
-                            refresh(*m_gcode_result, wxGetApp().plater()->get_extruder_colors_from_plater_config(m_gcode_result));
-                            update_moves_slider();
-                            wxGetApp().plater()->get_current_canvas3D()->set_as_dirty();
-                        });
+                        [this]() { on_visibility_changed(); },
+                        [this]() { on_feedrate_travel_toggled(); });
+                    const ImGuiWindow* table = ImGui::GetCurrentWindow();
+                    const float measured = std::max(1.0f, std::ceil(table->DC.CursorMaxPos.y - table->DC.CursorStartPos.y));
+                    if (m_color_table_height != measured) {
+                        m_color_table_height = measured;
+                        wxGetApp().imgui()->set_requires_extra_frame();
+                    }
                 }
 
 #if 0
@@ -3951,7 +4101,14 @@ void BaseRenderer::render_legend(int canvas_width, int canvas_height)
                 }
                 if (line == 0)
                     line = 1;
-                gcode_window.renderGcode(line, canvas_width, canvas_height, isReduceHeight);
+                const float height = remaining_height();
+                if (height < 1.0f)
+                    return;
+                const ImGuiWindowFlags flags = ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                    ImGuiWindowFlags_NoScrollWithMouse;
+                if (ImGui::BeginChild("##gcode_lines", ImVec2(0.0f, height), false, flags))
+                    gcode_window.renderGcode(line);
+                ImGui::EndChild();
             }
         },
         wcfg);
@@ -4032,7 +4189,8 @@ void BaseRenderer::render_all_plates_stats(const std::vector<const GCodeProcesso
     std::vector<double> support_used_filaments_m_all_plates;
     std::vector<double> support_used_filaments_g_all_plates;
     float total_time_all_plates = 0.0f;
-    float total_cost_all_plates = 0.0f;
+    double total_cost_all_plates = 0.0;
+    double machine_cost_all_plates = 0.0;
     bool show_detailed_statistics_page = false;
     std::map<int, float> plate_time; // map<plate_idx, time_s>
     struct ColumnData {
@@ -4106,7 +4264,10 @@ void BaseRenderer::render_all_plates_stats(const std::vector<const GCodeProcesso
         }
         ImGui::Separator();
     };
-    auto get_used_filament_from_volume = [this, imperial_units, &filament_diameters, &filament_densities](double volume, int extruder_id) {
+    auto get_used_filament_from_volume = [imperial_units, &filament_diameters, &filament_densities](double volume, int extruder_id) {
+        if (extruder_id < 0 || size_t(extruder_id) >= filament_diameters.size() ||
+            size_t(extruder_id) >= filament_densities.size())
+            return std::pair<double, double> { 0.0, 0.0 };
         double koef = imperial_units ? 1.0 / GizmoObjectManipulation::in_to_mm : 0.001;
         std::pair<double, double> ret = { koef * volume / (PI * sqr(0.5 * filament_diameters[extruder_id])),
                                             volume * filament_densities[extruder_id] * 0.001 };
@@ -4118,49 +4279,27 @@ void BaseRenderer::render_all_plates_stats(const std::vector<const GCodeProcesso
     // title and item data
     {
         PartPlateList& plate_list = wxGetApp().plater()->get_partplate_list();
-        PresetBundle *preset_bundle_for_summary = wxGetApp().preset_bundle;
-        const size_t num_physical_for_summary = preset_bundle_for_summary ? preset_bundle_for_summary->filament_presets.size() : 0;
+        const size_t num_physical_for_summary = filament_diameters.size();
         for (auto plate : plate_list.get_nonempty_plate_list())
         {
             auto plate_print_statistics = plate->get_slice_result()->print_statistics;
-            auto plate_extruders_raw   = plate->get_extruders(true);
 
-            // Expand mixed filament IDs into their physical component IDs
-            // before accumulation. The G-code already resolves mixed filaments
-            // to physical extruders at slice time, so volumes are stored under
-            // physical IDs in the statistics maps.
+            // Slice statistics are keyed by final 0-based physical tools. Use
+            // those actual keys as the authority; runtime virtual IDs from the
+            // model are neither statistics keys nor safe physical-array indices.
             std::vector<size_t> plate_extruders;
-            for (size_t eid : plate_extruders_raw) {
-                if (preset_bundle_for_summary && preset_bundle_for_summary->mixed_filaments.is_mixed(static_cast<unsigned int>(eid), num_physical_for_summary)) {
-                    const MixedFilament* mf = preset_bundle_for_summary->mixed_filaments.mixed_filament_from_id(static_cast<unsigned int>(eid), num_physical_for_summary);
-                    if (mf) {
-                        plate_extruders.push_back(mf->component_a);
-                        plate_extruders.push_back(mf->component_b);
-                        // Support both formats for gradient_component_ids
-                        if (mf->gradient_component_ids.find('|') != std::string::npos) {
-                            std::string tok;
-                            for (char c : mf->gradient_component_ids) {
-                                if (c >= '0' && c <= '9') {
-                                    tok.push_back(c);
-                                } else if (c == '|') {
-                                    if (!tok.empty()) {
-                                        try { plate_extruders.push_back(static_cast<unsigned int>(std::stoi(tok))); } catch (...) {}
-                                        tok.clear();
-                                    }
-                                }
-                            }
-                            if (!tok.empty()) {
-                                try { plate_extruders.push_back(static_cast<unsigned int>(std::stoi(tok))); } catch (...) {}
-                            }
-                        } else {
-                            for (char c : mf->gradient_component_ids)
-                                if (c >= '1' && c <= '9') plate_extruders.push_back(static_cast<unsigned int>(c - '0'));
-                        }
-                    }
-                } else {
-                    plate_extruders.push_back(eid);
-                }
-            }
+            for (size_t runtime_id_1based : plate->get_extruders(true))
+                if (runtime_id_1based >= 1 && runtime_id_1based <= num_physical_for_summary)
+                    plate_extruders.push_back(runtime_id_1based);
+            auto append_statistics_tools = [&plate_extruders, num_physical_for_summary](const auto &volumes) {
+                for (const auto &entry : volumes)
+                    if (entry.first < num_physical_for_summary)
+                        plate_extruders.push_back(entry.first + 1);
+            };
+            append_statistics_tools(plate_print_statistics.model_volumes_per_extruder);
+            append_statistics_tools(plate_print_statistics.flush_per_filament);
+            append_statistics_tools(plate_print_statistics.wipe_tower_volumes_per_extruder);
+            append_statistics_tools(plate_print_statistics.support_volumes_per_extruder);
             std::sort(plate_extruders.begin(), plate_extruders.end());
             plate_extruders.erase(std::unique(plate_extruders.begin(), plate_extruders.end()), plate_extruders.end());
 
@@ -4199,6 +4338,7 @@ void BaseRenderer::render_all_plates_stats(const std::vector<const GCodeProcesso
             Print     *print;
             plate->get_print((PrintBase **) &print, nullptr, nullptr);
             total_cost_all_plates += print->print_statistics().total_cost;
+            machine_cost_all_plates += print->print_statistics().machine_cost;
         }
        
         for (auto it = model_volume_of_extruders_all_plates.begin(); it != model_volume_of_extruders_all_plates.end(); it++) {
@@ -4380,19 +4520,17 @@ void BaseRenderer::render_all_plates_stats(const std::vector<const GCodeProcesso
         ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.1));
         ImGui::Dummy({ window_padding, window_padding });
         ImGui::SameLine();
-        // The material cost of every plate plus the machine's hourly rate over their total time.
-        const double machine_cost_all_plates = machine_cost_for_display(total_time_all_plates);
         imgui.text(_u8L("Total cost") + ":");
         ImGui::SameLine();
         char buf[64];
         ::sprintf(buf, "%.2f", total_cost_all_plates + machine_cost_all_plates);
         imgui.text(buf);
-        if (machine_cost_all_plates > 0.) {
+        if (machine_cost_all_plates > 0.0) {
             ImGui::Dummy({ window_padding, window_padding });
             ImGui::SameLine();
-            ::sprintf(buf, "%s:%.2f  %s:%.2f", _u8L("Material Cost").c_str(), total_cost_all_plates,
-                      _u8L("Machine Cost").c_str(), machine_cost_all_plates);
-            imgui.text(buf);
+            imgui.text(_u8L("Material Cost") + ": " + (boost::format("%.2f") % total_cost_all_plates).str());
+            ImGui::SameLine();
+            imgui.text(_u8L("Machine Cost") + ": " + (boost::format("%.2f") % machine_cost_all_plates).str());
         }
 
         if (!plate_time.empty()) {

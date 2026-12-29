@@ -2770,7 +2770,9 @@ static void ImFontAtlasBuildRenderDefaultTexData(ImFontAtlas* atlas)
             atlas->TexPixelsRGBA32[offset] = atlas->TexPixelsRGBA32[offset + 1] = atlas->TexPixelsRGBA32[offset + w] = atlas->TexPixelsRGBA32[offset + w + 1] = IM_COL32_WHITE;
         }
     }
-    atlas->TexUvWhitePixel = ImVec2((r->X + 0.5f) * atlas->TexUvScale.x, (r->Y + 0.5f) * atlas->TexUvScale.y);
+    // Sample the centre of the 2x2 white block. With linear filtering a UV
+    // rounded towards its outer edge can tint solid shapes with the background.
+    atlas->TexUvWhitePixel = ImVec2((r->X + 1.0f) * atlas->TexUvScale.x, (r->Y + 1.0f) * atlas->TexUvScale.y);
 }
 
 static void ImFontAtlasBuildRenderLinesTexData(ImFontAtlas* atlas)

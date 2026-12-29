@@ -2,9 +2,12 @@
 #define slic3r_Fill_Tower_FillLayerFilamentWipePacking_hpp_
 
 #include "../../libslic3r.h"
+#include "../../FDM/FlushReceiver/Plan.hpp"
 
 #include <map>
 #include <set>
+#include <cstddef>
+#include <vector>
 
 namespace Slic3r {
 
@@ -58,6 +61,50 @@ LayerFilamentWipePackingPlan plan_layer_filament_wipe_packing(
     const std::set<LayerFilamentWipePackingTransition>& blocked_transitions = {},
     bool use_actual_trajectory_capacity = false,
     bool perform_density_search = true);
+
+/// Model density hints for automatic no-tower flushing. Native support stays
+/// fixed and is allocated first; only rebuilt real model paths grant credit.
+struct ModelDensityPlan
+{
+    std::map<const Surface*, float> sparse_infill_densities;
+    // Statistic only: each growing layer retains its independently checked
+    // request. No maximum is propagated to other layers or support geometry.
+    float       max_requested_density = 0.f;
+    std::size_t target_transitions = 0;
+    std::size_t support_credited_transitions = 0;
+    std::size_t model_credited_transitions = 0;
+    bool        density_increased = false;
+    std::map<coord_t, float> requested_densities_by_layer;
+    std::vector<FlushReceiver::EventDensityTarget> event_targets;
+    // Model growth statistic; excludes untouched skin/perimeters and support.
+    // This is not measured net filament saved.
+    double added_geometry_mm3 = 0.;
+};
+
+/// Automatic model density follows no-tower mode independently of legacy
+/// flush permissions. Native support participates through the fixed source pool.
+bool model_density_mode_enabled(const Print& print);
+
+// Lifetime is restricted to the synchronous replans of one export. The
+// implementation stores only simulated group metrics tied to prepared regions.
+struct IdlePurgeDensityCache
+{
+    IdlePurgeDensityCache();
+    ~IdlePurgeDensityCache();
+    void clear();
+    IdlePurgeDensityCache(const IdlePurgeDensityCache&) = delete;
+    IdlePurgeDensityCache& operator=(const IdlePurgeDensityCache&) = delete;
+
+    struct LayerTrials;
+    std::vector<LayerTrials> layers;
+};
+
+/// Preserve native support priority, then search model density for the actual
+/// event remainder. User model floors, E5 search reserve and final real-path
+/// credit rules remain unchanged. Trials never authorize executable credit.
+ModelDensityPlan plan_model_density(const Print& print, const ToolOrdering& tool_ordering,
+                                    IdlePurgeDensityCache* cache = nullptr,
+                                    const std::set<double>* heights = nullptr);
 
 } // namespace FillTower
 

@@ -10,6 +10,7 @@
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Polygon.hpp"
+#include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/AABBTreeIndirect.hpp"
@@ -21,6 +22,7 @@ class PrintObject;
 class ExtrusionLoop;
 class Print;
 class Layer;
+class PrintRegion;
 
 namespace EdgeGrid {
 class Grid;
@@ -38,6 +40,14 @@ enum class EnforcedBlockedSeamPoint {
   Enforced = 2,
 };
 
+// V2-only identity for a same-flow original ring and its real extrusion ring.
+struct V2ReferenceRing {
+  const PrintRegion *region = nullptr;
+  Polygon actual;
+  Polygon reference;
+  std::shared_ptr<const ExPolygon> parent;
+};
+
 // struct representing single perimeter loop
 struct Perimeter {
   size_t start_index{};
@@ -45,8 +55,13 @@ struct Perimeter {
   size_t seam_index{};
   std:: vector<size_t> candidate_seam_indexs;
   float flow_width{};
+  float actual_height{}; // Detached model bands only; ordinary layers keep their native height.
   // Preserve loop topology so alignment cannot switch between a hole and a solid contour.
   std::optional<ExtrusionLoopRole> loop_role;
+  // Complete rings prevent alignment and real-loop lookup from borrowing an
+  // adjacent island or hole. Only original-reference V2 perimeters use these.
+  std::optional<V2ReferenceRing> v2_reference;
+  std::optional<size_t> v2_track_id;
 
   // During alignment, a final position may be stored here. In that case, finalized is set to true.
   // Note that final seam position is not limited to points of the perimeter loop. In theory it can be any position
@@ -145,6 +160,8 @@ public:
   std::unordered_map<const PrintObject*, PrintObjectSeamData> m_seam_per_object;
 
   void init(const Print &print, std::function<void(void)> throw_if_canceled_func);
+  // Immutable geometry views may supply actual merged-band perimeter layers.
+  void init(const std::vector<const PrintObject *> &objects, std::function<void(void)> throw_if_canceled_func);
 
   void place_seam(const Layer *layer, ExtrusionLoop &loop, bool external_first, const Point &last_pos, float& overhang) const;
 private:
@@ -161,6 +178,7 @@ private:
       const Vec3f& projected_position,
       const size_t layer_idx, const float max_distance,
       const std::optional<ExtrusionLoopRole> &expected_loop_role,
+      const std::optional<size_t> &expected_v2_track_id,
       const SeamPlacerImpl::SeamComparator &comparator) const;
 };
 

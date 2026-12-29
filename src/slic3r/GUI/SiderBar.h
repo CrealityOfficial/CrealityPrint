@@ -107,6 +107,7 @@ class SidebarPrinter : public wxPanel
 public:
     SidebarPrinter(Plater* parent);
     void update();
+    void refresh_preset_choice();
     void on_bed_type_change(BedType bed_type);
     void rescale();
     void sys_color_changed();
@@ -122,6 +123,7 @@ public:
 
     std::vector<NozzleVariantInfo> nozzle_items(int physical_extruder_id) const;
     int get_selection_nozzle_variant(int physical_extruder_id) const;
+    bool apply_manual_nozzle_settings(const std::vector<NozzleVariantInfo>& targets);
     bool select_nozzle_variant(int physical_extruder_id, int variant_index);
     bool select_nozzle_variants(const std::vector<int>& variant_indices);
     bool is_multi_extruder() const;

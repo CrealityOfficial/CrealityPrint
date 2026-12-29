@@ -195,9 +195,14 @@ bool WipeTowerTiming::can_wait(size_t index, const Site& current, double overdue
     return false;
 }
 
-bool WipeTowerTiming::periodic_site(double time, double interval, size_t pending_change, SiteKind kind, unsigned tool)
+bool WipeTowerTiming::periodic_site(double time, double interval, size_t pending_change, SiteKind kind,
+                                   unsigned tool, std::optional<double> channel_idle)
 {
     m_sites.push_back({m_changes.size(), pending_change, time, interval, kind, tool, {}});
+    if (channel_idle) {
+        m_channel_schedule = true;
+        return *channel_idle >= interval;
+    }
     const double overdue = (time - m_periodic_origin) - interval;
     if (overdue < 0.) return false;
     if (m_waiting && overdue > max_flush_delay) m_missed_window = true;
@@ -222,7 +227,10 @@ void WipeTowerTiming::flushed(double end_time, double next_interval)
 std::optional<std::vector<float>> WipeTowerTiming::predict(const Layout& baseline, const Layout& next,
                                                           const Print& print) const
 {
-    if (m_dynamic_interval || baseline.size() != m_changes.size() || next.size() != baseline.size() || baseline.empty())
+    // The layout projection only tracks a single periodic origin. Measure
+    // channel-specific purge completions in the full motion planner.
+    if (m_channel_schedule || m_dynamic_interval || baseline.size() != m_changes.size() ||
+        next.size() != baseline.size() || baseline.empty())
         return {};
     std::vector<double> offsets;
     offsets.reserve(next.size());
