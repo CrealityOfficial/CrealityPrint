@@ -1898,6 +1898,10 @@ void ObjectDataViewModel::ReparentObject(ObjectDataViewModelNode* plate, ObjectD
     object->m_parent = plate;
     plate->Append(object);
     ItemAdded(wxDataViewItem(plate), wxDataViewItem(object));
+
+    // If some item has a children, just to add a deleted item is not enough on Linux
+    // We should to add all its children separately
+    AddAllChildren(wxDataViewItem(object));
 }
 
 wxDataViewItem ObjectDataViewModel::ReorganizeChildren( const int current_volume_id,
