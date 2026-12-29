@@ -22,6 +22,8 @@
 
 namespace Slic3r { namespace GUI {
 
+class StyledRadioButton;
+
 
 #define DESIGN_SELECTOR_NOMORE_COLOR wxColour(248, 248, 248)
 #define DESIGN_GRAY900_COLOR wxColour(38, 46, 48)
@@ -112,6 +114,10 @@ public:
     // debug mode
     ::CheckBox * m_developer_mode_ckeckbox   = {nullptr};
     ::CheckBox * m_internal_developer_mode_ckeckbox = {nullptr};
+    ::CheckBox * m_factory_mode_checkbox = {nullptr};
+    StyledRadioButton* m_basic_role_radio = {nullptr};
+    StyledRadioButton* m_professional_role_radio = {nullptr};
+    void sync_developer_mode_controls();
     ::CheckBox * m_dark_mode_ckeckbox        = {nullptr};
     ::TextInput *m_backup_interval_textinput = {nullptr};
 

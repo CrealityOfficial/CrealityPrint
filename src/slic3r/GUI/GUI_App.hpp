@@ -359,6 +359,8 @@ private:
       //try again when subscription fails
     void            on_start_subscribe_again(std::string dev_id);
     void            openDevelopMode(bool open);
+    // Turns the developer mode of the Preferences shortcut on or off for this session.
+    void            set_factory_mode(bool enable);
     void            initDevelopParams();
     bool            isAlpha();
     bool            isDevelopParams(const std::string key);
