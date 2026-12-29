@@ -19,6 +19,10 @@ class GLGizmoMove3D : public GLGizmoBase
     Vec3d m_starting_drag_position{ Vec3d::Zero() };
     Vec3d m_starting_box_center{ Vec3d::Zero() };
     Vec3d m_starting_box_bottom_center{ Vec3d::Zero() };
+    // Center of the selection and world position of each grabber, in the current reference system
+    // (world axes, or the object's axes when "Object coordinates" is checked).
+    Vec3d m_center{ Vec3d::Zero() };
+    std::array<Vec3d, 3> m_grabber_world_pos{ Vec3d::Zero(), Vec3d::Zero(), Vec3d::Zero() };
 
     struct GrabberConnection
     {

@@ -77,8 +77,9 @@ void GLGizmoMove3D::on_start_dragging()
 
     m_displacement = Vec3d::Zero();
     const BoundingBoxf3& box = m_parent.get_selection().get_bounding_box();
-    m_starting_drag_position = m_grabbers[m_hover_id].center;
-    m_starting_box_center = box.center();
+    // The drag direction is the hovered grabber's axis in the current reference system.
+    m_starting_drag_position = m_grabber_world_pos[m_hover_id];
+    m_starting_box_center = m_center;
     m_starting_box_bottom_center = box.center();
     m_starting_box_bottom_center(2) = box.min(2);
 }
@@ -123,22 +124,28 @@ void GLGizmoMove3D::on_render()
     glsafe(::glEnable(GL_DEPTH_TEST));
 
     const BoundingBoxf3& box = selection.get_bounding_box();
-    const Vec3d& center = box.center();
     float space_size = 20.f *INV_ZOOM;
 
 #if ENABLE_FIXED_GRABBER
-    // x axis
-    m_grabbers[0].center = { box.max.x() + space_size, center.y(), center.z() };
-    // y axis
-    m_grabbers[1].center = { center.x(), box.max.y() + space_size, center.z() };
-    // z axis
-    m_grabbers[2].center = { center.x(), center.y(), box.max.z() + space_size };
+    // Bounding box in the current reference system: centered on the origin of its frame, which ref_trafo places
+    // at the selection's center with the world's or the object's orientation.
+    const auto& [ref_box, ref_trafo] = selection.get_bounding_box_in_current_reference_system();
+    m_center = ref_trafo.translation();
+    const Vec3d& center = m_center;
 
     for (int i = 0; i < 3; ++i) {
+        // The grabber is placed in the reference frame, and its matrix turns it (and its cone) to that frame's axis.
+        Vec3d local_center = Vec3d::Zero();
+        local_center[i] = ref_box.max[i] + space_size;
+        m_grabbers[i].center      = local_center;
+        m_grabbers[i].matrix      = ref_trafo;
+        m_grabber_world_pos[i]    = ref_trafo * local_center;
         m_grabbers[i].color       = AXES_COLOR[i];
         m_grabbers[i].hover_color = AXES_HOVER_COLOR[i];
     }
 #else
+    m_center = box.center();
+    const Vec3d& center = m_center;
     // x axis
     m_grabbers[0].center = { box.max.x() + Offset, center.y(), center.z() };
     m_grabbers[0].color = AXES_COLOR[0];
@@ -150,6 +157,8 @@ void GLGizmoMove3D::on_render()
     // z axis
     m_grabbers[2].center = { center.x(), center.y(), box.max.z() + Offset };
     m_grabbers[2].color = AXES_COLOR[2];
+    for (int i = 0; i < 3; ++i)
+        m_grabber_world_pos[i] = m_grabbers[i].center;
 #endif
 
     glsafe(::glLineWidth((m_hover_id != -1) ? 2.0f : 1.5f));
@@ -168,7 +177,7 @@ void GLGizmoMove3D::on_render()
 
                 // vertices
                 init_data.add_vertex((Vec3f)center.cast<float>());
-                init_data.add_vertex((Vec3f)m_grabbers[id].center.cast<float>());
+                init_data.add_vertex((Vec3f)m_grabber_world_pos[id].cast<float>());
 
                 // indices
                 init_data.add_line(0, 1);

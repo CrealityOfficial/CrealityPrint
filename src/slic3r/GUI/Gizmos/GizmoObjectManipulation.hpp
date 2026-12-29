@@ -84,6 +84,8 @@ public:
     bool            m_new_enabled {true};
     bool            m_uniform_scale {true};
     ECoordinatesType m_coordinates_type{ ECoordinatesType::World };
+    // User choice: orient the Move and Rotate gizmos along the selected object's (or part's) axes.
+    bool            m_object_coordinates{ false };
 
     bool            m_show_clear_rotation { false };
     bool            m_show_clear_scale { false };
@@ -111,7 +113,10 @@ public:
     bool        get_uniform_scaling() const { return m_uniform_scale; }
 
     void             set_coordinates_type(ECoordinatesType type);
+    // Reference system of the Move and Rotate gizmos: the selection's own axes when "Object coordinates" is
+    // checked in one of them, the world otherwise. The numeric fields keep using m_coordinates_type.
     ECoordinatesType get_coordinates_type() const;
+    void             render_object_coordinates_checkbox(ImGuiWrapper* imgui_wrapper);
     bool             is_world_coordinates() const { return m_coordinates_type == ECoordinatesType::World; }
     bool             is_instance_coordinates() const { return m_coordinates_type == ECoordinatesType::Instance; }
     bool             is_local_coordinates() const { return m_coordinates_type == ECoordinatesType::Local; }
