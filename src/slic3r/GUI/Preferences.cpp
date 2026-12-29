@@ -1325,6 +1325,13 @@ wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *pa
 
      //// save config
     checkbox->Bind(wxEVT_TOGGLEBUTTON, [this, checkbox, param, paint_mode_hint](wxCommandEvent &e) {
+        if (param == "is_factory_mode") {
+            // GUI_App switches the mode and refreshes the settings tabs; the app resets it on every start.
+            wxGetApp().set_factory_mode(checkbox->GetValue());
+            sync_developer_mode_controls();
+            e.Skip();
+            return;
+        }
         if (param == "enable_gpu_paint" && !checkbox->IsEnabled())
             return;
         if (param == "enable_gpu_paint") {
@@ -1449,6 +1456,7 @@ wxBoxSizer *PreferencesDialog::create_item_checkbox(wxString title, wxWindow *pa
     //// for debug mode
     if (param == "developer_mode") { m_developer_mode_ckeckbox = checkbox; }
     if (param == "internal_developer_mode") { m_internal_developer_mode_ckeckbox = checkbox; }
+    if (param == "is_factory_mode") { m_factory_mode_checkbox = checkbox; }
 
 
     checkbox->SetToolTip(tooltip);
@@ -1672,6 +1680,8 @@ wxBoxSizer* PreferencesDialog::create_item_role_radiobutton(wxString title, wxWi
     });
     auto professional_radio = new StyledRadioButton(parent, _L("Professional"));
     professional_radio->SetValue(app_config->get("role_type") == "1");
+    m_basic_role_radio        = basic_radio;
+    m_professional_role_radio = professional_radio;
     professional_radio->Bind(wxEVT_RADIOBUTTON, [&](wxCommandEvent& event) {
         app_config->set("role_type", "1");
         Slic3r::GUI::wxGetApp().save_mode(comAdvanced, !app_config->has("user_mode"));
@@ -1762,10 +1772,22 @@ PreferencesDialog::PreferencesDialog(wxWindow *parent, wxWindowID id, const wxSt
             app_config->set("role_type", "1");
             //Slic3r::GUI::wxGetApp().save_mode(comDevelop);
             Slic3r::GUI::wxGetApp().openDevelopMode(true);
+            sync_developer_mode_controls();
             return;
         }
         evt.Skip();
     });
+}
+
+void PreferencesDialog::sync_developer_mode_controls()
+{
+    if (m_factory_mode_checkbox)
+        m_factory_mode_checkbox->SetValue(app_config->get("is_factory_mode") == "true");
+    const bool professional = app_config->get("role_type") == "1";
+    if (m_professional_role_radio && professional)
+        m_professional_role_radio->SetValue(true);
+    else if (m_basic_role_radio && !professional)
+        m_basic_role_radio->SetValue(true);
 }
 
 void PreferencesDialog::create()
@@ -2095,6 +2117,14 @@ wxWindow* PreferencesDialog::create_general_page()
     sizer_page->Add(create_item_checkbox(_L("Bypass proxy for LAN printers"), page,
         _L("Connect directly to LAN printers. Turn this off to use your proxy settings."), 50,
         RemotePrint::LanPrinterProxy::config_key), 0, wxTOP, FromDIP(3));
+    if (!wxGetApp().isAlpha()) {
+        // The same mode as the Ctrl+Shift+Alt+K shortcut (Cmd+Shift+Ctrl+K on macOS) in this dialog.
+        sizer_page->AddSpacer(FromDIP(5));
+        sizer_page->Add(create_item_checkbox(_L("Developer mode"), page,
+            _L("Unlock the locked settings of Creality presets and show the development settings. "
+               "Selects the Professional role. It is turned off when the app is closed."),
+            50, "is_factory_mode"), 0, wxTOP, FromDIP(3));
+    }
 
     page->SetSizer(sizer_page);
     page->Fit();

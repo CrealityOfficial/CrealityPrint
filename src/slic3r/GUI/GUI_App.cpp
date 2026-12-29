@@ -4283,6 +4283,18 @@ void GUI_App::openDevelopMode(bool open)
     update_develop_state();
 }
 
+void GUI_App::set_factory_mode(bool enable)
+{
+    if (isAlpha())
+        return;
+
+    // Same as the Preferences shortcut, which also selects the Professional role.
+    if (enable)
+        app_config->set("role_type", "1");
+    if ((app_config->get("is_factory_mode") == "true") != enable)
+        update_develop_state();
+}
+
 void GUI_App::initDevelopParams()
 {
     app_config->set("is_factory_mode", "false");
