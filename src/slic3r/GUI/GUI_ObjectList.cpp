@@ -6796,6 +6796,57 @@ void ObjectList::toggle_printable_state()
     wxGetApp().plater()->reload_paint_after_background_process_apply();
 }
 
+static std::vector<int> selected_object_idxs(const ObjectList* list, const ObjectDataViewModel* model)
+{
+    wxDataViewItemArray sels;
+    list->GetSelections(sels);
+    std::vector<int> obj_idxs;
+    for (const wxDataViewItem& item : sels) {
+        if (model->GetItemType(item) & (itObject | itInstance))
+            obj_idxs.emplace_back(model->GetObjectIdByItem(item));
+    }
+    sort(obj_idxs.begin(), obj_idxs.end());
+    obj_idxs.erase(unique(obj_idxs.begin(), obj_idxs.end()), obj_idxs.end());
+    return obj_idxs;
+}
+
+bool ObjectList::get_auto_drop_state() const
+{
+    for (int obj_idx : selected_object_idxs(this, m_objects_model)) {
+        const ModelObject* obj = object(obj_idx);
+        if (obj == nullptr)
+            continue;
+        for (const ModelInstance* inst : obj->instances)
+            if (!inst->auto_drop)
+                return false;
+    }
+    return true;
+}
+
+void ObjectList::toggle_auto_drop_state()
+{
+    const std::vector<int> obj_idxs = selected_object_idxs(this, m_objects_model);
+    if (obj_idxs.empty())
+        return;
+
+    const bool auto_drop = !get_auto_drop_state();
+    take_snapshot(auto_drop ? "Enable Auto-Drop" : "Disable Auto-Drop");
+
+    for (int obj_idx : obj_idxs) {
+        ModelObject* obj = object(obj_idx);
+        if (obj == nullptr)
+            continue;
+        for (ModelInstance* inst : obj->instances)
+            inst->auto_drop = auto_drop;
+        if (auto_drop) {
+            // Put the object back on the bed now, as it would have been after its last move.
+            obj->invalidate_bounding_box();
+            obj->ensure_on_bed();
+            wxGetApp().plater()->changed_object(*obj);
+        }
+    }
+}
+
 ModelObject* ObjectList::object(const int obj_idx) const
 {
     if (obj_idx < 0 || obj_idx >= (int)m_objects->size())
