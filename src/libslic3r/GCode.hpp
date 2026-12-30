@@ -359,6 +359,8 @@ public:
                             const Polyline* tower_wipe_path = nullptr, bool* tower_tail_wiped = nullptr);
     std::string     unretract(const double limitSpeed = 0.0f);
     std::string     unretract(const double limitSpeed, ExtrusionRole role);
+    // Z for moves that cross the bed when printing by object: above every finished object, or z if that is higher.
+    double          z_above_finished_objects(double z) const;
     std::string     set_extruder(unsigned int extruder_id, double print_z, bool by_object = false, bool change_tool = true, bool run_change_filament_gcode = true,
                                  const Vec2f* tool_change_pos_on_plate = nullptr,
                                  const FlushReceiver::TransitionPlan* receiver_plan = nullptr);
@@ -1028,6 +1030,8 @@ private:
     float                               m_last_height{ 0.0f };
     float                               m_last_layer_z{ 0.0f };
     float                               m_max_layer_z{ 0.0f };
+    // Printing by object: top of the tallest object already finished, 0 until the first one is done.
+    float                               m_finished_objects_max_z{ 0.0f };
     float                               m_last_width{ 0.0f };
     double                              m_skeleton_flush_line_width{ 0.0 };
     bool                                m_skeleton_flush_slowdown_speed_active{ false };
