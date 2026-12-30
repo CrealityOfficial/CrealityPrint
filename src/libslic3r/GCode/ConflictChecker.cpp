@@ -441,7 +441,9 @@ ToolpathOutsideResultOpt ConflictChecker::find_toolpath_outside(const PrintObjec
             }
 
             for (const PrintInstance& instance : obj->instances()) {
-                Point shift = instance.shift; 
+                // printable_area is plate-local, while instance.shift includes the
+                // plate's scene offset. Compare toolpaths in the bed's coordinates.
+                const Point shift = instance.shift_without_plate_offset();
                 // Strict interior only: boundary points retain Polygon::contains semantics.
                 if (rectangular_bed.defined && path_bounds.defined &&
                     path_bounds.min.x() + shift.x() > rectangular_bed.min.x() &&
@@ -454,9 +456,9 @@ ToolpathOutsideResultOpt ConflictChecker::find_toolpath_outside(const PrintObjec
                     for (const auto& layer : layers) {
                         for (const auto& path : layer.paths) {
                             for (const Point& pt_local : path.polyline.points) {
-                                Point pt_world = pt_local + shift;
+                                Point pt_bed = pt_local + shift;
 
-                                if (!is_point_inside_bed(pt_world)) {
+                                if (!is_point_inside_bed(pt_bed)) {
                                     return true; 
                                 }
                             }

@@ -34,6 +34,7 @@ add_executable(${_TEST_NAME}_tests
 	test_multi_diameter_tree.cpp
 	test_placeholder_parser.cpp
 	test_gcode_processor.cpp
+	test_toolpath_outside.cpp
 	test_zaa_preview.cpp
 	test_preset_config_cache.cpp
 	test_mixed_filament.cpp
