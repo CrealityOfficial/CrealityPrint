@@ -13125,6 +13125,8 @@ void GLCanvas3D::_check_and_update_toolbar_icon_scale()
     // Update collapse toolbar
     CollapseBar::GLToolbar& collapse_toolbar = wxGetApp().plater()->get_collapse_toolbar();
     collapse_toolbar.set_enabled(wxGetApp().plater()->get_sidebar_docking_state() != Sidebar::None);
+    // _render_process_toolbar() doesn't draw the toolbar while the sidebar is collapsed, so it must not
+    // take the mouse or show tooltips then either.
     bool toolbar_enabled = wxGetApp().plater()->get_sidebar_docking_state() != Sidebar::None &&
                            !wxGetApp().plater()->is_sidebar_collapsed() &&
                            false == wxGetApp().params_panel()->current_tab_is_plate_settings() &&

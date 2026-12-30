@@ -548,6 +548,9 @@ namespace ProcessBar {
 		if (!m_enabled)
 			return {};
 		std::string tooltip;
+		// An item keeps the hover state it had when the toolbar was disabled.
+		if (!m_enabled)
+			return tooltip;
 
 		for (GLToolbarItem* item : m_items)
 		{
