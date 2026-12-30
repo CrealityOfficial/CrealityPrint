@@ -6726,6 +6726,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     m_last_height  = 0.f;
     m_last_layer_z = 0.f;
     m_max_layer_z  = 0.f;
+    m_finished_objects_max_z = 0.f;
     m_last_width = 0.f;
     m_is_overhang_fan_on = false;
     m_is_supp_interface_fan_on = false;
@@ -7908,7 +7909,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     else {
                         file.write(this->retract());
                     }
-                    file.write(m_writer.travel_to_z(m_max_layer_z));
+                    file.write(m_writer.travel_to_z(this->z_above_finished_objects(m_writer.get_position().z())));
                     file.write(this->travel_to(Point(0, 0), erNone, "move to origin position for next object"));
                     m_enable_cooling_markers = true;
                     // Disable motion planner when traveling to first object point.
@@ -7940,6 +7941,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     }
                 }
                 ++ finished_objects;
+                m_finished_objects_max_z = m_max_layer_z;
                 // Flag indicating whether the nozzle temperature changes from 1st to 2nd layer were performed.
                 // Reset it when starting another object from 1st layer.
                 m_second_layer_things_done = false;
@@ -8040,6 +8042,10 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         m_writer.add_object_change_labels(gcode);
         file.write(gcode);
     }
+
+    // The end G-code crosses the bed. When printing by object, the last object may be shorter than the finished ones.
+    if (const double clear_z = this->z_above_finished_objects(m_writer.get_position().z()); clear_z > m_writer.get_position().z() + EPSILON)
+        file.write(m_writer.travel_to_z(clear_z, "lift above the finished objects"));
 
     file.write(m_writer.set_fan(0));
     //BBS: make sure the additional fan is closed when end
@@ -22091,7 +22097,9 @@ std::string GCode::start_skeleton_flush_toolchange(unsigned int new_extruder_id,
     dyn_config.set_key_value("new_filament_temp", new ConfigOptionInt(new_filament_temp));
     dyn_config.set_key_value("x_after_toolchange", new ConfigOptionFloat(nozzle_pos(0)));
     dyn_config.set_key_value("y_after_toolchange", new ConfigOptionFloat(nozzle_pos(1)));
-    dyn_config.set_key_value("z_after_toolchange", new ConfigOptionFloat(nozzle_pos(2)));
+    // The cut, the purge and the way back cross the bed: stay above the objects finished so far (by-object printing).
+    // The next travel goes back over the object in XY first and only then lowers Z.
+    dyn_config.set_key_value("z_after_toolchange", new ConfigOptionFloat(this->z_above_finished_objects(nozzle_pos(2))));
     dyn_config.set_key_value("first_flush_volume", new ConfigOptionFloat(remaining_flush_length / 2.f));
     dyn_config.set_key_value("second_flush_volume", new ConfigOptionFloat(remaining_flush_length / 2.f));
     dyn_config.set_key_value("old_filament_e_feedrate", new ConfigOptionInt(old_filament_e_feedrate));
@@ -22291,6 +22299,14 @@ std::string GCode::finish_pending_skeleton_flush_toolchange(unsigned int extrude
     m_pending_skeleton_flush_return_position_valid = false;
     m_pending_skeleton_flush_return_position = Vec3d::Zero();
     return gcode;
+}
+
+double GCode::z_above_finished_objects(double z) const
+{
+    // Same order of clearance as the by-object lift of the K2 presets.
+    static constexpr double clearance = 1.;
+    return m_finished_objects_max_z > 0.f ?
+        std::max(z, double(m_finished_objects_max_z) + m_config.z_offset.value + clearance) : z;
 }
 
 std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool by_object, bool change_tool, bool run_change_filament_gcode,
@@ -22536,7 +22552,9 @@ std::string GCode::set_extruder(unsigned int extruder_id, double print_z, bool b
     dyn_config.set_key_value("new_filament_temp", new ConfigOptionInt(new_filament_temp));
     dyn_config.set_key_value("x_after_toolchange", new ConfigOptionFloat(custom_tool_change_pos(0)));
     dyn_config.set_key_value("y_after_toolchange", new ConfigOptionFloat(custom_tool_change_pos(1)));
-    dyn_config.set_key_value("z_after_toolchange", new ConfigOptionFloat(nozzle_pos(2)));
+    // The cut, the purge and the way back cross the bed: stay above the objects finished so far (by-object printing).
+    // The next travel goes back over the object in XY first and only then lowers Z.
+    dyn_config.set_key_value("z_after_toolchange", new ConfigOptionFloat(this->z_above_finished_objects(nozzle_pos(2))));
     dyn_config.set_key_value("first_flush_volume", new ConfigOptionFloat(wipe_length / 2.f));
     dyn_config.set_key_value("second_flush_volume", new ConfigOptionFloat(wipe_length / 2.f));
     dyn_config.set_key_value("old_filament_e_feedrate", new ConfigOptionInt(old_filament_e_feedrate));
