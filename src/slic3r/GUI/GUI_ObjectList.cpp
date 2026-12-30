@@ -3784,13 +3784,18 @@ wxDataViewItem ObjectList::add_layer_root_item(const wxDataViewItem obj_item)
     if (obj_idx < 0 || object(obj_idx)->layer_config_ranges.empty() || printer_technology() == ptSLA)
         return wxDataViewItem(nullptr);
 
-    // create LayerRoot item
+    // Imported ranges may override only the layer height. Keep those settings
+    // in the model, but don't create a group if add_layer_item would skip every row.
+    const auto& ranges = object(obj_idx)->layer_config_ranges;
+    const auto first = std::find_if(ranges.begin(), ranges.end(), [](const auto& range) {
+        return range.second.has("extruder");
+    });
+    if (first == ranges.end())
+        return wxDataViewItem(nullptr);
+
     wxDataViewItem layers_item = m_objects_model->AddLayersRoot(obj_item);
-
-    // and create Layer item(s) according to the layer_config_ranges
-    for (const auto& range : object(obj_idx)->layer_config_ranges)
-        add_layer_item(range.first, layers_item);
-
+    for (auto it = first; it != ranges.end(); ++it)
+        add_layer_item(it->first, layers_item);
     Expand(layers_item);
     return layers_item;
 }

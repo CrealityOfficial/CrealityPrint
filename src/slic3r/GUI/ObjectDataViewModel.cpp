@@ -978,11 +978,10 @@ wxDataViewItem ObjectDataViewModel::Delete(const wxDataViewItem &item)
         auto it = find(m_objects.begin(), m_objects.end(), node);
         if (it != m_objects.end())
         {
-            // Delete all sub-items
-            int i = (*it)->GetChildCount() - 1;
-            while (i >= 0) {
-                Delete(wxDataViewItem((*it)->GetNthChild(i)));
-                i = (*it)->GetChildCount() - 1;
+            // Deleting a child can also remove its siblings.
+            while (const size_t count = node->GetChildCount()) {
+                Delete(wxDataViewItem(node->GetNthChild(count - 1)));
+                assert(node->GetChildCount() < count);
             }
             m_objects.erase(it);
             node_parent->GetChildren().Remove(node);
@@ -993,17 +992,27 @@ wxDataViewItem ObjectDataViewModel::Delete(const wxDataViewItem &item)
         return parent;
     }
 
-	// first remove the node from the parent's array of children;
-	// NOTE: MyObjectTreeModelNodePtrArray is only an array of _pointers_
-	//       thus removing the node from it doesn't result in freeing it
     if (node->m_type & (itInstanceRoot | itLayerRoot))
     {
-        // node can be deleted by the Delete, let's check its type while we safely can
-        bool is_instance_root = (node->m_type & itInstanceRoot);
+        // Deleting the last layer or the penultimate instance also deletes the group.
+        // Cache both bounds because the final recursive call invalidates node.
+        const size_t count = node->GetChildCount();
+        const size_t stop = node->m_type == itInstanceRoot ? 1 : 0;
+        if (count > stop) {
+            for (size_t i = count; i > stop; --i)
+                Delete(wxDataViewItem(node->GetNthChild(i - 1)));
+            return parent;
+        }
 
-        for (int i = int(node->GetChildCount() - 1); i >= (is_instance_root ? 1 : 0); i--)
-            Delete(wxDataViewItem(node->GetNthChild(i)));
-
+        // An empty group has no child that can trigger its removal. Leaving it
+        // attached would make object deletion visit the same group forever.
+        node_parent->GetChildren().Remove(node);
+#ifndef __WXGTK__
+        if (node_parent->GetChildCount() == 0)
+            node_parent->m_container = false;
+#endif
+        ItemDeleted(parent, item);
+        delete node;
         return parent;
     }
 
@@ -1011,10 +1020,10 @@ wxDataViewItem ObjectDataViewModel::Delete(const wxDataViewItem &item)
     auto idx = node->GetIdx();
 
 
-    if (node->m_type & (itVolume | itLayer)) {
+    if (node->m_type & itVolume)
         node_parent->m_volumes_cnt--;
+    if (node->m_type & (itVolume | itLayer))
         DeleteSettings(item);
-    }
     node_parent->GetChildren().Remove(node);
 
     if (id > 0) {
@@ -1063,17 +1072,8 @@ wxDataViewItem ObjectDataViewModel::Delete(const wxDataViewItem &item)
     // if there was last layer item, delete this one and layers root item
     if (node_parent->GetChildCount() == 0 && node_parent->m_type == itLayerRoot)
     {
-        ObjectDataViewModelNode* obj_node = node_parent->GetParent();
-        obj_node->GetChildren().Remove(node_parent);
-        delete node_parent;
-        ret_item = wxDataViewItem(obj_node);
-
-#ifndef __WXGTK__
-        if (obj_node->GetChildCount() == 0)
-            obj_node->m_container = false;
-#endif //__WXGTK__
-        ItemDeleted(ret_item, wxDataViewItem(node_parent));
-        return ret_item;
+        delete node;
+        return Delete(parent);
     }
 
     // if there is last volume item after deleting, delete this last volume too
