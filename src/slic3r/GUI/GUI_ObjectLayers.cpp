@@ -11,6 +11,11 @@
 #include <boost/algorithm/string.hpp>
 
 #include "I18N.hpp"
+#include "Widgets/StateColor.hpp"
+
+#ifdef __WXGTK__
+#include <gtk/gtk.h>
+#endif
 
 #include <wx/wupdlock.h>
 
@@ -29,7 +34,20 @@ ObjectLayers::ObjectLayers(wxWindow* parent) :
 
     m_og->activate();
     m_og->sizer->Clear(true);
+#ifdef __WXGTK__
+    // The group's static box is a GtkFrame, which draws a full outline around the row. Keep only its top and
+    // bottom lines, like the separators of the sidebar's other sections, and leave room above and below the boxes.
+    if (wxStaticBox* stb = dynamic_cast<wxStaticBox*>(m_og->stb)) {
+        GtkCssProvider* provider = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(provider, "frame > border { border-left-width: 0; border-right-width: 0; border-radius: 0; }", -1, nullptr);
+        gtk_style_context_add_provider(gtk_widget_get_style_context(static_cast<GtkWidget*>(stb->GetHandle())),
+                                       GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+        g_object_unref(provider);
+    }
+    m_og->sizer->Add(m_grid_sizer, 0, wxEXPAND | wxALL, 5);
+#else
     m_og->sizer->Add(m_grid_sizer, 0, wxEXPAND | wxLEFT | wxRIGHT, wxOSX ? 0 : 5);
+#endif
 
     m_bmp_delete    = ScalableBitmap(parent, "delete");
     m_bmp_add       = ScalableBitmap(parent, "add");
@@ -352,6 +370,31 @@ LayerRangeEditor::LayerRangeEditor( ObjectLayers* parent,
 {
     this->SetFont(wxGetApp().normal_font());
     wxGetApp().UpdateDarkUI(this);
+#ifdef __WXGTK__
+    // Use the input colours of the sidebar's other boxes. Left at the GTK theme's own colours, the dark
+    // theme gives this entry the panel's background (#2D2D2D) and white text, which UpdateDarkUI() then
+    // maps as a window background to #4B4B4D: both the box and the value disappear on the dark panel.
+    const bool dark = wxGetApp().dark_mode();
+    this->SetBackgroundColour(dark ? StateColor::darkModeColorFor(*wxWHITE) : *wxWHITE);
+    this->SetForegroundColour(dark ? StateColor::darkModeColorFor(wxColour("#262E30")) : wxColour("#262E30"));
+
+    // Draw the box like the sidebar's TextInput: a 1 px rounded border in the input border colour, green
+    // while hovered or focused, and its height (the theme's entry is taller). The theme's own entry frame is
+    // barely visible on the dark panel.
+    const wxColour border   = dark ? StateColor::darkModeColorFor(wxColour("#DBDBDB")) : wxColour("#DBDBDB");
+    const wxString css      = wxString::Format("entry { border: 1px solid %s; border-radius: 4px; box-shadow: none; background-image: none;"
+                                               " min-height: 0; padding: 6px 8px; }"
+                                               " entry:hover, entry:focus { border-color: #15BF59; }",
+                                               border.GetAsString(wxC2S_HTML_SYNTAX));
+    GtkCssProvider* provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(provider, css.utf8_str(), -1, nullptr);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(static_cast<GtkWidget*>(this->GetHandle())),
+                                   GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+    g_object_unref(provider);
+    // The height was measured with the theme's style when the control was created.
+    this->InvalidateBestSize();
+    this->SetMinSize(wxSize(this->GetMinSize().x, this->GetBestSize().y));
+#endif
 
     // Reset m_enter_pressed flag to _false_, when value is editing
     this->Bind(wxEVT_TEXT, [this](wxEvent&) { m_enter_pressed = false; }, this->GetId());
