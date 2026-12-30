@@ -127,12 +127,20 @@ void GLGizmoMove3D::on_render()
     float space_size = 20.f *INV_ZOOM;
 
 #if ENABLE_FIXED_GRABBER
+    // The grabbers sit just outside the bounding box. On a large object seen up close that puts them off screen,
+    // so keep them within a fraction of the viewport from the center: they come closer as the camera zooms in.
+    const std::array<int, 4>& viewport = wxGetApp().plater()->get_camera().get_viewport();
+    const double max_len = 0.35 * double(std::min(viewport[2], viewport[3])) * INV_ZOOM;
+    auto grabber_len = [space_size, max_len](double half_size) {
+        const double len = half_size + space_size;
+        return max_len > 0.0 ? std::min(len, std::max(max_len, double(space_size))) : len;
+    };
     // x axis
-    m_grabbers[0].center = { box.max.x() + space_size, center.y(), center.z() };
+    m_grabbers[0].center = { center.x() + grabber_len(box.max.x() - center.x()), center.y(), center.z() };
     // y axis
-    m_grabbers[1].center = { center.x(), box.max.y() + space_size, center.z() };
+    m_grabbers[1].center = { center.x(), center.y() + grabber_len(box.max.y() - center.y()), center.z() };
     // z axis
-    m_grabbers[2].center = { center.x(), center.y(), box.max.z() + space_size };
+    m_grabbers[2].center = { center.x(), center.y(), center.z() + grabber_len(box.max.z() - center.z()) };
 
     for (int i = 0; i < 3; ++i) {
         m_grabbers[i].color       = AXES_COLOR[i];
