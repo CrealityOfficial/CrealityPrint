@@ -3600,30 +3600,44 @@ void PartPlate::render(const Transform3d& view_matrix, const Transform3d& projec
         shader->set_uniform("projection_matrix", projection_matrix);
 
         bool grid_on_surface = false;
-        if (!bottom && m_selected) {
-            auto* surface_shader = wxGetApp().get_shader("plate_surface");
-            if (surface_shader) {
-                const auto& bounds = m_action_icon[e_at_unlock_triangle].model.get_bounding_box();
-                shader->stop_using();
-                surface_shader->start_using();
-                surface_shader->set_uniform("view_model_matrix", view_matrix);
-                surface_shader->set_uniform("projection_matrix", projection_matrix);
-                surface_shader->set_uniform("plate_y_bounds", Vec2f(float(bounds.min.y()), float(bounds.max.y())));
-                surface_shader->set_uniform("grid_origin", Vec2f(float(bounds.min.x()), float(bounds.min.y())));
-                surface_shader->set_uniform("grid_step", float(plate_grid_step(std::min(bounds.size().x(), bounds.size().y()))));
-                const auto& colors = plate_grid_colors();
-                surface_shader->set_uniform("plate_top_color", colors.top);
-                surface_shader->set_uniform("plate_bottom_color", colors.bottom);
-                surface_shader->set_uniform("minor_grid_color", colors.minor);
-                surface_shader->set_uniform("major_grid_color", colors.major);
-                surface_shader->set_uniform("grid_visible", show_grid);
-                surface_shader->set_uniform("grid_scale", float(m_scale_factor));
-                grid_on_surface = show_grid;
-                render_background();
-                surface_shader->stop_using();
-                shader->start_using();
+        if (m_selected) {
+            if (bottom) {
+                auto& surface = m_action_icon[e_at_unlock_triangle].model;
+                const bool dark = m_partplate_list->m_is_dark;
+                const ColorRGBA bottom_surface_color = dark
+                    ? ColorRGBA{78.f / 255.f, 86.f / 255.f, 98.f / 255.f, 0.22f}
+                    : ColorRGBA{185.f / 255.f, 189.f / 255.f, 202.f / 255.f, 0.22f};
+                glsafe(::glDepthMask(GL_FALSE));
+                glsafe(::glFrontFace(GL_CW));
+                surface.set_color(bottom_surface_color);
+                surface.render();
+                glsafe(::glFrontFace(GL_CCW));
+                glsafe(::glDepthMask(GL_TRUE));
             } else {
-                render_background();
+                auto* surface_shader = wxGetApp().get_shader("plate_surface");
+                if (surface_shader) {
+                    const auto& bounds = m_action_icon[e_at_unlock_triangle].model.get_bounding_box();
+                    shader->stop_using();
+                    surface_shader->start_using();
+                    surface_shader->set_uniform("view_model_matrix", view_matrix);
+                    surface_shader->set_uniform("projection_matrix", projection_matrix);
+                    surface_shader->set_uniform("plate_y_bounds", Vec2f(float(bounds.min.y()), float(bounds.max.y())));
+                    surface_shader->set_uniform("grid_origin", Vec2f(float(bounds.min.x()), float(bounds.min.y())));
+                    surface_shader->set_uniform("grid_step", float(plate_grid_step(std::min(bounds.size().x(), bounds.size().y()))));
+                    const auto& colors = plate_grid_colors();
+                    surface_shader->set_uniform("plate_top_color", colors.top);
+                    surface_shader->set_uniform("plate_bottom_color", colors.bottom);
+                    surface_shader->set_uniform("minor_grid_color", colors.minor);
+                    surface_shader->set_uniform("major_grid_color", colors.major);
+                    surface_shader->set_uniform("grid_visible", show_grid);
+                    surface_shader->set_uniform("grid_scale", float(m_scale_factor));
+                    grid_on_surface = show_grid;
+                    render_background();
+                    surface_shader->stop_using();
+                    shader->start_using();
+                } else {
+                    render_background();
+                }
             }
         }
         if (!bottom)

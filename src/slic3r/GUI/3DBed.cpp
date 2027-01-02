@@ -627,8 +627,7 @@ void Bed3D::render_axes()
 
 void Bed3D::render_system(GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom)
 {
-    if (!bottom)
-        render_model(canvas, view_matrix, projection_matrix);
+    render_model(canvas, view_matrix, projection_matrix, bottom);
 
     /*if (show_texture)
         render_texture(bottom, canvas);*/
@@ -947,7 +946,7 @@ bool Bed3D::ensure_model_loaded()
     return m_model.is_initialized();
 }
 
-void Bed3D::render_model(const GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix)
+void Bed3D::render_model(const GLCanvas3D& canvas, const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom)
 {
     if (!ensure_model_loaded())
         return;
@@ -962,11 +961,21 @@ void Bed3D::render_model(const GLCanvas3D& canvas, const Transform3d& view_matri
         shader->start_using();
         shader->set_uniform("frame_dark", dark);
         shader->set_uniform("frame_ui_scale", canvas.get_scale());
+        shader->set_uniform("frame_alpha", bottom ? 0.35f : 1.0f);
         shader->set_uniform("frame_x_bounds", Vec2f(float(bounds.min.x()), float(bounds.max.x())));
         shader->set_uniform("frame_y_bounds", Vec2f(float(bounds.min.y()), float(bounds.max.y())));
         shader->set_uniform("view_model_matrix", view_model_matrix);
         shader->set_uniform("projection_matrix", projection_matrix);
+        if (bottom) {
+            glsafe(::glEnable(GL_BLEND));
+            glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+            glsafe(::glDepthMask(GL_FALSE));
+        }
         m_model.render();
+        if (bottom) {
+            glsafe(::glDepthMask(GL_TRUE));
+            glsafe(::glDisable(GL_BLEND));
+        }
         shader->stop_using();
     }
 }
@@ -978,8 +987,7 @@ void Bed3D::render_custom(GLCanvas3D& canvas, const Transform3d& view_matrix, co
         return;
     }
 
-    if (!bottom)
-        render_model(canvas, view_matrix, projection_matrix);
+    render_model(canvas, view_matrix, projection_matrix, bottom);
 
     /*if (show_texture)
         render_texture(bottom, canvas);*/

@@ -9,6 +9,7 @@ uniform vec2 frame_x_bounds;
 uniform vec2 frame_y_bounds;
 uniform bool frame_dark;
 uniform float frame_ui_scale;
+uniform float frame_alpha;
 #endif
 
 #ifdef PLATE_SURFACE
@@ -59,7 +60,7 @@ void main()
         float inner_light = 1.0 - smoothstep(-blur_px, blur_px, min(distance_px.x, distance_px.y));
         color = mix(color, vec3(255), inner_light * inset_opacity);
     }
-    gl_FragColor = vec4(color / 255.0, 1.0);
+    gl_FragColor = vec4(color / 255.0, frame_alpha);
 #elif defined(PLATE_SURFACE)
     vec3 surface = mix(plate_bottom_color.rgb, plate_top_color.rgb, plate_height);
     if (grid_visible) {
